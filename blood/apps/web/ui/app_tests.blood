@@ -1,0 +1,171 @@
+namespace t3web.ui
+
+priv fn mount(path: str) -> web.TestApp<State, Msg> fails { std.NotFound } {
+    web.TestApp.new(app(), t3web.api.Props { path: path.clone(), greeting: "hello from SSR" }, web.Env { seed: (7u64, 11u64) })?
+}
+
+test "route table covers 47 URL routes and 29 settings routes" {
+    let routes = t3web.api.sample_routes()
+    assert routes.len() == 47u64
+    assert t3web.api.settings_all().len() == 29u64
+    for i in 0..routes.len() {
+        let r = routes[i].clone()
+        let path = t3web.api.path_of(r)
+        assert t3web.api.parse_path(path) == r
+        assert web.Route.href(r) == path
+        assert !t3web.api.title(r.clone()).is_empty()
+        assert !t3web.api.route_id(r).is_empty()
+    }
+    assert t3web.api.parse_path("/") == .Home
+    assert t3web.api.parse_path("/settings") == .Settings(.Index)
+    assert t3web.api.parse_path("/settings/general?tab=1") == .Settings(.General)
+    assert t3web.api.parse_path("/threads/local/abc#top") == .Thread { environment_id: "local", thread_id: "abc" }
+    assert t3web.api.parse_path("/local/abc") == .ChatThread { environment_id: "local", thread_id: "abc" }
+    assert t3web.api.parse_path("/linked/a/b/c") == .Linked {
+        via_environment_id: "a",
+        linked_environment_id: "b",
+        linked_thread_id: "c",
+    }
+    assert t3web.api.parse_path("/settings/nope") == .NotFound
+    assert t3web.api.parse_path("/draft/") == .NotFound
+    assert t3web.api.parse_path("/draft/a/b") == .NotFound
+    assert t3web.api.parse_path("/x") == .NotFound
+    assert t3web.api.parse_path("/x/y/z") == .NotFound
+}
+
+test "SSR renders the shell for a deep route" {
+    let t = mount("/settings/general")?
+    let html = t.render_html()
+    assert html.contains("route-title")
+    assert html.contains(">General<")
+    assert html.contains("path: /settings/general")
+    assert html.contains("Settings section: General")
+    assert html.contains("hello from SSR")
+    assert html.contains("live: connecting · seq 0")
+    assert t.state().shell.route == .Settings(.General)
+}
+
+test "route navigation keeps scoped stores alive" {
+    let t = mount("/threads/local/demo")?
+    t.send(.Inc)
+    t.send(.Inc)
+    t.send(.ToggleTheme)
+    t.send(.ThreadDraftChanged("draft one"))
+    assert t.state().shell.count == 2u64
+    assert t.state().shell.theme == "light"
+    assert t.state().threads.body_for("demo") == "draft one"
+    assert t.state().threads.len() == 1u64
+
+    t.emit_route("/")
+    assert t.state().shell.route == .Home
+    assert t.state().shell.count == 2u64
+    assert t.state().threads.body_for("demo") == "draft one"
+    assert t.render_html().contains("49-route shell prototype")
+
+    t.emit_route("/settings/general")
+    assert t.state().shell.route == .Settings(.General)
+    assert t.state().threads.len() == 1u64
+
+    t.emit_route("/threads/local/demo")
+    assert t.state().shell.route == .Thread { environment_id: "local", thread_id: "demo" }
+    let html = t.render_html()
+    assert html.contains("saved draft: draft one")
+    assert html.contains("cached drafts: 1 (demo)")
+
+    t.emit_route("/draft/draft-1")
+    t.send(.ThreadDraftChanged("draft two"))
+    assert t.state().threads.body_for("draft-1") == "draft two"
+    assert t.state().threads.len() == 2u64
+    assert t.state().threads.keys() == "demo, draft-1"
+}
+
+test "typed JSON mutation builds a request and decodes success" {
+    let t = mount("/")?
+    t.send(.NameChanged("Ada"))
+    t.send(.EchoJson)
+    let pending = t.pending_fetches()
+    assert pending.len() == 1u64
+    let id = pending[0u64].0
+    let req = pending[0u64].1
+    assert req.method is .Post
+    assert req.url == "/rpc/echo"
+    t.reply_json(id, 200u16, t3web.api.EchoOut { greeting: "hello Ada" })
+    assert t3web.session.result_line(t.state().session.echo) == "ok: hello Ada"
+    assert t.render_html().contains("ok: hello Ada")
+}
+
+test "typed JSON mutation decodes a 422 domain error" {
+    let t = mount("/")?
+    t.send(.EchoJson)
+    let pending = t.pending_fetches()
+    assert pending.len() == 1u64
+    t.reply_json(pending[0u64].0, 422u16, t3web.api.EchoErr { reason: "empty_name" })
+    assert t3web.session.result_line(t.state().session.echo) == "error 422: empty_name"
+}
+
+test "typed Wire mutation builds a request and decodes success and 422" {
+    let t = mount("/")?
+    t.send(.NameChanged("Ada"))
+    t.send(.EchoWire)
+    let pending = t.pending_fetches()
+    assert pending.len() == 1u64
+    let id = pending[0u64].0
+    let req = pending[0u64].1
+    assert req.method is .Post
+    assert req.url == "/rpc/echo-wire"
+    let body = web.encode<t3web.api.EchoOut>(t3web.api.EchoOut { greeting: "hello Ada" })
+    t.reply(id, .Ok(web.Response { status: 200u16, headers: [], body: move body }))
+    assert t3web.session.result_line(t.state().session.echo_wire) == "ok: hello Ada"
+
+    t.send(.EchoWire)
+    let pending2 = t.pending_fetches()
+    assert pending2.len() == 1u64
+    let err_body = web.encode_wire_error<t3web.api.EchoErr>(t3web.api.EchoErr { reason: "empty_name" })
+    t.reply_text(pending2[0u64].0, 422u16, err_body)
+    assert t3web.session.result_line(t.state().session.echo_wire) == "error 422: empty_name"
+}
+
+test "live SSE subscription updates session state" {
+    let t = mount("/")?
+    assert t.state().session.live == .Connecting
+    t.emit_event("live", .Open)
+    assert t.state().session.live == .Live
+    t.emit_event("live", .Event {
+        id: "0",
+        name: "hello",
+        data: "{\"seq\":0,\"kind\":\"hello\",\"message\":\"connected\"}",
+    })
+    assert t.state().session.live_seq == 0u64
+    assert t.state().session.live_kind == "hello"
+    assert t.state().session.live_message == "connected"
+    t.emit_event("live", .Event {
+        id: "1",
+        name: "update",
+        data: std.json.encode(t3web.api.LiveEvent { seq: 1u64, kind: "echo", message: "hello Ada" }),
+    })
+    assert t.state().session.live_seq == 1u64
+    assert t.state().session.live_kind == "echo"
+    assert t.state().session.live_message == "hello Ada"
+    assert t.render_html().contains("live: live · seq 1")
+    t.emit_event("live", .Retrying(1000u32))
+    assert t.state().session.live == .Reconnecting
+    t.emit_event("live", .Stopped(0u16))
+    assert t.state().session.live == .Stopped
+}
+
+test "shell store toggles sidebar and theme" {
+    let s = t3web.shell.Store.from_path("/issues")
+    assert s.route == .Issues
+    assert s.sidebar_open
+    assert t3web.shell.Store.shell_class(s) == "app-shell"
+    t3web.shell.Store.on_toggle_sidebar(mut s)
+    assert !s.sidebar_open
+    assert t3web.shell.Store.shell_class(s) == "app-shell sidebar-closed"
+    t3web.shell.Store.on_toggle_theme(mut s)
+    assert s.theme == "light"
+    t3web.shell.Store.on_toggle_theme(mut s)
+    assert s.theme == "dark"
+    assert t3web.shell.draft_key(.Thread { environment_id: "e", thread_id: "t" }) == "t"
+    assert t3web.shell.draft_key(.Draft { draft_id: "d" }) == "d"
+    assert t3web.shell.draft_key(.Home) == ""
+}
