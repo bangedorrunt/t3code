@@ -1,0 +1,128 @@
+namespace contracts.orchestration_v2_shell_wire_tests
+
+fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p1: str = "packages/contracts/fixtures/$name"
+    if std.sys.Fs.exists(p1)? { return std.sys.Fs.read_text(p1)? }
+    return std.sys.Fs.read_text("fixtures/$name")?
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    contracts.json_value.get(v, key) ?? std.json.Value.Null
+}
+
+fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    contracts.json_value.list_items(v) ?? []
+}
+
+fn target_for(schema_name: str, value: std.json.Value) -> contracts.orchestration_v2_shell_wire.ShellWireTarget {
+    match schema_name {
+        "httpSnapshot" => contracts.orchestration_v2_shell_wire.shell_http_snapshot_target(),
+        "archivedSnapshot" => contracts.orchestration_v2_shell_wire.archived_shell_snapshot_target(),
+        "threadFamily" => contracts.orchestration_v2_shell_wire.thread_family_target(),
+        "olderSettledPage" => contracts.orchestration_v2_shell_wire.older_settled_threads_page_target(),
+        "streamItem" => contracts.orchestration_v2_shell_wire.shell_stream_item_target(value),
+        _ => contracts.orchestration_v2_shell_wire.none_target(),
+    }
+}
+
+test "shell wire policy tables match TS" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("orchestration_v2_shell_wire.json")?) ?? std.json.Value.Null
+        let policies = field(doc, "policies")
+        let thread_fixture = field(policies, "thread")
+        let project_fixture = field(policies, "project")
+        let thread_blood = contracts.orchestration_v2_shell_wire.policy_table_value(contracts.orchestration_v2_shell_wire.THREAD_SHELL_WIRE_POLICY)
+        let project_blood = contracts.orchestration_v2_shell_wire.policy_table_value(contracts.orchestration_v2_shell_wire.PROJECT_SHELL_WIRE_POLICY)
+        assert contracts.canonical_digest.canonicalize_json(thread_blood) == contracts.canonical_digest.canonicalize_json(thread_fixture)
+        assert contracts.canonical_digest.canonicalize_json(project_blood) == contracts.canonical_digest.canonicalize_json(project_fixture)
+        assert contracts.orchestration_v2_shell_wire.THREAD_SHELL_WIRE_POLICY.len() == 77u64
+        assert contracts.orchestration_v2_shell_wire.PROJECT_SHELL_WIRE_POLICY.len() == 16u64
+    }
+}
+
+test "shell wire encode, decode, and roundtrip vectors" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("orchestration_v2_shell_wire.json")?) ?? std.json.Value.Null
+        let cases = list(field(doc, "cases"))
+        assert cases.len() == 20u64
+        let checked: u64 = 0
+        for c in move cases {
+            let schema_name = contracts.json_value.get_str(c, "schema") ?? ""
+            let plain_text = contracts.json_value.get_str(c, "plain") ?? ""
+            let compact_text = contracts.json_value.get_str(c, "compactShell") ?? ""
+            let plain_val = std.json.Value.parse(plain_text) ?? std.json.Value.Null
+
+            // Plain encode (no markers) is the identity.
+            let enc_plain = contracts.orchestration_v2_shell_wire.with_compact_shell_encode(plain_val.clone(), contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, plain_val.clone()))
+            assert std.json.encode(enc_plain) == plain_text
+
+            // compactShell encode from the plain value + marker.
+            let marked = contracts.json_value.append_key(plain_val.clone(), "compactShell", std.json.Value.Bool { value: true })
+            let enc_compact = contracts.orchestration_v2_shell_wire.with_compact_shell_encode(marked, contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, plain_val.clone()))
+            assert std.json.encode(enc_compact) == compact_text
+
+            // compactShell + idTable encode when the fixture has it.
+            match contracts.json_value.get(c, "compactShellIdTable") {
+                .Some(v) => match v {
+                    .Str { value: wire_want } => {
+                        let marked2 = contracts.json_value.append_key(
+                            contracts.json_value.append_key(plain_val.clone(), "compactShell", std.json.Value.Bool { value: true }),
+                            "idTable",
+                            std.json.Value.Bool { value: true },
+                        )
+                        let enc2 = contracts.orchestration_v2_shell_wire.with_compact_shell_encode(marked2, contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, plain_val.clone()))
+                        assert std.json.encode(enc2) == wire_want.clone()
+                    },
+                    _ => (),
+                },
+                .None => (),
+            }
+
+            // Decode vectors.
+            let dec = field(c, "decode")
+            let wire_text = contracts.json_value.get_str(dec, "input") ?? ""
+            let wire = std.json.Value.parse(wire_text) ?? std.json.Value.Null
+            let target_dec = contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, wire.clone())
+            let decoded = contracts.orchestration_v2_shell_wire.with_compact_shell_decode(wire.clone(), target_dec)
+            assert contracts.canonical_digest.canonicalize_json(decoded.clone()) == (contracts.json_value.get_str(dec, "canonical") ?? "")
+            let wire_again = std.json.Value.parse(wire_text) ?? std.json.Value.Null
+            let decoded_twice = contracts.orchestration_v2_shell_wire.with_compact_shell_decode(wire_again.clone(), contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, wire_again))
+            assert contracts.canonical_digest.canonicalize_json(decoded_twice) == (contracts.json_value.get_str(dec, "twiceCanonical") ?? "")
+
+            // Plain wire decode leaves the payload unchanged.
+            let plain_wire_text = contracts.json_value.get_str(dec, "plainInput") ?? ""
+            let plain_wire = std.json.Value.parse(plain_wire_text) ?? std.json.Value.Null
+            let decoded_plain = contracts.orchestration_v2_shell_wire.with_compact_shell_decode(plain_wire.clone(), contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, plain_wire))
+            assert contracts.canonical_digest.canonicalize_json(decoded_plain) == (contracts.json_value.get_str(dec, "plainCanonical") ?? "")
+
+            // Re-encode compact from the decoded value.
+            let re_marked = contracts.json_value.append_key(decoded.clone(), "compactShell", std.json.Value.Bool { value: true })
+            let re_enc = contracts.orchestration_v2_shell_wire.with_compact_shell_encode(re_marked, contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, decoded.clone()))
+            assert contracts.canonical_digest.canonicalize_json(re_enc) == (contracts.json_value.get_str(c, "reencodeCompactCanonical") ?? "")
+
+            // Byte-for-byte roundtrip to the original wire text.
+            match contracts.json_value.get(c, "roundtripWire") {
+                .Some(v) => match v {
+                    .Str { value: want_wire } => {
+                        let has_ids: bool = match contracts.json_value.get(c, "compactShellIdTable") {
+                            .Some(iv) => contracts.json_value.is_str(iv),
+                            .None => false,
+                        }
+                        let rt1 = contracts.json_value.append_key(decoded.clone(), "compactShell", std.json.Value.Bool { value: true })
+                        let rt2 = if has_ids {
+                            contracts.json_value.append_key(rt1, "idTable", std.json.Value.Bool { value: true })
+                        } else {
+                            rt1
+                        }
+                        let rt_enc = contracts.orchestration_v2_shell_wire.with_compact_shell_encode(rt2, contracts.orchestration_v2_shell_wire_tests.target_for(schema_name, decoded.clone()))
+                        assert std.json.encode(rt_enc) == want_wire.clone()
+                    },
+                    _ => (),
+                },
+                .None => (),
+            }
+            checked += 1
+        }
+        assert checked == 20u64
+    }
+}
