@@ -298,6 +298,7 @@ assert_contains "$WORK/s3.md" ".github/workflows/ci.yml" "3c pending file listed
 run_sync s4 --branch main --adopt-workflows --report-out "$WORK/s4.md"
 assert_eq "$SYNC_RC" "0" "3d exit code"
 assert_eq "$(out_val "$WORK/s4.out" status)" "workflows-adopted" "3d status"
+assert_eq "$(out_val "$WORK/s4.out" pending_workflows)" "0" "3d pending workflows cleared"
 assert_file_eq <(git -C "$WORK/fork" show origin/main:.github/workflows/ci.yml) "wf2" "3d workflow adopted"
 if git -C "$WORK/fork" cat-file -e origin/main:.github/workflows/upstream-sync.yml 2>/dev/null; then ok; else bad "3d fork-only workflow kept"; fi
 assert_eq "$(git -C "$WORK/fork" show origin/main:porting/sync-state.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const j=JSON.parse(s);process.stdout.write(j.last_synced_sha+" "+j.workflows_synced_sha)})')" "$U2 $U2" "3d workflows baseline updated, last_synced untouched"

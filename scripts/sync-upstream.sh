@@ -457,6 +457,7 @@ if [ "$ADOPT_WORKFLOWS" = true ]; then
     printf 'Adopted paths:\n\n'
     while IFS= read -r p; do [ -n "$p" ] && printf -- '- `%s`\n' "$p"; done <<< "$ADOPTED_LIST"
   } > "$TMP_DIR/report.md"
+  PENDING_WORKFLOW_COUNT=0
   finish workflows-adopted 0
 fi
 
