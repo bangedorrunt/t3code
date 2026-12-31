@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
+import "./generate_schemas.mts";
 import * as B from "../../../../packages/contracts/src/baseSchemas.ts";
 import { canonicalJsonDigest } from "../../../../packages/contracts/src/canonicalDigest.ts";
 import { withRecordIdTable } from "../../../../packages/contracts/src/orchestrationV2IdTable.ts";

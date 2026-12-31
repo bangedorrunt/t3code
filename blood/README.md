@@ -20,11 +20,13 @@ blood/
       fixtures/                TS-generated golden fixtures + generate.mts
   parity/
     cli_args/                  agnogad blood-anything parity unit (not a workspace member)
+    managed_policy/            agnogad blood-anything parity unit (not a workspace member)
 ```
 
-`parity/` is intentionally outside `packages/*` so the agnogad unit's standalone package
-(`parity/cli_args/blood/cli_args/`) is not compiled as part of the contracts workspace. `parity/`
-inside `blood/` is distinct from the repo-root `parity/` golden corpus.
+`parity/` is intentionally outside `packages/*` so the agnogad units' standalone packages
+(`parity/cli_args/blood/cli_args/`, `parity/managed_policy/blood/managed_policy/`) are not
+compiled as part of the contracts workspace. `parity/` inside `blood/` is distinct from the
+repo-root `parity/` golden corpus.
 
 ## Conventions
 
@@ -37,8 +39,8 @@ inside `blood/` is distinct from the repo-root `parity/` golden corpus.
   `packages/contracts/src/baseSchemas.ts` → `src/base_schemas.blood` with
   `namespace contracts.base_schemas`. Cross-file calls use full namespace paths
   (`contracts.json_value.get(...)`) — Blood has no imports. Internal helpers live in
-  `contracts.json_value` and `contracts.utf8`; `src/rpc.blood` and `src/orchestration_v2.blood`
-  are generated from the TS method tables.
+  `contracts.json_value` and `contracts.utf8`; `src/rpc.blood`, `src/orchestration_v2.blood`, and
+  `src/schema_registry.blood` are generated from the TS method tables and Effect Schema ASTs.
 - **Naming**: snake_case files, functions and fields; UpperCamel types and enum variants;
   `T.method` for methods; `T.new`/`T.from_*`/`T.parse` constructors; `as_*` borrows, `to_*`
   copies, `into_*` consumes. TS camelCase method keys become UpperCamel variants
@@ -69,18 +71,60 @@ inside `blood/` is distinct from the repo-root `parity/` golden corpus.
 | `src/orchestrationV2ShellWire.ts` | `src/orchestration_v2_shell_wire.blood` | `THREAD_SHELL_WIRE_POLICY` (77 entries), `PROJECT_SHELL_WIRE_POLICY` (16), `compact_thread_shell`, `expand_thread_shell`, `compact_project_shell`, `expand_project_shell`, `compact_snapshot_container`, `expand_snapshot_container`, `intern_snapshot_strings`, `expand_snapshot_strings`, `with_compact_shell_encode`, `with_compact_shell_decode`, `ShellWireTarget`, `EmptyArraySet`, schema target constructors |
 | `src/rpc.ts` (3,101 lines; method table only) | `src/rpc.blood` (generated) | `WsMethod` enum, `wire_name`, `parse`, `WS_METHODS` array — **258** entries: all 262 TS entries at `bb2a0d1` minus the 4 telemetry/crash-reporting methods stripped by policy (TCOD-3's 260 was a slight undercount; the TS table has 262 unique keys/wires) |
 | `src/orchestrationV2.ts` (5,596 lines; method table only) | `src/orchestration_v2.blood` (generated) | `OrchestrationV2WsMethod` enum, `wire_name`, `parse`, `ORCHESTRATION_V2_WS_METHODS` array — all 23 entries |
+| `src/auth.ts` | `src/auth.blood` + registry `auth.*` | Pure scope constants/getters, `auth_standard_client_scopes`, `auth_administrative_client_scopes`, `auth_scope_response`, `auth_scope_required_response`, `session_grants_scope`, `session_has_legacy_permissions`, `mcp_client_scopes`, `mcp_approval_code`, `parse_mcp_approval_code`, `connect_device_verification_code`, plus generated schema descriptors |
+| `src/provider.ts` | registry `provider.*` (schema-only) | Generated schema descriptors only; the TS module exports only Effect Schemas (no pure functions/constants to port) |
+| `src/providerInstance.ts` | `src/providerInstance.blood` + registry | `is_provider_driver_kind`, `with_provider_usage_access`, `default_instance_id_for_driver`, schema descriptors |
+| `src/providerRuntime.ts` | `src/providerRuntime.blood` + registry | `tool_lifecycle_item_types`, `is_tool_lifecycle_item_type`, schema descriptors |
+| `src/usage.ts` | `src/usage.blood` + registry | `contract_version` (6), `merge_compatible_since` (4), `constants_json`, schema descriptors |
+| `src/providerUsageLimits.ts` | registry `providerUsageLimits.*` (schema-only) | Generated schema descriptors only; no pure functions/constants in TS |
+| `src/environment.ts` | `src/environment.blood` + registry | Protocol/capability constants and getters, `environment_machine_kinds`, `is_environment_machine_kind`, `repository_grouping_key_of`, `repository_grouping_display_name_of`, `constants_json`, schema descriptors minus `telemetryTiers` |
+| `src/settings.ts` | `src/settings.blood` + registry | Constants (`DEFAULT_SNOOZE_PRESETS`, `IDLE_COMPACTION_MODES`, `DEFAULT_BROWSER_VIEWPORT`, `CLIENT_LABS_SETTING_KEYS`, `PROJECT_SCOPED_SERVER_SETTING_KEYS`, `SERVER_SETTINGS_DEFAULTS_DIGEST`, font/opacity/animation/browser/sidebar/workflow limits, millis intervals, etc.), snapshot shortcut helpers, database storage helpers, `codex_mcp_tool_approval_key`, provider instance enablement helpers, text generator helpers, idle compaction helpers, `disallowed_provider_message`, `is_nullable_project_settings_override`, `required_scopes_for_server_settings_patch`, `required_scopes_for_project_mutation`, schema descriptors minus telemetry fields |
+| `src/keybindings.ts` | `src/keybindings.blood` + registry | `max_when_expression_depth` (64), `max_script_id_length` (24), `max_keybindings_count` (256), `thread_jump_keybinding_commands`, `model_picker_jump_keybinding_commands`, `static_keybinding_commands` (99), `constants_json`, schema descriptors |
+| `src/managedPolicy.ts` | `src/managedPolicy.blood` + registry | All 11 pure functions (`managed_updates_message`, `managed_nightly_denied_message`, `is_managed_setting_path`, `managed_policy_denied_message`, `managed_runtime_mode_ceiling_message`, `managed_runtime_mode_denial`, `clamp_managed_runtime_mode`, `managed_capability_denial`, `allows_preview_tunnel`, `is_managed_driver_allowed`, `managed_updates_denial`), schema descriptors minus `telemetry` fields |
+| `src/clientRpcPermissions.ts` | `src/clientRpcPermissions.blood` + registry | 78-entry guarded wire-method → scope table (`guarded_scope`, `guarded_scopes_json`, `guarded_scope_methods`, `guarded_scope_count`), `stripped_methods` (3 telemetry methods omitted from the table), `client_rpc_required_scopes` (special cases for `git.preparePullRequestThread`, `git.runStackedAction`, `peerLinks.pairLink`, `guestShare.create`, `server.checkSecretSource`), schema descriptors |
+| Effect Schema ASTs for the tier-2 modules | `src/schema_registry.blood` (generated) + `src/schema_runtime.blood` | 313 descriptors: 256 kept target schemas + 3 extra roots (`git.GitPreparePullRequestThreadInput`, `git.GitRunStackedActionInput`, `peerLink.PeerLinkLinkPairingInput`) + 54 external closure schemas. `schema_runtime` is a generic JSON-level codec interpreter (`decode_named`, `encode_named`, `decode`, `encode`, `same_json_value`, `json_equal`, `js_trim`, `parse_date_time_utc`, `matches_pattern`, `utf16_len`, `descriptor_struct_fields`) with `CodecError` reasons, structs, records, arrays, unions, optional/default transforms, and the custom transforms used by the ported modules (model selection, provider env vars, chat attachments, read-aloud mapping, legacy writing style, binary-path fallback, hidden thread tags, duration-from-millis, sparse settings envelopes, defects) |
 
-Not ported in this slice (remaining in `packages/contracts`, 91 files / ~38.5k lines):
-the rest of `rpc.ts` (`Rpc.make` payload/success/error definitions, `WsRpcGroup`, middleware),
-the rest of `orchestrationV2.ts` (command/event/projection/turn-item schemas), and the other
-~85 contract schema files. Type-level TS machinery (`ShellWirePolicy`/`ShellFieldPolicy`
-exhaustiveness, `ForwardCompatible*` generic schema types, `Schema.brand` type branding) is
-replaced by typed Blood enums/structs plus JSON-level validators.
+Slices 1–2 cover 17 of the 115 TS files in `packages/contracts/src` (the remaining ~98 files are other
+contract schema modules and `*.test.ts` specs). Type-level TS machinery (`ShellWirePolicy`/
+`ShellFieldPolicy` exhaustiveness, `ForwardCompatible*` generic schema types, `Schema.brand` type
+branding) is replaced by typed Blood enums/structs plus JSON-level validators/descriptors.
+
+### Slice 2 pure-function scope and model conventions
+
+`fixtures/pure_functions.json` records **600** cases across 10 modules (auth 77, providerInstance 19,
+providerRuntime 12, usage 0 constants-only, environment 20, keybindings 0 constants-only,
+providerPolicy 20, managedPolicy 204, settings 227, clientRpcPermissions 21 + table/stripped
+constants). `provider.ts` and `providerUsageLimits.ts` have no pure exports and are covered by
+schema descriptors/vectors only.
+
+- **JSON model**: `Redacted` values use the underlying string; Effect `Duration` uses milliseconds
+  as a JSON number; `DateTime` uses `DateTime.formatIso` strings; tagged errors/defects use their
+  struct fields (tagged schemas) or `{name, message, cause?}` (defect causes).
+- **Undefined in pure-function fixtures**: TS `undefined` results are recorded as JSON `null`;
+  where TS functions distinguish `undefined` from `null` the generator invokes them with
+  `nullAsUndefined` (top-level `null` arguments become `undefined`), and the Blood ports treat
+  JSON `Null` as absent for those optional parameters. `clientRpcPermissions.clientRpcRequiredScopes`
+  passes a separate `has_input` flag so an absent input is not confused with JSON `null`.
+- **Settings pure-function scope**: the port covers the 21 pure helpers listed in the source map
+  above plus all constants. Not ported as standalone Blood functions (schema codecs still cover
+  their wire shapes): `resolveIdleCompaction`, sparse settings helpers
+  (`encodeSparseServerSettings`, `decodeSparseServerSettings`, `diffServerSettingsWire`,
+  `applyServerSettingsWirePatch`), and `settingsSecretValue.ts` helpers
+  (`isSecretReference`/`containsSecretReference` are implemented privately where needed by
+  `required_scopes_for_server_settings_patch`, while `settingsSecretLiteral`,
+  `requireSettingsSecretLiteral`, `acceptsSecretReference`, `secretReferencesInSettings`,
+  `withSettingsSecrets` are not standalone ports). `ServerSettingsUpdateResult` is handled by
+  the schema runtime's sparse-settings transform, with the four telemetry fields stripped
+  manually in addition to the catalog's mixed-field list.
+- **Telemetry pure symbols**: telemetry-tier/agent-feedback/observability functions and constants
+  are stripped rather than ported.
 
 ## Fixtures
 
 All fixtures are generated from the real TS implementation by
-`packages/contracts/fixtures/generate.mts` (Node 26 runs `.mts` directly; `npx tsx` also works):
+`packages/contracts/fixtures/generate.mts`, which imports
+`packages/contracts/fixtures/generate_schemas.mts` for slice 2 (Node 26 runs `.mts` directly;
+`npx tsx` also works). `generate_schemas.mts` can also be run on its own:
 
 ```sh
 # `effect@4.2.2` must resolve from the repo root, e.g. from a workspace install:
@@ -88,9 +132,9 @@ corepack pnpm install --filter @t3tools/contracts...
 node blood/packages/contracts/fixtures/generate.mts
 ```
 
-The script imports the actual TS contracts (`baseSchemas.ts`, `canonicalDigest.ts`,
-`orchestrationV2IdTable.ts`, `orchestrationV2ShellWire.ts`, `rpc.ts`, `orchestrationV2.ts`) and
-writes:
+The scripts import the actual TS contracts (`baseSchemas.ts`, `canonicalDigest.ts`,
+`orchestrationV2IdTable.ts`, `orchestrationV2ShellWire.ts`, `rpc.ts`, `orchestrationV2.ts`, and
+the 11 slice-2 modules with their real Effect Schema ASTs) and write:
 
 | File | Contents |
 | --- | --- |
@@ -99,10 +143,19 @@ writes:
 | `orchestration_v2_id_table.json` | 6 encode/decode/roundtrip cases (top-level, keyed, no-records, merged/repeated ids, empty) + 1 out-of-range invalid case |
 | `orchestration_v2_shell_wire.json` | Policy tables + 20 shell wire cases (HTTP snapshot full/minimal/flags/PRs/empty/archived, archived snapshot, thread family, older-settled page, 6 stream item kinds) |
 | `method_tables.json` | Exact key/variant/wire rows for the 258 kept `WS_METHODS`, the 4 `strippedWsMethods` (with reason), all 23 `ORCHESTRATION_V2_WS_METHODS`, and counts (incl. `upstreamWsMethods: 262`) |
+| `schema_vectors.json` | 299 valid vectors (256 synthesized one per kept target schema + 29 curated + 14 parity canonical cases) with `schema`, `name`, `input`, `decoded`, `encoded`, `roundtrip` JSON strings; 23 invalid inputs with schema/name/input/note. Every valid vector decodes, encodes, and re-decodes byte-for-byte in Blood; every invalid input is rejected. |
+| `schema_parity.json` | Parity cross-check: catalog counts (256 target schemas, 3 stripped schemas, 259 exported target schemas), 256 target entries, 3 stripped entries, 8 mixed-field entries, 3 stripped WS method names; 14 canonical cases (with upstream `expectedEncoded`), 9 invalid cases, 7 `sessionGrantsScope` function vectors, 67 skipped out-of-scope case ids. |
+| `pure_functions.json` | 10 modules, 600 cases + constants. Structure per module: `{constants: {...}, cases: [{fn, args, expected}]}`. |
 
-It also regenerates `src/rpc.blood` and `src/orchestration_v2.blood` so upstream method-table
-changes are picked up by re-running the generator. Fixtures are committed; re-run the generator
-when the TS source changes and commit the diff. The Blood tests fail if fixtures and port drift.
+`generate_schemas.mts` also regenerates `src/schema_registry.blood` (313 names / 313 descriptor
+functions) from the real Effect Schema ASTs, so schema changes are picked up by re-running the
+generator. Both generators are deterministic: running `node
+blood/packages/contracts/fixtures/generate.mts` twice leaves the working tree byte-identical.
+
+`generate.mts` also regenerates `src/rpc.blood` and `src/orchestration_v2.blood` so upstream
+method-table changes are picked up by re-running the generator. Fixtures are committed; re-run
+the generator when the TS source changes and commit the diff. The Blood tests fail if fixtures
+and port drift.
 
 ### Byte-for-byte rules
 
@@ -116,6 +169,14 @@ when the TS source changes and commit the diff. The Blood tests fail if fixtures
 - **Shell wire interning order** follows TS traversal order (projects → threads →
   archivedThreads → olderSettled.counts → counts; `PROJECT_INTERN_KEYS` / `THREAD_INTERN_KEYS`
   in declaration order), not row key order.
+- **Schema vectors** compare literal `std.json.encode` bytes for `decoded`, `encoded`, and
+  `roundtrip` (re-decoding the encoded wire). `roundtrip` is captured from the TS-decoded model
+  after re-decoding the encoded wire, so sparse-wire-flag envelopes compare exactly.
+- **Parity canonical cases** compare `canonicalize_json(encode(decode(input)))` against
+  `canonicalize_json(parse(expectedEncoded))`; the literal decoded/encoded bytes are also checked
+  against the fixture. The parity catalog test asserts all 256 kept descriptors exist, all 3
+  stripped descriptors are absent, every catalog mixed field is absent from its descriptor, and
+  the four manually stripped `ServerSettingsUpdateResult` fields are absent.
 
 ## Running checks
 
@@ -126,11 +187,14 @@ blood check
 blood test
 ```
 
-`blood test` runs 12 tests in `packages/contracts`: base schema vectors, branded IDs, typed
+`blood test` runs **27** tests in `packages/contracts`: base schema vectors, branded IDs, typed
 branded ID structs, ForwardCompatible codecs, canonical JSON/digest vectors, JS number formatting,
 id table encode/decode/roundtrip, id table invalid vectors, method table parity (both tables,
-including the telemetry strip list), shell wire policy parity, and shell wire
-encode/decode/roundtrip vectors.
+including the telemetry strip list), shell wire policy parity, shell wire
+encode/decode/roundtrip vectors, schema vectors decode/encode/roundtrip and invalid rejection,
+parity catalog/canonical/invalid/function cross-checks, and pure-function/constants tests for
+auth, providerInstance, providerRuntime, usage, environment, keybindings, providerPolicy,
+managedPolicy, settings, and clientRpcPermissions.
 
 ## Telemetry stripped
 
@@ -145,9 +209,24 @@ Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into
   report/trace/preview), the `RelayMobileTelemetry*` group in `relay.ts`, telemetry-tier and
   fleet-sync fields in `settings.ts`/`server.ts` (`ServerTelemetryStatus`,
   `ServerSetTelemetryTierInput`, `TelemetryLockedError`, `ServerObservability` OTLP fields),
-  `ServerReportClientErrorInput` (crash reports), `environment.ts` `telemetryTiers`
-  capability, and the agent-feedback preview/trace fields in `orchestrationV2.ts` (none of
-  those schemas are in this slice's port).
+  `ServerReportClientErrorInput` (crash reports), and the agent-feedback preview/trace fields in
+  `orchestrationV2.ts`.
+- **Slice 2 schema strip**: the generator skips three whole settings schemas —
+  `settings.AgentFeedbackMode`, `settings.ObservabilitySettings`, `settings.TelemetryTier` — and
+  strips mixed fields recorded in `schema_parity.json.catalog.mixedFields` (8 schemas):
+  `environment.ExecutionEnvironmentCapabilities` (`otlpEndpointCheck`, `agentFeedback`,
+  `telemetryTiers`), `managedPolicy.ManagedPolicyLimits` / `ManagedPolicySummaryLimits`
+  (`telemetry`), `settings.ClientServerSettingsPatch` (`agentFeedback`, `observability`),
+  `settings.ClientSettingsSchema` (`telemetryTier`, `telemetryTierUpdatedAt`),
+  `settings.ServerSettings` / `ServerSettingsFullWire` / `ServerSettingsPatch` (`agentFeedback`,
+  `telemetryTier`, `telemetryTierUpdatedAt`, `observability`). `settings.ServerSettingsUpdateResult`
+  is additionally stripped by hand for the same four fields (it is a custom sparse-envelope
+  transform and is not listed in the upstream catalog's mixed-field map).
+- **Slice 2 pure/table strip**: no telemetry-tier/agent-feedback/observability pure functions or
+  constants are ported; `clientRpcPermissions.CLIENT_GUARDED_RPC_SCOPES` omits the 3 stripped
+  wire methods (`server.checkOtlpEndpoint`, `server.setTelemetryTier`,
+  `agentFeedback.answerRequest`), records them in `strippedTable`, and the Blood test asserts
+  they are absent from the guarded table and listed in `stripped_methods()`.
 
 **Kept** (not stripped): local-only diagnostics — `server.getTraceDiagnostics`,
 `server.getProcessDiagnostics`, `server.getHostResources`, `server.getProcessResourceHistory`,
@@ -159,32 +238,52 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/cli_args`)
+## agnogad parity harness (`parity/cli_args`, `parity/managed_policy`)
 
-One pure unit — `trimUnescapedCliArgEdges` from `baseSchemas.ts` — is verified with
-agnogad/blood-anything's `json-function` gate against the original TS oracle. The unit is a
-scoped directory (agnogad's recording provenance hashes the cwd, so keep it isolated):
+Two pure units are verified with agnogad/blood-anything's `json-function` gate against the
+original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
+cwd, so keep each isolated):
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
 AG=~/.capy/work/tcod2/agnogad-blood-anything/target/release/blood-anything
+
 cd blood/parity/cli_args
 $AG gate cli_args --json     # PASS: 29/29 replay, 16/16 held-out differential
 $AG drift cli_args           # OK: recording matches source snapshot
 $AG canary cli_args          # 29/29 accepted; altered outputs/exits rejected
 $AG fuzz cli_args --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/managed_policy
+$AG gate managed_policy --json  # PASS: 68/68 replay, 16/16 held-out differential
+$AG drift managed_policy        # OK: 68/68 recorded cases unchanged
+$AG canary managed_policy       # 68/68 accepted; altered outputs/exits rejected
+$AG fuzz managed_policy --iterations 30 --seed 42   # 30/30 matched
 ```
 
-`cli_args.mts` is the original source snapshot; `manual_cases.jsonl` adds whitespace and
-trailing-backslash edge cases on both sides of each branch (merged with agnogad's generated
-edge cases during `record`). The unit pins `toolchain: "0.0.28"`. See
-`parity/cli_args/blood/cli_args/REPORT.md` for the latest scorecard.
+- **`cli_args`**: `trimUnescapedCliArgEdges` from `baseSchemas.ts`; 29 cases (12 manual + 17
+  generated edge cases). `manual_cases.jsonl` adds whitespace and trailing-backslash edge cases
+  on both sides of each branch.
+- **`managed_policy`**: the default function is `managedUpdatesMessage` from `managedPolicy.ts`;
+  the port also dispatches the other 10 pure managed-policy functions for manual cases. 68
+  cases = 17 generated edge cases for `managedUpdatesMessage` + 51 manual cases covering all 11
+  functions (`manual_cases.jsonl`). The default function implements JS `String(value)` coercion
+  for protocol values, including protocol markers (`$undefined`, `$num` NaN/Infinity/-0, `$set`,
+  `$bytes`, arrays/nested arrays, plain objects, numbers via JS number formatting, and
+  missing/extra arguments). Because agnogad's `record` enforces that every case targets the
+  manifest's default function, the other-function manual cases were captured from the same
+  `managed_policy.mts` oracle driver and merged into `cases/cases.jsonl`; `recorded-from.json`
+  records the resulting case digest and source-tree fingerprint (verified by `gate`).
+- Each unit pins `toolchain: "0.0.28"`. See
+  `parity/cli_args/blood/cli_args/REPORT.md` and
+  `parity/managed_policy/blood/managed_policy/REPORT.md` for the latest scorecards.
 
 ## Compiler 0.0.27 → 0.0.28
 
 The workspace was switched to 0.0.28 after the project adopted it for the web client. No Blood
-source changes were needed: `blood check` and all 12 tests pass unchanged, and the agnogad gate
-passes on 0.0.28 (`blood 0.0.28 (#43475fb3)`, 29/29 + 16/16 differential). APIs used are stable
+source changes were needed: `blood check` and all 27 tests pass unchanged, and both agnogad gates
+pass on 0.0.28 (`blood 0.0.28 (#43475fb3)`, cli_args 29/29 + 16/16 differential, managed_policy
+68/68 + 16/16 differential). APIs used are stable
 across 0.0.27/0.0.28: `std.json.Value`/`ObjectBuilder`, `std.text.push_f64_shortest_compact`,
 `std.num.parse_f64`, `@std.Json(transparent)`/`rename`, `std.buf`, `std.Map`, `test_caps: [.Fs]`
 with `provide { std.sys.Host }`.
@@ -207,3 +306,11 @@ with `provide { std.sys.Host }`.
   clone first when the builder is reused; `dbg` moves its argument.
 - Tests need `provide { std.sys.Host }` to use `std.sys.Fs` (a pure package cannot provide
   `std.sys.FsSys` without an `ffi` manifest).
+- The schema runtime resolves `Ref` nodes through `schema_registry.descriptor` when computing
+  missing-field defaults and encode omission, so fields whose defaults live in referenced
+  schemas (e.g. `readAloud`, `backgroundActivity`) decode/encode without flattening descriptors.
+- Struct descriptors drop unknown keys on decode (mirroring Effect's default struct decode);
+  records keep index-signature keys. Encoding re-validates checks, so invalid decoded values
+  cannot be encoded either.
+- Blood string literals interpolate `$name`; use `r#"..."#` raw strings (or `$$`) for literal
+  protocol marker keys such as `$undefined` and `$num` (used in the `managed_policy` port).

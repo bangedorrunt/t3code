@@ -1,0 +1,722 @@
+// Blood port for the agnogad unit managed_policy.
+// Function port: managedUpdatesMessage and the other pure helpers in
+// packages/contracts/src/managedPolicy.ts (language: typescript, source: managed_policy.mts).
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"managedUpdatesMessage","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace managed_policy
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn as_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_null(v: std.json.Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+priv fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 {
+                keys[0] == r#"$undefined"#
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn is_known_marker(key: str) -> bool {
+    if key == r#"$undefined"# { return true }
+    if key == r#"$num"# { return true }
+    if key == r#"$bigint"# { return true }
+    if key == r#"$utf16"# { return true }
+    if key == r#"$map"# { return true }
+    if key == r#"$set"# { return true }
+    if key == r#"$date"# { return true }
+    if key == r#"$regexp"# { return true }
+    if key == r#"$bytes"# { return true }
+    if key == r#"$buffer"# { return true }
+    if key == r#"$typed"# { return true }
+    if key == r#"$object"# { return true }
+    false
+}
+
+priv fn marker_key(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 {
+                let key: str = keys[0].clone()
+                if is_known_marker(key.clone()) { .Some(key) } else { .None }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// JavaScript Number.prototype.toString / String(number), matching JSON.stringify layout.
+priv fn js_number_text(text: str) -> str {
+    let x: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return "null".clone() }
+    let bits: u64 = x.to_bits()
+    if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { return "null".clone() }
+    if x == 0.0 { return "0".clone() }
+    let neg: bool = x < 0.0
+    let absx: f64 = if neg { 0.0 - x } else { x }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, absx)
+    let mant: str = ""
+    let exp_part: str = ""
+    let seen_e: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 0x65u8 {
+            seen_e = true
+        } else if !seen_e {
+            std.text.push(mut mant, raw[i..i + 1u64])
+        } else {
+            std.text.push(mut exp_part, raw[i..i + 1u64])
+        }
+    }
+    let digits: str = ""
+    let dot_pos: i64 = -1i64
+    for i in 0..mant.len() {
+        let b: u8 = mant.byte(i)
+        if b == 0x2eu8 {
+            dot_pos = i.to_i64()
+        } else {
+            std.text.push(mut digits, mant[i..i + 1u64])
+        }
+    }
+    let int_digits: i64 = if dot_pos < 0i64 { digits.len().to_i64() } else { dot_pos }
+    let exp_val: i64 = if exp_part.len() == 0u64 {
+        0i64
+    } else {
+        try { std.num.parse_i64(exp_part)? } catch { _ => 0i64 }
+    }
+    let point: i64 = int_digits + exp_val
+    let out: str = ""
+    if neg { std.text.push(mut out, "-") }
+    if point >= -5i64 && point <= 21i64 {
+        if point <= 0i64 {
+            std.text.push(mut out, "0.")
+            for _ in 0..(0i64 - point).to_u64() { std.text.push(mut out, "0") }
+            std.text.push(mut out, digits)
+        } else if point >= digits.len().to_i64() {
+            std.text.push(mut out, digits)
+            for _ in 0..(point - digits.len().to_i64()).to_u64() { std.text.push(mut out, "0") }
+        } else {
+            let at: u64 = point.to_u64()
+            std.text.push(mut out, digits[0..at].clone())
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[at..].clone())
+        }
+    } else {
+        std.text.push(mut out, digits[0..1].clone())
+        if digits.len() > 1u64 {
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[1..].clone())
+        }
+        let e: i64 = point - 1i64
+        if e >= 0i64 {
+            std.text.push(mut out, "e+")
+            std.text.push(mut out, "${e}")
+        } else {
+            std.text.push(mut out, "e-")
+            std.text.push(mut out, "${0i64 - e}")
+        }
+    }
+    out
+}
+
+priv fn num_marker_text(s: str) -> str {
+    if s == "NaN" { return "NaN".clone() }
+    if s == "Infinity" { return "Infinity".clone() }
+    if s == "-Infinity" { return "-Infinity".clone() }
+    if s == "-0" { return "0".clone() }
+    let parsed: f64 = try { std.num.parse_f64(s)? } catch { _ => return "NaN".clone() }
+    let _ = parsed
+    let text: str = js_number_text(s)
+    if text == "null" { "NaN".clone() } else { text }
+}
+
+priv fn bytes_marker_text(inner: std.json.Value) -> str {
+    let bytes: Vec<i64> = []
+    match inner {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Number { value } => {
+                        let x: f64 = try { std.num.parse_f64(value.text)? } catch { _ => 0.0 }
+                        let n: i64 = x.to_i64()
+                        let wrapped: i64 = ((n % 256i64) + 256i64) % 256i64
+                        bytes.push(wrapped)
+                    },
+                    _ => bytes.push(0i64),
+                }
+            }
+        },
+        .Str { value } => {
+            for i in 0..value.len() {
+                let b: u8 = value.byte(i)
+                let n: i64 = if b >= 0x30u8 && b <= 0x39u8 { (b - 0x30u8).to_i64() } else { 0i64 }
+                bytes.push(n)
+            }
+        },
+        _ => (),
+    }
+    let out: str = ""
+    for i in 0..bytes.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, "${bytes[i]}")
+    }
+    out
+}
+
+// String(value) for a decoded JS value, given the raw protocol JSON (with markers).
+priv fn js_to_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "null".clone(),
+        .Bool { value } => if value { "true".clone() } else { "false".clone() },
+        .Number { value } => js_number_text(value.text),
+        .Str { value } => value.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                let item: std.json.Value = items[i].clone()
+                if !is_null(item.clone()) && !is_undefined_marker(item.clone()) {
+                    std.text.push(mut out, js_to_string(item))
+                }
+            }
+            out
+        },
+        .Object { .. } => {
+            match marker_key(v.clone()) {
+                .Some(key) => {
+                    if key == r#"$undefined"# { "undefined".clone() }
+                    else if key == r#"$num"# {
+                        match obj_get(v.clone(), r#"$num"#) {
+                            .Some(inner) => match as_str(inner) {
+                                .Some(s) => num_marker_text(s),
+                                .None => "NaN".clone(),
+                            },
+                            .None => "NaN".clone(),
+                        }
+                    }
+                    else if key == r#"$bigint"# {
+                        match obj_get(v.clone(), r#"$bigint"#) {
+                            .Some(inner) => match as_str(inner) {
+                                .Some(s) => s,
+                                .None => "".clone(),
+                            },
+                            .None => "".clone(),
+                        }
+                    }
+                    else if key == r#"$map"# { "[object Map]".clone() }
+                    else if key == r#"$set"# { "[object Set]".clone() }
+                    else if key == r#"$object"# { "[object Object]".clone() }
+                    else if key == r#"$bytes"# {
+                        let inner: std.json.Value = obj_get(v, r#"$bytes"#) ?? std.json.Value.Null
+                        bytes_marker_text(inner)
+                    }
+                    else if key == r#"$buffer"# { "[object Uint8Array]".clone() }
+                    else if key == r#"$typed"# { "[object Object]".clone() }
+                    else if key == r#"$date"# { "[object Date]".clone() }
+                    else if key == r#"$regexp"# { "[object RegExp]".clone() }
+                    else { "[object Object]".clone() }
+                },
+                .None => "[object Object]".clone(),
+            }
+        },
+    }
+}
+
+pub fn managed_updates_message(organization: str) -> str {
+    "$organization manages T3 Code updates."
+}
+
+pub fn managed_nightly_denied_message(organization: str) -> str {
+    let base: str = managed_updates_message(organization)
+    "$base Only stable releases can be installed."
+}
+
+pub fn managed_policy_denied_message(organization: str, capability: str) -> str {
+    "$organization's policy does not allow $capability."
+}
+
+priv fn runtime_mode_index(mode: str) -> i64 {
+    if mode == "approval-required" { 0i64 }
+    else if mode == "auto-accept-edits" { 1i64 }
+    else if mode == "auto" { 2i64 }
+    else if mode == "full-access" { 3i64 }
+    else { -1i64 }
+}
+
+priv fn runtime_mode_label(mode: str) -> Option<str> {
+    if mode == "approval-required" { .Some("Supervised".clone()) }
+    else if mode == "auto-accept-edits" { .Some("Auto-accept edits".clone()) }
+    else if mode == "auto" { .Some("Auto".clone()) }
+    else if mode == "full-access" { .Some("Full access".clone()) }
+    else { .None }
+}
+
+priv fn runtime_mode_above(mode: str, ceiling: Option<str>) -> bool {
+    match ceiling {
+        .Some(c) => runtime_mode_index(mode) > runtime_mode_index(c),
+        .None => false,
+    }
+}
+
+pub fn managed_runtime_mode_ceiling_message(organization: str, ceiling: str) -> str {
+    let label: str = runtime_mode_label(ceiling) ?? "undefined".clone()
+    "$organization limits threads to $label."
+}
+
+priv fn capability_label(capability: str) -> Option<str> {
+    if capability == "remoteClients" { .Some("connecting from other devices".clone()) }
+    else if capability == "connect" { .Some("T3 Connect".clone()) }
+    else if capability == "webhookTasks" { .Some("webhook tasks".clone()) }
+    else if capability == "browserCookieImport" { .Some("importing browser cookies".clone()) }
+    else if capability == "previewTunnel" { .Some("opening this machine's local servers on other devices".clone()) }
+    else if capability == "worktreeLayoutCommands" { .Some("project worktree layout commands".clone()) }
+    else if capability == "linkedEnvironments" { .Some("linked environments".clone()) }
+    else if capability == "mcpGateway" { .Some("the MCP gateway".clone()) }
+    else { .None }
+}
+
+priv fn arg_opt(args: Vec<std.json.Value>, index: u64) -> Option<std.json.Value> {
+    if index >= args.len() { return .None }
+    let v: std.json.Value = args[index].clone()
+    if is_undefined_marker(v.clone()) { .None } else { .Some(v) }
+}
+
+priv fn arg_text(args: Vec<std.json.Value>, index: u64) -> str {
+    match arg_opt(args, index) {
+        .Some(v) => js_to_string(v),
+        .None => "undefined".clone(),
+    }
+}
+
+priv fn summary_ceiling(summary: std.json.Value) -> Option<str> {
+    match obj_get(summary, "limits") {
+        .Some(limits) => match obj_get(limits, "maxRuntimeMode") {
+            .Some(v) => as_str(v),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn summary_limits_object(summary: std.json.Value) -> Option<std.json.Value> {
+    match obj_get(summary, "limits") {
+        .Some(limits) => match limits {
+            .Object { .. } => .Some(limits),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn is_managed_setting_path(summary: Option<std.json.Value>, path: str) -> bool {
+    match summary {
+        .None => false,
+        .Some(s) => match obj_get(s, "lockedSettings") {
+            .Some(locked_val) => match as_list(locked_val) {
+                .Some(items) => {
+                    for item in items {
+                        match as_str(item) {
+                            .Some(locked) => {
+                                if locked == path { return true }
+                                if std.text.starts_with(locked, "${path}.") { return true }
+                                if std.text.starts_with(path, "${locked}.") { return true }
+                            },
+                            .None => (),
+                        }
+                    }
+                    false
+                },
+                .None => false,
+            },
+            .None => false,
+        },
+    }
+}
+
+pub fn managed_runtime_mode_denial(summary: Option<std.json.Value>, mode: str) -> Option<str> {
+    match summary {
+        .None => .None,
+        .Some(s) => match summary_ceiling(s.clone()) {
+            .Some(ceiling) => {
+                if runtime_mode_above(mode, .Some(ceiling.clone())) {
+                    let org: str = match obj_get(s, "organization") {
+                        .Some(v) => js_to_string(v),
+                        .None => "undefined".clone(),
+                    }
+                    .Some(managed_runtime_mode_ceiling_message(org, ceiling))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+    }
+}
+
+pub fn clamp_managed_runtime_mode(summary: Option<std.json.Value>, mode: str, modes: Option<Vec<str>>) -> Option<str> {
+    let ceiling: Option<str> = match summary {
+        .Some(s) => summary_ceiling(s),
+        .None => .None,
+    }
+    if !runtime_mode_above(mode, ceiling.clone()) {
+        return .Some(mode.clone())
+    }
+    let candidates: Vec<str> = match modes {
+        .Some(ms) => ms,
+        .None => ["approval-required", "auto-accept-edits", "auto", "full-access"],
+    }
+    let found: Option<str> = .None
+    for i in 0..candidates.len() {
+        let idx: u64 = candidates.len() - 1u64 - i
+        let candidate: str = candidates[idx].clone()
+        if !runtime_mode_above(candidate.clone(), ceiling.clone()) {
+            found = .Some(candidate)
+            break
+        }
+    }
+    found
+}
+
+pub fn managed_capability_denial(summary: Option<std.json.Value>, capability: str) -> Option<str> {
+    let s: std.json.Value = match summary {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let limits: std.json.Value = match summary_limits_object(s.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let denied: bool = if capability == "remoteClients" {
+        match obj_get(limits, "clients") {
+            .Some(clients_val) => match as_list(clients_val) {
+                .Some(items) => {
+                    let has_remote: bool = false
+                    for item in items {
+                        match as_str(item) {
+                            .Some(c) => if c == "remote" { has_remote = true },
+                            .None => (),
+                        }
+                    }
+                    !has_remote
+                },
+                .None => false,
+            },
+            .None => false,
+        }
+    } else {
+        match obj_get(limits, capability) {
+            .Some(v) => match as_bool(v) {
+                .Some(b) => b == false,
+                .None => false,
+            },
+            .None => false,
+        }
+    }
+    if !denied { return .None }
+    let org: str = match obj_get(s, "organization") {
+        .Some(v) => js_to_string(v),
+        .None => "undefined".clone(),
+    }
+    let label: str = capability_label(capability) ?? "undefined".clone()
+    .Some(managed_policy_denied_message(org, label))
+}
+
+pub fn allows_preview_tunnel(config: std.json.Value) -> bool {
+    let settings: std.json.Value = match obj_get(config.clone(), "settings") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let enabled: bool = match obj_get(settings, "enablePreviewTunnel") {
+        .Some(v) => as_bool(v) ?? false,
+        .None => false,
+    }
+    if !enabled { return false }
+    match obj_get(config, "managedPolicy") {
+        .Some(policy) => match policy {
+            .Object { .. } => match obj_get(policy, "limits") {
+                .Some(limits) => match limits {
+                    .Object { .. } => match obj_get(limits, "previewTunnel") {
+                        .Some(v) => match as_bool(v) {
+                            .Some(b) => b != false,
+                            .None => true,
+                        },
+                        .None => true,
+                    },
+                    _ => true,
+                },
+                .None => true,
+            },
+            _ => true,
+        },
+        .None => true,
+    }
+}
+
+pub fn is_managed_driver_allowed(summary: Option<std.json.Value>, driver: str) -> bool {
+    let s: std.json.Value = match summary {
+        .Some(value) => value,
+        .None => return true,
+    }
+    let limits: std.json.Value = match obj_get(s, "limits") {
+        .Some(value) => value,
+        .None => return true,
+    }
+    if !matches_object(limits.clone()) { return true }
+    let providers: std.json.Value = match obj_get(limits, "providers") {
+        .Some(value) => value,
+        .None => return true,
+    }
+    if !matches_object(providers.clone()) { return true }
+    match obj_get(providers, "allowedDrivers") {
+        .Some(allowed_val) => match as_list(allowed_val) {
+            .Some(items) => {
+                let allowed: bool = false
+                for item in items {
+                    match as_str(item) {
+                        .Some(d) => if d == driver { allowed = true },
+                        .None => (),
+                    }
+                }
+                allowed
+            },
+            .None => true,
+        },
+        .None => true,
+    }
+}
+
+priv fn matches_object(v: std.json.Value) -> bool {
+    match v { .Object { .. } => true, _ => false }
+}
+
+pub fn managed_updates_denial(summary: Option<std.json.Value>) -> Option<str> {
+    let s: std.json.Value = match summary {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let limits: std.json.Value = match obj_get(s.clone(), "limits") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if !matches_object(limits.clone()) { return .None }
+    let updates: std.json.Value = match obj_get(limits, "updates") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if !matches_object(updates.clone()) { return .None }
+    match obj_get(updates, "mode") {
+        .Some(v) => match as_str(v) {
+            .Some(mode) => {
+                if mode == "off" {
+                    let org: str = match obj_get(s, "organization") {
+                        .Some(org_v) => js_to_string(org_v),
+                        .None => "undefined".clone(),
+                    }
+                    .Some(managed_updates_message(org))
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn undefined_value() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push(r#"$undefined"#, std.json.Value.Bool { value: true })
+    obj.finish()
+}
+
+priv fn option_str_value(opt: Option<str>) -> std.json.Value {
+    match opt {
+        .Some(s) => str_value(s),
+        .None => undefined_value(),
+    }
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let fn_name: str = match obj_get(request.clone(), "fn") {
+        .Some(v) => as_str(v) ?? "managedUpdatesMessage".clone(),
+        .None => "managedUpdatesMessage".clone(),
+    }
+    let args: Vec<std.json.Value> = match obj_get(request.clone(), "args") {
+        .Some(v) => match v {
+            .Null => [],
+            .List { .. } => as_list(v) ?? [],
+            _ => return response_err("BadRequest", "args must be an array"),
+        },
+        .None => [],
+    }
+    if fn_name == "managedUpdatesMessage" {
+        let org: str = if args.len() > 0u64 { js_to_string(args[0].clone()) } else { "undefined".clone() }
+        return response_ok(str_value(managed_updates_message(org)))
+    }
+    if fn_name == "managedNightlyDeniedMessage" {
+        let org: str = if args.len() > 0u64 { js_to_string(args[0].clone()) } else { "undefined".clone() }
+        return response_ok(str_value(managed_nightly_denied_message(org)))
+    }
+    if fn_name == "isManagedSettingPath" {
+        let summary: Option<std.json.Value> = arg_opt(args.clone(), 0u64)
+        let path: str = arg_text(args, 1u64)
+        return response_ok(bool_value(is_managed_setting_path(summary, path)))
+    }
+    if fn_name == "managedPolicyDeniedMessage" {
+        let org: str = arg_text(args.clone(), 0u64)
+        let capability: str = arg_text(args, 1u64)
+        return response_ok(str_value(managed_policy_denied_message(org, capability)))
+    }
+    if fn_name == "managedRuntimeModeCeilingMessage" {
+        let org: str = arg_text(args.clone(), 0u64)
+        let ceiling: str = arg_text(args, 1u64)
+        return response_ok(str_value(managed_runtime_mode_ceiling_message(org, ceiling)))
+    }
+    if fn_name == "managedRuntimeModeDenial" {
+        let summary: Option<std.json.Value> = arg_opt(args.clone(), 0u64)
+        let mode: str = arg_text(args, 1u64)
+        return response_ok(option_str_value(managed_runtime_mode_denial(summary, mode)))
+    }
+    if fn_name == "clampManagedRuntimeMode" {
+        let summary: Option<std.json.Value> = arg_opt(args.clone(), 0u64)
+        let mode: str = arg_text(args.clone(), 1u64)
+        let modes: Option<Vec<str>> = match arg_opt(args, 2u64) {
+            .Some(v) => match as_list(v) {
+                .Some(items) => {
+                    let out: Vec<str> = []
+                    for item in items {
+                        match as_str(item) {
+                            .Some(s) => out.push(s),
+                            .None => (),
+                        }
+                    }
+                    .Some(out)
+                },
+                .None => .Some([]),
+            },
+            .None => .None,
+        }
+        return response_ok(option_str_value(clamp_managed_runtime_mode(summary, mode, modes)))
+    }
+    if fn_name == "managedCapabilityDenial" {
+        let summary: Option<std.json.Value> = arg_opt(args.clone(), 0u64)
+        let capability: str = arg_text(args, 1u64)
+        return response_ok(option_str_value(managed_capability_denial(summary, capability)))
+    }
+    if fn_name == "allowsPreviewTunnel" {
+        let config: std.json.Value = match arg_opt(args, 0u64) {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        return response_ok(bool_value(allows_preview_tunnel(config)))
+    }
+    if fn_name == "isManagedDriverAllowed" {
+        let summary: Option<std.json.Value> = arg_opt(args.clone(), 0u64)
+        let driver: str = arg_text(args, 1u64)
+        return response_ok(bool_value(is_managed_driver_allowed(summary, driver)))
+    }
+    if fn_name == "managedUpdatesDenial" {
+        let summary: Option<std.json.Value> = arg_opt(args, 0u64)
+        return response_ok(option_str_value(managed_updates_denial(summary)))
+    }
+    response_err("TypeError", "function '$fn_name' not found")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "response envelope" {
+    let request = std.json.Value.parse("{\"fn\":\"managedUpdatesMessage\",\"args\":[\"Acme\"]}")?
+    let response = handle(request)
+    let ok = try { response.get("ok")? } catch { _ => std.json.Value.Null }
+    assert ok.as_bool().is_some()
+}

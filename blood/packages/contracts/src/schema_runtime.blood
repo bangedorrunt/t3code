@@ -1,0 +1,2015 @@
+namespace contracts.schema_runtime
+
+// Generic JSON-level codec runtime for the tier-2 contracts schemas.
+// Descriptors are generated from the real Effect Schema ASTs by
+// blood/packages/contracts/fixtures/generate_schemas.mts and stored in
+// contracts.schema_registry. Decoding/encoding mirrors Effect's JSON codec behavior:
+// object keys keep declaration order, structs drop unknown keys unless they have an
+// index signature, strings trim per their TrimKind, numbers normalize through JS
+// JSON.stringify layout, and the handful of custom transformations (defaults,
+// forward-compatible fields, model selection, provider env vars, chat attachments,
+// sparse settings envelopes) are implemented explicitly.
+
+pub enum CodecError {
+    UnknownSchema,
+    InvalidType,
+    MissingField,
+    InvalidValue,
+    PatternMismatch,
+    TooShort,
+    TooLong,
+    NotInteger,
+    OutOfRange,
+    InvalidDate,
+    InvalidLiteral,
+    CustomCheck,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrimKind {
+    Raw,
+    Trimmed,
+    TrimmedNonEmpty,
+    NonBlank,
+    CliArgs,
+    GitRef,
+    DateTimeUtc,
+    Redacted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StrCheck {
+    None,
+    NonBlank,
+    HttpsUrl,
+    UrlHttpNoAuth,
+    DeviceHostId,
+    McpServerName,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PatternKind {
+    None,
+    LowerSlug,
+    ScriptId,
+    DriverSlug,
+    ProviderSlug,
+    EnvVarName,
+    NoNewlines,
+    HttpUrlPrefix,
+    LowerId,
+    ImageMime,
+    PngDataUrl,
+    NotImageOrFile,
+    AppId,
+    AutoCompactWindow,
+    GpuAccel,
+    McpServerName,
+    NoWhitespaceDash,
+    HttpUrlExact,
+    TimeHm,
+    NoControlChars,
+    ModelRoute,
+    DateDay,
+    HttpsUrl,
+}
+
+@derive(Eq, Show)
+pub struct StrSpec {
+    pub trim: TrimKind,
+    pub min_len: u64,
+    pub max_len: u64,
+    pub pattern: PatternKind,
+    pub custom: StrCheck,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ArrayCheck {
+    None,
+    Attachments,
+    SpeechCustomWords,
+    UniqueHostIds,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ObjectCheck {
+    None,
+    ManagedPolicyRemoteExclusive,
+    SnapShotKeyChord,
+    EasHostIdle,
+    ViewportArea,
+    SnapShotAccessibility,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestKind {
+    None,
+    Unknown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransformKind {
+    Default,
+    DefaultKey,
+    FcOptional,
+    FcNullable,
+    FcArray,
+    OmittedWhenNull,
+    ModelSelection,
+    ProviderInstanceEnvVar,
+    ChatFileAttachment,
+    ProviderOptionSelections,
+    ConfirmQuit,
+    ReadAloudProvider,
+    LegacySourceControlWritingStyle,
+    BinaryPathFallback,
+    HiddenThreadTags,
+    DurationFromMillis,
+    SparseServerSettings,
+    Defect,
+}
+
+@derive(Eq, Show)
+pub enum Node {
+    Unknown,
+    Null,
+    Undefined,
+    Bool,
+    Str { spec: StrSpec },
+    Int { min: f64, max: f64, has_min: bool, has_max: bool, min_excl: bool, max_excl: bool },
+    Num { min: f64, max: f64, has_min: bool, has_max: bool, min_excl: bool, max_excl: bool, finite: bool },
+    Literal { value: std.json.Value },
+    Literals { values: Vec<str> },
+    Array { elem: Vec<Node>, min_len: u64, max_len: u64, check: ArrayCheck },
+    Record { key: Vec<Node>, value: Vec<Node> },
+    Struct { fields: Vec<Field>, rest: RestKind, check: ObjectCheck },
+    Union { members: Vec<Node>, check: ObjectCheck },
+    Optional { inner: Vec<Node> },
+    Ref { name: str },
+    TemplateScriptRun,
+    Transform { kind: TransformKind, inner: Vec<Node>, param: str },
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str,
+    pub optional: bool,
+    pub node: Node,
+}
+
+// --- basic helpers ---
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= 0x30u8 && b <= 0x39u8
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || is_ascii_digit_byte(b)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
+}
+
+pub fn utf16_len(s: str) -> u64 {
+    contracts.utf8.utf16_units(s).len()
+}
+
+pub fn js_trim(s: str) -> str {
+    contracts.base_schemas.js_trim(s)
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_js_ws_scalar(cp: u32) -> bool {
+    contracts.base_schemas.is_js_whitespace(cp)
+}
+
+priv fn all_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80u8 { return false }
+    }
+    true
+}
+
+// --- pattern matchers ---
+
+priv fn match_lower_slug(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    if !(b0 >= 0x61u8 && b0 <= 0x7au8) { return false }
+    for i in 1..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 0x61u8 && b <= 0x7au8) || is_ascii_digit_byte(b) || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_script_id(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    if !((b0 >= 0x61u8 && b0 <= 0x7au8) || is_ascii_digit_byte(b0)) { return false }
+    for i in 1..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 0x61u8 && b <= 0x7au8) || is_ascii_digit_byte(b) || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_driver_slug(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if !is_ascii_alpha_byte(s.byte(0u64)) { return false }
+    for i in 1..s.len() {
+        let b: u8 = s.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 0x5fu8 || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_provider_slug(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    if !is_ascii_alnum_byte(s.byte(0u64)) { return false }
+    for i in 1..s.len() {
+        let b: u8 = s.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 0x5fu8 || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_env_var_name(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    if !(is_ascii_alpha_byte(b0) || b0 == 0x5fu8) { return false }
+    for i in 1..s.len() {
+        let b: u8 = s.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 0x5fu8) { return false }
+    }
+    true
+}
+
+priv fn match_no_newlines(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0x0au8 || b == 0x0du8 { return false }
+    }
+    true
+}
+
+priv fn match_http_url_prefix(s: str) -> bool {
+    starts_with_ci(s, "http://") || starts_with_ci(s, "https://")
+}
+
+priv fn match_lower_id(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 0x5fu8 || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_image_mime(s: str) -> bool {
+    starts_with_ci(s, "image/")
+}
+
+priv fn match_png_data_url(s: str) -> bool {
+    starts_with_ci(s, "data:image/png;base64,")
+}
+
+priv fn match_not_image_or_file(s: str) -> bool {
+    s != "image" && s != "file"
+}
+
+priv fn match_app_id(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !(is_ascii_alnum_byte(b) || b == 0x2eu8 || b == 0x5fu8 || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_auto_compact_window(s: str) -> bool {
+    if s.len() == 0u64 { return true }
+    if s == "1000000" { return true }
+    if s.len() != 6u64 { return false }
+    if !(s.byte(0u64) >= 0x31u8 && s.byte(0u64) <= 0x39u8) { return false }
+    for i in 1..6u64 {
+        if !is_ascii_digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn match_gpu_accel(s: str) -> bool {
+    if !std.text.starts_with(s, "gpu:") { return false }
+    s.len() > 4u64
+}
+
+priv fn match_mcp_server_name(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    if !(b0 >= 0x61u8 && b0 <= 0x7au8) { return false }
+    for i in 1..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 0x61u8 && b <= 0x7au8) || is_ascii_digit_byte(b) || b == 0x2du8 || b == 0x5fu8) { return false }
+    }
+    true
+}
+
+priv fn match_no_whitespace_dash(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let first: u32 = contracts.utf8.scalar_at(s, 0u64)
+    if first == 0x2du32 || is_js_ws_scalar(first) { return false }
+    let i: u64 = contracts.utf8.scalar_len(s, 0u64)
+    loop (at: u64 = i) {
+        if at >= s.len() { break }
+        let cp: u32 = contracts.utf8.scalar_at(s, at)
+        if is_js_ws_scalar(cp) { return false }
+        continue(at + contracts.utf8.scalar_len(s, at))
+    }
+    true
+}
+
+priv fn match_http_url_exact(s: str) -> bool {
+    let rest: str = if starts_with_ci(s, "https://") {
+        s[8..s.len()].clone()
+    } else if starts_with_ci(s, "http://") {
+        s[7..s.len()].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0u64 { return false }
+    let end: u64 = if std.text.ends_with(rest, "/") { rest.len() - 1u64 } else { rest.len() }
+    if end == 0u64 { return false }
+    for i in 0..end {
+        let b: u8 = rest.byte(i)
+        if b == 0x2fu8 { return false }
+        let cp: u32 = contracts.utf8.scalar_at(rest, i)
+        if is_js_ws_scalar(cp) { return false }
+    }
+    // iterate by bytes but whitespace check needs scalar boundaries; the ASCII check above
+    // already rejects '/'; re-scan scalars for whitespace safety.
+    loop (at: u64 = 0u64) {
+        if at >= end { break }
+        let cp: u32 = contracts.utf8.scalar_at(rest, at)
+        if is_js_ws_scalar(cp) { return false }
+        continue(at + contracts.utf8.scalar_len(rest, at))
+    }
+    true
+}
+
+priv fn match_time_hm(s: str) -> bool {
+    if s.len() != 5u64 { return false }
+    if s.byte(2u64) != 0x3au8 { return false }
+    if !is_ascii_digit_byte(s.byte(0u64)) || !is_ascii_digit_byte(s.byte(1u64)) { return false }
+    if !is_ascii_digit_byte(s.byte(3u64)) || !is_ascii_digit_byte(s.byte(4u64)) { return false }
+    let h1: u8 = s.byte(0u64) - 0x30u8
+    let h2: u8 = s.byte(1u64) - 0x30u8
+    let m1: u8 = s.byte(3u64) - 0x30u8
+    let m2: u8 = s.byte(4u64) - 0x30u8
+    let hh: u8 = h1 * 10u8 + h2
+    let mm: u8 = m1 * 10u8 + m2
+    hh <= 23u8 && mm <= 59u8
+}
+
+priv fn match_no_control_chars(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    loop (at: u64 = 0u64) {
+        if at >= s.len() { break }
+        let cp: u32 = contracts.utf8.scalar_at(s, at)
+        if cp <= 0x1fu32 || (cp >= 0x7fu32 && cp <= 0x9fu32) { return false }
+        continue(at + contracts.utf8.scalar_len(s, at))
+    }
+    true
+}
+
+priv fn match_model_route(s: str) -> bool {
+    if starts_with_ci(s, "openrouter/") { return false }
+    if s.len() == 0u64 { return false }
+    let slash: i64 = -1i64
+    for i in 0..s.len() {
+        if s.byte(i) == 0x2fu8 {
+            if slash >= 0i64 { return false }
+            slash = i.to_i64()
+        }
+    }
+    if slash <= 0i64 { return false }
+    let left_end: u64 = slash.to_u64()
+    let right_start: u64 = left_end + 1u64
+    if right_start >= s.len() { return false }
+    // left: [a-z\d][a-z\d.-]*
+    let lb0: u8 = ascii_lower_byte(s.byte(0u64))
+    if !((lb0 >= 0x61u8 && lb0 <= 0x7au8) || is_ascii_digit_byte(lb0)) { return false }
+    for i in 1..left_end {
+        let b: u8 = ascii_lower_byte(s.byte(i))
+        if !((b >= 0x61u8 && b <= 0x7au8) || is_ascii_digit_byte(b) || b == 0x2eu8 || b == 0x2du8) { return false }
+    }
+    // right: [a-z\d][a-z\d._-]*
+    let rb0: u8 = ascii_lower_byte(s.byte(right_start))
+    if !((rb0 >= 0x61u8 && rb0 <= 0x7au8) || is_ascii_digit_byte(rb0)) { return false }
+    for i in (right_start + 1u64)..s.len() {
+        let b: u8 = ascii_lower_byte(s.byte(i))
+        if !((b >= 0x61u8 && b <= 0x7au8) || is_ascii_digit_byte(b) || b == 0x2eu8 || b == 0x5fu8 || b == 0x2du8) { return false }
+    }
+    true
+}
+
+priv fn match_date_day(s: str) -> bool {
+    if s.len() != 10u64 { return false }
+    if s.byte(4u64) != 0x2du8 || s.byte(7u64) != 0x2du8 { return false }
+    for i in 0..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        if !is_ascii_digit_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn match_https_url(s: str) -> bool {
+    if !starts_with_ci(s, "https://") { return false }
+    if s.len() <= 8u64 { return false }
+    let at: u64 = 8u64
+    let cp: u32 = contracts.utf8.scalar_at(s, at)
+    if is_js_ws_scalar(cp) || cp == 0x2fu32 { return false }
+    true
+}
+
+pub fn matches_pattern(pattern: PatternKind, s: str) -> bool {
+    match pattern {
+        .None => true,
+        .LowerSlug => match_lower_slug(s),
+        .ScriptId => match_script_id(s),
+        .DriverSlug => match_driver_slug(s),
+        .ProviderSlug => match_provider_slug(s),
+        .EnvVarName => match_env_var_name(s),
+        .NoNewlines => match_no_newlines(s),
+        .HttpUrlPrefix => match_http_url_prefix(s),
+        .LowerId => match_lower_id(s),
+        .ImageMime => match_image_mime(s),
+        .PngDataUrl => match_png_data_url(s),
+        .NotImageOrFile => match_not_image_or_file(s),
+        .AppId => match_app_id(s),
+        .AutoCompactWindow => match_auto_compact_window(s),
+        .GpuAccel => match_gpu_accel(s),
+        .McpServerName => match_mcp_server_name(s),
+        .NoWhitespaceDash => match_no_whitespace_dash(s),
+        .HttpUrlExact => match_http_url_exact(s),
+        .TimeHm => match_time_hm(s),
+        .NoControlChars => match_no_control_chars(s),
+        .ModelRoute => match_model_route(s),
+        .DateDay => match_date_day(s),
+        .HttpsUrl => match_https_url(s),
+    }
+}
+
+// --- URL check (TextGeneratorBaseUrl) ---
+
+priv fn check_url_http_no_auth(s: str) -> bool {
+    let rest: str = if starts_with_ci(s, "https://") {
+        s[8..s.len()].clone()
+    } else if starts_with_ci(s, "http://") {
+        s[7..s.len()].clone()
+    } else {
+        return false
+    }
+    if rest.len() == 0u64 { return false }
+    let auth_end: u64 = loop (i: u64 = 0u64) {
+        if i >= rest.len() { break rest.len() }
+        let b: u8 = rest.byte(i)
+        if b == 0x2fu8 || b == 0x3fu8 || b == 0x23u8 { break i }
+        continue(i + 1u64)
+    }
+    if auth_end == 0u64 { return false }
+    for i in 0..auth_end {
+        let b: u8 = rest.byte(i)
+        if b == 0x40u8 { return false }
+        let cp: u32 = contracts.utf8.scalar_at(rest, i)
+        if is_js_ws_scalar(cp) { return false }
+    }
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 0x3fu8 || b == 0x23u8 { return false }
+    }
+    true
+}
+
+// --- DateTimeUtc (Effect DateTime.make + formatIso, ISO subset) ---
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    if (a % b) != 0i64 && ((a < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+priv fn digits_at(s: str, at: u64, count: u64) -> Option<i64> {
+    if at + count > s.len() { return .None }
+    let v: i64 = 0i64
+    for i in 0..count {
+        let b: u8 = s.byte(at + i)
+        if !is_ascii_digit_byte(b) { return .None }
+        v = v * 10i64 + (b - 0x30u8).to_i64()
+    }
+    .Some(v)
+}
+
+priv fn push_pad(mut out: str, n: i64, width: u64) {
+    let digits: str = ""
+    let v: i64 = if n < 0i64 { 0i64 - n } else { n }
+    if v == 0i64 {
+        std.text.push(mut digits, "0")
+    } else {
+        let tmp: str = ""
+        loop (x: i64 = v) {
+            if x == 0i64 { break }
+            let d: u8 = (x % 10i64).to_u8()
+            std.text.push_byte(mut tmp, 0x30u8 + d)
+            continue(x / 10i64)
+        }
+        loop (k: u64 = 0u64) {
+            if k >= tmp.len() { break }
+            let idx: u64 = tmp.len() - 1u64 - k
+            std.text.push(mut digits, tmp[idx..idx + 1u64])
+            continue(k + 1u64)
+        }
+    }
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) { std.text.push(mut out, "0") }
+    }
+    std.text.push(mut out, digits)
+}
+
+pub fn parse_date_time_utc(s: str) -> str fails { CodecError } {
+    let n: u64 = s.len()
+    if n < 4u64 { fail .InvalidDate }
+    let year: i64 = match digits_at(s, 0u64, 4u64) {
+        .Some(y) => y,
+        .None => fail .InvalidDate,
+    }
+    let pos: u64 = 4u64
+    let month: i64 = 1i64
+    let day: i64 = 1i64
+    let has_month: bool = false
+    let has_day: bool = false
+    if pos < n && s.byte(pos) == 0x2du8 {
+        match digits_at(s, pos + 1u64, 2u64) {
+            .Some(m) => { month = m; pos = pos + 3u64 },
+            .None => fail .InvalidDate,
+        }
+        has_month = true
+        if pos < n && s.byte(pos) == 0x2du8 {
+            match digits_at(s, pos + 1u64, 2u64) {
+                .Some(d) => { day = d; pos = pos + 3u64 },
+                .None => fail .InvalidDate,
+            }
+            has_day = true
+        }
+    }
+    if !has_month && pos < n { fail .InvalidDate }
+    if month < 1i64 || month > 12i64 { fail .InvalidDate }
+    if day < 1i64 || day > 31i64 { fail .InvalidDate }
+    let hour: i64 = 0i64
+    let minute: i64 = 0i64
+    let second: i64 = 0i64
+    let ms: i64 = 0i64
+    let offset_min: i64 = 0i64
+    if pos < n {
+        let c: u8 = s.byte(pos)
+        if c == 0x54u8 || c == 0x74u8 || c == 0x20u8 {
+            if !has_day { fail .InvalidDate }
+            pos = pos + 1u64
+            match digits_at(s, pos, 2u64) {
+                .Some(h) => { hour = h; pos = pos + 2u64 },
+                .None => fail .InvalidDate,
+            }
+            if pos >= n || s.byte(pos) != 0x3au8 { fail .InvalidDate }
+            pos = pos + 1u64
+            match digits_at(s, pos, 2u64) {
+                .Some(mi) => { minute = mi; pos = pos + 2u64 },
+                .None => fail .InvalidDate,
+            }
+            if pos < n && s.byte(pos) == 0x3au8 {
+                pos = pos + 1u64
+                match digits_at(s, pos, 2u64) {
+                    .Some(se) => { second = se; pos = pos + 2u64 },
+                    .None => fail .InvalidDate,
+                }
+                if pos < n && s.byte(pos) == 0x2eu8 {
+                    pos = pos + 1u64
+                    let frac_start: u64 = pos
+                    let ndigits: u64 = 0u64
+                    loop (i: u64 = pos) {
+                        if i >= n { break }
+                        if is_ascii_digit_byte(s.byte(i)) { ndigits = ndigits + 1u64; continue(i + 1u64) } else { break }
+                    }
+                    if ndigits == 0u64 { fail .InvalidDate }
+                    pos = pos + ndigits
+                    let f1: i64 = (s.byte(frac_start) - 0x30u8).to_i64()
+                    let f2: i64 = if ndigits >= 2u64 { (s.byte(frac_start + 1u64) - 0x30u8).to_i64() } else { 0i64 }
+                    let f3: i64 = if ndigits >= 3u64 { (s.byte(frac_start + 2u64) - 0x30u8).to_i64() } else { 0i64 }
+                    ms = f1 * 100i64 + f2 * 10i64 + f3
+                }
+            }
+            if pos < n {
+                let z: u8 = s.byte(pos)
+                if z == 0x5au8 || z == 0x7au8 {
+                    pos = pos + 1u64
+                } else if z == 0x2bu8 || z == 0x2du8 {
+                    let sign: i64 = if z == 0x2bu8 { 1i64 } else { -1i64 }
+                    pos = pos + 1u64
+                    let oh: i64 = 0i64
+                    let om: i64 = 0i64
+                    match digits_at(s, pos, 2u64) {
+                        .Some(h) => { oh = h; pos = pos + 2u64 },
+                        .None => fail .InvalidDate,
+                    }
+                    if pos < n && s.byte(pos) == 0x3au8 {
+                        pos = pos + 1u64
+                        match digits_at(s, pos, 2u64) {
+                            .Some(m) => { om = m; pos = pos + 2u64 },
+                            .None => fail .InvalidDate,
+                        }
+                    } else if pos < n {
+                        match digits_at(s, pos, 2u64) {
+                            .Some(m) => { om = m; pos = pos + 2u64 },
+                            .None => fail .InvalidDate,
+                        }
+                    }
+                    if oh > 23i64 || om > 59i64 { fail .InvalidDate }
+                    offset_min = sign * (oh * 60i64 + om)
+                } else {
+                    fail .InvalidDate
+                }
+            }
+            if pos != n { fail .InvalidDate }
+        } else {
+            fail .InvalidDate
+        }
+    }
+    if hour < 0i64 || hour > 24i64 { fail .InvalidDate }
+    if hour == 24i64 && (minute != 0i64 || second != 0i64 || ms != 0i64) { fail .InvalidDate }
+    if minute < 0i64 || minute > 59i64 { fail .InvalidDate }
+    if second < 0i64 || second > 59i64 { fail .InvalidDate }
+
+    let y_adj: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = floor_div(y_adj, 400i64)
+    let yoe: i64 = y_adj - era * 400i64
+    let m_shift: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * m_shift + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    let total_ms: i64 = days * 86400000i64
+        + (hour * 3600i64 + minute * 60i64 + second) * 1000i64 + ms - offset_min * 60000i64
+    let out_days: i64 = floor_div(total_ms, 86400000i64)
+    let day_ms: i64 = total_ms - out_days * 86400000i64
+    let oh2: i64 = day_ms / 3600000i64
+    let rem: i64 = day_ms - oh2 * 3600000i64
+    let om2: i64 = rem / 60000i64
+    let rem2: i64 = rem - om2 * 60000i64
+    let os2: i64 = rem2 / 1000i64
+    let oms: i64 = rem2 - os2 * 1000i64
+    let z: i64 = out_days + 719468i64
+    let era2: i64 = floor_div(z, 146097i64)
+    let doe2: i64 = z - era2 * 146097i64
+    let yoe2: i64 = (doe2 - doe2 / 1460i64 + doe2 / 36524i64 - doe2 / 146096i64) / 365i64
+    let y2: i64 = yoe2 + era2 * 400i64
+    let doy2: i64 = doe2 - (365i64 * yoe2 + yoe2 / 4i64 - yoe2 / 100i64)
+    let mp: i64 = (5i64 * doy2 + 2i64) / 153i64
+    let d2: i64 = doy2 - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m2: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let y3: i64 = y2 + if m2 <= 2i64 { 1i64 } else { 0i64 }
+    if y3 < 0i64 || y3 > 9999i64 { fail .InvalidDate }
+    let out: str = ""
+    push_pad(mut out, y3, 4u64)
+    std.text.push(mut out, "-")
+    push_pad(mut out, m2, 2u64)
+    std.text.push(mut out, "-")
+    push_pad(mut out, d2, 2u64)
+    std.text.push(mut out, "T")
+    push_pad(mut out, oh2, 2u64)
+    std.text.push(mut out, ":")
+    push_pad(mut out, om2, 2u64)
+    std.text.push(mut out, ":")
+    push_pad(mut out, os2, 2u64)
+    std.text.push(mut out, ".")
+    push_pad(mut out, oms, 3u64)
+    std.text.push(mut out, "Z")
+    out
+}
+
+// --- JSON value helpers ---
+
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool { value: x } => match b { .Bool { value: y } => x == y, _ => false },
+        .Str { value: x } => match b { .Str { value: y } => x == y, _ => false },
+        .Number { .. } => match b {
+            .Number { .. } => contracts.json_value.num_eq(a, b),
+            _ => false,
+        },
+        _ => contracts.canonical_digest.canonicalize_json(a) == contracts.canonical_digest.canonicalize_json(b),
+    }
+}
+
+priv fn canonical_number(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { value: n } => std.json.Value.Number {
+            value: std.json.Number { text: contracts.canonical_digest.js_number_text(n.text) },
+        },
+        _ => v.clone(),
+    }
+}
+
+// --- decode ---
+
+priv fn node_struct_fields(node: Node) -> Option<Vec<str>> {
+    match node {
+        .Struct { fields, .. } => {
+            let out: Vec<str> = []
+            for f in fields { out.push(f.name.clone()) }
+            .Some(out)
+        },
+        .Transform { inner, .. } => node_struct_fields(first_node(inner)),
+        .Optional { inner } => node_struct_fields(first_node(inner)),
+        _ => .None,
+    }
+}
+
+pub fn descriptor_struct_fields(name: str) -> Option<Vec<str>> {
+    match contracts.schema_registry.descriptor(name) {
+        .Some(node) => node_struct_fields(node),
+        .None => .None,
+    }
+}
+
+pub fn decode_named(name: str, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match contracts.schema_registry.descriptor(name) {
+        .Some(node) => decode(node, v)?,
+        .None => fail .UnknownSchema,
+    }
+}
+
+pub fn encode_named(name: str, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match contracts.schema_registry.descriptor(name) {
+        .Some(node) => encode(node, v)?,
+        .None => fail .UnknownSchema,
+    }
+}
+
+priv fn decode_str_spec(spec: StrSpec, value: str) -> str fails { CodecError } {
+    let s: str = match spec.trim {
+        .Raw => value.clone(),
+        .Trimmed => js_trim(value),
+        .TrimmedNonEmpty => js_trim(value),
+        .NonBlank => value.clone(),
+        .CliArgs => contracts.base_schemas.trim_unescaped_cli_arg_edges(value),
+        .GitRef => contracts.base_schemas.trim_ascii_whitespace(value),
+        .DateTimeUtc => parse_date_time_utc(value)?,
+        .Redacted => js_trim(value),
+    }
+    match spec.trim {
+        .TrimmedNonEmpty => if s.len() == 0u64 { fail .TooShort },
+        .GitRef => if s.len() == 0u64 { fail .TooShort },
+        .Redacted => if s.len() == 0u64 { fail .TooShort },
+        _ => (),
+    }
+    let len: u64 = utf16_len(s)
+    if spec.max_len > 0u64 && len > spec.max_len { fail .TooLong }
+    if spec.min_len > 0u64 && len < spec.min_len { fail .TooShort }
+    if !matches_pattern(spec.pattern, s) { fail .PatternMismatch }
+    match spec.custom {
+        .None => (),
+        .NonBlank => {
+            let checked: str = match spec.trim {
+                .GitRef => contracts.base_schemas.trim_ascii_whitespace(s),
+                _ => js_trim(s),
+            }
+            if checked.len() == 0u64 { fail .TooShort }
+        },
+        .HttpsUrl => if !match_https_url(js_trim(s)) { fail .CustomCheck },
+        .UrlHttpNoAuth => if !check_url_http_no_auth(s) { fail .CustomCheck },
+        .DeviceHostId => if s == "local" { fail .CustomCheck },
+        .McpServerName => if s == "t3-code" || s == "t3-code-direct" { fail .CustomCheck },
+    }
+    s
+}
+
+priv fn decode_num_spec(v: std.json.Value, is_int: bool, min: f64, max: f64, has_min: bool, has_max: bool, min_excl: bool, max_excl: bool, finite: bool) -> std.json.Value fails { CodecError } {
+    let text: str = match v {
+        .Number { value: n } => n.text.clone(),
+        _ => fail .InvalidType,
+    }
+    if is_int {
+        let n: i64 = try { contracts.base_schemas.json_integer(v)? } catch { _ => fail .NotInteger }
+        let x: f64 = n.to_f64()
+        check_bounds(x, min, max, has_min, has_max, min_excl, max_excl)?
+        std.json.Value.from_i64(n)
+    } else {
+        let x: f64 = try { std.num.parse_f64(text)? } catch { _ => fail .InvalidType }
+        if finite {
+            let bits: u64 = x.to_bits()
+            if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { fail .OutOfRange }
+        }
+        check_bounds(x, min, max, has_min, has_max, min_excl, max_excl)?
+        std.json.Value.Number {
+            value: std.json.Number { text: contracts.canonical_digest.js_number_text(text) },
+        }
+    }
+}
+
+priv fn check_bounds(x: f64, min: f64, max: f64, has_min: bool, has_max: bool, min_excl: bool, max_excl: bool) -> () fails { CodecError } {
+    if has_min {
+        if min_excl {
+            if x <= min { fail .OutOfRange }
+        } else {
+            if x < min { fail .OutOfRange }
+        }
+    }
+    if has_max {
+        if max_excl {
+            if x >= max { fail .OutOfRange }
+        } else {
+            if x > max { fail .OutOfRange }
+        }
+    }
+    ()
+}
+
+priv fn unwrap_optional_elem(node: Node) -> Node {
+    match node {
+        .Optional { inner } => if inner.len() > 0u64 { inner[0].clone() } else { node },
+        _ => node,
+    }
+}
+
+priv fn decode_array_check(check: ArrayCheck, items: Vec<std.json.Value>) -> () fails { CodecError } {
+    match check {
+        .None => (),
+        .Attachments => {
+            if items.len() > 100u64 { fail .CustomCheck }
+            let total: f64 = 0.0
+            for it in items {
+                let kind: str = contracts.json_value.get_str(it, "type") ?? ""
+                if kind == "image" {
+                    match contracts.json_value.get(it, "sizeBytes") {
+                        .Some(sv) => match contracts.json_value.number_f64(sv) {
+                            .Some(x) => total = total + x,
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            if total > 83886080.0 { fail .CustomCheck }
+        },
+        .SpeechCustomWords => {
+            let seen: Vec<str> = []
+            for it in items {
+                match contracts.json_value.get_str(it, "term") {
+                    .Some(term) => {
+                        let key: str = ascii_lower(js_trim(term))
+                        if key.len() == 0u64 { fail .CustomCheck }
+                        for k in seen { if k == key { fail .CustomCheck } }
+                        seen.push(key)
+                    },
+                    .None => fail .CustomCheck,
+                }
+                match contracts.json_value.get(it, "aliases") {
+                    .Some(av) => match contracts.json_value.list_items(av) {
+                        .Some(aliases) => {
+                            for a in aliases {
+                                match a {
+                                    .Str { value } => {
+                                        let key: str = ascii_lower(js_trim(value))
+                                        if key.len() == 0u64 { fail .CustomCheck }
+                                        for k in seen { if k == key { fail .CustomCheck } }
+                                        seen.push(key)
+                                    },
+                                    _ => fail .InvalidType,
+                                }
+                            }
+                        },
+                        .None => fail .InvalidType,
+                    },
+                    .None => fail .CustomCheck,
+                }
+            }
+        },
+        .UniqueHostIds => {
+            let seen: Vec<str> = []
+            for it in items {
+                match contracts.json_value.get_str(it, "id") {
+                    .Some(id) => {
+                        for k in seen { if k == id { fail .CustomCheck } }
+                        seen.push(id)
+                    },
+                    .None => fail .InvalidType,
+                }
+            }
+        },
+    }
+    ()
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5au8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push(mut out, s[i..i + 1u64])
+        }
+    }
+    out
+}
+
+priv fn decode_object_check(check: ObjectCheck, v: std.json.Value) -> () fails { CodecError } {
+    match check {
+        .None => (),
+        .ManagedPolicyRemoteExclusive => {
+            let has_remote: bool = contracts.json_value.has(v, "remote")
+            if has_remote && (contracts.json_value.has(v, "settings") || contracts.json_value.has(v, "limits")) {
+                fail .CustomCheck
+            }
+        },
+        .SnapShotKeyChord => {
+            let any: bool = false
+            for key in ["metaKey", "ctrlKey", "shiftKey", "altKey", "modKey"] {
+                match contracts.json_value.get_bool(v, key) {
+                    .Some(b) => if b { any = true },
+                    .None => (),
+                }
+            }
+            if !any { fail .CustomCheck }
+        },
+        .EasHostIdle => {
+            let idle: Option<f64> = match contracts.json_value.get(v, "idleMinutes") {
+                .Some(x) => contracts.json_value.number_f64(x),
+                .None => .None,
+            }
+            let maxs: Option<f64> = match contracts.json_value.get(v, "maxSessionMinutes") {
+                .Some(x) => contracts.json_value.number_f64(x),
+                .None => .None,
+            }
+            match (idle, maxs) {
+                (.Some(a), .Some(b)) => if !(a < b) { fail .CustomCheck },
+                _ => fail .CustomCheck,
+            }
+        },
+        .ViewportArea => {
+            let w: Option<f64> = match contracts.json_value.get(v, "width") {
+                .Some(x) => contracts.json_value.number_f64(x),
+                .None => .None,
+            }
+            let h: Option<f64> = match contracts.json_value.get(v, "height") {
+                .Some(x) => contracts.json_value.number_f64(x),
+                .None => .None,
+            }
+            match (w, h) {
+                (.Some(wv), .Some(hv)) => if wv * hv > 8294400.0 { fail .CustomCheck },
+                _ => fail .CustomCheck,
+            }
+        },
+        .SnapShotAccessibility => {
+            let format: str = contracts.json_value.get_str(v, "format") ?? ""
+            if format == "element-tree" {
+                let nodes: u64 = 0u64
+                match contracts.json_value.get(v, "root") {
+                    .Some(root) => {
+                        count_accessibility_nodes(root, mut nodes)?
+                    },
+                    .None => fail .CustomCheck,
+                }
+                let encoded: str = std.json.encode(v)
+                if utf16_len(encoded) > 32000u64 { fail .CustomCheck }
+            }
+        },
+    }
+    ()
+}
+
+priv fn count_accessibility_nodes(node: std.json.Value, mut count: u64) -> () fails { CodecError } {
+    count = count + 1u64
+    if count > 10000u64 { fail .CustomCheck }
+    match contracts.json_value.get(node, "children") {
+        .Some(ch) => match contracts.json_value.list_items(ch) {
+            .Some(items) => {
+                for child in items { count_accessibility_nodes(child, mut count)? }
+            },
+            .None => fail .CustomCheck,
+        },
+        .None => fail .CustomCheck,
+    }
+    ()
+}
+
+priv fn parse_param_json(param: str) -> std.json.Value fails { CodecError } {
+    try { std.json.Value.parse(param)? } catch { _ => fail .InvalidValue }
+}
+
+priv fn decode_field_present(node: Node, raw: std.json.Value) -> Option<std.json.Value> fails { CodecError } {
+    match node {
+        .Undefined => if contracts.json_value.is_null(raw) { .None } else { fail .InvalidType },
+        .Optional { inner } => {
+            if contracts.json_value.is_null(raw) {
+                let inner_node: Node = first_node(inner)
+                let r: Option<std.json.Value> = try { let _ = decode(inner_node, raw.clone())?; .Some(decode(inner_node, raw)?) } catch { _ => .None }
+                r
+            } else {
+                .Some(decode(first_node(inner), raw)?)
+            }
+        },
+        .Transform { kind, inner, param } => match kind {
+            .FcOptional => {
+                let inner_node: Node = first_node(inner)
+                let r: Option<std.json.Value> = try { let _ = decode(inner_node, raw.clone())?; .Some(raw.clone()) } catch { _ => .None }
+                r
+            },
+            .OmittedWhenNull => {
+                if contracts.json_value.is_null(raw) { return .Some(std.json.Value.Null) }
+                let inner_node: Node = first_node(inner)
+                let r: Option<std.json.Value> = try { let _ = decode(inner_node, raw.clone())?; .Some(raw.clone()) } catch { _ => .Some(std.json.Value.Null) }
+                r
+            },
+            _ => .Some(decode(node, raw)?),
+        },
+        _ => .Some(decode(node, raw)?),
+    }
+}
+
+priv fn first_node(inner: Vec<Node>) -> Node {
+    if inner.len() > 0u64 { inner[0].clone() } else { Node.Unknown }
+}
+
+priv fn missing_field_value(node: Node) -> Option<std.json.Value> fails { CodecError } {
+    match node {
+        .Optional { .. } => .None,
+        .Transform { kind, inner, param } => match kind {
+            .Default => .Some(decode(node, std.json.Value.Null)?),
+            .DefaultKey => .Some(decode(first_node(inner), parse_param_json(param)?)?),
+            .OmittedWhenNull => .Some(std.json.Value.Null),
+            .FcOptional => .None,
+            _ => .None,
+        },
+        .Ref { name } => match contracts.schema_registry.descriptor(name) {
+            .Some(target) => missing_field_value(target)?,
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn node_is_omittable_on_encode(node: Node) -> bool {
+    match node {
+        .Optional { .. } => true,
+        .Transform { kind, .. } => match kind {
+            .Default => true,
+            .DefaultKey => true,
+            .FcOptional => true,
+            .OmittedWhenNull => true,
+            _ => false,
+        },
+        .Ref { name } => match contracts.schema_registry.descriptor(name) {
+            .Some(target) => node_is_omittable_on_encode(target),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn decode(node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match node {
+        .Unknown => v.clone(),
+        .Null => match v {
+            .Null => std.json.Value.Null,
+            _ => fail .InvalidType,
+        },
+        .Undefined => fail .InvalidType,
+        .Bool => match v {
+            .Bool { .. } => v.clone(),
+            _ => fail .InvalidType,
+        },
+        .Str { spec } => match v {
+            .Str { value } => contracts.json_value.str_value(decode_str_spec(spec, value)?),
+            _ => fail .InvalidType,
+        },
+        .Int { min, max, has_min, has_max, min_excl, max_excl } => {
+            decode_num_spec(v, true, min, max, has_min, has_max, min_excl, max_excl, true)?
+        },
+        .Num { min, max, has_min, has_max, min_excl, max_excl, finite } => {
+            decode_num_spec(v, false, min, max, has_min, has_max, min_excl, max_excl, finite)?
+        },
+        .Literal { value: lit } => {
+            if json_equal(v, lit) {
+                canonical_number(v)
+            } else {
+                fail .InvalidLiteral
+            }
+        },
+        .Literals { values } => match v {
+            .Str { value } => {
+                for x in values { if x == value { return v.clone() } }
+                fail .InvalidLiteral
+            },
+            _ => fail .InvalidLiteral,
+        },
+        .Array { elem, min_len, max_len, check } => match v {
+            .List { items } => {
+                let n: u64 = items.len()
+                if max_len > 0u64 && n > max_len { fail .TooLong }
+                if min_len > 0u64 && n < min_len { fail .TooShort }
+                let element: Node = first_node(elem)
+                let out: Vec<std.json.Value> = []
+                for i in 0..n {
+                    out.push(decode(element, items[i].clone())?)
+                }
+                decode_array_check(check, out.clone())?
+                contracts.json_value.list_from(move out)
+            },
+            _ => fail .InvalidType,
+        },
+        .Record { key, value } => match v {
+            .Object { keys, values } => {
+                let key_node: Node = first_node(key)
+                let value_node: Node = first_node(value)
+                let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k: str = match decode(key_node, contracts.json_value.str_value(keys[i]))? {
+                        .Str { value } => value,
+                        _ => fail .InvalidType,
+                    }
+                    let dv: std.json.Value = decode(value_node, values[i].clone())?
+                    out.set(k, dv)
+                }
+                out.to_value()
+            },
+            _ => fail .InvalidType,
+        },
+        .Struct { fields, rest, check } => match v {
+            .Object { keys, values } => {
+                let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                for field in fields {
+                    match contracts.json_value.get(v, field.name) {
+                        .Some(raw) => match decode_field_present(field.node, raw)? {
+                            .Some(dv) => out.append(field.name, dv),
+                            .None => (),
+                        },
+                        .None => match missing_field_value(field.node)? {
+                            .Some(dv) => out.append(field.name, dv),
+                            .None => {
+                                if !field.optional { fail .MissingField }
+                            },
+                        },
+                    }
+                }
+                match rest {
+                    .None => (),
+                    .Unknown => {
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        for i in 0..n {
+                            let k: str = keys[i].clone()
+                            let known: bool = is_field_name(fields, k)
+                            if !known { out.append(k, values[i].clone()) }
+                        }
+                    },
+                }
+                let result: std.json.Value = out.to_value()
+                decode_object_check(check, result)?
+                result
+            },
+            _ => fail .InvalidType,
+        },
+        .Union { members, check } => {
+            for m in members {
+                let r: Option<std.json.Value> = try { .Some(decode(m.clone(), v.clone())?) } catch { _ => .None }
+                match r {
+                    .Some(x) => {
+                        decode_object_check(check, x.clone())?
+                        return x
+                    },
+                    .None => (),
+                }
+            }
+            fail .InvalidValue
+        },
+        .Optional { inner } => decode(first_node(inner), v)?,
+        .Ref { name } => decode_named(name, v)?,
+        .TemplateScriptRun => match v {
+            .Str { value } => {
+                if !validate_script_run(value) { fail .PatternMismatch }
+                v.clone()
+            },
+            _ => fail .InvalidType,
+        },
+        .Transform { kind, inner, param } => decode_transform(kind, inner, param, v)?,
+    }
+}
+
+priv fn is_field_name(fields: Vec<Field>, name: str) -> bool {
+    for f in fields { if f.name == name { return true } }
+    false
+}
+
+priv fn validate_script_run(s: str) -> bool {
+    if !std.text.starts_with(s, "script.") { return false }
+    if !std.text.ends_with(s, ".run") { return false }
+    if s.len() <= 11u64 { return false }
+    let mid: str = s[7..s.len() - 4u64].clone()
+    if utf16_len(mid) > 24u64 { return false }
+    match_script_id(mid)
+}
+
+priv fn second_node(inner: Vec<Node>) -> Node {
+    if inner.len() > 1u64 { inner[1].clone() } else { Node.Unknown }
+}
+
+priv fn check_array_node(inner_node: Node, items: Vec<std.json.Value>) -> () fails { CodecError } {
+    match inner_node {
+        .Array { min_len, max_len, check, .. } => {
+            let n: u64 = items.len()
+            if max_len > 0u64 && n > max_len { fail .TooLong }
+            if min_len > 0u64 && n < min_len { fail .TooShort }
+            decode_array_check(check, items)?
+            ()
+        },
+        _ => (),
+    }
+    ()
+}
+
+priv fn decode_fc_array(inner_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match v {
+        .List { items } => {
+            let element: Node = match inner_node {
+                .Array { elem, .. } => unwrap_optional_elem(first_node(elem)),
+                _ => inner_node,
+            }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let r: Option<std.json.Value> = try { .Some(decode(element.clone(), items[i].clone())?) } catch { _ => .None }
+                match r {
+                    .Some(x) => out.push(x),
+                    .None => (),
+                }
+            }
+            check_array_node(inner_node.clone(), out.clone())?
+            contracts.json_value.list_from(move out)
+        },
+        _ => fail .InvalidType,
+    }
+}
+
+priv fn decode_defect(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(v.clone()) {
+                .Some(o) => o,
+                .None => return v.clone(),
+            }
+            match src.get("message") {
+                .Some(m) => match m {
+                    .Str { value: msg } => {
+                        let name: str = match src.get("name") {
+                            .Some(n) => match n { .Str { value: s } => s, _ => "Error" },
+                            .None => "Error",
+                        }
+                        let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                        out.append("name", contracts.json_value.str_value(name))
+                        out.append("message", contracts.json_value.str_value(msg))
+                        match src.get("cause") {
+                            .Some(c) => out.append("cause", decode_defect(c)),
+                            .None => (),
+                        }
+                        out.to_value()
+                    },
+                    _ => v.clone(),
+                },
+                .None => v.clone(),
+            }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn decode_transform(kind: TransformKind, inner: Vec<Node>, param: str, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    let inner_node: Node = first_node(inner)
+    match kind {
+        .Default => {
+            if contracts.json_value.is_null(v) {
+                decode(inner_node, parse_param_json(param)?)?
+            } else {
+                decode(inner_node, v)?
+            }
+        },
+        .DefaultKey => decode(inner_node, v)?,
+        .FcOptional => {
+            let _ = decode(inner_node, v.clone())?
+            v
+        },
+        .FcNullable => {
+            let r: Option<std.json.Value> = try { let _ = decode(inner_node, v.clone())?; .Some(v.clone()) } catch { _ => .None }
+            match r {
+                .Some(x) => x,
+                .None => std.json.Value.Null,
+            }
+        },
+        .FcArray => decode_fc_array(inner_node, v)?,
+        .OmittedWhenNull => {
+            if contracts.json_value.is_null(v) { return std.json.Value.Null }
+            let r: Option<std.json.Value> = try { let _ = decode(inner_node, v.clone())?; .Some(v.clone()) } catch { _ => .None }
+            match r {
+                .Some(x) => x,
+                .None => std.json.Value.Null,
+            }
+        },
+        .ModelSelection => decode_model_selection(inner_node, second_node(inner), v)?,
+        .ProviderInstanceEnvVar => decode_provider_env_var(inner_node, second_node(inner), v)?,
+        .ChatFileAttachment => decode_chat_file_attachment(inner_node, second_node(inner), v)?,
+        .ProviderOptionSelections => decode_provider_option_selections(inner_node, v)?,
+        .ConfirmQuit => match v {
+            .Bool { value: b } => decode(inner_node, contracts.json_value.str_value(if b { "hold" } else { "direct" }))?,
+            _ => fail .InvalidType,
+        },
+        .ReadAloudProvider => {
+            let decoded_source: std.json.Value = decode(second_node(inner), v)?
+            match decoded_source {
+                .Str { value } => {
+                    let mapped: str = if value == "chatgpt" || value == "openai" { "off" } else { value }
+                    decode(inner_node, contracts.json_value.str_value(mapped))?
+                },
+                _ => fail .InvalidType,
+            }
+        }
+        .LegacySourceControlWritingStyle => {
+            let decoded_source: std.json.Value = decode(second_node(inner), v)?
+            match decoded_source {
+                .Str { value } => {
+                    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                    out.append("mode", contracts.json_value.str_value(if value.len() > 0u64 { "custom" } else { "repo_conventions" }))
+                    out.append("customInstructions", contracts.json_value.str_value(value))
+                    out.append("followChangeRequestTemplates", std.json.Value.Bool { value: true })
+                    decode(inner_node, out.to_value())?
+                },
+                _ => fail .InvalidType,
+            }
+        },
+        .BinaryPathFallback => {
+            let decoded_source: std.json.Value = decode(second_node(inner), v)?
+            match decoded_source {
+                .Str { value } => {
+                    let out: str = if value.len() == 0u64 { param.clone() } else { value }
+                    decode(inner_node, contracts.json_value.str_value(out))?
+                },
+                _ => fail .InvalidType,
+            }
+        },
+        .HiddenThreadTags => match v {
+            .List { items } => {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() {
+                    match items[i] {
+                        .Str { .. } => out.push(items[i].clone()),
+                        _ => (),
+                    }
+                }
+                decode(inner_node, contracts.json_value.list_from(move out))?
+            },
+            _ => fail .InvalidType,
+        },
+        .DurationFromMillis => decode(inner_node, v)?,
+        .SparseServerSettings => decode_sparse_server_settings(inner_node, param, v)?,
+        .Defect => decode_defect(v),
+    }
+}
+
+priv fn decode_model_selection(inner_node: Node, source_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    let source: std.json.Value = decode(source_node, v)?
+    let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(source) {
+        .Some(o) => o,
+        .None => fail .InvalidType,
+    }
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    let instance: Option<std.json.Value> = match src.get("instanceId") {
+        .Some(x) => if contracts.json_value.is_null(x) { .None } else { .Some(x) },
+        .None => .None,
+    }
+    let instance2: Option<std.json.Value> = match instance {
+        .Some(x) => .Some(x),
+        .None => match src.get("provider") {
+            .Some(x) => if contracts.json_value.is_null(x) { .None } else { .Some(x) },
+            .None => .None,
+        },
+    }
+    match instance2 {
+        .Some(x) => out.append("instanceId", x),
+        .None => (),
+    }
+    match src.get("model") {
+        .Some(m) => out.append("model", m),
+        .None => fail .MissingField,
+    }
+    match src.get("options") {
+        .Some(o) => if !contracts.json_value.is_null(o) { out.append("options", o) },
+        .None => (),
+    }
+    decode(inner_node, out.to_value())?
+}
+
+priv fn decode_provider_env_var(inner_node: Node, stored_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    let stored: std.json.Value = decode(stored_node, v)?
+    let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(stored) {
+        .Some(o) => o,
+        .None => fail .InvalidType,
+    }
+    let name: std.json.Value = match src.get("name") { .Some(x) => x, .None => fail .MissingField }
+    let value: std.json.Value = match src.get("value") { .Some(x) => x, .None => contracts.json_value.str_value("") }
+    let sensitive: std.json.Value = match src.get("sensitive") { .Some(x) => x, .None => std.json.Value.Bool { value: false } }
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    out.append("name", name)
+    match src.get("secret") {
+        .Some(sec) => {
+            if contracts.json_value.is_null(sec) {
+                out.append("value", value)
+                out.append("sensitive", sensitive)
+            } else {
+                out.append("value", sec)
+                out.append("sensitive", std.json.Value.Bool { value: true })
+            }
+        },
+        .None => {
+            out.append("value", value)
+            out.append("sensitive", sensitive)
+        },
+    }
+    match src.get("valueRedacted") {
+        .Some(vr) => if !contracts.json_value.is_null(vr) { out.append("valueRedacted", vr) },
+        .None => (),
+    }
+    decode(inner_node, out.to_value())?
+}
+
+priv fn decode_chat_file_attachment(inner_node: Node, encoded_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    let encoded: std.json.Value = decode(encoded_node, v)?
+    let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(encoded) {
+        .Some(o) => o,
+        .None => fail .InvalidType,
+    }
+    let full_size: Option<std.json.Value> = src.get("fullSizeBytes")
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for i in 0..src.keys.len() {
+        let k: str = src.keys[i].clone()
+        if k == "fullSizeBytes" { continue }
+        if k == "sizeBytes" {
+            match full_size {
+                .Some(fs) => out.append(k, fs),
+                .None => out.append(k, src.values[i].clone()),
+            }
+        } else {
+            out.append(k, src.values[i].clone())
+        }
+    }
+    decode(inner_node, out.to_value())?
+}
+
+priv fn decode_provider_option_selections(inner_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<std.json.Value> = []
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let id: str = js_trim(keys[i])
+                if id.len() == 0u64 { continue }
+                match values[i] {
+                    .Str { value } => {
+                        let t: str = js_trim(value)
+                        if t.len() > 0u64 {
+                            let e: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                            e.append("id", contracts.json_value.str_value(id))
+                            e.append("value", contracts.json_value.str_value(t))
+                            out.push(e.to_value())
+                        }
+                    },
+                    .Bool { value: b } => {
+                        let e: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                        e.append("id", contracts.json_value.str_value(id))
+                        e.append("value", std.json.Value.Bool { value: b })
+                        out.push(e.to_value())
+                    },
+                    _ => (),
+                }
+            }
+            decode(inner_node, contracts.json_value.list_from(move out))?
+        },
+        _ => decode(inner_node, v)?,
+    }
+}
+
+priv fn is_plain_object(v: std.json.Value) -> bool {
+    match v { .Object { .. } => true, _ => false }
+}
+
+pub fn same_json_value(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Null => match right { .Null => true, _ => false },
+        .Bool { value: x } => match right { .Bool { value: y } => x == y, _ => false },
+        .Str { value: x } => match right { .Str { value: y } => x == y, _ => false },
+        .Number { .. } => match right { .Number { .. } => contracts.json_value.num_eq(left, right), _ => false },
+        .List { items: li } => match right {
+            .List { items: ri } => {
+                if li.len() != ri.len() { return false }
+                for i in 0..li.len() {
+                    if !same_json_value(li[i].clone(), ri[i].clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: lk, values: lv } => match right {
+            .Object { keys: rk, values: rv } => {
+                let l: contracts.json_value.Obj = contracts.json_value.Obj.from_value(left) ?? contracts.json_value.Obj.new()
+                let r: contracts.json_value.Obj = contracts.json_value.Obj.from_value(right) ?? contracts.json_value.Obj.new()
+                let ln: u64 = l.keys.len()
+                let rn: u64 = r.keys.len()
+                if ln != rn { return false }
+                for i in 0..ln {
+                    let k: str = l.keys[i].clone()
+                    match r.get(k) {
+                        .Some(rv2) => if !same_json_value(l.values[i].clone(), rv2) { return false },
+                        .None => return false,
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn derive_legacy_overrides(project_overrides: std.json.Value) -> (std.json.Value, std.json.Value, std.json.Value) {
+    let a: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    let b: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    let c: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    match project_overrides {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let pid: str = keys[i].clone()
+                let entry: std.json.Value = values[i].clone()
+                match entry {
+                    .Object { .. } => {
+                        match contracts.json_value.get(entry, "enableAgentBrowserAccess") {
+                            .Some(x) => a.append(pid.clone(), x),
+                            .None => (),
+                        }
+                        match contracts.json_value.get(entry, "defaultAutoPull") {
+                            .Some(x) => b.append(pid.clone(), x),
+                            .None => (),
+                        }
+                        match contracts.json_value.get(entry, "defaultProjectScripts") {
+                            .Some(x) => c.append(pid.clone(), x),
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    (a.to_value(), b.to_value(), c.to_value())
+}
+
+priv fn decode_sparse_server_settings(inner_node: Node, param: str, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match v {
+        .Object { .. } => {
+            let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(v.clone()) {
+                .Some(o) => o,
+                .None => fail .InvalidType,
+            }
+            let is_envelope: bool = match src.get("_tag") {
+                .Some(t) => match t {
+                    .Str { value } => value == "SparseServerSettings",
+                    _ => false,
+                },
+                .None => false,
+            }
+            let settings_val: Option<std.json.Value> = src.get("settings")
+            let envelope: bool = is_envelope && match settings_val {
+                .Some(s) => is_plain_object(s),
+                .None => false,
+            }
+            if !envelope {
+                return decode(inner_node, v)?
+            }
+            let sparse: std.json.Value = match settings_val { .Some(s) => s, .None => std.json.Value.Null }
+            let hydrated: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            hydrated.append("promptSuggestionsEnabled", std.json.Value.Bool { value: true })
+            match sparse.clone() {
+                .Object { keys, values } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        hydrated.set(keys[i].clone(), values[i].clone())
+                    }
+                },
+                _ => (),
+            }
+            let po: std.json.Value = match contracts.json_value.get(sparse, "projectSettingsOverrides") { .Some(x) => x, .None => std.json.Value.Null }
+            let derived: (std.json.Value, std.json.Value, std.json.Value) = derive_legacy_overrides(po)
+            if !hydrated.has("projectAgentBrowserAccessOverrides") && !is_empty_object(derived.0) {
+                hydrated.set("projectAgentBrowserAccessOverrides", derived.0.clone())
+            }
+            if !hydrated.has("projectAutoPullOverrides") && !is_empty_object(derived.1) {
+                hydrated.set("projectAutoPullOverrides", derived.1.clone())
+            }
+            if !hydrated.has("projectScriptOverrides") && !is_empty_object(derived.2) {
+                hydrated.set("projectScriptOverrides", derived.2.clone())
+            }
+            decode(inner_node, hydrated.to_value())?
+        },
+        _ => fail .InvalidType,
+    }
+}
+
+priv fn is_empty_object(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() == 0u64,
+        _ => true,
+    }
+}
+
+// --- encode ---
+
+priv fn encode_defect(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { .. } => {
+            let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(v.clone()) {
+                .Some(o) => o,
+                .None => return v.clone(),
+            }
+            match src.get("message") {
+                .Some(m) => match m {
+                    .Str { value: msg } => {
+                        let name: str = match src.get("name") {
+                            .Some(n) => match n { .Str { value: s } => s, _ => "Error" },
+                            .None => "Error",
+                        }
+                        let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                        out.append("name", contracts.json_value.str_value(name))
+                        out.append("message", contracts.json_value.str_value(msg))
+                        match src.get("cause") {
+                            .Some(c) => out.append("cause", encode_defect(c)),
+                            .None => (),
+                        }
+                        out.to_value()
+                    },
+                    _ => v.clone(),
+                },
+                .None => v.clone(),
+            }
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn encode_fc_array(inner_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match v {
+        .List { items } => {
+            let element: Node = match inner_node {
+                .Array { elem, .. } => unwrap_optional_elem(first_node(elem)),
+                _ => inner_node,
+            }
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(encode(element.clone(), items[i].clone())?)
+            }
+            check_array_node(inner_node.clone(), out.clone())?
+            contracts.json_value.list_from(move out)
+        },
+        _ => fail .InvalidType,
+    }
+}
+
+priv fn encode_transform(kind: TransformKind, inner: Vec<Node>, param: str, v: std.json.Value) -> Option<std.json.Value> fails { CodecError } {
+    let inner_node: Node = first_node(inner)
+    match kind {
+        .Default => .Some(encode(inner_node, v)?),
+        .DefaultKey => .Some(encode(inner_node, v)?),
+        .FcOptional => .Some(v.clone()),
+        .FcNullable => .Some(v.clone()),
+        .FcArray => .Some(encode_fc_array(inner_node, v)?),
+        .OmittedWhenNull => if contracts.json_value.is_null(v) { .None } else { .Some(v.clone()) },
+        .ModelSelection => {
+            let wire: std.json.Value = encode(inner_node, v)?
+            let out: std.json.Value = encode(second_node(inner), wire)?
+            .Some(out)
+        },
+        .ProviderInstanceEnvVar => .Some(encode_provider_env_var(inner_node, second_node(inner), v)?),
+        .ChatFileAttachment => .Some(encode_chat_file_attachment(inner_node, second_node(inner), v)?),
+        .ProviderOptionSelections => .Some(encode(inner_node, v)?),
+        .ConfirmQuit => {
+            let s: std.json.Value = encode(inner_node, v)?
+            match s {
+                .Str { value } => {
+                    let b: bool = value == "hold"
+                    .Some(encode(second_node(inner), std.json.Value.Bool { value: b })?)
+                },
+                _ => fail .InvalidType,
+            }
+        },
+        .ReadAloudProvider => {
+            let s: std.json.Value = encode(inner_node, v)?
+            let out: std.json.Value = encode(second_node(inner), s)?
+            .Some(out)
+        },
+        .LegacySourceControlWritingStyle => {
+            let obj: std.json.Value = encode(inner_node, v)?
+            let instructions: std.json.Value = match contracts.json_value.get(obj, "customInstructions") {
+                .Some(x) => x,
+                .None => fail .MissingField,
+            }
+            let out: std.json.Value = encode(second_node(inner), instructions)?
+            .Some(out)
+        },
+        .BinaryPathFallback => {
+            let s: std.json.Value = encode(inner_node, v)?
+            let out: std.json.Value = encode(second_node(inner), s)?
+            .Some(out)
+        },
+        .HiddenThreadTags => .Some(encode(inner_node, v)?),
+        .DurationFromMillis => .Some(encode(inner_node, v)?),
+        .SparseServerSettings => encode_sparse_server_settings(inner_node, param, v)?,
+        .Defect => .Some(encode_defect(v)),
+    }
+}
+
+priv fn encode_provider_env_var(inner_node: Node, stored_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    let decoded: std.json.Value = encode(inner_node, v)?
+    let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(decoded) {
+        .Some(o) => o,
+        .None => fail .InvalidType,
+    }
+    let name: std.json.Value = match src.get("name") { .Some(x) => x, .None => fail .MissingField }
+    let value: std.json.Value = match src.get("value") { .Some(x) => x, .None => fail .MissingField }
+    let sensitive: std.json.Value = match src.get("sensitive") { .Some(x) => x, .None => fail .MissingField }
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    out.append("name", name)
+    match value {
+        .Str { value: s } => {
+            out.append("value", contracts.json_value.str_value(s))
+            out.append("sensitive", sensitive)
+        },
+        .Object { .. } => {
+            out.append("value", contracts.json_value.str_value(""))
+            out.append("sensitive", std.json.Value.Bool { value: true })
+            out.append("secret", value)
+        },
+        _ => fail .InvalidType,
+    }
+    match src.get("valueRedacted") {
+        .Some(vr) => if !contracts.json_value.is_null(vr) { out.append("valueRedacted", vr) },
+        .None => (),
+    }
+    encode(stored_node, out.to_value())?
+}
+
+priv fn encode_chat_file_attachment(inner_node: Node, encoded_node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    let base: std.json.Value = encode(inner_node, v)?
+    let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(base) {
+        .Some(o) => o,
+        .None => fail .InvalidType,
+    }
+    let size_val: std.json.Value = match src.get("sizeBytes") { .Some(x) => x, .None => fail .MissingField }
+    let size: f64 = match contracts.json_value.number_f64(size_val.clone()) {
+        .Some(x) => x,
+        .None => fail .InvalidType,
+    }
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    if size > 52428800.0 {
+        for i in 0..src.keys.len() {
+            let k: str = src.keys[i].clone()
+            if k == "sizeBytes" {
+                out.append(k, std.json.Value.from_i64(52428800i64))
+            } else {
+                out.append(k, src.values[i].clone())
+            }
+        }
+        out.append("fullSizeBytes", size_val)
+    } else {
+        for i in 0..src.keys.len() {
+            out.append(src.keys[i].clone(), src.values[i].clone())
+        }
+    }
+    encode(encoded_node, out.to_value())?
+}
+
+priv fn is_nested_sparse_key(key: str) -> bool {
+    key == "storageCleanup" || key == "cloudSpeechCredentials" || key == "sourceControlWritingStyle"
+}
+
+priv fn encode_sparse_server_settings(inner_node: Node, param: str, v: std.json.Value) -> Option<std.json.Value> fails { CodecError } {
+    let encoded: std.json.Value = encode(inner_node, v)?
+    let src: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(encoded.clone()) {
+        .Some(o) => o,
+        .None => return .Some(encoded),
+    }
+    let sparse_flag: bool = match src.get("sparseWire") {
+        .Some(x) => match x { .Bool { value: b } => b, _ => false },
+        .None => false,
+    }
+    if !sparse_flag {
+        return .Some(encoded)
+    }
+    let defaults: std.json.Value = parse_param_json(param)?
+    let rest: contracts.json_value.Obj = src.without("sparseWire")
+    let po: std.json.Value = match rest.get("projectSettingsOverrides") { .Some(x) => x, .None => std.json.Value.Null }
+    let derived: (std.json.Value, std.json.Value, std.json.Value) = derive_legacy_overrides(po)
+    let sparse: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for i in 0..rest.keys.len() {
+        let key: str = rest.keys[i].clone()
+        let val: std.json.Value = rest.values[i].clone()
+        if key == "projectAgentBrowserAccessOverrides" {
+            if !same_json_value(val.clone(), derived.0.clone()) { sparse.append(key, val) }
+            continue
+        }
+        if key == "projectAutoPullOverrides" {
+            if !same_json_value(val.clone(), derived.1.clone()) { sparse.append(key, val) }
+            continue
+        }
+        if key == "projectScriptOverrides" {
+            if !same_json_value(val.clone(), derived.2.clone()) { sparse.append(key, val) }
+            continue
+        }
+        let default_val: Option<std.json.Value> = contracts.json_value.get(defaults.clone(), key)
+        let is_nested: bool = is_nested_sparse_key(key)
+        match default_val {
+            .Some(dv) => {
+                if is_nested && is_plain_object(val.clone()) && is_plain_object(dv.clone()) {
+                    let nested: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                    match val.clone() {
+                        .Object { keys: vk, values: vv } => {
+                            let n: u64 = std.num.min<u64>(vk.len(), vv.len())
+                            for j in 0..n {
+                                let sub_key: str = vk[j].clone()
+                                let sub_val: std.json.Value = vv[j].clone()
+                                let same: bool = match contracts.json_value.get(dv.clone(), sub_key) {
+                                    .Some(dsub) => same_json_value(sub_val.clone(), dsub),
+                                    .None => false,
+                                }
+                                if !same { nested.append(sub_key, sub_val) }
+                            }
+                        },
+                        _ => (),
+                    }
+                    if nested.keys.len() > 0u64 { sparse.append(key, nested.to_value()) }
+                } else if !same_json_value(val.clone(), dv) {
+                    sparse.append(key, val)
+                }
+            },
+            .None => sparse.append(key, val),
+        }
+    }
+    let env: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    env.append("_tag", contracts.json_value.str_value("SparseServerSettings"))
+    env.append("settings", sparse.to_value())
+    .Some(env.to_value())
+}
+
+pub fn encode(node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match node {
+        .Unknown => v.clone(),
+        .Null => match v { .Null => std.json.Value.Null, _ => fail .InvalidType },
+        .Undefined => fail .InvalidType,
+        .Bool => match v { .Bool { .. } => v.clone(), _ => fail .InvalidType },
+        .Str { spec } => match v {
+            .Str { value } => contracts.json_value.str_value(decode_str_spec(spec, value)?),
+            _ => fail .InvalidType,
+        },
+        .Int { min, max, has_min, has_max, min_excl, max_excl } => {
+            decode_num_spec(v, true, min, max, has_min, has_max, min_excl, max_excl, true)?
+        },
+        .Num { min, max, has_min, has_max, min_excl, max_excl, finite } => {
+            decode_num_spec(v, false, min, max, has_min, has_max, min_excl, max_excl, finite)?
+        },
+        .Literal { value: lit } => {
+            if json_equal(v, lit) { canonical_number(v) } else { fail .InvalidLiteral }
+        },
+        .Literals { values } => match v {
+            .Str { value } => {
+                for x in values { if x == value { return v.clone() } }
+                fail .InvalidLiteral
+            },
+            _ => fail .InvalidLiteral,
+        },
+        .Array { elem, min_len, max_len, check } => match v {
+            .List { items } => {
+                let n: u64 = items.len()
+                if max_len > 0u64 && n > max_len { fail .TooLong }
+                if min_len > 0u64 && n < min_len { fail .TooShort }
+                let element: Node = first_node(elem)
+                let out: Vec<std.json.Value> = []
+                for i in 0..n {
+                    out.push(encode(element, items[i].clone())?)
+                }
+                decode_array_check(check, out.clone())?
+                contracts.json_value.list_from(move out)
+            },
+            _ => fail .InvalidType,
+        },
+        .Record { key, value } => match v {
+            .Object { keys, values } => {
+                let key_node: Node = first_node(key)
+                let value_node: Node = first_node(value)
+                let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let k: str = match encode(key_node, contracts.json_value.str_value(keys[i]))? {
+                        .Str { value } => value,
+                        _ => fail .InvalidType,
+                    }
+                    let ev: std.json.Value = encode(value_node, values[i].clone())?
+                    out.set(k, ev)
+                }
+                out.to_value()
+            },
+            _ => fail .InvalidType,
+        },
+        .Struct { fields, rest, check } => match v {
+            .Object { keys, values } => {
+                let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                for field in fields {
+                    match contracts.json_value.get(v, field.name) {
+                        .Some(raw) => match encode_field_present(field.node, raw)? {
+                            .Some(ev) => out.append(field.name, ev),
+                            .None => (),
+                        },
+                        .None => {
+                            if !(field.optional || node_is_omittable_on_encode(field.node)) {
+                                fail .MissingField
+                            }
+                        },
+                    }
+                }
+                match rest {
+                    .None => (),
+                    .Unknown => {
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        for i in 0..n {
+                            let k: str = keys[i].clone()
+                            if !is_field_name(fields, k) { out.append(k, values[i].clone()) }
+                        }
+                    },
+                }
+                let result: std.json.Value = out.to_value()
+                decode_object_check(check, result)?
+                result
+            },
+            _ => fail .InvalidType,
+        },
+        .Union { members, check } => {
+            for m in members {
+                let r: Option<std.json.Value> = try { .Some(encode(m.clone(), v.clone())?) } catch { _ => .None }
+                match r {
+                    .Some(x) => {
+                        decode_object_check(check, x.clone())?
+                        return x
+                    },
+                    .None => (),
+                }
+            }
+            fail .InvalidValue
+        },
+        .Optional { inner } => encode(first_node(inner), v)?,
+        .Ref { name } => encode_named(name, v)?,
+        .TemplateScriptRun => match v {
+            .Str { value } => {
+                if !validate_script_run(value) { fail .PatternMismatch }
+                v.clone()
+            },
+            _ => fail .InvalidType,
+        },
+        .Transform { kind, inner, param } => match encode_transform(kind, inner, param, v)? {
+            .Some(x) => x,
+            .None => fail .InvalidValue,
+        },
+    }
+}
+
+priv fn encode_field_present(node: Node, raw: std.json.Value) -> Option<std.json.Value> fails { CodecError } {
+    match node {
+        .Transform { kind, inner, param } => encode_transform(kind, inner, param, raw)?,
+        .Optional { inner } => .Some(encode(first_node(inner), raw)?),
+        _ => .Some(encode(node, raw)?),
+    }
+}
+

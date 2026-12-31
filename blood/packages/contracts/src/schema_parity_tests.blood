@@ -1,0 +1,138 @@
+namespace contracts.schema_parity_tests
+
+fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p1: str = "packages/contracts/fixtures/$name"
+    if std.sys.Fs.exists(p1)? { return std.sys.Fs.read_text(p1)? }
+    return std.sys.Fs.read_text("fixtures/$name")?
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value {
+    contracts.json_value.get(v, key) ?? std.json.Value.Null
+}
+
+fn list(v: std.json.Value) -> Vec<std.json.Value> {
+    contracts.json_value.list_items(v) ?? []
+}
+
+fn parse_text(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for item in items { if item == needle { return true } }
+    false
+}
+
+test "parity catalog keeps target schemas, strips telemetry schemas and mixed fields" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("schema_parity.json")?) ?? std.json.Value.Null
+        let catalog = field(doc, "catalog")
+        let counts = field(catalog, "counts")
+        assert contracts.json_value.as_i64(field(counts, "targetSchemas")) == .Some(256i64)
+        assert contracts.json_value.as_i64(field(counts, "strippedSchemas")) == .Some(3i64)
+        assert contracts.json_value.as_i64(field(counts, "targetExportedSchemas")) == .Some(259i64)
+        let targets = list(field(catalog, "targetSchemas"))
+        let stripped = list(field(catalog, "strippedSchemas"))
+        assert targets.len() == 256u64
+        assert stripped.len() == 3u64
+        for entry in move targets {
+            let name = contracts.json_value.get_str(entry, "name") ?? ""
+            match contracts.schema_registry.descriptor(name) {
+                .Some(_) => (),
+                .None => assert false,
+            }
+        }
+        for entry in move stripped {
+            let name = contracts.json_value.get_str(entry, "name") ?? ""
+            match contracts.schema_registry.descriptor(name) {
+                .Some(_) => assert false,
+                .None => (),
+            }
+        }
+        let mixed = list(field(catalog, "mixedFields"))
+        assert mixed.len() == 8u64
+        for entry in move mixed {
+            let name = contracts.json_value.get_str(entry, "schema") ?? ""
+            let fields = list(field(entry, "fields"))
+            assert fields.len() > 0u64
+            match contracts.schema_runtime.descriptor_struct_fields(name) {
+                .Some(descriptor_fields) => {
+                    assert descriptor_fields.len() > 0u64
+                    for stripped_field in move fields {
+                        let f = contracts.json_value.as_str(stripped_field) ?? ""
+                        assert !contains_str(descriptor_fields.clone(), f)
+                    }
+                },
+                .None => assert false,
+            }
+        }
+        match contracts.schema_runtime.descriptor_struct_fields("settings.ServerSettingsUpdateResult") {
+            .Some(descriptor_fields) => {
+                assert contains_str(descriptor_fields.clone(), "favorites")
+                for stripped_field in ["agentFeedback", "telemetryTier", "telemetryTierUpdatedAt", "observability"] {
+                    assert !contains_str(descriptor_fields.clone(), stripped_field)
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "parity canonical and invalid cases cross-check" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("schema_parity.json")?) ?? std.json.Value.Null
+        let canonical = list(field(doc, "canonicalCases"))
+        assert canonical.len() == 14u64
+        for c in move canonical {
+            let schema_name = contracts.json_value.get_str(c, "schema") ?? ""
+            let input_text = contracts.json_value.get_str(c, "input") ?? ""
+            let decoded_text = contracts.json_value.get_str(c, "decoded") ?? ""
+            let encoded_text = contracts.json_value.get_str(c, "encoded") ?? ""
+            let expected_encoded_text = contracts.json_value.get_str(c, "expectedEncoded") ?? ""
+            let decoded = contracts.schema_runtime.decode_named(schema_name, parse_text(input_text))?
+            let got_decoded = std.json.encode(decoded)
+            assert got_decoded == decoded_text
+            let encoded = contracts.schema_runtime.encode_named(schema_name, parse_text(got_decoded))?
+            let got_encoded = std.json.encode(encoded)
+            assert got_encoded == encoded_text
+            let got_canonical = contracts.canonical_digest.canonicalize_json(parse_text(got_encoded))
+            let expected_canonical = contracts.canonical_digest.canonicalize_json(parse_text(expected_encoded_text))
+            assert got_canonical == expected_canonical
+        }
+        let invalid = list(field(doc, "invalidCases"))
+        assert invalid.len() == 9u64
+        for c in move invalid {
+            let schema_name = contracts.json_value.get_str(c, "schema") ?? ""
+            let input_text = contracts.json_value.get_str(c, "input") ?? ""
+            let input = parse_text(input_text)
+            let accepted: Option<std.json.Value> = try {
+                .Some(contracts.schema_runtime.decode_named(schema_name, input)?)
+            } catch {
+                _ => .None,
+            }
+            match accepted {
+                .Some(_) => assert false,
+                .None => (),
+            }
+        }
+        let skipped = list(field(doc, "skippedOutOfScope"))
+        assert skipped.len() == 67u64
+    }
+}
+
+test "parity sessionGrantsScope function vectors" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("schema_parity.json")?) ?? std.json.Value.Null
+        let vectors = list(field(doc, "functionVectors"))
+        assert vectors.len() == 7u64
+        for c in move vectors {
+            let fn_name = contracts.json_value.get_str(c, "fn") ?? ""
+            assert fn_name == "sessionGrantsScope"
+            let args = list(field(c, "args"))
+            let session = if args.len() > 0u64 { args[0].clone() } else { std.json.Value.Null }
+            let scope = if args.len() > 1u64 { contracts.json_value.as_str(args[1].clone()) ?? "" } else { "" }
+            let expected = contracts.json_value.get_bool(c, "expected") ?? false
+            assert contracts.auth.session_grants_scope(session, scope) == expected
+        }
+    }
+}
