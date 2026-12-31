@@ -73,14 +73,13 @@ const wsEntries = methodEntries(WS_METHODS as Record<string, string>);
 const orchEntries = methodEntries(OV.ORCHESTRATION_V2_WS_METHODS as Record<string, string>);
 
 // Telemetry is stripped from the Blood port (project policy: no telemetry/analytics).
-// Local-only diagnostics such as server.getTraceDiagnostics / server.getProcessDiagnostics stay.
+// Local-only diagnostics stay: trace/process diagnostics, host/process resource history and the
+// resource-telemetry diagnostics stream, plus provider usage/limits and triage.
 const STRIPPED_WS_METHODS: Array<{ key: string; reason: string }> = [
   { key: "agentFeedbackAnswerRequest", reason: "agent-feedback telemetry" },
-  { key: "serverGetResourceTelemetryHistory", reason: "resource telemetry" },
-  { key: "serverRetryResourceTelemetry", reason: "resource telemetry" },
-  { key: "serverCheckOtlpEndpoint", reason: "OTLP telemetry" },
-  { key: "serverSetTelemetryTier", reason: "telemetry tier" },
-  { key: "subscribeResourceTelemetry", reason: "resource telemetry" },
+  { key: "serverCheckOtlpEndpoint", reason: "OTLP tracing/export" },
+  { key: "serverSetTelemetryTier", reason: "telemetry tier / fleet sync" },
+  { key: "serverReportClientError", reason: "crash reporting" },
 ];
 const strippedKeys = new Set(STRIPPED_WS_METHODS.map((s) => s.key));
 for (const s of STRIPPED_WS_METHODS) {

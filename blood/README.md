@@ -67,7 +67,7 @@ inside `blood/` is distinct from the repo-root `parity/` golden corpus.
 | `src/canonicalDigest.ts` | `src/canonical_digest.blood` | `js_number_text` (JS `JSON.stringify` number layout), `canonicalize_json` (UTF-16 key sort, JS scalar formatting, no whitespace), `canonical_json_digest` (FNV-1a over canonical UTF-16LE) |
 | `src/orchestrationV2IdTable.ts` | `src/orchestration_v2_id_table.blood` | `RecordContainer`, `with_record_id_table_encode`, `with_record_id_table_decode` (ID slot interning/expansion, `id`, `*Id`, `*Ids`, nested `item`, numeric/string ids) |
 | `src/orchestrationV2ShellWire.ts` | `src/orchestration_v2_shell_wire.blood` | `THREAD_SHELL_WIRE_POLICY` (77 entries), `PROJECT_SHELL_WIRE_POLICY` (16), `compact_thread_shell`, `expand_thread_shell`, `compact_project_shell`, `expand_project_shell`, `compact_snapshot_container`, `expand_snapshot_container`, `intern_snapshot_strings`, `expand_snapshot_strings`, `with_compact_shell_encode`, `with_compact_shell_decode`, `ShellWireTarget`, `EmptyArraySet`, schema target constructors |
-| `src/rpc.ts` (3,101 lines; method table only) | `src/rpc.blood` (generated) | `WsMethod` enum, `wire_name`, `parse`, `WS_METHODS` array — **256** entries: all 262 TS entries at `bb2a0d1` minus the 6 telemetry methods stripped by policy (TCOD-3's 260 was a slight undercount; the TS table has 262 unique keys/wires) |
+| `src/rpc.ts` (3,101 lines; method table only) | `src/rpc.blood` (generated) | `WsMethod` enum, `wire_name`, `parse`, `WS_METHODS` array — **258** entries: all 262 TS entries at `bb2a0d1` minus the 4 telemetry/crash-reporting methods stripped by policy (TCOD-3's 260 was a slight undercount; the TS table has 262 unique keys/wires) |
 | `src/orchestrationV2.ts` (5,596 lines; method table only) | `src/orchestration_v2.blood` (generated) | `OrchestrationV2WsMethod` enum, `wire_name`, `parse`, `ORCHESTRATION_V2_WS_METHODS` array — all 23 entries |
 
 Not ported in this slice (remaining in `packages/contracts`, 91 files / ~38.5k lines):
@@ -98,7 +98,7 @@ writes:
 | `canonical_digest.json` | 13 canonical JSON + FNV digest vectors (unicode key order, string escapes, JS number formatting incl. `1e400` → `null`) |
 | `orchestration_v2_id_table.json` | 6 encode/decode/roundtrip cases (top-level, keyed, no-records, merged/repeated ids, empty) + 1 out-of-range invalid case |
 | `orchestration_v2_shell_wire.json` | Policy tables + 20 shell wire cases (HTTP snapshot full/minimal/flags/PRs/empty/archived, archived snapshot, thread family, older-settled page, 6 stream item kinds) |
-| `method_tables.json` | Exact key/variant/wire rows for the 256 kept `WS_METHODS`, the 6 `strippedWsMethods` (with reason), all 23 `ORCHESTRATION_V2_WS_METHODS`, and counts (incl. `upstreamWsMethods: 262`) |
+| `method_tables.json` | Exact key/variant/wire rows for the 258 kept `WS_METHODS`, the 4 `strippedWsMethods` (with reason), all 23 `ORCHESTRATION_V2_WS_METHODS`, and counts (incl. `upstreamWsMethods: 262`) |
 
 It also regenerates `src/rpc.blood` and `src/orchestration_v2.blood` so upstream method-table
 changes are picked up by re-running the generator. Fixtures are committed; re-run the generator
@@ -134,25 +134,30 @@ encode/decode/roundtrip vectors.
 
 ## Telemetry stripped
 
-Per project policy, telemetry is not ported into Blood (`stripped` in the TCOD-6 report). This
-slice strips:
+Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into Blood
+(`stripped` in the TCOD-6 report). This slice strips:
 
-- **WS methods (6)**, omitted from `WsMethod`/`WS_METHODS` and listed in
-  `method_tables.json.strippedWsMethods`: `agentFeedback.answerRequest`,
-  `server.getResourceTelemetryHistory`, `server.retryResourceTelemetry`,
-  `server.checkOtlpEndpoint`, `server.setTelemetryTier`, `subscribeResourceTelemetry`.
-- **Contract modules (not ported)**: `packages/contracts/src/resourceTelemetry.ts` (resource
-  telemetry, host pressure/disk snapshots, OTLP endpoint check, telemetry history),
-  `packages/contracts/src/agentFeedback.ts` (agent-feedback report/trace/preview), the
-  `RelayMobileTelemetry*` group in `relay.ts`, telemetry-tier settings fields in `settings.ts`,
-  `server.ts` telemetry status/set-tier schemas, `environment.ts` `telemetryTiers` capability,
-  and the agent-feedback preview/trace fields in `orchestrationV2.ts` (those schemas are not in
-  this slice's port).
+- **WS methods (4)**, omitted from `WsMethod`/`WS_METHODS` and listed in
+  `method_tables.json.strippedWsMethods`: `agentFeedback.answerRequest` (agent-feedback
+  telemetry), `server.checkOtlpEndpoint` (OTLP tracing/export), `server.setTelemetryTier`
+  (telemetry tier / fleet sync), `server.reportClientError` (crash reporting).
+- **Contract modules (not ported)**: `packages/contracts/src/agentFeedback.ts` (agent-feedback
+  report/trace/preview), the `RelayMobileTelemetry*` group in `relay.ts`, telemetry-tier and
+  fleet-sync fields in `settings.ts`/`server.ts` (`ServerTelemetryStatus`,
+  `ServerSetTelemetryTierInput`, `TelemetryLockedError`, `ServerObservability` OTLP fields),
+  `ServerReportClientErrorInput` (crash reports), `environment.ts` `telemetryTiers`
+  capability, and the agent-feedback preview/trace fields in `orchestrationV2.ts` (none of
+  those schemas are in this slice's port).
 
-Local-only diagnostics stay: `server.getTraceDiagnostics`, `server.getProcessDiagnostics` and
-diagnostic result schemas are not stripped. The generator fails if the strip list names a method
-that disappears upstream, and the Blood test asserts each stripped wire is absent from
-`WS_METHODS` and does not parse.
+**Kept** (not stripped): local-only diagnostics — `server.getTraceDiagnostics`,
+`server.getProcessDiagnostics`, `server.getHostResources`, `server.getProcessResourceHistory`,
+and the resource-telemetry diagnostics methods (`server.getResourceTelemetryHistory`,
+`server.retryResourceTelemetry`, `subscribeResourceTelemetry`, backed by
+`resourceTelemetry.ts` for the CPU/memory/process diagnostics view) — plus the triage
+self-improvement workflow (`server.prepareTriage`) and provider usage/limits views
+(`server.getUsageSummary`, `server.refreshUsageRates`, `server.getProviderRuntimeModeLimits`).
+The generator fails if the strip list names a method that disappears upstream, and the Blood
+test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
 ## agnogad parity harness (`parity/cli_args`)
 
