@@ -1,0 +1,309 @@
+namespace contracts.orchestration_v2_id_table
+
+// Port of packages/contracts/src/orchestrationV2IdTable.ts.
+// Opt-in wire form: on each record (top-level array element, top-level object, or `item`), values
+// under `id`, `*Id`, and `*Ids` index the response's `ids` table. Both peers must apply this
+// exact rule; changing it needs a new opt-in (`compactIds=2`, or a new `accept*` key over WS).
+
+/// Where the records live: `null` (top level), a key, or nowhere (other stream item kinds).
+@derive(Eq, Show)
+pub enum RecordContainer {
+    TopLevel,
+    UnderKey { key: str },
+    NoRecords,
+}
+
+priv fn is_id_key(key: str) -> bool {
+    key == "id" || std.text.ends_with(key, "Id")
+}
+
+priv fn is_id_list_key(key: str) -> bool {
+    std.text.ends_with(key, "Ids")
+}
+
+priv fn is_number_value(v: std.json.Value) -> bool {
+    match v { .Number { .. } => true, _ => false }
+}
+
+/// Map key preserving JavaScript `Map` SameValueZero for strings and numbers.
+priv fn intern_key(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: s } => {
+            let out: str = "s:"
+            std.text.push(mut out, s)
+            .Some(out)
+        },
+        .Number { value: n } => {
+            let out: str = "n:"
+            std.text.push(mut out, contracts.canonical_digest.js_number_text(n.text))
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ref_id(
+    value: std.json.Value,
+    mut ids: Vec<std.json.Value>,
+    mut index: std.Map<str, u64>,
+) -> std.json.Value {
+    match intern_key(value) {
+        .Some(k) => match index.get_cloned_str(k) {
+            .Some(pos) => std.json.Value.from_u64(pos),
+            .None => {
+                let pos: u64 = ids.len()
+                ids.push(value.clone())
+                index.put(k, pos)
+                std.json.Value.from_u64(pos)
+            },
+        },
+        .None => value.clone(),
+    }
+}
+
+priv fn intern_record(
+    record: std.json.Value,
+    mut ids: Vec<std.json.Value>,
+    mut index: std.Map<str, u64>,
+) -> std.json.Value {
+    match contracts.json_value.Obj.from_value(record) {
+        .Some(o) => {
+            let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            for i in 0..o.keys.len() {
+                let key: str = o.keys[i].clone()
+                let val: std.json.Value = o.values[i].clone()
+                if is_id_key(key) {
+                    out.append(key, ref_id(val, mut ids, mut index))
+                } else if is_id_list_key(key) && contracts.json_value.is_list(val) {
+                    match contracts.json_value.list_items(val) {
+                        .Some(items) => {
+                            let mapped: Vec<std.json.Value> = []
+                            for it in move items {
+                                mapped.push(ref_id(it, mut ids, mut index))
+                            }
+                            out.append(key, contracts.json_value.list_from(move mapped))
+                        },
+                        .None => out.append(key, val),
+                    }
+                } else if key == "item" && contracts.json_value.is_object(val) {
+                    out.append(key, intern_record(val, mut ids, mut index))
+                } else {
+                    out.append(key, val)
+                }
+            }
+            out.to_value()
+        },
+        .None => record.clone(),
+    }
+}
+
+priv fn intern_record_ids(
+    container: std.json.Value,
+    mut ids: Vec<std.json.Value>,
+    mut index: std.Map<str, u64>,
+) -> std.json.Value {
+    match contracts.json_value.Obj.from_value(container) {
+        .Some(o) => {
+            let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            for i in 0..o.keys.len() {
+                let key: str = o.keys[i].clone()
+                let val: std.json.Value = o.values[i].clone()
+                if contracts.json_value.is_list(val) {
+                    match contracts.json_value.list_items(val) {
+                        .Some(items) => {
+                            let mapped: Vec<std.json.Value> = []
+                            for rec in move items {
+                                if contracts.json_value.is_object(rec) {
+                                    mapped.push(intern_record(rec, mut ids, mut index))
+                                } else {
+                                    mapped.push(rec)
+                                }
+                            }
+                            out.append(key, contracts.json_value.list_from(move mapped))
+                        },
+                        .None => out.append(key, val),
+                    }
+                } else if contracts.json_value.is_object(val) {
+                    out.append(key, intern_record(val, mut ids, mut index))
+                } else {
+                    out.append(key, val)
+                }
+            }
+            out.to_value()
+        },
+        .None => container.clone(),
+    }
+}
+
+priv fn resolve_slot(v: std.json.Value, ids: Vec<std.json.Value>) -> std.json.Value fails { contracts.base_schemas.SchemaError } {
+    match v {
+        .Number { .. } => {
+            let idx: u64 = match v.as_u64() {
+                .Some(i) => i,
+                .None => fail .InvalidIdIndex,
+            }
+            if idx >= ids.len() { fail .InvalidIdIndex }
+            ids[idx].clone()
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn expand_record(
+    record: std.json.Value,
+    ids: Vec<std.json.Value>,
+) -> std.json.Value fails { contracts.base_schemas.SchemaError } {
+    match contracts.json_value.Obj.from_value(record) {
+        .Some(o) => {
+            let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            for i in 0..o.keys.len() {
+                let key: str = o.keys[i].clone()
+                let val: std.json.Value = o.values[i].clone()
+                if is_id_key(key) && is_number_value(val) {
+                    out.append(key, resolve_slot(val, ids)?)
+                } else if is_id_list_key(key) && contracts.json_value.is_list(val) {
+                    match contracts.json_value.list_items(val) {
+                        .Some(items) => {
+                            let mapped: Vec<std.json.Value> = []
+                            for it in move items {
+                                if is_number_value(it) {
+                                    mapped.push(resolve_slot(it, ids)?)
+                                } else {
+                                    mapped.push(it)
+                                }
+                            }
+                            out.append(key, contracts.json_value.list_from(move mapped))
+                        },
+                        .None => out.append(key, val),
+                    }
+                } else if key == "item" && contracts.json_value.is_object(val) {
+                    out.append(key, expand_record(val, ids)?)
+                } else {
+                    out.append(key, val)
+                }
+            }
+            out.to_value()
+        },
+        .None => record.clone(),
+    }
+}
+
+priv fn expand_record_ids(
+    container: std.json.Value,
+    ids: Vec<std.json.Value>,
+) -> std.json.Value fails { contracts.base_schemas.SchemaError } {
+    match contracts.json_value.Obj.from_value(container) {
+        .Some(o) => {
+            let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            for i in 0..o.keys.len() {
+                let key: str = o.keys[i].clone()
+                let val: std.json.Value = o.values[i].clone()
+                if contracts.json_value.is_list(val) {
+                    match contracts.json_value.list_items(val) {
+                        .Some(items) => {
+                            let mapped: Vec<std.json.Value> = []
+                            for rec in move items {
+                                if contracts.json_value.is_object(rec) {
+                                    mapped.push(expand_record(rec, ids)?)
+                                } else {
+                                    mapped.push(rec)
+                                }
+                            }
+                            out.append(key, contracts.json_value.list_from(move mapped))
+                        },
+                        .None => out.append(key, val),
+                    }
+                } else if contracts.json_value.is_object(val) {
+                    out.append(key, expand_record(val, ids)?)
+                } else {
+                    out.append(key, val)
+                }
+            }
+            out.to_value()
+        },
+        .None => container.clone(),
+    }
+}
+
+/// Decode transform of `withRecordIdTable`: consumes a numeric `ids` table (when present) and
+/// restores ID slots in place.
+pub fn with_record_id_table_decode(
+    raw: std.json.Value,
+    container: RecordContainer,
+) -> std.json.Value fails { contracts.base_schemas.SchemaError } {
+    match contracts.json_value.Obj.from_value(raw) {
+        .Some(o) => {
+            let ids_opt: Option<Vec<std.json.Value>> = match o.get("ids") {
+                .Some(iv) => contracts.json_value.list_items(iv),
+                .None => .None,
+            }
+            let ids: Vec<std.json.Value> = match ids_opt {
+                .Some(xs) => xs,
+                .None => return raw.clone(),
+            }
+            let out: contracts.json_value.Obj = o.without("ids")
+            match container {
+                .TopLevel => {
+                    return expand_record_ids(out.to_value(), ids)?
+                },
+                .UnderKey { key } => {
+                    match out.get(key) {
+                        .Some(target) => {
+                            if contracts.json_value.is_object(target) {
+                                out.set(key, expand_record_ids(target, ids)?)
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .NoRecords => (),
+            }
+            out.to_value()
+        },
+        .None => raw.clone(),
+    }
+}
+
+/// Encode transform of `withRecordIdTable`: when `idTable: true` is set, interns ID slots into
+/// `ids` and drops the marker.
+pub fn with_record_id_table_encode(
+    encoded: std.json.Value,
+    container: RecordContainer,
+) -> std.json.Value fails { contracts.base_schemas.SchemaError } {
+    match contracts.json_value.Obj.from_value(encoded) {
+        .Some(o) => {
+            let want: bool = match o.get("idTable") {
+                .Some(v) => contracts.json_value.is_true(v),
+                .None => false,
+            }
+            if !want { return encoded.clone() }
+            let rest: contracts.json_value.Obj = o.without("idTable")
+            let ids: Vec<std.json.Value> = []
+            let index: std.Map<str, u64> = std.Map.new<str, u64>()
+            match container {
+                .TopLevel => {
+                    let interned: std.json.Value = intern_record_ids(rest.to_value(), mut ids, mut index)
+                    let out: contracts.json_value.Obj = contracts.json_value.Obj.from_value(interned) ?? contracts.json_value.Obj.new()
+                    out.append("ids", contracts.json_value.list_from(move ids))
+                    out.to_value()
+                },
+                .UnderKey { key } => {
+                    match rest.get(key) {
+                        .Some(target) => {
+                            if !contracts.json_value.is_object(target) {
+                                return rest.to_value()
+                            }
+                            let interned: std.json.Value = intern_record_ids(target, mut ids, mut index)
+                            rest.set(key, interned)
+                            rest.append("ids", contracts.json_value.list_from(move ids))
+                            rest.to_value()
+                        },
+                        .None => rest.to_value(),
+                    }
+                },
+                .NoRecords => rest.to_value(),
+            }
+        },
+        .None => encoded.clone(),
+    }
+}
