@@ -81,7 +81,7 @@ BODY_FILE="$TMP_DIR/body.md"
 
 find_open_issue() {
   gh issue list --repo "$REPO" --label "$LABEL" --state open --limit 20 --json number,body \
-    --jq ".[] | select(.body | contains(\"$ISSUE_MARKER\")) | .number" | head -n 1
+    --jq ".[] | select(.body | contains(\"$ISSUE_MARKER\")) | .number" 2>/dev/null | head -n 1 || true
 }
 
 issue_state() {
