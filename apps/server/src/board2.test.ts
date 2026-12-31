@@ -1,0 +1,44 @@
+// @ts-nocheck -- throwaway e2e proof, #69677
+import * as Http from "node:http"; import * as P from "node:path"; import { it } from "vite-plus/test";
+import { out as raw, sleep } from "./e2eSrv.ts"; import * as D from "./e2eDesk.ts"; import * as K from "./e2eKit.ts"; import * as W from "./e2eWs.ts"; import { real, begin, info, MAC } from "./e2eReal.ts";
+const L = D.LABEL, out = (s) => raw(`${L} ${s}`);
+it("a full-screen HTML board, real keys", async () => {
+  info(); W.dropGitEnv(); D.build(L); const root = K.tmp("board"), h = await real(root), proj = K.repo(P.join(root, "acme"));
+  let slowMs = 12_000; const files = Http.createServer((q, r) => { const ms = q.url.startsWith("/slow") ? slowMs : 0; setTimeout(() => { r.setHeader("cache-control", "no-store"); r.setHeader("content-type", q.url.includes("js") ? "text/javascript" : "text/html"); r.end(q.url.includes("js") ? "window.slowDone=1" : "<p>Inner frame</p>"); }, ms); }); await new Promise((r) => files.listen(0, "127.0.0.1", r)); const base = `http://127.0.0.1:${files.address().port}`;
+  const css = `<style>body{font:18px sans-serif;margin:20px;background:#fff;color:#111}input{font:18px sans-serif;width:70%;height:36px}</style>`, field = `<p><input id="f"></p>`;
+  const PAGES = {
+    Recipes: `<title>Recipes</title>${css}<h1>Recipes</h1><p id="t">Soup, bread and salad.</p><button id="b">Shuffle</button>${field}<iframe id="i" src="${base}/inner" style="width:60%;height:60px"></iframe>`,
+    Weather: `<title>Weather</title>${css}<script src="${base}/slow.js"></script><h1>Weather</h1><p>Rain, then sun.</p>`,
+    Groceries: `<title>Groceries</title>${css}<h1>Groceries</h1>${field}<script>setTimeout(()=>document.getElementById("f").focus(),[0,10,20,30,40][Math.floor(Math.random()*5)])</script>`,
+    Letters: `<title>Letters</title>${css}<h1>Letters</h1>${field}<script>document.getElementById("f").focus()</script><script src="${base}/slow.js"></script><p>End of the page.</p>`,
+  };
+  const api = await K.api({ plan: (said, results, tools) => { const n = /Show the board (\w+)/.exec(said)?.[1]; if (!n || results.length) return null; const t = tools.find((t) => t.name.endsWith("html_render")); if (!t) { out(`NO TOOL ${tools.map((t) => t.name).join().slice(0, 600)}`); return null; } return [t.name, { html: n === "Weather" ? `<!doctype html><html><head><meta charset="utf-8">${PAGES[n].split("<h1>")[0]}</head><body><h1>${PAGES[n].split("<h1>")[1]}</body></html>` : `<!doctype html><html><head><meta charset="utf-8"></head><body>${PAGES[n]}</body></html>`, title: n, height: 300 }]; } });
+  const exe = await K.claudeExe();
+  const a = await D.launch(root, { providerInstances: K.claudeSettings(exe), defaultModelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" } }, { ...api.env(root), ENABLE_TOOL_SEARCH: "false" }), { app, page } = a; page.setDefaultTimeout(15_000); h.bind(a);
+  try {
+    D.addProject(a.home, proj); await begin(a); out(`window ${JSON.stringify(await h.place())}`); await sleep(1500); if (MAC) out(`network prompt ${D.declineNetwork()}`); await h.front();
+    const ids = {}; for (const n of Object.keys(PAGES)) ids[n] = await K.start(a.home, proj, `Show the board ${n}`); out(`threads ${Object.keys(ids).length}`);
+    const full = () => page.frames().find((f) => f.url().includes("t3-fullscreen")), dialog = page.getByRole("dialog").filter({ visible: true });
+    const isOpen = async () => (await dialog.count()) > 0;
+    const shut = async () => { for (let i = 0; i < 4 && (await isOpen()); i++) { await dialog.getByRole("button", { name: "Close", exact: true }).click().catch(() => {}); await sleep(500); } };
+    let now = ""; const visit = async (n) => { await shut(); if (now !== n) { await a.go(`#/${a.environmentId}/${encodeURIComponent(ids[n])}`); now = n; await page.locator(`iframe[title="${n}"]`).first().waitFor({ timeout: 40_000 }); await sleep(2500); } await h.front(); };
+    const opener = page.getByRole("button", { name: "Open full screen", includeHidden: true }).filter({ visible: true }).first();
+    const spot = async (loc) => { const b = await loc.boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; };
+    /** Real click on the button; resolves in the frame the dialog shows. */
+    const openIt = async () => { await opener.scrollIntoViewIfNeeded(); const p = await spot(opener); const seen = page.waitForFunction(() => !!document.querySelector('[role="dialog"]'), null, { polling: "raf", timeout: 8000 }); await h.quick(...p); await seen; return Date.now(); };
+    const arrived = () => K.until(async () => { const f = full(); return f && (await f.evaluate(() => document.readyState !== "loading" && !!document.querySelector("h1")).catch(() => false)); }, 15_000, "page arrived");
+    const focus = async () => `app ${await page.evaluate(() => document.activeElement?.tagName + (document.activeElement?.getAttribute("role") ? "/" + document.activeElement.getAttribute("role") : ""))}`;
+    const esc = async () => { await h.fast("Escape"); const t = Date.now(); await K.until(async () => !(await isOpen()), 1500); return (await isOpen()) ? "STAYS OPEN" : `closes (${Date.now() - t} ms)`; };
+    const step = (name, n, f, pic) => K.part(page, name, async () => { await visit(n); await openIt(); const note = (await f()) ?? ""; const fo = await focus(), r = await esc(); if (pic) { await sleep(400); await h.screen(pic); } let more = ""; if (r === "STAYS OPEN") more = ` | second Escape: ${await esc()}`; out(`RESULT ${name} | Escape ${r}${more} | focus before ${fo} ${note}`); });
+    // order of events after the dialog shows; arrival of the full-screen page can be held back like on a slower connection
+    let hold = 0; await page.route((u) => u.searchParams.has("t3-fullscreen"), async (r) => { if (hold) await sleep(hold); await r.continue(); });
+    await page.evaluate(() => { const ev = (window.__ev = []); let t0 = 0; new MutationObserver(() => { const d = document.querySelector('[role="dialog"]'); if (d && !t0) { t0 = performance.now(); ev.length = 0; ev.push("dialog 0"); } if (!d) t0 = 0; }).observe(document.body, { childList: true, subtree: true }); addEventListener("focusin", (e) => t0 && ev.push(`focus ${e.target.tagName}${e.target.getAttribute("role") ? "/" + e.target.getAttribute("role") : ""} ${Math.round(performance.now() - t0)}`), true); addEventListener("message", (e) => t0 && String(e.data?.method).includes("size") && document.querySelector('[role="dialog"] iframe')?.contentWindow === e.source && ev.push(`page height ${Math.round(performance.now() - t0)}`), true); });
+    const order = () => page.evaluate(() => window.__ev.slice(0, 8).join(", "));
+    for (const ms of [0, 60, 200, 600]) await K.part(page, `arrives ${ms}`, async () => { hold = ms; const got = []; let ev = ""; for (const wait of [0, 0, ms + 60, ms + 60, ms + 1200, ms + 1200]) { await visit("Recipes"); await openIt(); if (wait) await sleep(wait); const r = await esc(); if (!ev || r === "STAYS OPEN") ev = await order(); if (ms === 200 && wait === ms + 1200) { await sleep(300); await h.screen("arrives"); } got.push(`${wait} ms: ${r}`); await sleep(300); } out(`RESULT page held back ${ms} ms, Escape after | closes ${got.filter((x) => x.includes("closes")).length} of ${got.length} | ${got.join("; ")} | order: ${ev}`); });
+    hold = 200; await step("held back 200 ms, click text", "Recipes", async () => { await arrived(); await sleep(400); await h.quick(...(await spot(full().locator("#t")))); await sleep(300); });
+    await K.part(page, "own field late", async () => { const got = []; for (let i = 0; i < 6; i++) { hold = [60, 200][i % 2]; await visit("Groceries"); await openIt(); await K.until(() => full()?.evaluate(() => document.activeElement?.id === "f").catch(() => false), 8000, "field focused"); await h.fast("abc"); await sleep(400); got.push(await full().evaluate(() => document.getElementById("f").value)); await shut(); } out(`RESULT held back, page focuses its own field, abc typed | whole ${got.filter((x) => x === "abc").length} of ${got.length} | ${got.join()}`); }); hold = 0;
+    await step("page still loading a 12 s script in its head", "Weather", () => sleep(1500), "head-script");
+    await K.part(page, "head script, then done", async () => { await visit("Weather"); await openIt(); await K.until(() => full()?.evaluate(() => !!document.querySelector("h1")).catch(() => false), 20_000, "page done"); await sleep(600); const f = await focus(); out(`RESULT the same page after its script is done | Escape ${await esc()} | focus before ${f}`); });
+    out("done");
+  } catch (e) { out(`STOPPED ${String(e.stack ?? e).slice(0, 1200).replace(/\n/g, " / ")}`); await h.screen("stopped").catch(() => {}); } finally { await h.end(); files.closeAllConnections(); files.close(); api.close(); await a.close(); }
+}, 1_500_000);
