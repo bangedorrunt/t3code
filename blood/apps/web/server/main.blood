@@ -1,0 +1,244 @@
+/// Native web host: SSR shell for every app route, island hydration, typed JSON + Wire RPC,
+/// and an SSE live subscription topic. Serves the embedded blood-web runtime bundles.
+namespace t3web.server
+
+priv const R_PAGE: u32 = 1u32
+priv const R_RPC_JSON: u32 = 2u32
+priv const R_RPC_WIRE: u32 = 3u32
+priv const R_LIVE: u32 = 4u32
+priv const R_ASSET: u32 = 5u32
+priv const R_HEALTH: u32 = 6u32
+priv const R_ROOT: u32 = 7u32
+
+priv const LIVE_TOPIC: str = "live"
+
+pub struct Config {
+    pub root_dir: str
+    pub wasm_path: str
+    pub public_dir: str
+    pub contract_hash: str
+    pub dev_mode: bool
+}
+
+pub shareable service WebConfig {
+    fn root_dir() -> str
+    fn wasm_path() -> str
+    fn public_dir() -> str
+    fn contract_hash() -> str
+    fn dev_mode() -> bool
+}
+
+pub layer WebConfig.Live(config: Config): WebConfig {
+    fn root_dir() -> str { config.root_dir.clone() }
+    fn wasm_path() -> str { config.wasm_path.clone() }
+    fn public_dir() -> str { config.public_dir.clone() }
+    fn contract_hash() -> str { config.contract_hash.clone() }
+    fn dev_mode() -> bool { config.dev_mode }
+}
+
+@derive(Copy)
+pub struct LiveCounter {
+    pub seq: u64
+}
+
+pub shareable service LiveClock {
+    fn next_seq() -> u64
+    fn current_seq() -> u64
+}
+
+pub layer LiveClock.Live(state: Shared<Mutex<LiveCounter>>): LiveClock {
+    fn next_seq() -> u64 {
+        state.with_mutex { s =>
+            s.seq += 1u64
+            s.seq
+        }
+    }
+    fn current_seq() -> u64 {
+        state.with_mutex { s => s.seq }
+    }
+}
+
+priv fn contract_files() -> Vec<str> {
+    [
+        "apps/web/contract/api.blood",
+        "apps/web/ui/app.blood",
+        "apps/web/ui/shell.blood",
+        "apps/web/ui/session.blood",
+        "apps/web/ui/threads.blood",
+    ]
+}
+
+priv fn contract_hash(root: str) -> str needs { std.sys.Fs } {
+    webhost.contract_hash(root, contract_files())
+}
+
+priv fn echo_logic(move input: t3web.api.EchoIn) -> web.http.RpcReply<t3web.api.EchoOut, t3web.api.EchoErr> needs { http.SseHub, LiveClock } {
+    let name = input.name.trim()
+    if name.is_empty() {
+        return web.http.RpcReply.err(422u16, t3web.api.EchoErr { reason: "empty_name" })
+    }
+    let greeting = "hello ${name}"
+    let seq = LiveClock.next_seq()
+    let ev = t3web.api.LiveEvent { seq: seq, kind: "echo", message: greeting.clone() }
+    let _ = http.SseHub.publish(LIVE_TOPIC, http.SseFrame {
+        event: "update",
+        id: "${seq}",
+        data: std.json.encode(ev),
+    })
+    web.http.RpcReply.ok(t3web.api.EchoOut { greeting: greeting })
+}
+
+priv fn handle_echo_json(req: http.Request) -> http.Response needs { http.SseHub, LiveClock } {
+    match web.http.decode_json_req<t3web.api.EchoIn>(req, web.http.RpcOptions {}) {
+        .Ok(input) => web.http.encode_json_reply(echo_logic(move input)),
+        .Err(resp) => move resp,
+    }
+}
+
+priv fn handle_echo_wire(req: http.Request) -> http.Response needs { http.SseHub, LiveClock } {
+    match web.http.decode_wire_req<t3web.api.EchoIn>(req, web.http.RpcOptions {}) {
+        .Ok(input) => web.http.encode_wire_reply(echo_logic(move input)),
+        .Err(resp) => move resp,
+    }
+}
+
+priv fn render_page(path: str, gzip: bool) -> http.Response needs { WebConfig } {
+    let route = t3web.api.parse_path(path)
+    let route_title = t3web.api.title(route)
+    let page_title = "t3code · ${route_title}"
+    let props = t3web.api.Props { path: path.clone(), greeting: "hello from SSR" }
+    let dev_mode = WebConfig.dev_mode()
+    let boot = if dev_mode { web.runtime.boot_url("/assets", false) } else { web.runtime.boot_url() }
+    let more: Vec<web.Head.Tag> = [
+        web.Head.Tag.script(web.runtime.tap_url(), true),
+        web.Head.Tag.script(boot, true),
+    ]
+    if dev_mode {
+        more.push(web.Head.Tag.script("/__bw_dev/blood-dev.js", true))
+    }
+    let head = web.Head {
+        title: page_title,
+        description: "t3code Blood web client foundation",
+        styles: ["/assets/app.css"],
+        preload: "/assets/app.wasm",
+        more: move more,
+    }
+    let resp = web.http.page(head, .Island, gzip) { v =>
+        v.div(class: "shell") { v =>
+            if dev_mode {
+                v.span(id: "hmr-badge", class: "meta") { v => v.text("HMR connecting") }
+            }
+            v.mount(
+                t3web.ui.app().with(props.clone()),
+                src: "/assets/app.wasm",
+                build_id: WebConfig.contract_hash(),
+                class: "island-host",
+            )
+        }
+    }
+    resp.with_header("X-Blood-Contract", WebConfig.contract_hash())
+}
+
+priv fn serve_asset(req: http.Request, name: str) -> http.Response needs { std.sys.Fs, WebConfig } {
+    if !web.http.is_safe_asset_name(name) { return http.Response.status(400u16) }
+    if web.http.serve_runtime_prefix(req, "/assets/") is .Some(resp) { return resp }
+    if name == "app.wasm" {
+        return web.http.serve_file_request(req, WebConfig.wasm_path(), WebConfig.dev_mode())
+    }
+    if name == "app.css" {
+        return web.http.serve_file_request(req, "${WebConfig.public_dir()}/${name}", WebConfig.dev_mode())
+    }
+    http.Response.status(404u16)
+}
+
+priv layer WebExchange: http.Exchange needs {
+    WebConfig, LiveClock, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Stdio
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", R_ROOT)?
+        b.add(.Get, "/assets/{name}", R_ASSET)?
+        b.add(.Get, "/__health", R_HEALTH)?
+        b.add_stream(.Get, "/live", R_LIVE)?
+        b.add(.Post, "/rpc/echo", R_RPC_JSON)?
+        b.add(.Post, "/rpc/echo-wire", R_RPC_WIRE)?
+        b.add(.Get, "/*rest", R_PAGE)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(move r) }
+        let rid = meta.route_id
+        if rid == R_HEALTH { return .Reply(http.Response.ok("ok").with_header("Cache-Control", "no-store")) }
+        if rid == R_RPC_JSON { return .Reply(handle_echo_json(req)) }
+        if rid == R_RPC_WIRE { return .Reply(handle_echo_wire(req)) }
+        if rid == R_ASSET { return .Reply(serve_asset(req, req.param(0u64) ?? "")) }
+        if rid == R_LIVE {
+            let out = web.http.sse_subscribe(meta.conn_id, LIVE_TOPIC, 15_000u64)
+            if out is .Sse { .. } {
+                let seq = LiveClock.current_seq()
+                let hello = t3web.api.LiveEvent { seq: seq, kind: "hello", message: "connected" }
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+                    event: "hello",
+                    id: "${seq}",
+                    data: std.json.encode(hello),
+                })
+            }
+            return out
+        }
+        if rid == R_PAGE || rid == R_ROOT {
+            let path = std.text.from_utf8_lossy(req.path())
+            let gzip = web.http.accepts_gzip(req)
+            return .Reply(render_page(path, gzip))
+        }
+        .Reply(http.Response.status(404u16))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let port: u16 = (std.num.parse_u64(webhost.parse_flag(args, "--port", "0")) ?? 0u64).to_u16()
+        let root = webhost.parse_flag(args, "--root", ".")
+        let port_file = webhost.parse_flag(args, "--port-file", "")
+        let dev_mode = webhost.has_flag(args, "--dev")
+        let wasm_path = webhost.parse_flag(args, "--wasm", "${root}/target/app.wasm")
+        let config = Config {
+            root_dir: root.clone(),
+            wasm_path: wasm_path,
+            public_dir: "${root}/apps/web/public",
+            contract_hash: contract_hash(root),
+            dev_mode: dev_mode,
+        }
+        let live_state = Shared.new_mutex<LiveCounter>(LiveCounter { seq: 0u64 })
+        defer live_state.release_mutex()
+        provide {
+            WebConfig.Live(config),
+            LiveClock.Live(live_state),
+            http.SseHub.Memory(.{}),
+            http.Ticker.None,
+            http.WorkerLane.None,
+            http.PipeLane.None,
+            WebExchange,
+        } {
+            let (srv, handle) = http.BoundServer.bind(.{
+                addr: http.LOOPBACK,
+                port: port,
+                drain_ms: 500u64,
+            })?
+            defer handle.release()
+            let actual = srv.port()
+            if !port_file.is_empty() {
+                std.sys.write_text(port_file, "${actual}\n") catch {
+                    _ => std.sys.Stdio.eprintln("webhost-server: failed to write port file"),
+                }
+            }
+            std.sys.Stdio.eprintln("webhost-server listening on http://127.0.0.1:${actual}")
+            srv.run()?
+        }
+        0u8
+    }
+}
