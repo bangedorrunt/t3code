@@ -12,7 +12,7 @@ This is a pre-alpha compiler: keep the pin and run `blood check && blood test` f
 
 ```
 blood/
-  workspace.blood              Workspace { members: ["packages/*"], toolchain: "0.0.28" }
+  workspace.blood              Workspace { members: ["packages/*", "apps/web/*", "apps/server/persistence"], toolchain: "0.0.28" }
   packages/
     contracts/                 @t3tools/contracts port (pure: caps: [])
       package.blood            Package { name: "contracts", caps: [], test_caps: [.Fs] }
@@ -22,18 +22,25 @@ blood/
       package.blood            Package { name: "ws", deps: contracts, http, tls }
       src/                     session.blood, rpc.blood, live.blood, main.blood + session_tests.blood, live_tests.blood
       interop/                 node_ws_interop.mjs (Node 26 WebSocket interop + 10k benchmark)
+  apps/
+    server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
+      package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
+      src/                     .blood sources + *_tests.blood (see persistence slice below)
+      fixtures/                generate_migrations.mts (TS oracle -> migrations_data.blood)
   parity/
     cli_args/                  agnogad blood-anything parity unit (not a workspace member)
     managed_policy/            agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2/          agnogad blood-anything parity unit (not a workspace member)
+    persistence_migrations/    agnogad blood-anything parity unit (not a workspace member)
     rpc_definitions/           agnogad blood-anything parity unit (not a workspace member)
 ```
 
-`parity/` is intentionally outside `packages/*` so the agnogad units' standalone packages
-(`parity/cli_args/blood/cli_args/`, `parity/managed_policy/blood/managed_policy/`,
-`parity/orchestration_v2/blood/orchestration_v2/`, `parity/rpc_definitions/blood/rpc_definitions/`)
-are not compiled as part of the contracts workspace. `parity/` inside `blood/` is distinct from the
-repo-root `parity/` golden corpus.
+`parity/` is intentionally outside the workspace members so the agnogad units' standalone
+packages (`parity/cli_args/blood/cli_args/`, `parity/managed_policy/blood/managed_policy/`,
+`parity/orchestration_v2/blood/orchestration_v2/`,
+`parity/persistence_migrations/blood/persistence_migrations/`,
+`parity/rpc_definitions/blood/rpc_definitions/`) are not compiled as part of the main workspace.
+`parity/` inside `blood/` is distinct from the repo-root `parity/` golden corpus.
 
 ## Conventions
 
@@ -264,6 +271,78 @@ and port drift.
   fixture cases and the 3 id-table fixture cases through `decode_named`/`encode_named`, including
   compact-shell decode/encode and `idTable` roundtrips.
 
+## Persistence slice 1 (`apps/server/persistence`, `t3.server.persistence`)
+
+Ports the Phase 2 persistence foundation from `apps/server/src/persistence/` to Blood 0.0.28
+through `pkg/bsqlite` (pure-Blood SQLite; no C sqlite3, no FFI): the full statev2 SQLite schema at
+migration head, the 192-entry migration manifest (190 parity migrations after stripping the two
+telemetry migrations), V1 upgrade paths, migration history reconciliation, and seeded data
+migrations/triggers.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `Migrations.ts` + `Migrations/*.ts` (192 entries) | `src/migrations_data.blood` (generated) + `fixtures/generate_migrations.mts` | Manifest + step lists for the whole chain: 192 manifest entries, 192 step lists, 711 ops (620 SQL), including the 2 stripped telemetry entries with no steps. The generator runs the real TS migrations with `node:sqlite` instrumented at execution time and captures each statement/parameter. |
+| `Migrations.ts` (history reconciliation) | `src/migration_history.blood` | `HistoryRow`, `PreviewId`, `HistoryCheck`, `v2_preview_id`, `reconciled_v2_preview_history`, `check_migration_history`, `manifest_head` — exact accepted/rejected history rules for V1, V2, preview 53/54 and unknown V2 histories. |
+| `Migrations.ts` (runner / `runMigrations`) | `src/migration_runner.blood` | `check_migrations`, `run_migrations` (one `BEGIN IMMEDIATE` + history insert + `COMMIT` per migration, rollback on failure, resume from partial history), preview 53/54 upgrade reconciliation, `RunOutcome` executed/skipped reporting, `MigrationError`. |
+| `reconcileV2PreviewMigration.ts` | `src/migration_history.blood` + agnogad `parity/persistence_migrations` | Pure `v2PreviewId` / `reconciledV2PreviewHistory` semantics and exact JS error behavior in the parity unit. |
+| `Sqlite.ts` / `schema` | `src/schema_introspect.blood` + `src/sql_util.blood` | Schema introspection (`sqlite_master` tables/indexes/triggers/views, `PRAGMA table_info`, columns/autoindexes/explicit indexes/triggers), history table existence/read, JSON/SQL helpers. |
+| `Migrations.test.ts` / L5 goldens | `src/schema_parity_tests.blood`, `src/migration_history_tests.blood`, `src/migration_data_tests.blood`, `src/fixture_tests.blood` | Golden schema parity at head/V1, history/check/upgrade/rollback/read-only tests, seeded data migrations (026/044/046/85/102/161 + anchor and CJK search triggers), desktop-launch fixture reconstruction at 69 and upgrade to 192. |
+
+### bsqlite 0.0.28 gaps and compatibility rewrites
+
+The generator preserves TS SQL wherever bsqlite supports it and rewrites only what bsqlite 0.0.28
+cannot parse/execute; each rewrite is exercised by the persistence tests:
+
+- **Expression indexes**: `CREATE INDEX ... (expr)` returns `Error.Unsupported`; the runner records
+  those 26 unique (29 across migrations) as skipped `expression_index` gaps. The golden head
+  schema has 81 tables / 191 explicit indexes / 26 triggers; after filtering the 6 stripped tables
+  (`agent_feedback` + 5 `message_search` shadow tables), the 26 expression indexes, and the 5
+  `message_search` triggers, Blood matches 75 tables / 624 columns / 163 explicit indexes / 72
+  auto indexes / 21 triggers / 0 views.
+- **FTS5 trigram**: unsupported; `FtsCreate` mirrors the TS fallback (cjk `unicode61`
+  contentless-delete table is created, trigram creation is skipped as `fts_tokenizer`), and
+  `FtsDeleteAll` uses `DELETE FROM`.
+- **`json_group_array`**: migration 026 rewrites it to an equivalent `group_concat` form, verified
+  byte-for-byte against `node:sqlite` in the generator.
+- **`pragma_table_info` TVF / `INDEXED BY` / CTE DML**: TVF probes become `ColumnAbsent` blocks,
+  `INDEXED BY` hints are stripped, migration 044's `WITH` DML is inlined as derived tables, and
+  correlated `NOT EXISTS` inside an UPDATE becomes uncorrelated `NOT IN`.
+- **UPSERT and correlated subqueries in triggers**: bsqlite rejects `ON CONFLICT ... DO UPDATE`
+  inside `CREATE TRIGGER` and correlated subqueries in trigger bodies (only `NEW`/`OLD` refs are
+  allowed). The generator rewrites 85/102/161 count triggers to `INSERT OR IGNORE` + additive
+  `UPDATE`, 102 run insert/delete to recompute affected threads, 168 anchor triggers to use
+  `NEW`/`OLD` and `EXISTS`, and 163/180 CJK search triggers to `LEFT JOIN threads`.
+- **Read-only connections**: `PRAGMA foreign_key_list` and `PRAGMA query_only` are unsupported on
+  read-only connections in bsqlite; the fixture test compares `sqlite_master` (filtered) instead
+  of `PRAGMA foreign_key_list`, and read-only head checks use `Database.open` without writes.
+- **Normalization in test comparisons**: `sqlite_master` SQL is stored trimmed by bsqlite vs
+  trailing whitespace in `node:sqlite`; `PRAGMA table_info` type names are case-normalized by
+  SQLite (`INTEGER`/`TEXT`/`BLOB`/`REAL`); the test helper filters the 6 tables, 5 triggers and 26
+  expression indexes above, checks the rewritten trigger bodies by their compatibility markers,
+  and compares all remaining tables, columns, foreign keys, indexes, triggers and views strictly.
+- **Data gates**: JS row-transform migrations (050/064/066/081/133/134/163/181/188) are not ported
+  yet; their SQL selection gates are emitted as `DataGate` steps that fail loudly with
+  `UnportedDataTransform` if any row matches. The desktop-launch fixture returns 0 rows for every
+  gate, so the 69→192 upgrade succeeds; a future slice ports the JS transforms and removes the
+  gates.
+
+### Persistence telemetry strip
+
+Migrations 108 (`AgentFeedback`) and 121 (`AgentFeedbackErrorCode`) stay in the manifest and
+record history rows for compatibility, but emit no steps; the `agent_feedback` table is stripped
+and excluded from the L5 parity comparison. No telemetry code is ported.
+
+### Remaining persistence work (not in slice 1)
+
+The L5 persistence test surface outside `Migrations.test.ts` is still unported:
+`Sqlite.test.ts`, `initializeV2Database.test.ts`, `reconcileV2PreviewMigration.test.ts` (integration),
+`DatabaseStorage.test.ts`, `DatabaseMaintenance.test.ts`, `Errors.test.ts`,
+`RepositoryErrorCorrelation.test.ts`, `OrchestrationEventStore.test.ts`,
+`OrchestrationEventStore.sequence.test.ts`, the typed auth/session/pairing stores, projection store,
+command receipts, and the JS row-transform migrations listed above.
+
 ## Running checks
 
 ```sh
@@ -273,20 +352,24 @@ blood check
 blood test
 ```
 
-`blood test` runs **78** tests across the workspace at this slice (34 in `packages/contracts`,
-19 in `packages/ws`, 8 in `packages/i18n`, 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in
-`apps/web/ui`). The contracts suite covers base schema vectors, branded IDs, typed branded ID
-structs, ForwardCompatible codecs, canonical JSON/digest vectors, JS number formatting, id table
-encode/decode/roundtrip, id table invalid vectors, method table parity (both tables, including
-the telemetry strip list), shell wire policy parity, shell wire encode/decode/roundtrip vectors,
-schema-runtime shell-wire decode/encode, schema vectors decode/encode/roundtrip and invalid
-rejection, parity catalog/canonical/invalid/function cross-checks, orchestration-v2
-catalog/descriptor/JSON-schema parity, schema-runtime record id-table fixtures, RPC
-definitions/golden parity and RPC vectors (653 valid / 666 invalid across 641 roots), and
-pure-function/constants tests for auth, providerInstance, providerRuntime, usage, environment,
-keybindings, providerPolicy, managedPolicy, settings, clientRpcPermissions, and orchestrationV2.
-The `packages/ws` suite adds 11 pure sans-I/O tests and 8 live loopback tests (see the WebSocket
-section below).
+`blood test` runs **97** tests across the workspace (34 in `packages/contracts`, 19 in
+`packages/ws`, 8 in `packages/i18n`, 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in
+`apps/web/ui`, and 19 in `apps/server/persistence`). The contracts suite covers base schema
+vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
+vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
+table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
+wire encode/decode/roundtrip vectors, schema-runtime shell-wire decode/encode, schema vectors
+decode/encode/roundtrip and invalid rejection, parity catalog/canonical/invalid/function
+cross-checks, orchestration-v2 catalog/descriptor/JSON-schema parity, schema-runtime record
+id-table fixtures, RPC definitions/golden parity and RPC vectors (653 valid / 666 invalid across
+641 roots), and pure-function/constants tests for auth, providerInstance, providerRuntime, usage,
+environment, keybindings, providerPolicy, managedPolicy, settings, clientRpcPermissions, and
+orchestrationV2. The `packages/ws` suite adds 11 pure sans-I/O tests and 8 live loopback tests
+(see the WebSocket section below). The persistence suite (19 tests) covers manifest/L5 parity,
+fresh head schema parity, V1 schema dumps at 52/54, preview history reconciliation,
+check/upgrade/rollback/read-only behavior, seeded migrations 026/044/046 and 85/102/161 count
+backfill plus anchor and CJK search trigger maintenance, and the desktop-launch fixture
+reconstruction at 69 plus upgrade to 192.
 
 ## WebSocket server session layer (`packages/ws`, Phase 2 transport slice 1)
 
@@ -425,6 +508,10 @@ Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into
   and the RPC tests assert stripped methods/fields are absent from definitions, descriptors, and
   vectors. `orchestration_v2_parity.json.stripped.schemaStripped` now lists all 14 stripped schema
   names and its test asserts that count.
+- **Persistence slice strip**: migrations 108 (`AgentFeedback`) and 121
+  (`AgentFeedbackErrorCode`) remain in the manifest and history for compatibility but have no
+  steps; the `agent_feedback` table is absent from the Blood schema and excluded from L5 schema
+  parity.
 
 **Kept** (not stripped): local-only diagnostics — `server.getTraceDiagnostics`,
 `server.getProcessDiagnostics`, `server.getHostResources`, `server.getProcessResourceHistory`,
@@ -436,9 +523,9 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/cli_args`, `parity/managed_policy`, `parity/orchestration_v2`, `parity/rpc_definitions`)
+## agnogad parity harness (`parity/cli_args`, `parity/managed_policy`, `parity/orchestration_v2`, `parity/persistence_migrations`, `parity/rpc_definitions`)
 
-Four pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Five pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
@@ -469,6 +556,12 @@ $AG gate rpc_definitions --json  # PASS: 335/335 replay, 16/16 held-out differen
 $AG drift rpc_definitions        # OK: 335/335 recorded cases unchanged
 $AG canary rpc_definitions       # 335/335 accepted; altered outputs/exits rejected
 $AG fuzz rpc_definitions --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/persistence_migrations
+$AG gate persistence_migrations --json # PASS: 41/41 replay, 16/16 held-out differential
+$AG drift persistence_migrations       # OK: 41/41 recorded cases unchanged
+$AG canary persistence_migrations      # 41/41 accepted; altered outputs/exits rejected
+$AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
 ```
 
 - **`cli_args`**: `trimUnescapedCliArgEdges` from `baseSchemas.ts`; 29 cases (12 manual + 17
@@ -494,6 +587,12 @@ $AG fuzz rpc_definitions --iterations 30 --seed 42   # 30/30 matched
   `orchestration_v2.mts` oracle driver and merged into `cases/cases.jsonl`, with
   `recorded-from.json` updated to the resulting case digest and source-tree fingerprint (source
   tree = `orchestration_v2.mts` + `manual_cases.jsonl`; verified by `gate` and `drift`).
+- **`persistence_migrations`**: `reconciledV2PreviewHistory` from
+  `reconcileV2PreviewMigration.ts`; 41 cases = 13 generated edge cases + 28 manual cases
+  (`manual_cases.jsonl`) covering preview 53/54/cleanup histories, invalid combinations,
+  pre-V2 rows with preserved extra fields, string ids, missing/extra arguments, non-array args,
+  and JS `TypeError`/marker semantics (`$undefined`, `$bytes`). `recorded-from.json` records the
+  case digest and source-tree fingerprint (verified by `gate` and `drift`).
 - **`rpc_definitions`**: default function `lookupRpcDefinition` from `rpc_definitions.mts`
   (snapshot of the parity golden's 281 parity + 4 stripped RPC rows). Returns parity metadata
   (`status`, `key`, `method`, `rpc`, `table`, `stream`, `payloadRef`, `successRef`, `errorRef`),
@@ -507,16 +606,17 @@ $AG fuzz rpc_definitions --iterations 30 --seed 42   # 30/30 matched
 - Each unit pins `toolchain: "0.0.28"`. See
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
-  `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`, and
+  `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
+  `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`, and
   `parity/rpc_definitions/blood/rpc_definitions/REPORT.md` for the latest scorecards.
 
 ## Compiler 0.0.27 → 0.0.28
 
 The workspace was switched to 0.0.28 after the project adopted it for the web client. No Blood
-source changes were needed: `blood check` and the workspace tests pass unchanged, and all four
+source changes were needed: `blood check` and the workspace tests pass unchanged, and all five
 agnogad gates pass on 0.0.28 (`blood 0.0.28 (#43475fb3)`, cli_args 29/29, managed_policy 68/68,
-orchestration_v2 172/172, rpc_definitions 335/335, each + 16/16 held-out differential). APIs used
-are stable
+orchestration_v2 172/172, persistence_migrations 41/41, rpc_definitions 335/335, each + 16/16
+held-out differential). APIs used are stable
 across 0.0.27/0.0.28: `std.json.Value`/`ObjectBuilder`, `std.text.push_f64_shortest_compact`,
 `std.num.parse_f64`, `@std.Json(transparent)`/`rename`, `std.buf`, `std.Map`, `test_caps: [.Fs]`
 with `provide { std.sys.Host }`.
@@ -633,3 +733,11 @@ with `provide { std.sys.Host }`.
   returns `payloadRef`/`successRef`/`errorRef` instead of `payload`/`success`/`error`. Its
   `original_cmd` is stored with relative paths (`'node' './blood/rpc_definitions/.../driver.mjs'
   './rpc_definitions.mts' ...`) so `gate`/`drift` remain portable across worktrees.
+- **bsqlite 0.0.28**: expression indexes return `Error.Unsupported`; FTS5 trigram is
+  unsupported (unicode61 contentless-delete works); `pragma_table_info` TVF, `json_group_array`,
+  `INDEXED BY`, and `WITH` on DML are unsupported; `ON CONFLICT ... DO UPDATE` and correlated
+  subqueries inside `CREATE TRIGGER` bodies are rejected (only `NEW`/`OLD` references are
+  allowed); `PRAGMA foreign_key_list`/`PRAGMA query_only` are unsupported on read-only
+  connections. `sqlite_master.sql` is stored trimmed compared with `node:sqlite`, and SQLite
+  normalizes declared column types to uppercase in `PRAGMA table_info`. See the persistence
+  section above for the generator rewrites and test normalizations.

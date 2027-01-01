@@ -1,0 +1,143 @@
+namespace persistence.fixture_tests
+
+fn assert_cell(mut db: bsqlite.Database, sql: str, expected: i64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    assert persistence.test_support.count_rows(mut db, sql)? == expected
+}
+
+fn assert_column_matches_fixture(
+    mut ours: bsqlite.Database,
+    mut fixture: bsqlite.Database,
+    table: str,
+    key_col: str,
+    value_col: str,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "SELECT CAST(${persistence.sql_util.quote_ident(key_col.clone())} AS TEXT), ${persistence.sql_util.quote_ident(value_col.clone())} FROM ${persistence.sql_util.quote_ident(table.clone())} ORDER BY 1"
+    let a = ours.query(sql.clone())?
+    let b = fixture.query(sql)?
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert (persistence.sql_util.cell_text(a.clone(), i, 0) ?? "") == (persistence.sql_util.cell_text(b.clone(), i, 0) ?? "")
+        assert (persistence.sql_util.cell_text(a.clone(), i, 1) ?? "") == (persistence.sql_util.cell_text(b.clone(), i, 1) ?? "")
+    }
+}
+
+test "desktop-launch fixture reconstructs at 69 and upgrades to head" {
+    provide { std.sys.Host } {
+        let fixtures = persistence.test_support.read_golden_json("fixtures.json")?
+        let entries = persistence.test_support.list_items(persistence.test_support.field(fixtures.clone(), "inRepoDatabaseFixtures"))
+        assert entries.len() == 1
+        let entry = entries[0].clone()
+        assert persistence.test_support.j_str(entry.clone(), "path") == "scripts/fixtures/desktop-launch/statev2.sqlite"
+        assert persistence.test_support.j_u64(entry.clone(), "tables") == 49
+        assert persistence.test_support.j_u64(entry.clone(), "migrationHead") == 69
+        assert persistence.test_support.j_u64(entry.clone(), "appliedMigrations") == 69
+        let fixture_path = persistence.test_support.fixture_db_path()?
+        let stat = std.sys.Fs.stat(fixture_path.clone())?
+        assert stat.len == persistence.test_support.j_u64(entry.clone(), "bytes")
+
+        let fixture = bsqlite.Database.open(fixture_path)?
+        defer bsqlite.Database.close(move fixture)
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+
+        let base = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .Some(69))?
+        assert base.executed.len() == 69
+        assert base.skipped.len() == 2
+        assert_cell(mut db, "SELECT count(*) FROM sqlite_master WHERE type = 'table'", 44)?
+        let fixture_tables = persistence.test_support.count_rows(mut fixture, "SELECT count(*) FROM sqlite_master WHERE type = 'table'")?
+        assert fixture_tables == 49
+
+        // The reconstructed schema matches the fixture schema once the FTS trigram table and
+        // expression index that bsqlite cannot create are filtered out. Compare sqlite_master
+        // DDL directly because PRAGMA foreign_key_list is unsupported on read-only connections.
+        let skipped_index_names: Vec<str> = []
+        for i in 0..base.skipped.len() {
+            let gap = base.skipped[i].clone()
+            if gap.kind == "expression_index" {
+                skipped_index_names.push(persistence.test_support.index_name_from_create(gap.detail.clone()))
+            }
+        }
+        assert skipped_index_names.len() == 1
+        persistence.test_support.master_matches_filtered(mut db, mut fixture, skipped_index_names)?
+
+        // Fixture history equals our 1..69 history.
+        let fixture_history = persistence.sql_util.recorded_migrations(mut fixture)?
+        let our_history = persistence.sql_util.recorded_migrations(mut db)?
+        assert fixture_history.len() == 69
+        assert our_history.len() == 69
+        for i in 0..69 {
+            assert fixture_history[i].id == our_history[i].id
+            assert fixture_history[i].name == our_history[i].name
+        }
+
+        // Copy fixture rows into the reconstructed database.
+        persistence.test_support.copy_fixture_rows(mut db, mut fixture)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_threads", 2)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_messages", 3)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_turn_items", 3)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_events", 10)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_legacy_imports", 2)?
+        assert_cell(mut db, "SELECT count(*) FROM projection_threads", 2)?
+        assert_cell(mut db, "SELECT count(*) FROM projection_thread_messages", 3)?
+        assert_cell(mut db, "SELECT count(*) FROM projection_projects", 1)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_metadata", 1)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_turn_item_positions", 3)?
+
+        // Upgrade the fixture database from 69 to head.
+        let outcome = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert outcome.executed.len() == 123
+        assert outcome.executed[0].id == 70
+        assert outcome.executed[123 - 1].id == 192
+        assert outcome.skipped.len() == 28
+        for i in 0..outcome.skipped.len() {
+            assert outcome.skipped[i].kind == "expression_index"
+        }
+        let history = persistence.sql_util.recorded_migrations(mut db)?
+        let manifest = persistence.migrations_data.MIGRATION_MANIFEST
+        assert history.len() == 192
+        for i in 0..history.len() {
+            assert history[i].id == manifest[i].id
+            assert history[i].name == manifest[i].name
+        }
+
+        // Head schema parity after the fixture upgrade.
+        let golden = persistence.test_support.read_golden_json("schema-head.json")?
+        let expected = persistence.test_support.field(golden.clone(), "schema")
+        let our_schema = persistence.schema_introspect.schema_json(mut db)?
+        assert persistence.test_support.schema_matches_filtered(our_schema.clone(), expected.clone())
+
+        // Data invariants after upgrade.
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_threads", 2)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_messages", 3)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_turn_items", 3)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_events", 10)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_messages WHERE search_text IS NOT NULL OR cjk_bigrams IS NOT NULL", 0)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_turn_items WHERE inline_work_output <> 0", 0)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_threads WHERE fork_run_ids_json IS NOT NULL", 0)?
+        assert_cell(mut db, "SELECT count(*) FROM orchestration_v2_projection_messages WHERE payload_json LIKE '%t3-citation://%'", 0)?
+
+        // Count tables were backfilled from the fixture's turn items.
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_counts WHERE thread_id = 'launch-check-thread' AND run_key = ''", 2)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_counts WHERE thread_id = 'launch-check-other' AND run_key = ''", 1)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id = 'launch-check-thread'", 2)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id = 'launch-check-other'", 1)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_ordinal_buckets WHERE thread_id = 'launch-check-thread' AND level = 1 AND bucket = 0", 2)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_ordinal_buckets WHERE thread_id = 'launch-check-thread' AND level = 2 AND bucket = 0", 2)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_ordinal_buckets WHERE thread_id = 'launch-check-other' AND level = 1 AND bucket = 0", 1)?
+        assert_cell(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_ordinal_buckets WHERE thread_id = 'launch-check-other' AND level = 2 AND bucket = 0", 1)?
+
+        // Payloads and user-visible rows are unchanged from the fixture.
+        assert_column_matches_fixture(mut db, mut fixture, "orchestration_v2_projection_messages", "message_id", "payload_json")?
+        assert_column_matches_fixture(mut db, mut fixture, "orchestration_v2_projection_threads", "thread_id", "payload_json")?
+        assert_column_matches_fixture(mut db, mut fixture, "orchestration_v2_projection_turn_items", "turn_item_id", "payload_json")?
+        assert_column_matches_fixture(mut db, mut fixture, "orchestration_events", "sequence", "payload_json")?
+        assert_column_matches_fixture(mut db, mut fixture, "projection_thread_messages", "message_id", "text")?
+        assert_column_matches_fixture(mut db, mut fixture, "projection_threads", "thread_id", "title")?
+        assert_column_matches_fixture(mut db, mut fixture, "projection_projects", "project_id", "title")?
+
+        // Idempotent rerun on the upgraded fixture.
+        let second = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert second.executed.len() == 0
+        assert second.skipped.len() == 0
+    }
+}
