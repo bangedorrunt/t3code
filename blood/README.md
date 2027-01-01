@@ -448,10 +448,10 @@ blood check
 blood test
 ```
 
-`blood test` runs **230** tests across the workspace (34 in `packages/contracts`, 19 in
-`packages/ws`, 12 in `packages/shared`, 8 in `packages/i18n`, 5 in `packages/ui-kit`, 3 in
-`packages/web-host`, 9 in `apps/web/ui`, 19 in `apps/server/persistence`, and 121 in
-`apps/server/orchestration-v2`). The
+`blood test` runs **324** tests across the workspace (34 in `packages/contracts`, 19 in
+`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 19 in
+`apps/server/persistence`, and 121 in `apps/server/orchestration-v2`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
