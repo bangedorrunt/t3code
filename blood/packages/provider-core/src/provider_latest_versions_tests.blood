@@ -1,0 +1,161 @@
+namespace provider_core.provider_latest_versions_tests
+
+// Ported from packages/provider-core/src/server/ProviderLatestVersions.test.ts.
+
+fn assert_version(label: str, actual: Option<str>, expected: Option<str>) needs { std.test.Asserts } {
+    match actual {
+        .Some(value) => match expected {
+            .Some(want) => std.test.assert_eq_str(label, value, want),
+            .None => std.test.fail_msg("${label}: expected none, got ${value}"),
+        },
+        .None => match expected {
+            .None => (),
+            .Some(want) => std.test.fail_msg("${label}: expected ${want}, got none"),
+        },
+    }
+}
+
+test "concurrent misses for one key share a single lookup" {
+    let cache: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.new()
+    let first: provider_core.provider_latest_versions.BeginOutcome = provider_core.provider_latest_versions.begin(cache, "@example/cli".clone(), 1000i64, false)
+    let lookups: i64 = 0i64
+    match first.result {
+        .Lookup => lookups = lookups + 1i64,
+        _ => std.test.fail_msg("first caller must own the lookup"),
+    }
+    let second: provider_core.provider_latest_versions.BeginOutcome = provider_core.provider_latest_versions.begin(first.cache, "@example/cli".clone(), 1000i64, false)
+    match second.result {
+        .Wait => (),
+        _ => std.test.fail_msg("second caller must wait on the in-flight lookup"),
+    }
+    let settled: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.settle(
+        second.cache,
+        "@example/cli".clone(),
+        true,
+        .Some("2.0.0".clone()),
+        1000i64,
+    )
+    let third: provider_core.provider_latest_versions.BeginOutcome = provider_core.provider_latest_versions.begin(settled, "@example/cli".clone(), 2000i64, false)
+    match third.result {
+        .Hit { version } => assert_version("shared lookup result", version, .Some("2.0.0".clone())),
+        _ => std.test.fail_msg("settled lookup must hit the cache"),
+    }
+    std.test.assert_eq("single lookup", lookups, 1i64)
+}
+
+test "falls back to the last known version when a refreshed lookup returns null" {
+    let cache: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.new()
+    let first: provider_core.provider_latest_versions.CachedOutcome = provider_core.provider_latest_versions.cached(
+        cache,
+        "@example/cli".clone(),
+        .Success { version: .Some("2.0.0".clone()) },
+        0i64,
+        provider_core.provider_latest_versions.LookupOptions {},
+    )
+    assert_version("initial lookup", first.version, .Some("2.0.0".clone()))
+
+    let invalidated: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.invalidate(
+        first.cache,
+        "@example/cli".clone(),
+    )
+    let slow_null: provider_core.provider_latest_versions.CachedOutcome = provider_core.provider_latest_versions.cached(
+        invalidated,
+        "@example/cli".clone(),
+        .Success { version: .None },
+        120000i64,
+        provider_core.provider_latest_versions.LookupOptions { fresh: false, fallback_to_stale: true },
+    )
+    assert_version("stale fallback", slow_null.version, .Some("2.0.0".clone()))
+    assert_version(
+        "last known retained",
+        provider_core.provider_latest_versions.last_known(slow_null.cache.clone(), "@example/cli".clone()),
+        .Some("2.0.0".clone()),
+    )
+
+    let null_hit: provider_core.provider_latest_versions.CachedOutcome = provider_core.provider_latest_versions.cached(
+        slow_null.cache.clone(),
+        "@example/cli".clone(),
+        .Success { version: .Some("unused".clone()) },
+        120000i64,
+        provider_core.provider_latest_versions.LookupOptions {},
+    )
+    assert_version("cached null within MISSING_TTL", null_hit.version, .None)
+
+    let refreshed: provider_core.provider_latest_versions.CachedOutcome = provider_core.provider_latest_versions.cached(
+        null_hit.cache,
+        "@example/cli".clone(),
+        .Success { version: .Some("2.1.0".clone()) },
+        180001i64,
+        provider_core.provider_latest_versions.LookupOptions { fresh: false, fallback_to_stale: true },
+    )
+    assert_version("refreshed after expiry", refreshed.version, .Some("2.1.0".clone()))
+    assert_version(
+        "last known updated",
+        provider_core.provider_latest_versions.last_known(refreshed.cache, "@example/cli".clone()),
+        .Some("2.1.0".clone()),
+    )
+}
+
+test "failed lookups clear the entry and invalidation retains lastKnown" {
+    let seeded: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.seed([
+        ("@example/cli".clone(), .Some("3.0.0".clone())),
+        ("@example/other".clone(), .None),
+    ])
+    let hit: provider_core.provider_latest_versions.CachedOutcome = provider_core.provider_latest_versions.cached(
+        seeded,
+        "@example/cli".clone(),
+        .Failed,
+        0i64,
+        provider_core.provider_latest_versions.LookupOptions {},
+    )
+    assert_version("seeded hit", hit.version, .Some("3.0.0".clone()))
+
+    let invalidated: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.invalidate(
+        hit.cache,
+        "@example/cli".clone(),
+    )
+    let failed: provider_core.provider_latest_versions.CachedOutcome = provider_core.provider_latest_versions.cached(
+        invalidated,
+        "@example/cli".clone(),
+        .Failed,
+        10i64,
+        provider_core.provider_latest_versions.LookupOptions {},
+    )
+    assert_version("failed lookup resolves none", failed.version, .None)
+    assert_version(
+        "lastKnown survives failure",
+        provider_core.provider_latest_versions.last_known(failed.cache.clone(), "@example/cli".clone()),
+        .Some("3.0.0".clone()),
+    )
+    let retry: provider_core.provider_latest_versions.BeginOutcome = provider_core.provider_latest_versions.begin(
+        failed.cache.clone(),
+        "@example/cli".clone(),
+        20i64,
+        false,
+    )
+    match retry.result {
+        .Lookup => (),
+        _ => std.test.fail_msg("failed lookup must not stay cached"),
+    }
+    let cleared: provider_core.provider_latest_versions.ProviderLatestVersions = provider_core.provider_latest_versions.invalidate_all(retry.cache)
+    let after_clear: provider_core.provider_latest_versions.BeginOutcome = provider_core.provider_latest_versions.begin(
+        cleared,
+        "@example/cli".clone(),
+        30i64,
+        false,
+    )
+    match after_clear.result {
+        .Lookup => (),
+        _ => std.test.fail_msg("invalidateAll clears entries"),
+    }
+    let fresh: provider_core.provider_latest_versions.BeginOutcome = provider_core.provider_latest_versions.begin(
+        after_clear.cache,
+        "@example/cli".clone(),
+        30i64,
+        true,
+    )
+    match fresh.result {
+        .Lookup => (),
+        _ => std.test.fail_msg("fresh lookup bypasses a cached hit"),
+    }
+}

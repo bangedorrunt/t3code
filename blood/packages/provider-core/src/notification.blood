@@ -1,0 +1,621 @@
+namespace provider_core.notification
+
+// Port of packages/provider-core/src/server/notification.ts.
+
+@derive(std.Show)
+pub struct BackgroundWorkReport {
+    pub kind: str,
+    pub label: Option<str> = Option.None,
+    pub outcome: str,
+    pub child_thread_id: Option<str> = Option.None,
+    pub exit_code: Option<i64> = Option.None,
+}
+
+@derive(std.Show)
+pub struct NotificationSource {
+    pub kind: str,
+    pub child_thread_id: Option<str> = Option.None,
+    pub command_count: Option<u64> = Option.None,
+    pub task_ids: Vec<str> = [],
+}
+
+@derive(std.Show)
+pub struct ThreadReference {
+    pub thread_id: str,
+    pub title: Option<str> = Option.None,
+    pub environment_id: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct Notification {
+    pub source: NotificationSource,
+    pub outcome: str,
+    pub summary: str,
+    pub threads: Vec<ThreadReference> = [],
+    pub detail: Option<str> = Option.None,
+}
+
+const LABEL_MAX_LENGTH: u64 = 80u64
+
+pub fn report_label(label: Option<str>) -> Option<str> {
+    let raw: str = match label {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let trimmed: str = provider_core.support.js_trim(raw)
+    let first_line: str = match provider_core.support.find_sub(trimmed.clone(), "\n", 0u64) {
+        .Some(idx) => provider_core.support.js_trim(trimmed[0u64..idx].clone()),
+        .None => trimmed,
+    }
+    if first_line.len == 0u64 { return .None }
+    if shared.text.utf16_len(first_line.clone()) <= LABEL_MAX_LENGTH {
+        return .Some(first_line)
+    }
+    .Some("${provider_core.support.grapheme_prefix(first_line, (LABEL_MAX_LENGTH - 1u64).to_i64())}…")
+}
+
+fn kind_noun(kind: str) -> (str, str) {
+    if kind == "subagent" { return ("Subagent".clone(), "subagents".clone()) }
+    if kind == "command" { return ("Command".clone(), "commands".clone()) }
+    if kind == "monitor" { return ("Monitor".clone(), "monitors".clone()) }
+    ("Background task".clone(), "background tasks".clone())
+}
+
+fn outcome_verb(kind: str, outcome: str) -> str {
+    if outcome == "failed" { return "failed".clone() }
+    if outcome == "cancelled" { return "was stopped".clone() }
+    if outcome == "updated" {
+        return if kind == "monitor" { "reported new output".clone() } else { "updated".clone() }
+    }
+    "finished".clone()
+}
+
+fn combined_outcome(outcomes: Vec<str>) -> str {
+    let has_failed: bool = false
+    let has_cancelled: bool = false
+    let has_updated: bool = false
+    let all_completed: bool = outcomes.len() > 0u64
+    for i in 0..outcomes.len() {
+        let o: str = outcomes[i].clone()
+        if o == "failed" { has_failed = true }
+        if o == "cancelled" { has_cancelled = true }
+        if o == "updated" { has_updated = true }
+        if o != "completed" { all_completed = false }
+    }
+    if has_failed { return "failed".clone() }
+    if has_cancelled { return "cancelled".clone() }
+    if all_completed { return "completed".clone() }
+    if has_updated { return "updated".clone() }
+    "unknown".clone()
+}
+
+fn exit_suffix(report: BackgroundWorkReport) -> str {
+    if report.kind == "command" {
+        match report.exit_code {
+            .Some(code) => return " (exit ${code})",
+            .None => (),
+        }
+    }
+    "".clone()
+}
+
+fn named_report(report: BackgroundWorkReport, capitalize: bool, verb: Option<str>) -> str {
+    let noun: str = provider_core.notification.kind_noun(report.kind.clone()).0
+    let label: Option<str> = provider_core.notification.report_label(report.label.clone())
+    let named_noun: str = if capitalize { noun } else { provider_core.support.ascii_lower(noun) }
+    let named: str = match label {
+        .Some(l) => "${named_noun} \"${l}\"",
+        .None => named_noun,
+    }
+    let verb_part: str = match verb {
+        .Some(v) => " ${v}",
+        .None => "".clone(),
+    }
+    "${named}${verb_part}${provider_core.notification.exit_suffix(report)}"
+}
+
+const OUTCOME_GROUPS: Vec<str> = ["failed", "cancelled", "updated", "completed"]
+
+fn group_verb(group: str, count: u64) -> str {
+    if group == "failed" { return "failed".clone() }
+    if group == "cancelled" {
+        return if count == 1u64 { "was stopped".clone() } else { "were stopped".clone() }
+    }
+    if group == "updated" { return "updated".clone() }
+    "finished".clone()
+}
+
+fn join_names(names: Vec<str>) -> str {
+    if names.len() == 0u64 { return "".clone() }
+    if names.len() == 1u64 { return names[0].clone() }
+    let out: str = ""
+    for i in 0..names.len() - 1u64 {
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        std.text.push(mut out, names[i].clone())
+    }
+    std.text.push(mut out, " and ")
+    std.text.push(mut out, names[names.len() - 1u64].clone())
+    out
+}
+
+fn report_group(report: BackgroundWorkReport) -> str {
+    if report.outcome == "unknown" { return "completed".clone() }
+    report.outcome.clone()
+}
+
+fn reports_summary(reports: Vec<BackgroundWorkReport>) -> str {
+    let first: BackgroundWorkReport = reports[0].clone()
+    if reports.len() == 1u64 {
+        let label: Option<str> = provider_core.notification.report_label(first.label.clone())
+        let noun: str = provider_core.notification.kind_noun(first.kind.clone()).0
+        let named: str = match label {
+            .Some(l) => "${noun} \"${l}\"",
+            .None => noun,
+        }
+        return "${named} ${provider_core.notification.outcome_verb(first.kind.clone(), first.outcome.clone())}${provider_core.notification.exit_suffix(first)}"
+    }
+    let group_names: Vec<str> = []
+    let group_counts: Vec<u64> = []
+    for gi in 0..OUTCOME_GROUPS.len() {
+        let group: str = OUTCOME_GROUPS[gi].clone()
+        let count: u64 = 0u64
+        for ri in 0..reports.len() {
+            if provider_core.notification.report_group(reports[ri].clone()) == group {
+                count = count + 1u64
+            }
+        }
+        if count > 0u64 {
+            group_names.push(group)
+            group_counts.push(count)
+        }
+    }
+    let all_unlabeled: bool = true
+    for i in 0..reports.len() {
+        match provider_core.notification.report_label(reports[i].label.clone()) {
+            .Some(_) => all_unlabeled = false,
+            .None => (),
+        }
+    }
+    if reports.len() > 3u64 || all_unlabeled {
+        let kinds: Vec<str> = []
+        for i in 0..reports.len() {
+            if !provider_core.support.contains_str(kinds.clone(), reports[i].kind.clone()) {
+                kinds.push(reports[i].kind.clone())
+            }
+        }
+        let nouns: (str, str) = if kinds.len() == 1u64 {
+            provider_core.notification.kind_noun(first.kind.clone())
+        } else {
+            provider_core.notification.kind_noun("background_task".clone())
+        }
+        let parts: Vec<str> = []
+        for i in 0..group_names.len() {
+            let count: u64 = group_counts[i]
+            let noun_part: str = if i == 0u64 {
+                let noun: str = if count == 1u64 { provider_core.support.ascii_lower(nouns.0.clone()) } else { nouns.1.clone() }
+                " ${noun}"
+            } else {
+                "".clone()
+            }
+            parts.push("${count}${noun_part} ${provider_core.notification.group_verb(group_names[i].clone(), count)}")
+        }
+        return provider_core.notification.join_names(parts)
+    }
+    if group_names.len() > 1u64 {
+        let parts: Vec<str> = []
+        for i in 0..reports.len() {
+            let verb: str = provider_core.notification.outcome_verb(reports[i].kind.clone(), reports[i].outcome.clone())
+            parts.push(provider_core.notification.named_report(reports[i].clone(), i == 0u64, .Some(verb)))
+        }
+        return provider_core.notification.join_names(parts)
+    }
+    let parts: Vec<str> = []
+    for i in 0..reports.len() {
+        parts.push(provider_core.notification.named_report(reports[i].clone(), i == 0u64, .None))
+    }
+    "${provider_core.notification.join_names(parts)} ${provider_core.notification.group_verb(group_names[0].clone(), reports.len())}"
+}
+
+fn reports_source(reports: Vec<BackgroundWorkReport>) -> NotificationSource {
+    let first: BackgroundWorkReport = reports[0].clone()
+    for i in 1..reports.len() {
+        if reports[i].kind != first.kind {
+            return NotificationSource { kind: "background_task".clone() }
+        }
+    }
+    if first.kind == "subagent" {
+        if reports.len() == 1u64 {
+            match first.child_thread_id.clone() {
+                .Some(thread_id) => return NotificationSource {
+                    kind: "subagent".clone(),
+                    child_thread_id: .Some(thread_id),
+                },
+                .None => (),
+            }
+        }
+        return NotificationSource { kind: "subagent".clone() }
+    }
+    if first.kind == "command" {
+        return NotificationSource {
+            kind: "command".clone(),
+            command_count: .Some(reports.len()),
+        }
+    }
+    NotificationSource { kind: first.kind.clone() }
+}
+
+pub fn background_work_notification(reports: Vec<BackgroundWorkReport>) -> Option<Notification> {
+    if reports.len() == 0u64 { return .None }
+    let first: BackgroundWorkReport = reports[0].clone()
+    let outcomes: Vec<str> = []
+    for i in 0..reports.len() { outcomes.push(reports[i].outcome.clone()) }
+    let outcome: str = provider_core.notification.combined_outcome(outcomes)
+    let command: Option<str> = if reports.len() == 1u64 && first.kind == "command" {
+        match first.label.clone() {
+            .Some(l) => .Some(provider_core.support.js_trim(l)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let threads: Vec<ThreadReference> = []
+    if reports.len() > 1u64 {
+        for i in 0..reports.len() {
+            if reports[i].kind == "subagent" {
+                match reports[i].child_thread_id.clone() {
+                    .Some(child) => threads.push(ThreadReference {
+                        thread_id: child,
+                        title: provider_core.notification.report_label(reports[i].label.clone()),
+                    }),
+                    .None => (),
+                }
+            }
+        }
+    }
+    let detail: Option<str> = match command.clone() {
+        .Some(c) => match provider_core.notification.report_label(.Some(c.clone())) {
+            .Some(short) => {
+                if short != c { .Some(c) } else { .None }
+            },
+            .None => .Some(c),
+        },
+        .None => .None,
+    }
+    .Some(Notification {
+        source: provider_core.notification.reports_source(reports.clone()),
+        outcome,
+        summary: provider_core.notification.reports_summary(reports.clone()),
+        threads,
+        detail,
+    })
+}
+
+pub fn Notification.to_json(n: Notification) -> std.json.Value {
+    let source_pairs: Vec<(str, std.json.Value)> = [("kind", provider_core.support.str_val(n.source.kind.clone()))]
+    match n.source.child_thread_id.clone() {
+        .Some(id) => source_pairs.push(("childThreadId", provider_core.support.str_val(id))),
+        .None => (),
+    }
+    match n.source.command_count {
+        .Some(count) => source_pairs.push(("commandCount", provider_core.support.int_val(count.to_i64()))),
+        .None => (),
+    }
+    if n.source.task_ids.len() > 0u64 {
+        let ids: Vec<std.json.Value> = []
+        for i in 0..n.source.task_ids.len() { ids.push(provider_core.support.str_val(n.source.task_ids[i].clone())) }
+        source_pairs.push(("taskIds", provider_core.support.list_val(ids)))
+    }
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("source", provider_core.support.obj_with(source_pairs)),
+        ("outcome", provider_core.support.str_val(n.outcome.clone())),
+        ("summary", provider_core.support.str_val(n.summary.clone())),
+    ]
+    if n.threads.len() > 0u64 {
+        let items: Vec<std.json.Value> = []
+        for i in 0..n.threads.len() {
+            let t = n.threads[i].clone()
+            let tp: Vec<(str, std.json.Value)> = [("threadId", provider_core.support.str_val(t.thread_id.clone()))]
+            match t.environment_id.clone() {
+                .Some(env) => tp.push(("environmentId", provider_core.support.str_val(env))),
+                .None => (),
+            }
+            match t.title.clone() {
+                .Some(title) => tp.push(("title", provider_core.support.str_val(title))),
+                .None => (),
+            }
+            items.push(provider_core.support.obj_with(tp))
+        }
+        pairs.push(("threads", provider_core.support.list_val(items)))
+    }
+    match n.detail.clone() {
+        .Some(d) => pairs.push(("detail", provider_core.support.str_val(d))),
+        .None => (),
+    }
+    provider_core.support.obj_with(pairs)
+}
+
+fn json_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => .None,
+    }
+}
+
+fn json_opt_str_non_null(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => .None,
+    }
+}
+
+fn find_task(tasks: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for i in 0..tasks.len() {
+        if (provider_core.support.get_str(tasks[i].clone(), "id") ?? "") == id {
+            return .Some(tasks[i].clone())
+        }
+    }
+    .None
+}
+
+fn delegated_task_report(task: Option<std.json.Value>) -> BackgroundWorkReport {
+    let task_json: std.json.Value = match task {
+        .Some(t) => t,
+        .None => std.json.Value.Null,
+    }
+    let status: Option<str> = provider_core.notification.json_opt_str(task_json.clone(), "status")
+    let outcome: str = match status {
+        .Some("failed") => "failed".clone(),
+        .Some("cancelled") => "cancelled".clone(),
+        .Some("interrupted") => "cancelled".clone(),
+        .Some("completed") => "completed".clone(),
+        _ => "unknown".clone(),
+    }
+    let title_trim: Option<str> = match provider_core.notification.json_opt_str(task_json.clone(), "title") {
+        .Some(t) => {
+            let trimmed: str = provider_core.support.js_trim(t)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { .None }
+        },
+        .None => .None,
+    }
+    let label: Option<str> = match title_trim {
+        .Some(t) => .Some(t),
+        .None => provider_core.notification.json_opt_str(task_json.clone(), "prompt"),
+    }
+    let child: Option<str> = provider_core.notification.json_opt_str_non_null(task_json, "childThreadId")
+    BackgroundWorkReport {
+        kind: "subagent".clone(),
+        label,
+        outcome,
+        child_thread_id: child,
+    }
+}
+
+fn delegated_completion_notification(completion: std.json.Value, tasks: Vec<std.json.Value>) -> Notification {
+    let task_ids: Vec<str> = []
+    for item in provider_core.support.get_list(completion.clone(), "taskIds") {
+        match provider_core.support.as_str(item) {
+            .Some(s) => task_ids.push(s),
+            .None => (),
+        }
+    }
+    let parent_run_id: str = provider_core.support.get_str(completion.clone(), "parentRunId") ?? "".clone()
+    let reports: Vec<BackgroundWorkReport> = []
+    for i in 0..task_ids.len() {
+        reports.push(provider_core.notification.delegated_task_report(
+            provider_core.notification.find_task(tasks.clone(), task_ids[i].clone()),
+        ))
+    }
+    let delegated_by_run: u64 = 0u64
+    for i in 0..tasks.len() {
+        let origin: str = provider_core.support.get_str(tasks[i].clone(), "origin") ?? "".clone()
+        let run_id: str = provider_core.support.get_str(tasks[i].clone(), "runId") ?? "".clone()
+        if origin == "app_owned" && run_id == parent_run_id {
+            delegated_by_run = delegated_by_run + 1u64
+        }
+    }
+    let outcomes: Vec<str> = []
+    for i in 0..reports.len() { outcomes.push(reports[i].outcome.clone()) }
+    let outcome: str = provider_core.notification.combined_outcome(outcomes)
+    let verb: str = if outcome == "failed" { "failed".clone() }
+        else if outcome == "cancelled" { "stopped".clone() }
+        else { "finished".clone() }
+
+    let named_task_ids: Vec<str> = []
+    for gi in 0..OUTCOME_GROUPS.len() {
+        let group: str = OUTCOME_GROUPS[gi].clone()
+        for i in 0..task_ids.len() {
+            if provider_core.notification.report_group(reports[i].clone()) == group {
+                named_task_ids.push(task_ids[i].clone())
+            }
+        }
+    }
+    let threads: Vec<ThreadReference> = []
+    for i in 0..named_task_ids.len() {
+        let task_opt: Option<std.json.Value> = provider_core.notification.find_task(tasks.clone(), named_task_ids[i].clone())
+        let task_json: std.json.Value = match task_opt {
+            .Some(t) => t,
+            .None => std.json.Value.Null,
+        }
+        let raw_label: Option<str> = match provider_core.notification.json_opt_str(task_json.clone(), "title") {
+            .Some(t) => {
+                let trimmed: str = provider_core.support.js_trim(t)
+                if trimmed.len > 0u64 { .Some(trimmed) } else { provider_core.notification.json_opt_str(task_json.clone(), "prompt") }
+            },
+            .None => provider_core.notification.json_opt_str(task_json.clone(), "prompt"),
+        }
+        let title: Option<str> = provider_core.notification.report_label(raw_label)
+        match provider_core.notification.json_opt_str_non_null(task_json.clone(), "childThreadId") {
+            .Some(child) => threads.push(ThreadReference {
+                thread_id: child,
+                title: title.clone(),
+            }),
+            .None => {
+                match provider_core.support.get(task_json.clone(), "remoteChild") {
+                    .Some(remote) => {
+                        if !provider_core.support.is_null(remote.clone()) {
+                            let env_id: Option<str> = provider_core.notification.json_opt_str(remote.clone(), "environmentId")
+                            let thread_id: str = provider_core.notification.json_opt_str(remote.clone(), "threadId") ?? "".clone()
+                            threads.push(ThreadReference {
+                                thread_id,
+                                title: title.clone(),
+                                environment_id: env_id,
+                            })
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    if reports.len() == 1u64 {
+        let only: BackgroundWorkReport = reports[0].clone()
+        let label: Option<str> = provider_core.notification.report_label(only.label.clone())
+        let summary: str = match label {
+            .Some(l) => "Delegated task \"${l}\" ${verb}",
+            .None => "Delegated task ${verb}",
+        }
+        let mut_threads: Vec<ThreadReference> = []
+        if only.child_thread_id.is_none() && threads.len() > 0u64 {
+            mut_threads = threads.clone()
+        }
+        return Notification {
+            source: NotificationSource {
+                kind: "delegated_task".clone(),
+                child_thread_id: only.child_thread_id.clone(),
+                task_ids: task_ids.clone(),
+            },
+            outcome: outcome.clone(),
+            summary,
+            threads: mut_threads,
+            detail: .None,
+        }
+    }
+    let group_names: Vec<str> = []
+    let group_counts: Vec<u64> = []
+    let group_labels: Vec<Vec<str>> = []
+    for gi in 0..OUTCOME_GROUPS.len() {
+        let group: str = OUTCOME_GROUPS[gi].clone()
+        let count: u64 = 0u64
+        let labels: Vec<str> = []
+        for i in 0..reports.len() {
+            if provider_core.notification.report_group(reports[i].clone()) == group {
+                count = count + 1u64
+                match provider_core.notification.report_label(reports[i].label.clone()) {
+                    .Some(l) => labels.push(l),
+                    .None => (),
+                }
+            }
+        }
+        if count > 0u64 {
+            group_names.push(group)
+            group_counts.push(count)
+            group_labels.push(labels)
+        }
+    }
+    let partial: bool = delegated_by_run > task_ids.len()
+    let count_text: str = if partial {
+        "${task_ids.len()} of ${delegated_by_run}"
+    } else {
+        "${task_ids.len()}"
+    }
+    let summary: str = if group_names.len() > 1u64 {
+        let parts: Vec<str> = []
+        for i in 0..group_names.len() {
+            let n: u64 = group_counts[i]
+            let labels: Vec<str> = group_labels[i].clone()
+            let subject: str = if i == 0u64 && !partial {
+                if n == 1u64 { " delegated task".clone() } else { " delegated tasks".clone() }
+            } else {
+                "".clone()
+            }
+            let label_part: str = if labels.len() == 0u64 { "".clone() } else {
+                let joined: str = ""
+                for j in 0..labels.len() {
+                    if j > 0u64 { std.text.push(mut joined, ", ") }
+                    std.text.push(mut joined, labels[j].clone())
+                }
+                " (${joined})"
+            }
+            parts.push("${n}${subject} ${provider_core.notification.group_verb(group_names[i].clone(), n)}${label_part}")
+        }
+        let prefix: str = if partial { "${count_text} delegated tasks: " } else { "".clone() }
+        "${prefix}${provider_core.notification.join_names(parts)}"
+    } else {
+        let labels: Vec<str> = if group_labels.len() > 0u64 { group_labels[0].clone() } else { [] }
+        let label_part: str = if labels.len() == 0u64 { "".clone() } else {
+            let joined: str = ""
+            for j in 0..labels.len() {
+                if j > 0u64 { std.text.push(mut joined, ", ") }
+                std.text.push(mut joined, labels[j].clone())
+            }
+            ": ${joined}"
+        }
+        "${count_text} delegated tasks ${verb}${label_part}"
+    }
+    Notification {
+        source: NotificationSource {
+            kind: "delegated_task".clone(),
+            task_ids,
+        },
+        outcome,
+        summary,
+        threads,
+        detail: .None,
+    }
+}
+
+fn remove_keys(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let out: std.json.Value = v.clone()
+    for i in 0..keys.len() {
+        out = provider_core.support.remove_key(out, keys[i].clone())
+    }
+    out
+}
+
+/// Port of `notificationTurnItem`: replaces a user message turn item with a notification item.
+pub fn notification_turn_item(
+    item: std.json.Value,
+    message: std.json.Value,
+    tasks: Vec<std.json.Value>,
+) -> std.json.Value {
+    if (provider_core.support.get_str(item.clone(), "type") ?? "") != "user_message" {
+        return item.clone()
+    }
+    let delegated: Option<std.json.Value> = match provider_core.support.get(message.clone(), "delegatedCompletion") {
+        .Some(v) => {
+            if provider_core.support.is_null(v.clone()) { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+    let notification_json: Option<std.json.Value> = match delegated {
+        .Some(completion) => .Some(provider_core.notification.Notification.to_json(
+            provider_core.notification.delegated_completion_notification(completion, tasks),
+        )),
+        .None => match provider_core.support.get(message.clone(), "notification") {
+            .Some(v) => {
+                if provider_core.support.is_null(v.clone()) { .None } else { .Some(v) }
+            },
+            .None => .None,
+        },
+    }
+    let notif: std.json.Value = match notification_json {
+        .Some(n) => n,
+        .None => return item.clone(),
+    }
+    let base: std.json.Value = provider_core.notification.remove_keys(item, [
+        "type".clone(), "messageId".clone(), "inputIntent".clone(), "text".clone(),
+        "attachments".clone(), "createdBy".clone(), "creationSource".clone(),
+        "scheduledTaskId".clone(), "modelSwitch".clone(),
+    ])
+    let out: std.json.Value = provider_core.support.set_key(base, "type", provider_core.support.str_val("notification"))
+    // Merge notification fields in order.
+    let merged: std.json.Value = out
+    let keys: Vec<str> = ["source".clone(), "outcome".clone(), "summary".clone(), "threads".clone(), "detail".clone()]
+    for i in 0..keys.len() {
+        match provider_core.support.get(notif.clone(), keys[i].clone()) {
+            .Some(value) => merged = provider_core.support.set_key(merged, keys[i].clone(), value),
+            .None => (),
+        }
+    }
+    merged
+}

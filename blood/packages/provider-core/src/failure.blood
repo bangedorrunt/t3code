@@ -1,0 +1,728 @@
+namespace provider_core.failure
+
+// Port of packages/provider-core/src/server/failure.ts.
+
+pub const MAX_PROVIDER_FAILURE_MESSAGE_LENGTH: i64 = 4096i64
+const MAX_PROVIDER_FAILURE_CODE_LENGTH: i64 = 128i64
+const DEFAULT_PROVIDER_FAILURE_MESSAGE: str = "Provider turn failed."
+
+pub const CONTEXT_HANDOFF_BUDGET_MESSAGE: str = "The request leaves too little context for a provider handoff. Shorten the request or use a larger-context model; the current request has not been truncated."
+pub const CONTEXT_HANDOFF_BACKGROUND_WORK_MESSAGE: str = "The target provider still has background work running. Wait for it to finish or stop it before retrying the handoff."
+
+const REQUEST_TOO_LARGE_MESSAGE: str = "This thread's request is too large for the provider (HTTP 413), so retrying fails the same way. Start a fresh session with /clear, or continue in a new thread."
+
+const PROVIDER_RETRY_BUDGET_MS: i64 = 600000i64
+
+pub const PROVIDER_PROCESS_EXIT_CODES: Vec<str> = [
+    "process_killed_by_signal".clone(),
+    "process_exited_nonzero".clone(),
+    "process_exited".clone(),
+]
+
+pub struct Category {
+    pub summary: str,
+    pub guidance: str,
+}
+
+struct Curated {
+    pub known: Option<str> = Option.None,
+    pub category: Option<str> = Option.None,
+    pub code: Option<str> = Option.None,
+    pub class: Option<str> = Option.None,
+    pub reset_at: Option<str> = Option.None,
+}
+
+pub struct ProviderFailureInput {
+    pub cause: Option<std.json.Value> = Option.None,
+    pub message: Option<str> = Option.None,
+    pub quoted_from: Option<str> = Option.None,
+    pub code: Option<str> = Option.None,
+    pub class: Option<str> = Option.None,
+    pub retryable: Option<bool> = Option.None,
+    pub reset_at: Option<str> = Option.None,
+    pub verification_url: Option<str> = Option.None,
+}
+
+fn re_matches(pattern: str, text: str) -> bool {
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn category_message(category: Option<Category>, reason: Option<str>) -> Option<str> {
+    match category {
+        .None => .None,
+        .Some(c) => match reason {
+            .Some(r) => .Some("${c.summary}: ${r}. ${c.guidance}"),
+            .None => .Some("${c.summary}. ${c.guidance}"),
+        },
+    }
+}
+
+/// What to do after a provider CLI exits on its own. Only recognises the output; the output
+/// itself stays out of the message.
+pub fn provider_process_exit_guidance(output: Option<str>, reason: Option<str>) -> str {
+    match output {
+        .Some(text) => {
+            if re_matches(r"\bEPERM\b|Operation not permitted", text) {
+                return "It was denied access to a file or folder (EPERM). On macOS, allow T3 Code under System Settings > Privacy & Security > Files and Folders, or move the project out of Desktop, Documents, or Downloads, then retry the turn.".clone()
+            }
+        },
+        .None => (),
+    }
+    match reason {
+        .Some(r) => r.clone(),
+        .None => "Check the server logs for the provider's output, then retry the turn.".clone(),
+    }
+}
+
+fn process_exit_status(exited: std.json.Value) -> str {
+    match provider_core.support.get_str(exited.clone(), "signal") {
+        .Some(signal) => {
+            if re_matches(r"^SIG[A-Z0-9]{1,16}$", signal) {
+                return " after signal ${signal}"
+            }
+        },
+        .None => (),
+    }
+    match provider_core.support.get_i64(exited, "code") {
+        .Some(code) => " with code ${code}",
+        .None => "".clone(),
+    }
+}
+
+fn string_field(value: std.json.Value, key: str) -> Option<str> {
+    provider_core.support.get_str(value, key)
+}
+
+fn simple_category(tag: str) -> Option<Category> {
+    if tag == "ProviderAdapterTurnStartError" {
+        return .Some(Category {
+            summary: "The provider could not start this turn".clone(),
+            guidance: "Retry the turn; if it keeps failing, check the provider setup and server logs.".clone(),
+        })
+    }
+    if tag == "ProviderAdapterEventStreamError" {
+        return .Some(Category {
+            summary: "The provider event stream closed unexpectedly".clone(),
+            guidance: "Retry the turn; if it keeps failing, check the provider and server logs.".clone(),
+        })
+    }
+    if tag == "ProviderAdapterOpenSessionError" {
+        return .Some(Category {
+            summary: "The provider session could not be opened".clone(),
+            guidance: "Check that the provider is installed and signed in, then retry the turn.".clone(),
+        })
+    }
+    if tag == "ProviderAdapterResumeThreadError" {
+        return .Some(Category {
+            summary: "The provider conversation could not be resumed".clone(),
+            guidance: "Retry the turn; if it keeps failing, check the provider and server logs.".clone(),
+        })
+    }
+    .None
+}
+
+fn is_simple_known_tag(tag: str) -> bool {
+    let tags: Vec<str> = [
+        "AcpModelSelectionError".clone(),
+        "ClaudeAppendSystemPromptFileError".clone(),
+        "ClaudeAppendSystemPromptMissingValueError".clone(),
+        "ClaudeSettingsLaunchArgError".clone(),
+        "ClaudeMcpRegistrationTimeoutError".clone(),
+        "ClaudeCodeRootRefusalError".clone(),
+        "ClaudeCodeStartupExitError".clone(),
+        "ClaudeConversationNotFoundError".clone(),
+        "CursorModelUnavailableError".clone(),
+        "CursorSandboxUnavailableError".clone(),
+        "CopilotSdkError".clone(),
+        "CodexGoalObjectiveTooLongError".clone(),
+        "CodexAppServerUnresponsiveError".clone(),
+        "CodexAppServerRetiredError".clone(),
+        "ProviderSetupError".clone(),
+        "ProviderAdapterThreadInUseError".clone(),
+        "ProviderCompactionUnsupportedError".clone(),
+    ]
+    provider_core.support.contains_str(tags, tag)
+}
+
+fn failure_reason_text(typed_reason: str) -> Option<str> {
+    if typed_reason == "previous_turn_active" {
+        return .Some("the previous turn is still running".clone())
+    }
+    if typed_reason == "attachment_unreadable" {
+        return .Some("an attachment could not be read".clone())
+    }
+    .None
+}
+
+fn curated_cause_messages(cause: Option<std.json.Value>) -> Curated {
+    let category: Option<Category> = .None
+    let reason: Option<str> = .None
+    let current: std.json.Value = match cause.clone() {
+        .Some(c) => c.clone(),
+        .None => return Curated { known: .None, category: category_message(category, reason) },
+    }
+    let depth: i64 = 0i64
+    while depth < 16i64 {
+        depth = depth + 1i64
+        if !provider_core.support.is_object(current.clone()) {
+            break
+        }
+        let tag: str = match provider_core.support.get_str(current.clone(), "_tag") {
+            .Some(t) => t,
+            .None => "".clone(),
+        }
+        let cat_now: Option<str> = category_message(category.clone(), reason.clone())
+
+        if tag == "ContextHandoffBudgetError" {
+            return Curated {
+                known: .Some(CONTEXT_HANDOFF_BUDGET_MESSAGE.clone()),
+                category: cat_now,
+            }
+        }
+        if tag == "ContextHandoffBackgroundWorkError" {
+            return Curated {
+                known: .Some(CONTEXT_HANDOFF_BACKGROUND_WORK_MESSAGE.clone()),
+                category: cat_now,
+                code: .Some(contracts.orchestration_v2_pure.background_work_running_code()),
+            }
+        }
+        if tag == "ClaudeBackgroundWorkBlocksQueryReplacementError" {
+            return Curated {
+                known: string_field(current.clone(), "message"),
+                category: cat_now,
+                code: .Some(contracts.orchestration_v2_pure.background_work_running_code()),
+            }
+        }
+        if tag == "ClaudeCodeLaunchQuotaError" {
+            return Curated {
+                known: string_field(current.clone(), "message"),
+                category: cat_now,
+                class: .Some("usage_limit".clone()),
+                reset_at: string_field(current.clone(), "resetAt"),
+            }
+        }
+        if is_simple_known_tag(tag.clone()) {
+            return Curated {
+                known: string_field(current.clone(), "message"),
+                category: cat_now,
+            }
+        }
+        if tag == "CodexAppServerRequestError" {
+            let rejection: Option<str> = string_field(current.clone(), "message")
+            match rejection.clone() {
+                .Some(text) => {
+                    let method: str = string_field(current.clone(), "method") ?? "".clone()
+                    if method == "thread/goal/set" && re_matches(r"^goal objective must (?:not be empty|be at most \d{1,6} characters)$", text.clone()) {
+                        return Curated {
+                            known: .Some("Codex rejected the goal: ${text}.".clone()),
+                            category: cat_now,
+                        }
+                    }
+                    let access_pattern: str = r#"invalid value for `(approval_policy|sandbox_mode)`: `([A-Za-z]{1,32})(?:\([^`]{0,512}\)| \{[^`]{0,512}\})?` is not in the allowed set "# 
+                    let re = try { regex.compile_pcre(access_pattern)? } catch { regex.Refused { .. } => return Curated { known: .None, category: cat_now } }
+                    match re.captures_at(text.clone(), 0u64) {
+                        .Some(caps) => {
+                            if caps.len() >= 3u64 {
+                                match (caps[1], caps[2]) {
+                                    (.Some(field), .Some(value)) => {
+                                        let field_text: str = text[field.lo..field.hi].clone()
+                                        let value_text: str = text[value.lo..value.hi].clone()
+                                        return Curated {
+                                            known: .Some("Codex's managed requirements do not allow `${field_text}` `${value_text}`, which this thread's access mode uses. Switch the thread to an access mode the policy allows.".clone()),
+                                            category: cat_now,
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                    let profile_pattern: str = r#"managed requirements do not allow `(:?[A-Za-z][\w-]{0,63})`"#
+                    let profile_re = try { regex.compile_pcre(profile_pattern)? } catch { regex.Refused { .. } => return Curated { known: .None, category: cat_now } }
+                    match profile_re.captures_at(text.clone(), 0u64) {
+                        .Some(caps) => {
+                            if caps.len() >= 2u64 {
+                                match caps[1] {
+                                    .Some(profile) => {
+                                        let profile_text: str = text[profile.lo..profile.hi].clone()
+                                        return Curated {
+                                            known: .Some("Codex's managed requirements do not allow the `${profile_text}` permission profile, which this thread's access mode uses. Switch the thread to an access mode the policy allows.".clone()),
+                                            category: cat_now,
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        if tag == "CommandExecutionError" {
+            let command: str = string_field(current.clone(), "command") ?? "".clone()
+            match string_field(current.clone(), "message") {
+                .Some(rejection) => {
+                    if command == "goal" {
+                        if re_matches(r"^A goal objective is limited to \d{1,6} characters \(got \d{1,9}\)\.$", rejection.clone()) {
+                            return Curated {
+                                known: .Some("OpenCode rejected the goal: ${rejection} Shorten it and send /goal again.".clone()),
+                                category: cat_now,
+                            }
+                        }
+                        if rejection == "No paused goal to resume." {
+                            return Curated {
+                                known: .Some("OpenCode has no paused goal to resume.".clone()),
+                                category: cat_now,
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if tag == "AcpProcessExitedError" || tag == "CodexAppServerProcessExitedError" {
+            let exit: str = "provider process exited${process_exit_status(current.clone())}"
+            let stage: str = match category.clone() {
+                .None => "The ${exit}",
+                .Some(c) => "${c.summary}: the ${exit}",
+            }
+            let guidance: str = provider_process_exit_guidance(string_field(current.clone(), "stderr"), .None)
+            return Curated {
+                known: .Some("${stage}. ${guidance}".clone()),
+                category: cat_now,
+                code: .Some("process_exited".clone()),
+            }
+        }
+        if tag == "AcpRequestError" {
+            let code: Option<i64> = provider_core.support.get_i64(current.clone(), "code")
+            let method: str = string_field(current.clone(), "method") ?? "".clone()
+            let data: std.json.Value = provider_core.support.get(current.clone(), "data") ?? std.json.Value.Null
+            let details: Option<str> = string_field(data, "details")
+            let error_message: Option<str> = string_field(current.clone(), "errorMessage")
+            let session_method: bool = method == "session/new" || method == "session/load" || method == "session/resume" || method == "session/fork"
+            let invalid_params: bool = code == .Some(-32602i64) || code == .Some(-32603i64)
+            if invalid_params && session_method {
+                match details.clone() {
+                    .Some(d) => {
+                        if code == .Some(-32603i64) && re_matches(r"^MCP .+ initialize failed:", d) {
+                            return Curated {
+                                known: .Some("The agent could not initialize an MCP server. Check the agent's MCP server settings and reconnect.".clone()),
+                                category: cat_now,
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                let refusal_pattern: str = r#"(?i)\bmcp ?servers(?: \w+){0,3} (?:is|are) not supported\b|\bnot support(?: [\w-]+){0,3} mcp ?servers\b"#
+                let refused: bool = match error_message.clone() {
+                    .Some(text) => re_matches(refusal_pattern.clone(), text),
+                    .None => false,
+                } || match details.clone() {
+                    .Some(text) => re_matches(refusal_pattern.clone(), text),
+                    .None => false,
+                }
+                if refused {
+                    return Curated {
+                        known: .Some("This agent does not accept the MCP servers T3 Code sends, so T3 Code cannot open a session with it. The agent has to add support for them.".clone()),
+                        category: cat_now,
+                    }
+                }
+            }
+            if code == .Some(-32000i64) {
+                return Curated {
+                    known: .Some("The provider needs you to sign in. Sign in from its provider settings or with its own CLI or app, then retry the turn.".clone()),
+                    category: cat_now,
+                }
+            }
+        }
+        if tag == "ContextHandoffDeliveryUncertainError" {
+            return Curated {
+                known: .Some("T3 could not confirm whether conversation history reached the provider. Retry the turn to recover the session.".clone()),
+                category: cat_now,
+            }
+        }
+        if tag == "ProviderAdapterProtocolError" {
+            let typed_reason: Option<str> = string_field(current.clone(), "reason")
+            match typed_reason {
+                .Some(r) => {
+                    if category.is_some() && reason.is_none() {
+                        match failure_reason_text(r) {
+                            .Some(text) => reason = .Some(text),
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        match simple_category(tag) {
+            .Some(c) => {
+                category = .Some(c)
+                reason = .None
+            },
+            .None => (),
+        }
+        match provider_core.support.get(current.clone(), "cause") {
+            .Some(next) => current = next,
+            .None => break,
+        }
+    }
+    Curated { known: .None, category: category_message(category, reason) }
+}
+
+/// The curated message of a domain error in a failure's cause chain, if any.
+pub fn known_provider_failure_message(cause: Option<std.json.Value>) -> Option<str> {
+    curated_cause_messages(cause).known
+}
+
+// ---------------------------------------------------------------------------
+// Redaction and bounded text
+// ---------------------------------------------------------------------------
+
+fn redact_url(matched: str) -> str {
+    let trailing: str = ""
+    let re = try { regex.compile_pcre(r"[),.;!?]+$")? } catch { regex.Refused { .. } => return "[REDACTED_URL]".clone() }
+    match re.captures_at(matched.clone(), 0u64) {
+        .Some(caps) => {
+            match caps[0] {
+                .Some(span) => trailing = matched[span.lo..span.hi].clone(),
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let candidate: str = if trailing.len == 0u64 {
+        matched.clone()
+    } else {
+        matched[0u64..matched.len - trailing.len].clone()
+    }
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(candidate)?) } catch { std.Malformed { .. } => .None }
+    match parsed {
+        .None => "[REDACTED_URL]".clone(),
+        .Some(url) => {
+            let host_part: str = url.host.clone()
+            match url.port {
+                .Some(port) => {
+                    let default_port: bool = (url.scheme == "https" && port == 443u16)
+                        || (url.scheme == "http" && port == 80u16)
+                        || (url.scheme == "ws" && port == 80u16)
+                        || (url.scheme == "wss" && port == 443u16)
+                        || (url.scheme == "ftp" && port == 21u16)
+                    if !default_port {
+                        host_part = "${url.host}:${port}"
+                    }
+                },
+                .None => (),
+            }
+            let path_part: str = if url.path.len == 0u64 { "/".clone() } else { url.path.clone() }
+            "${url.scheme}://${host_part}${path_part}${trailing}"
+        },
+    }
+}
+
+fn replace_unsafe_control_characters(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < value.len {
+        let len: u64 = shared.text.scalar_len_at(value, i)
+        let cp: u32 = shared.text.scalar_at(value, i)
+        if cp <= 0x08u32 || (cp >= 0x0bu32 && cp <= 0x0cu32) || (cp >= 0x0eu32 && cp <= 0x1fu32) || cp == 0x7fu32 {
+            std.text.push(mut out, " ")
+        } else {
+            std.text.push(mut out, value[i..i + len].clone())
+        }
+        i = i + len
+    }
+    out
+}
+
+fn redact_urls(text: str) -> str {
+    let pattern: str = r#"(?i)\bhttps?:\/\/[^\s<>"']+"#
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return text.clone() }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let last: u64 = 0u64
+    while pos <= text.len {
+        match re.captures_at(text.clone(), pos) {
+            .None => break,
+            .Some(caps) => {
+                match caps[0] {
+                    .Some(span) => {
+                        std.text.push(mut out, text[last..span.lo].clone())
+                        std.text.push(mut out, redact_url(text[span.lo..span.hi].clone()))
+                        last = span.hi
+                        if span.hi > pos { pos = span.hi } else { pos = pos + 1u64 }
+                    },
+                    .None => break,
+                }
+            },
+        }
+    }
+    std.text.push(mut out, text[last..text.len].clone())
+    out
+}
+
+fn replace_bearer(text: str) -> str {
+    let pattern: str = r#"(?i)\b(Bearer|Basic)\s+[^\s,;]+"#
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return text.clone() }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let last: u64 = 0u64
+    while pos <= text.len {
+        match re.captures_at(text.clone(), pos) {
+            .None => break,
+            .Some(caps) => {
+                match caps[0] {
+                    .Some(span) => {
+                        std.text.push(mut out, text[last..span.lo].clone())
+                        match caps[1] {
+                            .Some(prefix) => {
+                                std.text.push(mut out, text[prefix.lo..prefix.hi].clone())
+                                std.text.push(mut out, " [REDACTED]".clone())
+                            },
+                            .None => std.text.push(mut out, "[REDACTED]".clone()),
+                        }
+                        last = span.hi
+                        if span.hi > pos { pos = span.hi } else { pos = pos + 1u64 }
+                    },
+                    .None => break,
+                }
+            },
+        }
+    }
+    std.text.push(mut out, text[last..text.len].clone())
+    out
+}
+
+fn replace_json_secret(text: str) -> str {
+    let pattern: str = r#"(?i)(["'][\w-]*(?:access[_-]?token|api[_-]?key|authorization|credential|password|secret|token)["']\s*:\s*["'])[^"']*(["'])"#
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return text.clone() }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let last: u64 = 0u64
+    while pos <= text.len {
+        match re.captures_at(text.clone(), pos) {
+            .None => break,
+            .Some(caps) => {
+                match caps[0] {
+                    .Some(span) => {
+                        std.text.push(mut out, text[last..span.lo].clone())
+                        if caps.len() >= 3u64 {
+                            match (caps[1], caps[2]) {
+                                (.Some(one), .Some(two)) => {
+                                    std.text.push(mut out, text[one.lo..one.hi].clone())
+                                    std.text.push(mut out, "[REDACTED]".clone())
+                                    std.text.push(mut out, text[two.lo..two.hi].clone())
+                                },
+                                _ => std.text.push(mut out, "[REDACTED]".clone()),
+                            }
+                        } else {
+                            std.text.push(mut out, "[REDACTED]".clone())
+                        }
+                        last = span.hi
+                        if span.hi > pos { pos = span.hi } else { pos = pos + 1u64 }
+                    },
+                    .None => break,
+                }
+            },
+        }
+    }
+    std.text.push(mut out, text[last..text.len].clone())
+    out
+}
+
+fn replace_kv_secret(text: str) -> str {
+    let pattern: str = r#"(?i)((?<![\w-])[\w-]*(?:access[_-]?token|api[_-]?key|authorization|credential|password|secret|token)\b\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)"#
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return text.clone() }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let last: u64 = 0u64
+    while pos <= text.len {
+        match re.captures_at(text.clone(), pos) {
+            .None => break,
+            .Some(caps) => {
+                match caps[0] {
+                    .Some(span) => {
+                        std.text.push(mut out, text[last..span.lo].clone())
+                        match caps[1] {
+                            .Some(prefix) => {
+                                std.text.push(mut out, text[prefix.lo..prefix.hi].clone())
+                                std.text.push(mut out, "[REDACTED]".clone())
+                            },
+                            .None => std.text.push(mut out, "[REDACTED]".clone()),
+                        }
+                        last = span.hi
+                        if span.hi > pos { pos = span.hi } else { pos = pos + 1u64 }
+                    },
+                    .None => break,
+                }
+            },
+        }
+    }
+    std.text.push(mut out, text[last..text.len].clone())
+    out
+}
+
+fn replace_sk_keys(text: str) -> str {
+    let pattern: str = r"\bsk-[A-Za-z0-9_-]{16,}\b"
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return text.clone() }
+    let out: str = ""
+    let pos: u64 = 0u64
+    let last: u64 = 0u64
+    while pos <= text.len {
+        match re.captures_at(text.clone(), pos) {
+            .None => break,
+            .Some(caps) => {
+                match caps[0] {
+                    .Some(span) => {
+                        std.text.push(mut out, text[last..span.lo].clone())
+                        std.text.push(mut out, "[REDACTED]".clone())
+                        last = span.hi
+                        if span.hi > pos { pos = span.hi } else { pos = pos + 1u64 }
+                    },
+                    .None => break,
+                }
+            },
+        }
+    }
+    std.text.push(mut out, text[last..text.len].clone())
+    out
+}
+
+fn redact_provider_failure_text(value: str) -> str {
+    let text: str = replace_unsafe_control_characters(value)
+    text = redact_urls(text)
+    text = replace_bearer(text)
+    text = replace_json_secret(text)
+    text = replace_kv_secret(text)
+    text = replace_sk_keys(text)
+    provider_core.support.js_trim(text)
+}
+
+pub fn bounded_provider_failure_text(value: str, max_length: i64) -> str {
+    let redacted: str = redact_provider_failure_text(value)
+    if provider_core.support.utf16_len(redacted.clone()) <= max_length.to_u64() {
+        return redacted
+    }
+    "${provider_core.support.grapheme_prefix(redacted, max_length - 1i64)}…"
+}
+
+pub fn trusted_verification_url(value: Option<str>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed: str = provider_core.support.js_trim(raw)
+            if trimmed.len == 0u64 { return .None }
+            if provider_core.support.utf16_len(trimmed.clone()) > 4096u64 { return .None }
+            let pattern: str = r"^https:\/\/accounts\.google\.com\/(?:v3\/)?signin\/continue\?[^\s\p{Cc}\\#]+$"
+            if re_matches(pattern, trimmed.clone()) { .Some(trimmed) } else { .None }
+        },
+    }
+}
+
+/// Builds the curated OrchestrationV2ProviderFailure JSON for a failure.
+pub fn make_provider_failure(input: ProviderFailureInput) -> std.json.Value {
+    let curated: Curated = curated_cause_messages(input.cause.clone())
+    let input_message: Option<str> = input.message.clone()
+    let request_too_large: bool = match input_message.clone() {
+        .Some(text) => re_matches(r"(?i)^\s*(?:(?:API Error|Error|HTTP|status)(?:\s*:)?\s*)?413\b", text.clone())
+            || re_matches(r"\b(?:Request Entity|Payload|Content) Too Large\b", text),
+        .None => false,
+    }
+    let quoted: Option<str> = match input.quoted_from.clone() {
+        .Some(from) => match input_message.clone() {
+            .Some(text) => {
+                let trimmed: str = provider_core.support.js_trim(text)
+                if trimmed.len > 0u64 { .Some("${from}: ${trimmed}") } else { input_message.clone() }
+            },
+            .None => .None,
+        },
+        .None => input_message.clone(),
+    }
+    let raw_message: str = if request_too_large {
+        REQUEST_TOO_LARGE_MESSAGE.clone()
+    } else {
+        match quoted {
+            .Some(text) => text,
+            .None => match curated.known.clone() {
+                .Some(text) => text,
+                .None => match curated.category.clone() {
+                    .Some(text) => text,
+                    .None => DEFAULT_PROVIDER_FAILURE_MESSAGE.clone(),
+                },
+            },
+        }
+    }
+    let message: str = bounded_provider_failure_text(raw_message, MAX_PROVIDER_FAILURE_MESSAGE_LENGTH)
+    if message.len == 0u64 { message = DEFAULT_PROVIDER_FAILURE_MESSAGE.clone() }
+
+    let raw_code: Option<str> = match input.code.clone() {
+        .Some(code) => .Some(code),
+        .None => match input.cause.clone() {
+            .Some(cause) => match string_field(cause, "code") {
+                .Some(code) => .Some(code),
+                .None => curated.code.clone(),
+            },
+            .None => curated.code.clone(),
+        },
+    }
+    let code: Option<str> = match raw_code {
+        .None => .None,
+        .Some(raw) => {
+            let bounded: str = bounded_provider_failure_text(raw, MAX_PROVIDER_FAILURE_CODE_LENGTH)
+            if bounded.len == 0u64 { .None } else { .Some(bounded) }
+        },
+    }
+    let failure_class: str = match curated.class.clone() {
+        .Some(c) => c,
+        .None => match input.class.clone() {
+            .Some(c) => c,
+            .None => "unknown".clone(),
+        },
+    }
+    let reset_at: Option<str> = match input.reset_at.clone() {
+        .Some(r) => .Some(r),
+        .None => curated.reset_at.clone(),
+    }
+    let verification_url: Option<str> = trusted_verification_url(input.verification_url.clone())
+
+    let out: std.json.Value = provider_core.support.obj_with([
+        ("class", provider_core.support.str_val(failure_class.clone())),
+        ("message", provider_core.support.str_val(message.clone())),
+        ("code", match code.clone() {
+            .Some(c) => provider_core.support.str_val(c),
+            .None => std.json.Value.Null,
+        }),
+        ("retryable", if request_too_large {
+            provider_core.support.bool_val(false)
+        } else {
+            match input.retryable {
+                .Some(b) => provider_core.support.bool_val(b),
+                .None => std.json.Value.Null,
+            }
+        }),
+    ])
+    let out: std.json.Value = out
+    if failure_class == "usage_limit" {
+        match reset_at {
+            .Some(text) => match provider_core.support.parse_iso(text) {
+                .Some(ms) => {
+                    out = provider_core.support.set_key(out, "resetAt", provider_core.support.str_val(provider_core.support.format_iso(ms)))
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    match verification_url {
+        .Some(url) => {
+            out = provider_core.support.set_key(out, "verificationUrl", provider_core.support.str_val(url))
+        },
+        .None => (),
+    }
+    out
+}
