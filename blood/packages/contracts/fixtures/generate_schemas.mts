@@ -30,6 +30,7 @@ const TARGET_MODULES = [
   "keybindings",
   "managedPolicy",
   "clientRpcPermissions",
+  "orchestrationV2",
 ] as const;
 const TARGET_MODULE_SET = new Set<string>(TARGET_MODULES);
 const EXTRA_ROOT_NAMES = [
@@ -54,6 +55,24 @@ const STRIPPED_FIELDS: Record<string, string[]> = {
   "managedPolicy.ManagedPolicyLimits": ["telemetry"],
   "managedPolicy.ManagedPolicySummaryLimits": ["telemetry"],
 };
+
+const STRIPPED_VARIANT_FIELDS: Record<string, string[]> = {
+  feedback_request: ["preview", "conversationTrace", "feedbackStatus"],
+  "feedback_request.record": ["preview", "conversationTrace", "feedbackStatus"],
+};
+
+function stripTelemetryVariants(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => stripTelemetryVariants(item));
+  if (value === null || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  const strip = typeof record.type === "string" ? STRIPPED_VARIANT_FIELDS[record.type] : undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (strip && strip.includes(key)) continue;
+    out[key] = stripTelemetryVariants(entry);
+  }
+  return out;
+}
 
 function writeJson(name: string, data: unknown) {
   writeFileSync(join(here, name), JSON.stringify(data, null, 2) + "\n");
@@ -256,6 +275,7 @@ const STR_CHECK = {
   UrlHttpNoAuth: 3,
   DeviceHostId: 4,
   McpServerName: 5,
+  NoControlChars: 6,
 } as const;
 const PATTERN = {
   None: 0,
@@ -281,6 +301,12 @@ const PATTERN = {
   ModelRoute: 20,
   DateDay: 21,
   HttpsUrl: 22,
+  GoogleVerificationUrl: 23,
+  IdChars: 24,
+  KebabSlug: 25,
+  Monogram: 26,
+  ContextKind: 27,
+  UnknownComposerContextKind: 28,
 } as const;
 const ARRAY_CHECK = { None: 0, Attachments: 1, SpeechCustomWords: 2, UniqueHostIds: 3 } as const;
 const OBJECT_CHECK = {
@@ -290,6 +316,10 @@ const OBJECT_CHECK = {
   EasHostIdle: 3,
   ViewportArea: 4,
   SnapShotAccessibility: 5,
+  TerminalLineRange: 6,
+  LimitRecoveryUpdate: 7,
+  IndexRange: 8,
+  AssistantCitation: 9,
 } as const;
 const TRANSFORM = {
   Default: 0,
@@ -310,6 +340,16 @@ const TRANSFORM = {
   DurationFromMillis: 15,
   SparseServerSettings: 16,
   Defect: 17,
+  BackgroundTaskSubagent: 18,
+  BackgroundCommandKind: 19,
+  KindUnionFallback: 20,
+  UnknownUnionMember: 21,
+  ProjectIconLegacy: 22,
+  CompactShellWire: 23,
+  RecordIdTable: 24,
+  FcUnionArray: 25,
+  ProjectedTurnItemArray: 26,
+  UnknownThreadStreamEvent: 27,
 } as const;
 
 const B = (value: unknown) => JSON.stringify(value);
@@ -342,6 +382,12 @@ const PATTERN_SOURCES: Array<[string, number]> = [
   ["^[^\\p{Cc}]+$", PATTERN.NoControlChars],
   ["^(?!openrouter\\/)[a-z\\d][a-z\\d.-]*\\/[a-z\\d][a-z\\d._-]*$", PATTERN.ModelRoute],
   ["^\\d{4}-\\d{2}-\\d{2}$", PATTERN.DateDay],
+  ["^https:\\/\\/accounts\\.google\\.com\\/(?:v3\\/)?signin\\/continue\\?[^\\s\\p{Cc}\\\\#]+$", PATTERN.GoogleVerificationUrl],
+  ["^[a-zA-Z0-9_-]+$", PATTERN.IdChars],
+  ["^[a-z0-9]+(?:-[a-z0-9]+)*$", PATTERN.KebabSlug],
+  ["^[\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}\\u200c\\u200d]*$", PATTERN.Monogram],
+  ["^[a-z][a-z0-9-]{0,39}$", PATTERN.ContextKind],
+  ["^(?!(?:image|file|terminal|element|preview-annotation|review-comment|mention|skill|thread|environment|response)$)", PATTERN.UnknownComposerContextKind],
 ];
 const PATTERN_SAMPLE: Record<number, string> = {
   [PATTERN.None]: "x",
@@ -367,6 +413,12 @@ const PATTERN_SAMPLE: Record<number, string> = {
   [PATTERN.ModelRoute]: "openai/gpt",
   [PATTERN.DateDay]: "2026-01-01",
   [PATTERN.HttpsUrl]: "https://example.com",
+  [PATTERN.GoogleVerificationUrl]: "https://accounts.google.com/signin/continue?x",
+  [PATTERN.IdChars]: "abc",
+  [PATTERN.KebabSlug]: "abc",
+  [PATTERN.Monogram]: "abc",
+  [PATTERN.ContextKind]: "abc",
+  [PATTERN.UnknownComposerContextKind]: "future-kind",
 };
 
 function srcText(fn: any): string {
@@ -408,6 +460,18 @@ function classifyLink(link: any): string {
   if (D.includes("isJson(input)")) return "JsonDecl";
   if (D.includes("isTelemetryTier")) return "TelemetryTier";
   if (D.includes("Option.some(t)") && D.includes("()=>")) return "Passthrough";
+  if (D.includes("avalidUTCDateTimestring")) return "DateTimeDecl";
+  if (D.includes('kind:"subagent"') && D.includes("childThreadId") && srcText(tr.encode).replace(/\s+/g, "").includes('work:"subagent"')) return "BackgroundTaskSubagent";
+  if (D === "()=>to" && srcText(tr.encode).replace(/\s+/g, "") === "()=>literal") return "BackgroundCommandKind";
+  if (D.includes('kind:"background_task"') && srcText(tr.encode).replace(/\s+/g, "").includes("Effect.fail")) return "KindUnionFallback";
+  if (D.includes("newUnknownUnionMember(")) return "UnknownUnionMember";
+  if (D.includes("fromLegacyMonogram") || D.includes('icon.kind!=="lucide"')) return "ProjectIconLegacy";
+  if (D.includes("raw.compactShell===true") && D.includes("expandSnapshotStrings")) return "CompactShellWire";
+  if (D.includes("expandRecordIds") && D.includes("raw.ids")) return "RecordIdTable";
+  if (D.includes("values.filter((value)=>!isUnknownUnionMember(value))")) return "FcUnionArray";
+  if (D.includes("rows.filter((projected)=>!isUnknownUnionMember((projected).item)")) return "ProjectedTurnItemArray";
+  if (D === "functionNumber(){[nativecode]}") return "JsonNumber";
+  if (D.includes('kind:"unknown-event"') && D.includes("eventType")) return "UnknownThreadStreamEvent";
   return `Unknown(${D.slice(0, 80)})`;
 }
 
@@ -431,7 +495,7 @@ function defaultParamJson(link: any): string {
 
 const customCheckOf = (ast: any): any[] => (ast.checks ?? []).filter((c: any) => !c.annotations?.representation);
 
-function stringSpec(ast: any) {
+function stringSpec(ast: any, allowBareFilter = false) {
   let minLen = 0;
   let maxLen = 0;
   let pattern: number = PATTERN.None;
@@ -456,12 +520,14 @@ function stringSpec(ast: any) {
   }
   for (const check of customCheckOf(ast)) {
     const expected = check.annotations?.expected;
+    if (allowBareFilter && check._tag === "Filter" && check.annotations === undefined) continue;
     if (expected === "a non-blank string") custom = STR_CHECK.NonBlank;
     else if (expected === "an https URL") custom = STR_CHECK.HttpsUrl;
     else if (expected === undefined) {
       if (pattern === PATTERN.McpServerName && maxLen === 48) custom = STR_CHECK.McpServerName;
       else if (pattern === PATTERN.ProviderSlug && maxLen === 128) custom = STR_CHECK.DeviceHostId;
       else if (maxLen === 2048) custom = STR_CHECK.UrlHttpNoAuth;
+      else if (maxLen === 64) custom = STR_CHECK.NoControlChars;
       else throw new Error(`unknown custom string check pattern=${pattern} max=${maxLen}`);
     } else {
       throw new Error(`unknown custom string expected ${JSON.stringify(expected)}`);
@@ -547,15 +613,23 @@ function arrayCheckOf(ast: any): number {
   return ARRAY_CHECK.None;
 }
 
-function objectCheckOf(ast: any): number {
+function objectCheckOf(ast: any, allowBareFilter = false): number {
   for (const check of customCheckOf(ast)) {
     const expected = check.annotations?.expected;
+    if (allowBareFilter && check._tag === "Filter" && check.annotations === undefined) {
+      const p = (ast.propertySignatures ?? []).map((x: any) => String(x.name));
+      if (p.includes("type") && p.includes("payload")) continue;
+    }
     if (typeof expected === "string" && expected.startsWith("a policy with either")) return OBJECT_CHECK.ManagedPolicyRemoteExclusive;
     if (expected !== undefined) throw new Error(`unknown object custom expected ${JSON.stringify(expected)}`);
     const props = (ast.propertySignatures ?? []).map((p: any) => String(p.name));
     if (props.includes("idleMinutes") && props.includes("maxSessionMinutes")) return OBJECT_CHECK.EasHostIdle;
     if (props.includes("width") && props.includes("height")) return OBJECT_CHECK.ViewportArea;
     if (props.includes("key") && props.includes("metaKey")) return OBJECT_CHECK.SnapShotKeyChord;
+    if (props.includes("lineStart") && props.includes("lineEnd")) return OBJECT_CHECK.TerminalLineRange;
+    if (props.includes("resetAt") && props.includes("autoResume") && props.includes("snooze")) return OBJECT_CHECK.LimitRecoveryUpdate;
+    if (props.includes("startIndex") && props.includes("endIndex")) return OBJECT_CHECK.IndexRange;
+    if (props.includes("start") && props.includes("end") && props.includes("prefix") && props.includes("suffix")) return OBJECT_CHECK.AssistantCitation;
     throw new Error(`unknown object custom check props=${props.join(",")}`);
   }
   return OBJECT_CHECK.None;
@@ -588,6 +662,9 @@ type ConvertCtx = {
   rootAst: any;
   rootName: string;
   stripFields: string[];
+  variantStrip: Record<string, string[]>;
+  allowBareFilter: boolean;
+  unknownTag: { tag: string; knownKinds: string[] } | undefined;
   stack: Map<any, string>;
 };
 
@@ -611,6 +688,28 @@ function refExpr(ast: any, ctx: ConvertCtx): string | null {
   if (STRIPPED_SCHEMA_SET.has(canonical)) throw new Error(`references stripped schema ${canonical} from ${ctx.rootName}`);
   ensureNeededName(canonical);
   return `refn(${B(canonical)})`;
+}
+
+function findUnknownTag(ast: any, depth = 0): string | undefined {
+  if (!ast || typeof ast !== "object" || depth > 8) return undefined;
+  if (ast._tag === "Declaration") {
+    for (const l of realLinks(ast)) {
+      if (classifyLink(l) === "UnknownUnionMember" && l.to?._tag === "Objects") {
+        const p = (l.to.propertySignatures ?? [])[0];
+        if (p) return String(p.name);
+      }
+    }
+  }
+  for (const key of ["types", "rest", "propertySignatures"]) {
+    const arr = ast[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        const found = findUnknownTag(item?.type ?? item, depth + 1);
+        if (found !== undefined) return found;
+      }
+    }
+  }
+  return undefined;
 }
 
 function convertAst(ast: any, ctx: ConvertCtx, ownerPath: string): string {
@@ -638,6 +737,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
     const ann = ast.annotations ?? {};
     if (rep === "effect/schema/DateTimeUtc") {
       node = `strn(0u64, 0u64, ${PATTERN.None}u64, ${STR_CHECK.None}u64, ${TRIM.DateTimeUtc}u64)`;
+      if (links[0] && classifyLink(links[0]) === "DateTimeDecl") startLink = 1;
     } else if (rep === "effect/schema/Json") {
       node = "n_unknown()";
     } else if (rep === "effect/schema/Duration") {
@@ -650,6 +750,14 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
       if (!redactedLink || classifyLink(redactedLink) !== "RedactedDecl") throw new Error(`unexpected Redacted declaration at ${ownerPath}`);
       node = convertAst(redactedLink.to, ctx, ownerPath + ">redacted");
       startLink = 1;
+    } else if (links[0] && classifyLink(links[0]) === "UnknownUnionMember") {
+      const prevAllow = ctx.allowBareFilter;
+      ctx.allowBareFilter = true;
+      try {
+        node = convertAst(links[0].to, ctx, ownerPath + ">unknown");
+      } finally {
+        ctx.allowBareFilter = prevAllow;
+      }
     } else if (typeof ast.run === "function" && String(ast.run).includes("isClassValue") && ast.typeParameters?.[0]) {
       const classLink = links[0];
       if (classLink && classifyLink(classLink) === "ClassDecl") startLink = 1;
@@ -660,7 +768,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
       throw new Error(`unknown Declaration at ${ownerPath}: rep=${rep} run=${String(ast.run).replace(/\s+/g, " ").slice(0, 80)}`);
     }
   } else if (tag === "String") {
-    const spec = stringSpec(ast);
+    const spec = stringSpec(ast, ctx.allowBareFilter);
     node = `strn(${u64(spec.minLen)}, ${u64(spec.maxLen)}, ${spec.pattern}u64, ${spec.custom}u64, ${TRIM.Raw}u64)`;
   } else if (tag === "Number") {
     const spec = numberSpec(ast);
@@ -724,9 +832,15 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
     const stripped = ctx.stripFields;
     ctx.stripFields = [];
     try {
-      const props = (ast.propertySignatures ?? []).filter((p: any) => !stripped.includes(String(p.name)));
+      let variantFields: string[] = [];
+      const typeProp = (ast.propertySignatures ?? []).find((p: any) => String(p.name) === "type");
+      if (typeProp && typeProp.type?._tag === "Literal" && typeof typeProp.type.literal === "string") {
+        variantFields = ctx.variantStrip[typeProp.type.literal] ?? [];
+      }
+      const stripAll = [...stripped, ...variantFields];
+      const props = (ast.propertySignatures ?? []).filter((p: any) => !stripAll.includes(String(p.name)));
       const indexSigs = ast.indexSignatures ?? [];
-      const check = objectCheckOf(ast);
+      const check = objectCheckOf(ast, ctx.allowBareFilter);
       if (props.length === 0 && indexSigs.length === 1) {
         const idx = indexSigs[0];
         const keyNode = convertAst(idx.parameter, ctx, ownerPath + "[k]");
@@ -758,6 +872,40 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
     const check = unionCheckOf(ast);
     const hasFcOptional = links.some((l: any) => classifyLink(l) === "FcOptional");
     const members: any[] = ast.types ?? [];
+    const unknownMemberSet = new Set<any>();
+    let unknownTagName: string | undefined;
+    let unknownKnownKinds: string[] = [];
+    for (const m of members) {
+      if (m._tag !== "Declaration") continue;
+      const ml = realLinks(m).find((l: any) => classifyLink(l) === "UnknownUnionMember");
+      if (!ml || ml.to?._tag !== "Objects") continue;
+      const tagProp = (ml.to.propertySignatures ?? [])[0];
+      if (!tagProp) continue;
+      unknownMemberSet.add(m);
+      unknownTagName = String(tagProp.name);
+    }
+    if (unknownTagName !== undefined) {
+      const known: string[] = [];
+      for (const m of members) {
+        if (unknownMemberSet.has(m)) continue;
+        if (m._tag !== "Objects") continue;
+        const kp = (m.propertySignatures ?? []).find((p: any) => String(p.name) === unknownTagName);
+        if (kp?.type?._tag === "Literal" && typeof kp.type.literal === "string") known.push(kp.type.literal);
+      }
+      unknownKnownKinds = known;
+    }
+    const convertMember = (m: any, path: string): string => {
+      if (unknownMemberSet.has(m)) {
+        const prev = ctx.unknownTag;
+        ctx.unknownTag = { tag: unknownTagName!, knownKinds: unknownKnownKinds };
+        try {
+          return convertAst(m, ctx, path);
+        } finally {
+          ctx.unknownTag = prev;
+        }
+      }
+      return convertAst(m, ctx, path);
+    };
     const isPlainOptional =
       ast.context?.isOptional === true &&
       !hasFcOptional &&
@@ -767,7 +915,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
       if (rest.length === 1) {
         node = `optn(${convertAst(rest[0], ctx, ownerPath + "|")})`;
       } else {
-        const unionMembers = rest.map((m: any) => convertAst(m, ctx, ownerPath + "|"));
+        const unionMembers = rest.map((m: any) => convertMember(m, ownerPath + "|"));
         node = `unin([${unionMembers.join(", ")}], ${check}u64)`;
       }
     } else if (hasFcOptional) {
@@ -784,7 +932,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
         const hasTemplate = members.some((m: any) => m._tag === "TemplateLiteral");
         if (hasTemplate) {
           const literalValues = members.filter((m: any) => m._tag === "Literal" && typeof m.literal === "string").map((m: any) => m.literal);
-          const other = members.filter((m: any) => !(m._tag === "Literal" && typeof m.literal === "string")).map((m: any) => convertAst(m, ctx, ownerPath + "|"));
+          const other = members.filter((m: any) => !(m._tag === "Literal" && typeof m.literal === "string")).map((m: any) => convertMember(m, ownerPath + "|"));
           const out = [];
           if (literalValues.length > 0) out.push(`lits([${literalValues.map((v: string) => B(v)).join(", ")}])`);
           out.push(...other);
@@ -803,7 +951,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
               pendingLiterals.push(m.literal);
             } else {
               flush();
-              parts.push(convertAst(m, ctx, ownerPath + "|"));
+              parts.push(convertMember(m, ownerPath + "|"));
             }
           }
           flush();
@@ -921,6 +1069,129 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
         node = `trn(${TRANSFORM.BinaryPathFallback}u64, [${node}, ${source}], ${B(fallback)})`;
         break;
       }
+      case "DateTimeDecl":
+        throw new Error(`DateTimeDecl link not consumed at ${ownerPath}`);
+      case "JsonNumber":
+        break;
+      case "UnknownUnionMember": {
+        if (!ctx.unknownTag) throw new Error(`UnknownUnionMember link outside union at ${ownerPath}`);
+        const param = JSON.stringify(ctx.unknownTag);
+        node = `trn(${TRANSFORM.UnknownUnionMember}u64, [${node}], ${B(param)})`;
+        break;
+      }
+      case "ProjectIconLegacy": {
+        const encoded = convertAst(link.to, ctx, ownerPath + ">encoded");
+        node = `trn(${TRANSFORM.ProjectIconLegacy}u64, [${node}, ${encoded}], "")`;
+        break;
+      }
+      case "CompactShellWire": {
+        const targetMap: Record<string, string> = {
+          "orchestrationV2.OrchestrationV2ShellHttpSnapshot": "shell_http_snapshot",
+          "orchestrationV2.OrchestrationV2ArchivedShellSnapshot": "archived_shell_snapshot",
+          "orchestrationV2.OrchestrationV2ThreadFamily": "thread_family",
+          "orchestrationV2.OrchestrationV2OlderSettledThreadsPage": "older_settled_threads_page",
+          "orchestrationV2.OrchestrationV2ShellStreamItem": "shell_stream_item",
+        };
+        const target = targetMap[ctx.rootName];
+        if (!target) throw new Error(`CompactShellWire target unknown for ${ctx.rootName} at ${ownerPath}`);
+        node = `trn(${TRANSFORM.CompactShellWire}u64, [${node}], ${B(target)})`;
+        break;
+      }
+      case "UnknownThreadStreamEvent": {
+        const prevAllow = ctx.allowBareFilter;
+        ctx.allowBareFilter = true;
+        let encoded: string;
+        try {
+          encoded = convertAst(link.to, ctx, ownerPath + ">encoded");
+        } finally {
+          ctx.allowBareFilter = prevAllow;
+        }
+        const knownEventTypes: string[] = [];
+        const dom = entryByName.get("orchestrationV2.OrchestrationV2DomainEvent");
+        for (const m of dom?.ast?.types ?? []) {
+          if (m._tag !== "Objects") continue;
+          const tp = (m.propertySignatures ?? []).find((p: any) => String(p.name) === "type");
+          if (!tp) continue;
+          if (tp.type?._tag === "Literal" && typeof tp.type.literal === "string") knownEventTypes.push(tp.type.literal);
+          if (tp.type?._tag === "Union") {
+            for (const t of tp.type.types ?? []) if (t._tag === "Literal" && typeof t.literal === "string") knownEventTypes.push(t.literal);
+          }
+        }
+        const knownTurnItemTypes: string[] = [];
+        const ti = entryByName.get("orchestrationV2.OrchestrationV2TurnItem");
+        for (const m of ti?.ast?.types ?? []) {
+          if (m._tag !== "Objects") continue;
+          const tp = (m.propertySignatures ?? []).find((p: any) => String(p.name) === "type");
+          if (tp?.type?._tag === "Literal" && typeof tp.type.literal === "string") knownTurnItemTypes.push(tp.type.literal);
+        }
+        const param = JSON.stringify({ knownEventTypes, knownTurnItemTypes });
+        node = `trn(${TRANSFORM.UnknownThreadStreamEvent}u64, [${node}, ${encoded}], ${B(param)})`;
+        break;
+      }
+      case "FcUnionArray":
+      case "ProjectedTurnItemArray": {
+        const tag = findUnknownTag(link.to);
+        if (!tag) throw new Error(`${kind} link without unknown member tag at ${ownerPath}`);
+        const encoded = convertAst(link.to, ctx, ownerPath + ">encoded");
+        const code = kind === "FcUnionArray" ? TRANSFORM.FcUnionArray : TRANSFORM.ProjectedTurnItemArray;
+        node = `trn(${code}u64, [${node}, ${encoded}], ${B(JSON.stringify({ tag }))})`;
+        break;
+      }
+      case "RecordIdTable": {
+        const containerMap: Record<string, string> = {
+          "orchestrationV2.OrchestrationV2ThreadBoundedSnapshot": "projection",
+          "orchestrationV2.OrchestrationV2ThreadHistoryPage": "top",
+          "orchestrationV2.OrchestrationV2ThreadStreamItem": "stream_item",
+        };
+        const container = containerMap[ctx.rootName];
+        if (!container) throw new Error(`RecordIdTable container unknown for ${ctx.rootName} at ${ownerPath}`);
+        node = `trn(${TRANSFORM.RecordIdTable}u64, [${node}], ${B(container)})`;
+        break;
+      }
+      case "BackgroundTaskSubagent": {
+        const encoded = convertAst(link.to, ctx, ownerPath + ">encoded");
+        node = `trn(${TRANSFORM.BackgroundTaskSubagent}u64, [${node}, ${encoded}], "")`;
+        break;
+      }
+      case "BackgroundCommandKind": {
+        const encoded = convertAst(link.to, ctx, ownerPath + ">encoded");
+        node = `trn(${TRANSFORM.BackgroundCommandKind}u64, [${node}, ${encoded}], "")`;
+        break;
+      }
+      case "KindUnionFallback": {
+        const memberAsts: any[] = ast.types ?? [];
+        const knownKinds: string[] = [];
+        for (const m of memberAsts) {
+          let kind: string | undefined;
+          for (const ml of realLinks(m)) {
+            const to = ml.to;
+            if (to?._tag === "Literal" && typeof to.literal === "string") { kind = to.literal; break; }
+            if (to?._tag === "Objects") {
+              const kp = (to.propertySignatures ?? []).find((p: any) => String(p.name) === "kind");
+              if (kp?.type?._tag === "Literal" && typeof kp.type.literal === "string") { kind = kp.type.literal; break; }
+            }
+          }
+          if (kind === undefined && m._tag === "Objects") {
+            const kp = (m.propertySignatures ?? []).find((p: any) => String(p.name) === "kind");
+            if (kp?.type?._tag === "Literal" && typeof kp.type.literal === "string") kind = kp.type.literal;
+          }
+          if (kind === undefined) throw new Error(`KindUnionFallback member without kind at ${ownerPath}`);
+          knownKinds.push(kind);
+        }
+        const D = srcText(link.transformation.decode).replace(/\s+/g, "");
+        const copyFields = D.includes("taskId") && D.includes("parentTaskId") ? ["taskId", "runId", "description", "parentTaskId"] : [];
+        const prevAllow = ctx.allowBareFilter;
+        ctx.allowBareFilter = true;
+        let encoded: string;
+        try {
+          encoded = convertAst(link.to, ctx, ownerPath + ">unknown");
+        } finally {
+          ctx.allowBareFilter = prevAllow;
+        }
+        const param = JSON.stringify({ kind: "background_task", copyFields, knownKinds });
+        node = `trn(${TRANSFORM.KindUnionFallback}u64, [${node}, ${encoded}], ${B(param)})`;
+        break;
+      }
       case "DurationDecl":
         if (i !== 0) throw new Error(`DurationDecl link not first at ${ownerPath}`);
         break;
@@ -977,6 +1248,9 @@ function emitDescriptorForName(name: string, ast: any, stripFields: string[]) {
     rootAst: ast,
     rootName: name,
     stripFields: [...stripFields],
+    variantStrip: STRIPPED_VARIANT_FIELDS,
+    allowBareFilter: false,
+    unknownTag: undefined,
     stack: new Map([[ast, name]]),
   };
   const expr = convertAst(ast, ctx, name);
@@ -1028,15 +1302,15 @@ namespace contracts.schema_registry
 
 ${enumMapper("trim_of", ["Raw", "Trimmed", "TrimmedNonEmpty", "NonBlank", "CliArgs", "GitRef", "DateTimeUtc", "Redacted"], "contracts.schema_runtime.TrimKind")}
 
-${enumMapper("str_check_of", ["None", "NonBlank", "HttpsUrl", "UrlHttpNoAuth", "DeviceHostId", "McpServerName"], "contracts.schema_runtime.StrCheck")}
+${enumMapper("str_check_of", ["None", "NonBlank", "HttpsUrl", "UrlHttpNoAuth", "DeviceHostId", "McpServerName", "NoControlChars"], "contracts.schema_runtime.StrCheck")}
 
-${enumMapper("pattern_of", ["None", "LowerSlug", "ScriptId", "DriverSlug", "ProviderSlug", "EnvVarName", "NoNewlines", "HttpUrlPrefix", "LowerId", "ImageMime", "PngDataUrl", "NotImageOrFile", "AppId", "AutoCompactWindow", "GpuAccel", "McpServerName", "NoWhitespaceDash", "HttpUrlExact", "TimeHm", "NoControlChars", "ModelRoute", "DateDay", "HttpsUrl"], "contracts.schema_runtime.PatternKind")}
+${enumMapper("pattern_of", ["None", "LowerSlug", "ScriptId", "DriverSlug", "ProviderSlug", "EnvVarName", "NoNewlines", "HttpUrlPrefix", "LowerId", "ImageMime", "PngDataUrl", "NotImageOrFile", "AppId", "AutoCompactWindow", "GpuAccel", "McpServerName", "NoWhitespaceDash", "HttpUrlExact", "TimeHm", "NoControlChars", "ModelRoute", "DateDay", "HttpsUrl", "GoogleVerificationUrl", "IdChars", "KebabSlug", "Monogram", "ContextKind", "UnknownComposerContextKind"], "contracts.schema_runtime.PatternKind")}
 
 ${enumMapper("array_check_of", ["None", "Attachments", "SpeechCustomWords", "UniqueHostIds"], "contracts.schema_runtime.ArrayCheck")}
 
-${enumMapper("object_check_of", ["None", "ManagedPolicyRemoteExclusive", "SnapShotKeyChord", "EasHostIdle", "ViewportArea", "SnapShotAccessibility"], "contracts.schema_runtime.ObjectCheck")}
+${enumMapper("object_check_of", ["None", "ManagedPolicyRemoteExclusive", "SnapShotKeyChord", "EasHostIdle", "ViewportArea", "SnapShotAccessibility", "TerminalLineRange", "LimitRecoveryUpdate", "IndexRange", "AssistantCitation"], "contracts.schema_runtime.ObjectCheck")}
 
-${enumMapper("transform_of", ["Default", "DefaultKey", "FcOptional", "FcNullable", "FcArray", "OmittedWhenNull", "ModelSelection", "ProviderInstanceEnvVar", "ChatFileAttachment", "ProviderOptionSelections", "ConfirmQuit", "ReadAloudProvider", "LegacySourceControlWritingStyle", "BinaryPathFallback", "HiddenThreadTags", "DurationFromMillis", "SparseServerSettings", "Defect"], "contracts.schema_runtime.TransformKind")}
+${enumMapper("transform_of", ["Default", "DefaultKey", "FcOptional", "FcNullable", "FcArray", "OmittedWhenNull", "ModelSelection", "ProviderInstanceEnvVar", "ChatFileAttachment", "ProviderOptionSelections", "ConfirmQuit", "ReadAloudProvider", "LegacySourceControlWritingStyle", "BinaryPathFallback", "HiddenThreadTags", "DurationFromMillis", "SparseServerSettings", "Defect", "BackgroundTaskSubagent", "BackgroundCommandKind", "KindUnionFallback", "UnknownUnionMember", "ProjectIconLegacy", "CompactShellWire", "RecordIdTable", "FcUnionArray", "ProjectedTurnItemArray", "UnknownThreadStreamEvent"], "contracts.schema_runtime.TransformKind")}
 
 priv fn fld(move name: str, optional: bool, move node: contracts.schema_runtime.Node) -> contracts.schema_runtime.Field {
     contracts.schema_runtime.Field { name: name, optional: optional, node: node }
@@ -1475,10 +1749,10 @@ function makeValidVector(schemaName: string, raw: unknown, name: string, note?: 
   const decoded = tsDecode(entry.schema, raw);
   const encoded = tsEncode(entry.schema, decoded);
   const strip = strippedFor(schemaName);
-  const modelDecoded = stripRootFields(toModelJsonForAst(decoded, entry.ast), strip);
-  const modelEncoded = stripRootFields(toModelJson(encoded), strip);
+  const modelDecoded = stripTelemetryVariants(stripRootFields(toModelJsonForAst(decoded, entry.ast), strip));
+  const modelEncoded = stripTelemetryVariants(stripRootFields(toModelJson(encoded), strip));
   const redecoded = tsDecode(entry.schema, encoded);
-  const modelRoundtrip = stripRootFields(toModelJsonForAst(redecoded, entry.ast), strip);
+  const modelRoundtrip = stripTelemetryVariants(stripRootFields(toModelJsonForAst(redecoded, entry.ast), strip));
   const vector: ValidVector = {
     schema: schemaName,
     name,
@@ -1571,6 +1845,12 @@ const CURATED_VALID: Array<{ schema: string; name: string; input: unknown }> = [
   { schema: "settings.ClientSettingsSchema", name: "snap-both-shift", input: { snapShotShortcut: { kind: "both-shift-keys" } } },
   { schema: "settings.ClientSettingsSchema", name: "snap-modifier-pair", input: { snapShotShortcut: { kind: "modifier-pair", modifier: "meta" } } },
   { schema: "environment.ExecutionEnvironmentCapabilities", name: "fc-optional-invalid-dropped", input: { repositoryIdentity: true, serverInstallation: { kind: "future-manager" } } },
+  { schema: "orchestrationV2.OrchestrationV2LimitRecoveryUpdate", name: "auto-resume", input: { runId: "run-1", resetAt: "2026-01-01T00:00:00Z", autoResume: true } },
+  { schema: "orchestrationV2.OrchestrationV2LimitRecoveryUpdate", name: "snooze", input: { runId: "run-1", resetAt: "2026-01-01T00:00:00Z", snooze: false } },
+  { schema: "orchestrationV2.OrchestrationV2TurnItemJson", name: "feedback-request-stripped", input: { id: "ti-1", threadId: "thread-1", runId: null, nodeId: null, providerThreadId: null, providerTurnId: null, nativeItemRef: null, parentItemId: null, ordinal: 0, status: "completed", title: null, startedAt: null, completedAt: null, updatedAt: "2026-01-01T00:00:00.000Z", type: "feedback_request", preview: { kind: "bug", subject: "s", expected: "e", actual: "a", workaround: "w", trace: null }, feedbackStatus: "pending" } },
+  { schema: "orchestrationV2.OrchestrationV2PendingBackgroundTask", name: "unknown-kind-fallback", input: { kind: "future_kind", taskId: "task-1", description: "d" } },
+  { schema: "orchestrationV2.OrchestrationV2NotificationSource", name: "legacy-background-task", input: { kind: "background_task", work: "subagent", childThreadId: "thread-1" } },
+  { schema: "orchestrationV2.OrchestrationV2NotificationSource", name: "legacy-background-command", input: { kind: "background_command", commandCount: 2 } },
 ];
 for (const curated of CURATED_VALID) {
   try {
@@ -1619,6 +1899,14 @@ const CURATED_INVALID: Array<{ schema: string; name: string; input: unknown }> =
     input: { schemaVersion: 1, organization: "Acme", remote: { url: "http://example.com/p", publicKeys: ["k"] } },
   },
   { schema: "managedPolicy.ManagedPolicyDocument", name: "missing-org", input: { schemaVersion: 1 } },
+  { schema: "orchestrationV2.OrchestrationV2LimitRecoveryUpdate", name: "no-auto-resume-or-snooze", input: { runId: "run-1", resetAt: "2026-01-01T00:00:00Z" } },
+  { schema: "orchestrationV2.ThreadGroup", name: "bad-id-chars", input: { id: "bad id", name: "Group" } },
+  { schema: "orchestrationV2.OrchestrationV2ProviderFailure", name: "bad-verification-url", input: { class: "provider_error", message: "m", code: null, retryable: null, verificationUrl: "https://evil.example/x" } },
+  { schema: "orchestrationV2.OrchestrationV2PendingBackgroundTask", name: "known-kind-broken", input: { kind: "subagent", taskId: "task-1", childThreadId: 123 } },
+  { schema: "orchestrationV2.OrchestrationV2NotificationSource", name: "known-kind-broken", input: { kind: "subagent", childThreadId: 123 } },
+  { schema: "orchestrationV2.OrchestrationV2ThreadStreamItem", name: "known-event-type-broken", input: { kind: "event", sequence: 1, event: { type: "thread.created", payload: {} } } },
+  { schema: "orchestrationV2.OrchestrationV2TurnItemJson", name: "known-item-broken", input: { id: "ti-1", threadId: "thread-1", runId: null, nodeId: null, providerThreadId: null, providerTurnId: null, nativeItemRef: null, parentItemId: null, ordinal: 0, status: "completed", title: null, startedAt: null, completedAt: null, updatedAt: "2026-01-01T00:00:00.000Z", type: "system_notice", message: 123 } },
+  { schema: "orchestrationV2.OrchestrationV2TurnItemJson", name: "unknown-type-rejected", input: { id: "ti-1", threadId: "thread-1", runId: null, nodeId: null, providerThreadId: null, providerTurnId: null, nativeItemRef: null, parentItemId: null, ordinal: 0, status: "completed", title: null, startedAt: null, completedAt: null, updatedAt: "2026-01-01T00:00:00.000Z", type: "future_item", extra: true } },
 ];
 
 type InvalidVector = { schema: string; name: string; input: string; note?: string };
@@ -1653,10 +1941,14 @@ for (const entry of catalogJson.schemas) {
 }
 const canonicalTargetName = (plainName: string): string | undefined => {
   const cat = catalogEntryByPlain.get(plainName);
-  if (!cat) return undefined;
-  const moduleName = cat.file.replace(/\.ts$/, "");
-  const name = `${moduleName}.${plainName}`;
-  return targetNameSet.has(name) ? name : undefined;
+  if (cat) {
+    const moduleName = cat.file.replace(/\.ts$/, "");
+    const name = `${moduleName}.${plainName}`;
+    if (targetNameSet.has(name)) return name;
+  }
+  const prefixed = `orchestrationV2.OrchestrationV2${plainName}`;
+  if (targetNameSet.has(prefixed)) return prefixed;
+  return undefined;
 };
 
 const parityCatalog = {
@@ -1703,6 +1995,23 @@ for (const c of canonicalJson.cases) {
     continue;
   }
   try {
+    if (c.mode === "encode") {
+      const entry = entryByName.get(canonical);
+      if (!entry) throw new Error(`encode schema not found ${canonical}`);
+      const strip = strippedFor(canonical);
+      const modelEncoded = stripTelemetryVariants(stripRootFields(c.expectedEncoded, strip));
+      parityCases.push({
+        id: c.id,
+        schema: canonical,
+        mode: "encode",
+        input: JSON.stringify(stripTelemetryVariants(stripRootFields(c.encodeInput, strip))),
+        decoded: JSON.stringify(stripTelemetryVariants(stripRootFields(c.encodeInput, strip))),
+        encoded: JSON.stringify(modelEncoded),
+        expectedEncoded: JSON.stringify(modelEncoded),
+        strippedPaths: c.strippedPaths ?? [],
+      });
+      continue;
+    }
     const vector = makeValidVector(canonical, c.decodeInput, `parity:${c.id}`, c.note);
     const expectedEncodedCanonical = canonicalizeJson(c.expectedEncoded);
     const gotCanonical = canonicalizeJson(JSON.parse(vector.encoded));
@@ -1713,6 +2022,7 @@ for (const c of canonicalJson.cases) {
     parityCases.push({
       id: c.id,
       schema: canonical,
+      mode: "roundtrip",
       input: vector.input,
       decoded: vector.decoded,
       encoded: vector.encoded,
@@ -1751,6 +2061,67 @@ writeJson("schema_parity.json", {
   invalidCases: parityInvalidCases,
   functionVectors: parityFunctionVectors,
   skippedOutOfScope: skippedParity,
+});
+
+// ---------------------------------------------------------------------------
+// Orchestration-v2 catalog / JSON schema parity cross-check
+// ---------------------------------------------------------------------------
+
+const ovCatalog = JSON.parse(readFileSync(join(parityDir, "orchestration-v2-catalog.json"), "utf8"));
+const ovJsonSchemas = JSON.parse(readFileSync(join(parityDir, "orchestration-v2-json-schemas.json"), "utf8"));
+const ledgerJson = JSON.parse(readFileSync(join(parityDir, "..", "..", "ledger.json"), "utf8"));
+const ovJsonSchemaEntries: any[] = [];
+for (const [name, entry] of Object.entries(ovJsonSchemas.schemas)) {
+  const sc = (entry as any).schema;
+  if (Array.isArray(sc.anyOf)) {
+    const variants = sc.anyOf.map((m: any) => {
+      const props = Object.keys(m.properties ?? {});
+      const tp = m.properties?.type;
+      const types: string[] = tp?.enum ?? (tp?.const !== undefined ? [tp.const] : []);
+      return { types, fields: props };
+    });
+    ovJsonSchemaEntries.push({ name, kind: "union", variants });
+  } else {
+    ovJsonSchemaEntries.push({ name, kind: "struct", fields: Object.keys(sc.properties ?? {}) });
+  }
+}
+const ledgerStrip = ledgerJson.telemetryStripping;
+writeJson("orchestration_v2_parity.json", {
+  source: {
+    catalog: "parity/goldens/L1-contracts/orchestration-v2-catalog.json",
+    jsonSchemas: "parity/goldens/L1-contracts/orchestration-v2-json-schemas.json",
+    ledger: "parity/ledger.json",
+  },
+  counts: ovCatalog.counts,
+  commands: {
+    variants: ovCatalog.commands.variants.map((v: any) => ({ types: v.types, fields: v.fields })),
+    types: ovCatalog.commands.types,
+    internalTypes: ovCatalog.commands.internalTypes,
+    internalCommandExported: false,
+  },
+  events: {
+    variants: ovCatalog.events.variants.map((v: any) => ({ types: v.types, fields: v.fields, payloadRef: v.payloadRef })),
+    types: ovCatalog.events.types,
+    jsonTypes: ovCatalog.events.jsonTypes,
+  },
+  projection: {
+    fields: ovCatalog.projection.fields.map((f: any) => ({ name: f.name, schemaRef: f.schemaRef, tag: f.tag })),
+  },
+  exports: ovCatalog.exports.orchestrationV2.map((e: any) => e.name),
+  relatedExports: ovCatalog.exports.related.length,
+  jsonSchemas: ovJsonSchemaEntries,
+  stripped: {
+    variantFields: STRIPPED_VARIANT_FIELDS,
+    wsMethods: ["server.checkOtlpEndpoint", "server.setTelemetryTier", "server.reportClientError", "agentFeedback.answerRequest"],
+    schemaStripped: STRIPPED_SCHEMA_NAMES,
+    orchestrationV2StrippedSchemaNames: [],
+    ledger: {
+      rpcMethods: ledgerStrip.rpcMethods,
+      contractFiles: ledgerStrip.contractFiles,
+      strippedFieldsBySchemaKeys: Object.keys(ledgerStrip.strippedFieldsBySchema).sort(),
+      orchestrationV2StrippedFields: ledgerStrip.strippedFieldsBySchema["OrchestrationV2TurnItem"] ?? null,
+    },
+  },
 });
 console.log(`vectors: ${validVectors.length} valid, ${invalidVectors.length} invalid; parity: ${parityCases.length} canonical, ${parityInvalidCases.length} invalid, skipped ${skippedParity.length}`);
 
@@ -2312,5 +2683,413 @@ recordConstants("settings", [
   }
 }
 
+// --- orchestrationV2 ---
+{
+  recordConstants("orchestrationV2", [
+    "WORKSPACE_MISSING_ERROR_CODE",
+    "IDLE_COMPACTION_TEXT",
+    "RUN_STOPPED_BY_USER_REASON",
+    "RUN_STOPPED_BY_PROVIDER_REASON",
+    "CHECKPOINT_TOO_LARGE_NOTICE",
+    "ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES",
+    "ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE",
+    "SKILL_REQUIRES_NEW_TURN_CODE",
+    "ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE",
+    "TOOL_STOPPED_AWAITING_APPROVAL",
+  ]);
+  const O = mods["orchestrationV2.ts"];
+  const rec = (fn: string, ...args: unknown[]) => recordCase("orchestrationV2", fn, args);
+
+  const linkOrigins = [
+    { sessionId: "s1", label: "Linked", access: "full-access" },
+    { sessionId: "s1", label: "Linked", access: "full-access", adopted: true },
+    { sessionId: "s1", label: "Linked", access: "read-only" },
+    { sessionId: "s1", label: "Linked", access: "auto" },
+    { sessionId: "s1", label: "Linked" },
+    { sessionId: "s1", label: "Linked", adopted: true },
+    { sessionId: "s1", label: "Linked", access: null },
+  ];
+  for (const origin of linkOrigins) rec("linkOriginIsFenced", origin);
+
+  for (const id of ["thread:import:abc", "thread:import:", "thread:abc", "", "xthread:import:abc"]) {
+    rec("isMovedThreadId", id);
+  }
+
+  for (const cwd of ["/repo", "", "/Users/a/My Project"]) {
+    rec("missingWorkspaceMessage", cwd);
+    rec("missingWorkspacePath", O.missingWorkspaceMessage(cwd));
+  }
+  rec("missingWorkspacePath", `${O.missingWorkspaceMessage("/repo")}. Restore the folder at this path before retrying.`);
+  rec("missingWorkspacePath", `${O.missingWorkspaceMessage("")}. Restore the folder at this path before retrying.`);
+  rec("missingWorkspacePath", "another error");
+  rec("missingWorkspacePath", null);
+  rec("missingWorkspacePath", "This thread's workspace folder no longer exists or is not a directory: ");
+  rec("missingWorkspacePath", `${O.missingWorkspaceMessage("/repo")}. Restore the folder at this path before retrying. Extra`);
+
+  const lineages = [
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChat: true },
+    { parentThreadId: null, relationshipToParent: "fork", rootThreadId: "r1", sideChat: true },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChat: false, sideChatContextThreadId: "ctx" },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChatContextThreadId: "ctx" },
+    { parentThreadId: null, relationshipToParent: null, rootThreadId: "r1" },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChat: true, sideChatContextThreadId: "ctx" },
+    { parentThreadId: "p1", relationshipToParent: "subagent", rootThreadId: "r1" },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", workflowStep: true },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChat: false, workflowStep: false },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChat: true, workflowStep: false },
+    { parentThreadId: "p1", relationshipToParent: "fork", rootThreadId: "r1", sideChat: false, workflowStep: true },
+  ];
+  for (const lineage of lineages) {
+    rec("sideChatContextThreadId", lineage);
+    rec("isListedThreadLineage", lineage);
+  }
+
+  const delegatedThreads = [
+    { lineage: { relationshipToParent: "subagent" } },
+    { lineage: { relationshipToParent: "fork" }, delegatedFrom: null },
+    { lineage: { relationshipToParent: "fork" }, delegatedFrom: { environmentId: "env-1", threadId: "t1" } },
+    { lineage: { relationshipToParent: "fork" } },
+    { lineage: { relationshipToParent: "subagent" }, delegatedFrom: null },
+    { lineage: { relationshipToParent: "subagent" }, creationSource: "provider" },
+    { lineage: { relationshipToParent: "subagent" }, creationSource: "user" },
+    { lineage: { relationshipToParent: "fork" }, creationSource: "provider" },
+    { lineage: { relationshipToParent: "subagent" } },
+  ];
+  for (const thread of delegatedThreads) {
+    rec("isDelegatedAppThread", thread);
+    rec("isProviderNativeSubagentThread", thread);
+  }
+
+  const compactionMessages = [
+    { role: "user", text: "/compact" },
+    { role: "user", text: "  /compact\n" },
+    { role: "user", text: "/COMPACT" },
+    { role: "user", text: "/Compact" },
+    { role: "assistant", text: "/compact" },
+    { role: "user", text: "/compact now" },
+    { role: "user", text: "/compact", attachments: [] },
+    { role: "user", text: "/compact", attachments: [{}] },
+    { role: "user", text: "\u00a0/compact\u3000" },
+    { role: "user", text: "\t/CoMpAcT \u2028" },
+    { role: "system", text: "/compact" },
+    { role: "user", text: "" },
+    { role: "user", text: "/compaction" },
+    { role: "user", text: "/compact", createdBy: "agent", creationSource: "server" },
+    { role: "user", text: "/compact", createdBy: "user", creationSource: "server" },
+    { role: "user", text: "/compact", createdBy: "agent", creationSource: "mcp" },
+    { role: "user", text: "/compact", createdBy: "agent", creationSource: "server", idleCompaction: "onReturn" },
+    { role: "user", text: "/compact", idleCompaction: "beforeCacheExpires" },
+    { role: "user", text: "/compact", idleCompaction: null },
+    { role: "assistant", text: "/compact", createdBy: "agent", creationSource: "server" },
+    { role: "user", text: "/compact", attachments: [{}], createdBy: "agent", creationSource: "server" },
+  ];
+  for (const message of compactionMessages) {
+    rec("isCompactionCommandMessage", message);
+    rec("idleCompactionOf", message);
+  }
+
+  const goalMessages = [
+    { text: "/goal" },
+    { text: "/goal   " },
+    { text: "/goal edit" },
+    { text: "/goal EDIT" },
+    { text: "/goal clear" },
+    { text: "/goal pause" },
+    { text: "/goal resume" },
+    { text: "/goal RESUME" },
+    { text: "/goal Ship slice 3" },
+    { text: "/goal    Ship   slice 3   " },
+    { text: "/goal\nShip\nslice 3" },
+    { text: "/goal\tship" },
+    { text: "/goals" },
+    { text: "/goalx" },
+    { text: " /goal clear " },
+    { text: "\u00a0/goal\u3000ship\u00a0" },
+    { text: "/goal clear", attachments: [] },
+    { text: "/goal clear", attachments: [{}] },
+    { text: "/goal", attachments: [{}] },
+    { text: "hello /goal" },
+    { text: "" },
+    { text: "/goal clear extra" },
+    { text: "/goal edit later" },
+    { text: "/goal clear\nmore" },
+    { text: "/goal\u2028pause" },
+    { text: "/goal pause\u2029" },
+    { text: "/goal clear." },
+    { text: "/goal objective with /goal inside" },
+    { text: "/goal $deploy" },
+    { text: "/goal ship 🚀 é" },
+    { text: "/goal\t\n edit \n" },
+  ];
+  for (const message of goalMessages) rec("parseGoalCommand", message);
+
+  for (const subagent of [
+    { status: "idle", parked: true },
+    { status: "idle", parked: false },
+    { status: "idle" },
+    { status: "running", parked: true },
+    { status: "completed", parked: true },
+    { status: "waiting", parked: false },
+    { status: "failed", parked: true },
+  ]) {
+    rec("orchestrationV2SubagentDisplayStatus", subagent);
+  }
+
+  const stopCandidates = [
+    { origin: "provider_native", driver: "claudeAgent", runId: "r1", nativeTaskRef: { strength: "strong", nativeId: "n1" } },
+    { origin: "provider_native", driver: "githubCopilot", runId: "r2", nativeTaskRef: { strength: "strong", nativeId: "n2" } },
+    { origin: "provider_native", driver: "codex", runId: "r1", nativeTaskRef: { strength: "strong", nativeId: "n1" } },
+    { origin: "provider_native", driver: "claudeAgent", runId: null, nativeTaskRef: { strength: "strong", nativeId: "n1" } },
+    { origin: "provider_native", driver: "claudeAgent", runId: "r1", nativeTaskRef: null },
+    { origin: "provider_native", driver: "claudeAgent", runId: "r1", nativeTaskRef: { strength: "weak", nativeId: "n1" } },
+    { origin: "provider_native", driver: "claudeAgent", runId: "r1", nativeTaskRef: { strength: "strong", nativeId: null } },
+    { origin: "provider_native", driver: "claudeAgent", runId: "r1", nativeTaskRef: { strength: "strong" } },
+    { origin: "user", driver: "claudeAgent", runId: "r1", nativeTaskRef: { strength: "strong", nativeId: "n1" } },
+    { origin: "provider_native", driver: "claudeAgent", runId: "", nativeTaskRef: { strength: "strong", nativeId: "n1" } },
+    { origin: "provider_native", driver: "claudeAgent", runId: "r1", nativeTaskRef: { nativeId: "n1" } },
+  ];
+  for (const subagent of stopCandidates) rec("canStopNativeSubagent", subagent);
+
+  for (const status of ["pending", "running", "waiting", "completed", "failed", "cancelled", "interrupted", "queued", "starting", ""]) {
+    rec("isOrchestrationV2WorkActive", status);
+  }
+
+  for (const turn of [
+    {},
+    { promptDropped: true },
+    { promptDropped: false },
+    { promptDropped: true, contextDeferred: true },
+    { promptDropped: null },
+  ]) {
+    rec("isDeliveredProviderTurn", turn);
+  }
+
+  const turnLists: Array<[unknown[], unknown]> = [
+    [[], "a"],
+    [[], null],
+    [[{ id: "t1", runAttemptId: "a", ordinal: 1 }], "a"],
+    [[{ id: "t1", runAttemptId: "a", ordinal: 1 }, { id: "t2", runAttemptId: "a", ordinal: 3 }, { id: "t3", runAttemptId: "a", ordinal: 2 }], "a"],
+    [[{ id: "t1", runAttemptId: "b", ordinal: 5 }, { id: "t2", runAttemptId: "a", ordinal: 1 }], "a"],
+    [[{ id: "t1", runAttemptId: "a", ordinal: 2 }, { id: "t2", runAttemptId: "a", ordinal: 2 }], "a"],
+    [[{ id: "t1", runAttemptId: "", ordinal: 1 }], ""],
+    [[{ id: "t1", runAttemptId: null, ordinal: 1 }], "a"],
+    [[{ id: "t1", runAttemptId: "a", ordinal: 1 }], null],
+  ];
+  for (const [turns, attempt] of turnLists) rec("latestProviderTurnForAttempt", turns, attempt);
+
+  for (const placeholder of [
+    { status: "not_loaded", firstRunOrdinal: null, nativeThreadRef: null, providerSessionId: null },
+    { status: "ready", firstRunOrdinal: null, nativeThreadRef: null, providerSessionId: null },
+    { status: "not_loaded", firstRunOrdinal: 1, nativeThreadRef: null, providerSessionId: null },
+    { status: "not_loaded", firstRunOrdinal: null, nativeThreadRef: { provider: "p", nativeId: "n" }, providerSessionId: null },
+    { status: "not_loaded", firstRunOrdinal: null, nativeThreadRef: null, providerSessionId: "s" },
+    { status: "not_loaded" },
+    { status: "not_loaded", firstRunOrdinal: 0, nativeThreadRef: null, providerSessionId: null },
+  ]) {
+    rec("isQueuedProviderThreadPlaceholder", placeholder);
+  }
+
+  for (const checkpoint of [
+    { appRunOrdinal: null, runId: null, ordinalWithinScope: 1 },
+    { appRunOrdinal: null, runId: null, ordinalWithinScope: 0 },
+    { appRunOrdinal: 1, runId: null, ordinalWithinScope: 1 },
+    { appRunOrdinal: null, runId: "r1", ordinalWithinScope: 1 },
+    { appRunOrdinal: null, runId: null, ordinalWithinScope: -1 },
+    { appRunOrdinal: null, runId: null, ordinalWithinScope: 5 },
+    { ordinalWithinScope: 1 },
+    { appRunOrdinal: null, ordinalWithinScope: 1 },
+  ]) {
+    rec("isIntermediateCheckpointBaseline", checkpoint);
+  }
+
+  const cp = (ordinalWithinScope: number, runId: string | null, status: string, id = `c${ordinalWithinScope}-${status}-${runId ?? "null"}`) => ({
+    id,
+    ordinalWithinScope,
+    runId,
+    status,
+  });
+  const rewindLists: Array<[unknown[], number]> = [
+    [[], 1],
+    [[cp(1, null, "missing"), cp(2, "r2", "error")], 3],
+    [[cp(2, null, "ready")], 2],
+    [[cp(2, "r2", "ready")], 2],
+    [[cp(3, null, "ready")], 2],
+    [[cp(3, "r3", "ready")], 2],
+    [[cp(1, null, "ready"), cp(2, null, "ready")], 2],
+    [[cp(4, null, "ready"), cp(2, "r2", "ready"), cp(3, null, "ready")], 2],
+    [[cp(3, "r3", "ready", "first"), cp(3, null, "ready", "second")], 2],
+    [[cp(2, null, "ready"), cp(3, "r3", "error")], 2],
+    [[cp(2, null, "ready"), cp(3, "r3", "missing")], 2],
+    [[cp(2, null, "ready"), cp(3, "r3", "stale")], 2],
+    [[cp(2, "r2", "error"), cp(3, null, "ready")], 2],
+    [[cp(2, "r2", "ready"), cp(4, "r4", "error")], 2],
+    [[cp(2, null, "ready"), cp(3, null, "error")], 2],
+    [[cp(2, null, "ready"), cp(3, "r3", "error")], 3],
+    [[cp(1, null, "ready"), cp(2, null, "missing")], 2],
+    [[cp(1, null, "ready"), cp(2, null, "missing"), cp(3, null, "ready")], 2],
+    [[cp(2, null, "stale"), cp(3, null, "ready")], 2],
+    [[{ id: "x", status: "ready", ordinalWithinScope: 2, runId: null }], 1],
+    [[cp(2, null, "ready"), cp(3, "r3", "error"), cp(4, null, "ready")], 2],
+    [[cp(0, null, "ready")], 0],
+    [[cp(1, null, "ready"), cp(2, null, "ready")], 1],
+  ];
+  for (const [checkpoints, target] of rewindLists) rec("repositoryRewindCheckpoint", checkpoints, target);
+
+  for (const shell of [
+    { latestRunQuiet: true, lastResultAt: "2026-01-01T00:00:00.000Z", latestRunCompletedAt: "2026-01-02T00:00:00.000Z" },
+    { latestRunQuiet: true, lastResultAt: null, latestRunCompletedAt: "2026-01-02T00:00:00.000Z" },
+    { latestRunQuiet: false, lastResultAt: "2026-01-01T00:00:00.000Z", latestRunCompletedAt: "2026-01-02T00:00:00.000Z" },
+    { lastResultAt: "2026-01-01T00:00:00.000Z", latestRunCompletedAt: "2026-01-02T00:00:00.000Z" },
+    { latestRunQuiet: null, lastResultAt: "2026-01-01T00:00:00.000Z", latestRunCompletedAt: "2026-01-02T00:00:00.000Z" },
+    { latestRunQuiet: true, lastResultAt: "2026-01-01T00:00:00.000Z" },
+    { latestRunQuiet: true, lastResultAt: null, latestRunCompletedAt: null },
+    { latestRunQuiet: false, latestRunCompletedAt: null },
+    {},
+  ]) {
+    rec("latestResultCompletedAt", shell);
+  }
+
+  for (const thread of [
+    { activityRunStatus: null, status: "idle", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: "running", status: "idle", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "queued", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "preparing", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "starting", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "running", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "waiting", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "completed", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "failed", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "idle", pendingRuntimeRequest: { id: "req" }, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "idle", pendingRuntimeRequest: null, pendingBackgroundTasks: [{ id: "task" }] },
+    { activityRunStatus: null, status: "idle", pendingRuntimeRequest: null },
+    { activityRunStatus: null, status: "idle", pendingRuntimeRequest: null, pendingBackgroundTasks: null },
+    { status: "idle", pendingRuntimeRequest: null, pendingBackgroundTasks: [] },
+    { activityRunStatus: null, status: "idle", pendingBackgroundTasks: [] },
+  ]) {
+    rec("isLiveSubagentShell", thread);
+  }
+
+  for (const run of [
+    { workStartedAt: "a", startedAt: "b", requestedAt: "c" },
+    { workStartedAt: null, startedAt: "b", requestedAt: "c" },
+    { workStartedAt: null, startedAt: null, requestedAt: "c" },
+    { requestedAt: "c" },
+    { workStartedAt: null, startedAt: null, requestedAt: null },
+    { startedAt: "b", requestedAt: null },
+    {},
+  ]) {
+    rec("orchestrationV2RunWorkStartedAt", run);
+  }
+
+  const knownEventTypes = [
+    "thread.created",
+    "thread.archived",
+    "thread.unarchived",
+    "thread.deleted",
+    "thread.settled",
+    "thread.unsettled",
+    "thread.snoozed",
+    "thread.unsnoozed",
+    "thread.pinned",
+    "thread.auto-settle-set",
+    "thread.unpinned",
+    "thread.pin-reordered",
+    "thread.active-reordered",
+    "thread.tags-updated",
+    "thread.tool-overrides-updated",
+    "thread.visited",
+    "thread.marked-unread",
+    "thread.metadata-updated",
+    "thread.pull-request-synced",
+    "thread.issue-synced",
+    "thread.runtime-mode-updated",
+    "thread.interaction-mode-updated",
+    "thread.model-selection-updated",
+    "thread.provider-switched",
+    "thread.guest-share-updated",
+    "thread.pull-request-link-updated",
+    "thread.visit-recorded",
+    "run.created",
+    "run.updated",
+    "run.background-work-cancelled",
+    "run.output-submitted",
+    "run-attempt.created",
+    "run-attempt.updated",
+    "node.updated",
+    "subagent.updated",
+    "provider-session.attached",
+    "provider-session.updated",
+    "provider-session.detached",
+    "provider-thread.updated",
+    "provider-turn.updated",
+    "runtime-request.updated",
+    "message.updated",
+    "turn-item.updated",
+    "plan.updated",
+    "checkpoint-scope.created",
+    "checkpoint.captured",
+    "checkpoint.rollback-requested",
+    "context-handoff.updated",
+    "context-transfer.created",
+    "context-transfer.updated",
+  ];
+  if (knownEventTypes.length !== 50) throw new Error("known event type list drifted");
+  for (const type of knownEventTypes) rec("isKnownOrchestrationV2EventType", type);
+  for (const type of ["", "thread", "thread.created ", "THREAD.CREATED", "agent-feedback.requested", "settings.updated", "run.updated.extra"]) {
+    rec("isKnownOrchestrationV2EventType", type);
+  }
+  console.log(`orchestrationV2 pure cases: ${pureModule("orchestrationV2").cases.length}`);
+}
+
 writeJson("pure_functions.json", pureModules);
 console.log(`pure_functions.json: ${Object.keys(pureModules).length} modules, ${Object.values(pureModules).reduce((n, m) => n + m.cases.length, 0)} cases`);
+
+// ---------------------------------------------------------------------------
+// Record id table fixtures for orchestrationV2 thread schemas
+// ---------------------------------------------------------------------------
+{
+  const idTableCases: any[] = [];
+  const addIdTableCase = (name: string, canonical: string, raw: unknown) => {
+    const entry = entryByName.get(canonical);
+    if (!entry) throw new Error(`id table schema not found: ${canonical}`);
+    const schema = entry.schema;
+    const decoded = tsDecode(schema, raw);
+    const plain = JSON.stringify(toModelJson(tsEncode(schema, decoded)));
+    const wireEncoded = tsEncode(schema, { ...(decoded as Record<string, unknown>), idTable: true });
+    if (!Object.prototype.hasOwnProperty.call(wireEncoded as object, "ids")) {
+      throw new Error(`${name}: idTable encode did not emit ids`);
+    }
+    const wire = JSON.stringify(toModelJson(wireEncoded));
+    const decodedFromWire = tsDecode(schema, JSON.parse(wire));
+    const decodedJson = JSON.stringify(toModelJson(decodedFromWire));
+    const plainCanonical = canonicalizeJson(JSON.parse(plain));
+    const decodedCanonical = canonicalizeJson(JSON.parse(decodedJson));
+    if (plainCanonical !== decodedCanonical) throw new Error(`${name}: idTable decode differs from plain`);
+    idTableCases.push({ name, schema: canonical, plain, wire, decoded: decodedJson, plainCanonical, decodedCanonical });
+  };
+  const boundedVector = validVectors.find(
+    (v) => v.schema === "orchestrationV2.OrchestrationV2ThreadBoundedSnapshot" && v.name === "synth",
+  );
+  if (!boundedVector) throw new Error("missing ThreadBoundedSnapshot synth vector");
+  const boundedRaw = JSON.parse(boundedVector.input) as Record<string, unknown>;
+  addIdTableCase("boundedSnapshot", "orchestrationV2.OrchestrationV2ThreadBoundedSnapshot", boundedRaw);
+  const historyCase = canonicalJson.cases.find(
+    (c: any) => c.id === "orchestrationV2.ThreadHistoryPage.drops-unknown-turn-item",
+  );
+  if (!historyCase) throw new Error("missing ThreadHistoryPage canonical fixture");
+  addIdTableCase(
+    "historyPageDropsUnknown",
+    "orchestrationV2.OrchestrationV2ThreadHistoryPage",
+    historyCase.decodeInput,
+  );
+  addIdTableCase("streamSnapshot", "orchestrationV2.OrchestrationV2ThreadStreamItem", {
+    kind: "snapshot",
+    snapshotSequence: 0,
+    projection: boundedRaw.projection,
+  });
+  writeJson("orchestration_v2_schema_id_table.json", {
+    source: "generated from TS Effect Schema codecs for withRecordIdTable orchestrationV2 schemas",
+    cases: idTableCases,
+  });
+  console.log(`orchestration_v2_schema_id_table.json: ${idTableCases.length} cases`);
+}

@@ -1,0 +1,779 @@
+// Blood port for the agnogad unit orchestration_v2.
+// Function port: parseGoalCommand (default) and the pure helpers/constants from
+// packages/contracts/src/orchestrationV2.ts ported in contracts.orchestration_v2_pure.
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"parseGoalCommand","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace orchestration_v2
+
+// --- JSON helpers ---
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn undefined_value() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push(r#"$undefined"#, std.json.Value.Bool { value: true })
+    obj.finish()
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some(item) => as_str(item),
+        .None => .None,
+    }
+}
+
+priv fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match obj_get(v, key) {
+        .Some(item) => as_bool(item),
+        .None => .None,
+    }
+}
+
+priv fn as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None,
+    }
+}
+
+priv fn as_list(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_null(v: std.json.Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+priv fn is_object(v: std.json.Value) -> bool {
+    match v { .Object { .. } => true, _ => false }
+}
+
+priv fn is_explicit_null(v: std.json.Value, key: str) -> bool {
+    match obj_get(v, key) {
+        .Some(item) => is_null(item),
+        .None => false,
+    }
+}
+
+priv fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => keys.len() == 1u64 && values.len() == 1u64 && keys[0] == r#"$undefined"#,
+        _ => false,
+    }
+}
+
+// --- JavaScript string trimming (ECMAScript WhiteSpace + LineTerminator) ---
+
+priv fn scalar_len(s: str, i: u64) -> u64 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { 1u64 }
+    else if b0 < 0xe0u8 { 2u64 }
+    else if b0 < 0xf0u8 { 3u64 }
+    else { 4u64 }
+}
+
+priv fn scalar_at(s: str, i: u64) -> u32 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return b0.to_u32() }
+    if b0 < 0xe0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        return ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+    }
+    if b0 < 0xf0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        return ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b1 & 0x3fu8).to_u32() << 6u32)
+            | (b2 & 0x3fu8).to_u32()
+    }
+    let b1: u8 = s.byte(i + 1u64)
+    let b2: u8 = s.byte(i + 2u64)
+    let b3: u8 = s.byte(i + 3u64)
+    ((b0 & 0x07u8).to_u32() << 18u32)
+        | ((b1 & 0x3fu8).to_u32() << 12u32)
+        | ((b2 & 0x3fu8).to_u32() << 6u32)
+        | (b3 & 0x3fu8).to_u32()
+}
+
+priv fn prev_scalar_start(s: str, end: u64) -> u64 {
+    loop (i: u64 = end - 1u64) {
+        if i == 0u64 || (s.byte(i) & 0xc0u8) != 0x80u8 { break i }
+        continue(i - 1u64)
+    }
+}
+
+priv fn is_js_whitespace(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32
+        || cp == 0x20u32 || cp == 0xa0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32
+        || cp == 0x205fu32 || cp == 0x3000u32 || cp == 0xfeffu32
+}
+
+priv fn js_trim_start(s: str) -> u64 {
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break s.len() }
+        let cp: u32 = scalar_at(s.clone(), i)
+        if is_js_whitespace(cp) { continue(i + scalar_len(s.clone(), i)) } else { break i }
+    }
+}
+
+priv fn js_trim_end(s: str, start: u64) -> u64 {
+    loop (e: u64 = s.len()) {
+        if e <= start { break start }
+        let st: u64 = prev_scalar_start(s.clone(), e)
+        let cp: u32 = scalar_at(s.clone(), st)
+        if is_js_whitespace(cp) { continue(st) } else { break e }
+    }
+}
+
+priv fn js_trim(s: str) -> str {
+    let start: u64 = js_trim_start(s.clone())
+    let end: u64 = js_trim_end(s.clone(), start)
+    if start == 0u64 && end == s.len() { s.clone() } else { s[start..end].clone() }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break }
+        let b: u8 = s.byte(i)
+        if b >= 0x41u8 && b <= 0x5au8 {
+            std.text.push_byte(mut out, b + 32u8)
+            continue(i + 1u64)
+        }
+        if b < 0x80u8 {
+            std.text.push_byte(mut out, b)
+            continue(i + 1u64)
+        }
+        let n: u64 = scalar_len(s.clone(), i)
+        std.text.push(mut out, s[i..i + n].clone())
+        continue(i + n)
+    }
+    out
+}
+
+// --- Pure helpers ---
+
+pub fn workspace_missing_error_code() -> str { "t3_workspace_missing" }
+pub fn idle_compaction_text() -> str { "/compact" }
+pub fn run_stopped_by_user_reason() -> str { "Stopped by user" }
+pub fn run_stopped_by_provider_reason() -> str { "Stopped by the provider" }
+pub fn checkpoint_too_large_notice() -> str {
+    "Checkpoint skipped: over 256 MB of new data in a project folder. Its changes in this turn can't be shown as a diff, and a rewind may not restore it. To save checkpoints again, add large build or cache folders to .gitignore."
+}
+pub fn handoff_blocking_run_statuses() -> Vec<str> {
+    ["preparing", "queued", "starting", "running", "waiting"]
+}
+pub fn workspace_preparation_failure_code() -> str { "workspace_preparation_failed" }
+pub fn skill_requires_new_turn_code() -> str { "skill_requires_new_turn" }
+pub fn background_work_running_code() -> str { "background_work_running" }
+pub fn tool_stopped_awaiting_approval() -> str { "awaiting-approval" }
+
+priv fn missing_workspace_message_prefix() -> str {
+    "This thread's workspace folder no longer exists or is not a directory: "
+}
+priv fn legacy_missing_workspace_message_suffix() -> str {
+    ". Restore the folder at this path before retrying."
+}
+
+pub fn link_origin_is_fenced(origin: std.json.Value) -> bool {
+    if !is_object(origin.clone()) { return false }
+    let access: str = get_str(origin.clone(), "access") ?? ""
+    let adopted: bool = get_bool(origin, "adopted") ?? false
+    access != "full-access" && !adopted
+}
+
+pub fn is_moved_thread_id(thread_id: str) -> bool {
+    std.text.starts_with(thread_id, "thread:import:")
+}
+
+pub fn missing_workspace_message(cwd: str) -> str {
+    let prefix: str = missing_workspace_message_prefix()
+    "$prefix$cwd"
+}
+
+pub fn missing_workspace_path(message: std.json.Value) -> std.json.Value {
+    match as_str(message) {
+        .Some(text) => {
+            let prefix: str = missing_workspace_message_prefix()
+            if !std.text.starts_with(text.clone(), prefix.clone()) { return undefined_value() }
+            let cwd: str = text[prefix.len()..text.len()].clone()
+            let suffix: str = legacy_missing_workspace_message_suffix()
+            if cwd.len() >= suffix.len() && std.text.ends_with(cwd.clone(), suffix.clone()) {
+                let trimmed: str = cwd[0u64..cwd.len() - suffix.len()].clone()
+                return str_value(trimmed)
+            }
+            str_value(cwd)
+        },
+        .None => undefined_value(),
+    }
+}
+
+pub fn side_chat_context_thread_id(lineage: std.json.Value) -> std.json.Value {
+    if !is_object(lineage.clone()) { return std.json.Value.Null }
+    let side_chat: bool = get_bool(lineage.clone(), "sideChat") ?? false
+    if side_chat {
+        return obj_get(lineage, "parentThreadId") ?? std.json.Value.Null
+    }
+    obj_get(lineage, "sideChatContextThreadId") ?? std.json.Value.Null
+}
+
+pub fn is_listed_thread_lineage(lineage: std.json.Value) -> bool {
+    let relationship: str = get_str(lineage.clone(), "relationshipToParent") ?? ""
+    if relationship == "subagent" { return false }
+    if get_bool(lineage.clone(), "sideChat") ?? false { return false }
+    if get_bool(lineage, "workflowStep") ?? false { return false }
+    true
+}
+
+pub fn is_delegated_app_thread(thread: std.json.Value) -> bool {
+    if !is_object(thread.clone()) { return false }
+    let lineage: std.json.Value = obj_get(thread.clone(), "lineage") ?? std.json.Value.Null
+    if is_object(lineage.clone()) {
+        let relationship: str = get_str(lineage, "relationshipToParent") ?? ""
+        if relationship == "subagent" { return true }
+    }
+    match obj_get(thread, "delegatedFrom") {
+        .Some(v) => !is_null(v),
+        .None => false,
+    }
+}
+
+pub fn is_provider_native_subagent_thread(thread: std.json.Value) -> bool {
+    if !is_object(thread.clone()) { return false }
+    let lineage: std.json.Value = obj_get(thread.clone(), "lineage") ?? std.json.Value.Null
+    if !is_object(lineage.clone()) { return false }
+    let relationship: str = get_str(lineage, "relationshipToParent") ?? ""
+    let creation_source: str = get_str(thread, "creationSource") ?? ""
+    relationship == "subagent" && creation_source == "provider"
+}
+
+priv fn attachments_count(message: std.json.Value) -> u64 {
+    match obj_get(message, "attachments") {
+        .Some(v) => match as_list(v.clone()) {
+            .Some(items) => items.len(),
+            .None => match as_str(v) {
+                .Some(text) => text.len(),
+                .None => 0u64,
+            },
+        },
+        .None => 0u64,
+    }
+}
+
+pub fn is_compaction_command_message(message: std.json.Value) -> bool {
+    if !is_object(message.clone()) { return false }
+    let role: str = get_str(message.clone(), "role") ?? ""
+    if role != "user" { return false }
+    let text: str = get_str(message.clone(), "text") ?? ""
+    if ascii_lower(js_trim(text)) != idle_compaction_text() { return false }
+    attachments_count(message) == 0u64
+}
+
+pub fn idle_compaction_of(message: std.json.Value) -> std.json.Value {
+    if !is_compaction_command_message(message.clone()) { return undefined_value() }
+    match obj_get(message.clone(), "idleCompaction") {
+        .Some(v) => return v,
+        .None => (),
+    }
+    let created_by: str = get_str(message.clone(), "createdBy") ?? ""
+    let creation_source: str = get_str(message, "creationSource") ?? ""
+    if created_by == "agent" && creation_source == "server" {
+        return str_value("beforeCacheExpires")
+    }
+    undefined_value()
+}
+
+pub fn parse_goal_command(message: std.json.Value) -> std.json.Value {
+    if attachments_count(message.clone()) > 0u64 { return std.json.Value.Null }
+    let text: str = get_str(message, "text") ?? ""
+    let trimmed: str = js_trim(text)
+    if trimmed == "/goal" {
+        let o = std.json.object()
+        o.push("type", str_value("show"))
+        return o.finish()
+    }
+    if trimmed.len() < 6u64 || !std.text.starts_with(trimmed.clone(), "/goal") {
+        return std.json.Value.Null
+    }
+    let next_cp: u32 = scalar_at(trimmed.clone(), 5u64)
+    if !is_js_whitespace(next_cp) { return std.json.Value.Null }
+    let rest: str = trimmed[5u64..trimmed.len()].clone()
+    let argument: str = js_trim(rest)
+    let lowered: str = ascii_lower(argument.clone())
+    let o = std.json.object()
+    if lowered == "" || lowered == "edit" {
+        o.push("type", str_value("show"))
+        o.finish()
+    } else if lowered == "clear" || lowered == "pause" || lowered == "resume" {
+        o.push("type", str_value(lowered))
+        o.finish()
+    } else {
+        o.push("type", str_value("set"))
+        o.push("objective", str_value(argument))
+        o.finish()
+    }
+}
+
+pub fn orchestration_v2_subagent_display_status(subagent: std.json.Value) -> str {
+    let status: str = get_str(subagent.clone(), "status") ?? ""
+    let parked: bool = get_bool(subagent, "parked") ?? false
+    if status == "idle" && parked { "waiting".clone() } else { status }
+}
+
+pub fn can_stop_native_subagent(subagent: std.json.Value) -> bool {
+    if !is_object(subagent.clone()) { return false }
+    let origin: str = get_str(subagent.clone(), "origin") ?? ""
+    if origin != "provider_native" { return false }
+    let driver: str = get_str(subagent.clone(), "driver") ?? ""
+    if driver != "claudeAgent" && driver != "githubCopilot" { return false }
+    if is_explicit_null(subagent.clone(), "runId") { return false }
+    let task_ref: std.json.Value = obj_get(subagent.clone(), "nativeTaskRef") ?? std.json.Value.Null
+    if !is_object(task_ref.clone()) { return false }
+    let strength: str = get_str(task_ref.clone(), "strength") ?? ""
+    if strength != "strong" { return false }
+    !is_explicit_null(task_ref, "nativeId")
+}
+
+pub fn is_orchestration_v2_work_active(status: str) -> bool {
+    status == "pending" || status == "running" || status == "waiting"
+}
+
+pub fn is_delivered_provider_turn(turn: std.json.Value) -> bool {
+    let dropped: bool = get_bool(turn, "promptDropped") ?? false
+    !dropped
+}
+
+pub fn latest_provider_turn_for_attempt(
+    provider_turns: std.json.Value,
+    attempt_id: std.json.Value,
+) -> std.json.Value {
+    let attempt: str = match as_str(attempt_id) {
+        .Some(s) => s,
+        .None => return undefined_value(),
+    }
+    let items: Vec<std.json.Value> = match as_list(provider_turns) {
+        .Some(v) => v,
+        .None => return undefined_value(),
+    }
+    let found: std.json.Value = undefined_value()
+    let has_found: bool = false
+    let best_ordinal: i64 = 0i64
+    for turn in items {
+        let run_attempt: Option<str> = get_str(turn.clone(), "runAttemptId")
+        match run_attempt {
+            .Some(candidate) => {
+                if candidate != attempt { continue }
+            },
+            .None => continue,
+        }
+        let ordinal: i64 = match obj_get(turn.clone(), "ordinal") {
+            .Some(v) => std.json.Value.as_i64(v) ?? 0i64,
+            .None => 0i64,
+        }
+        if !has_found || ordinal > best_ordinal {
+            found = turn.clone()
+            best_ordinal = ordinal
+            has_found = true
+        }
+    }
+    found
+}
+
+pub fn is_queued_provider_thread_placeholder(provider_thread: std.json.Value) -> bool {
+    if !is_object(provider_thread.clone()) { return false }
+    let status: str = get_str(provider_thread.clone(), "status") ?? ""
+    if status != "not_loaded" { return false }
+    is_explicit_null(provider_thread.clone(), "firstRunOrdinal")
+        && is_explicit_null(provider_thread.clone(), "nativeThreadRef")
+        && is_explicit_null(provider_thread, "providerSessionId")
+}
+
+pub fn is_intermediate_checkpoint_baseline(checkpoint: std.json.Value) -> bool {
+    if !is_object(checkpoint.clone()) { return false }
+    if !is_explicit_null(checkpoint.clone(), "appRunOrdinal") { return false }
+    if !is_explicit_null(checkpoint.clone(), "runId") { return false }
+    match obj_get(checkpoint, "ordinalWithinScope") {
+        .Some(v) => (std.json.Value.as_i64(v) ?? 0i64) > 0i64,
+        .None => false,
+    }
+}
+
+pub fn repository_rewind_checkpoint(
+    checkpoints: std.json.Value,
+    target_ordinal: std.json.Value,
+) -> std.json.Value {
+    let target: i64 = std.json.Value.as_i64(target_ordinal) ?? 0i64
+    let items: Vec<std.json.Value> = match as_list(checkpoints) {
+        .Some(v) => v,
+        .None => return std.json.Value.Null,
+    }
+    let first_index: i64 = -1i64
+    let first_ordinal: i64 = 0i64
+    for i in 0..items.len() {
+        let checkpoint: std.json.Value = items[i].clone()
+        let status: str = get_str(checkpoint.clone(), "status") ?? ""
+        if status != "ready" { continue }
+        let ordinal: i64 = match obj_get(checkpoint, "ordinalWithinScope") {
+            .Some(v) => std.json.Value.as_i64(v) ?? 0i64,
+            .None => continue,
+        }
+        if ordinal < target { continue }
+        if first_index < 0i64 || ordinal < first_ordinal {
+            first_index = i.to_i64()
+            first_ordinal = ordinal
+        }
+    }
+    if first_index < 0i64 { return std.json.Value.Null }
+    let first: std.json.Value = items[first_index.to_u64()].clone()
+    if first_ordinal != target && !is_explicit_null(first.clone(), "runId") {
+        return std.json.Value.Null
+    }
+    let unrecorded: bool = false
+    for checkpoint in items {
+        if is_explicit_null(checkpoint.clone(), "runId") { continue }
+        let status: str = get_str(checkpoint.clone(), "status") ?? ""
+        if status != "error" && status != "missing" { continue }
+        let ordinal: i64 = match obj_get(checkpoint, "ordinalWithinScope") {
+            .Some(v) => std.json.Value.as_i64(v) ?? 0i64,
+            .None => continue,
+        }
+        if ordinal > target && ordinal < first_ordinal { unrecorded = true }
+    }
+    if unrecorded { return std.json.Value.Null }
+    first
+}
+
+pub fn latest_result_completed_at(shell: std.json.Value) -> std.json.Value {
+    let quiet: bool = get_bool(shell.clone(), "latestRunQuiet") ?? false
+    let key: str = if quiet { "lastResultAt".clone() } else { "latestRunCompletedAt".clone() }
+    match obj_get(shell, key) {
+        .Some(v) => if is_null(v) { std.json.Value.Null } else { v },
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn is_live_subagent_shell(thread: std.json.Value) -> bool {
+    if !is_object(thread.clone()) { return false }
+    match obj_get(thread.clone(), "activityRunStatus") {
+        .Some(v) => if !is_null(v) { return true },
+        .None => (),
+    }
+    let status: str = get_str(thread.clone(), "status") ?? ""
+    for live in ["queued", "preparing", "starting", "running", "waiting"] {
+        if status == live { return true }
+    }
+    if !is_explicit_null(thread.clone(), "pendingRuntimeRequest") { return true }
+    match obj_get(thread, "pendingBackgroundTasks") {
+        .Some(v) => match as_list(v) {
+            .Some(items) => items.len() > 0u64,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn orchestration_v2_run_work_started_at(run: std.json.Value) -> std.json.Value {
+    for key in ["workStartedAt", "startedAt", "requestedAt"] {
+        match obj_get(run.clone(), key) {
+            .Some(v) => if !is_null(v) { return v },
+            .None => (),
+        }
+    }
+    match obj_get(run, "requestedAt") {
+        .Some(v) => v,
+        .None => undefined_value(),
+    }
+}
+
+pub fn known_event_types() -> Vec<str> {
+    [
+        "thread.created",
+        "thread.archived",
+        "thread.unarchived",
+        "thread.deleted",
+        "thread.settled",
+        "thread.unsettled",
+        "thread.snoozed",
+        "thread.unsnoozed",
+        "thread.pinned",
+        "thread.auto-settle-set",
+        "thread.unpinned",
+        "thread.pin-reordered",
+        "thread.active-reordered",
+        "thread.tags-updated",
+        "thread.tool-overrides-updated",
+        "thread.visited",
+        "thread.marked-unread",
+        "thread.metadata-updated",
+        "thread.pull-request-synced",
+        "thread.issue-synced",
+        "thread.runtime-mode-updated",
+        "thread.interaction-mode-updated",
+        "thread.model-selection-updated",
+        "thread.provider-switched",
+        "thread.guest-share-updated",
+        "thread.pull-request-link-updated",
+        "thread.visit-recorded",
+        "run.created",
+        "run.updated",
+        "run.background-work-cancelled",
+        "run.output-submitted",
+        "run-attempt.created",
+        "run-attempt.updated",
+        "node.updated",
+        "subagent.updated",
+        "provider-session.attached",
+        "provider-session.updated",
+        "provider-session.detached",
+        "provider-thread.updated",
+        "provider-turn.updated",
+        "runtime-request.updated",
+        "message.updated",
+        "turn-item.updated",
+        "plan.updated",
+        "checkpoint-scope.created",
+        "checkpoint.captured",
+        "checkpoint.rollback-requested",
+        "context-handoff.updated",
+        "context-transfer.created",
+        "context-transfer.updated",
+    ]
+}
+
+pub fn is_known_orchestration_v2_event_type(event_type: str) -> bool {
+    for known in known_event_types() {
+        if known == event_type { return true }
+    }
+    false
+}
+
+// --- json-function handler ---
+
+priv fn handle_parse_goal(args: Vec<std.json.Value>) -> std.json.Value {
+    if args.len() == 0u64 {
+        return response_err("TypeError", "Cannot read properties of undefined (reading 'attachments')")
+    }
+    let arg: std.json.Value = args[0].clone()
+    match arg {
+        .Null => response_err("TypeError", "Cannot read properties of null (reading 'attachments')"),
+        .Object { .. } => {
+            if is_undefined_marker(arg.clone()) {
+                return response_err("TypeError", "Cannot read properties of undefined (reading 'attachments')")
+            }
+            // The JS driver decodes single-key protocol markers before the call;
+            // none of those values is a message object, so they all fail on text.trim.
+            if is_protocol_marker(arg.clone()) {
+                return response_err("TypeError", "Cannot read properties of undefined (reading 'trim')")
+            }
+            if attachments_count(arg.clone()) > 0u64 {
+                return response_ok(std.json.Value.Null)
+            }
+            match obj_get(arg, "text") {
+                .None => response_err("TypeError", "Cannot read properties of undefined (reading 'trim')"),
+                .Some(text_val) => match text_val {
+                    .Null => response_err("TypeError", "Cannot read properties of null (reading 'trim')"),
+                    .Str { value } => {
+                        let message_obj = std.json.object()
+                        message_obj.push("text", str_value(value))
+                        response_ok(parse_goal_command(message_obj.finish()))
+                    },
+                    _ => response_err("TypeError", "message.text.trim is not a function"),
+                },
+            }
+        },
+        _ => response_err("TypeError", "Cannot read properties of undefined (reading 'trim')"),
+    }
+}
+
+priv fn is_protocol_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() != 1u64 || values.len() != 1u64 { return false }
+            let key: str = keys[0].clone()
+            key == r#"$undefined"# || key == r#"$num"# || key == r#"$float"# || key == r#"$int"# || key == r#"$bigint"#
+                || key == r#"$utf16"# || key == r#"$map"# || key == r#"$set"# || key == r#"$date"#
+                || key == r#"$regexp"# || key == r#"$bytes"# || key == r#"$buffer"# || key == r#"$typed"#
+                || key == r#"$tuple"# || key == r#"$hash"# || key == r#"$sym"# || key == r#"$symbol"#
+                || key == r#"$error"#
+        },
+        _ => false,
+    }
+}
+
+priv fn arg_at(args: Vec<std.json.Value>, index: u64) -> Option<std.json.Value> {
+    if index < args.len() { .Some(args[index].clone()) } else { .None }
+}
+
+priv fn arg_or_null(args: Vec<std.json.Value>, index: u64) -> std.json.Value {
+    match arg_at(args, index) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let fn_name: str = get_str(request.clone(), "fn") ?? "parseGoalCommand".clone()
+    let args: Vec<std.json.Value> = match obj_get(request.clone(), "args") {
+        .Some(v) => match v {
+            .Null => [],
+            .List { .. } => as_list(v) ?? [],
+            _ => return response_err("BadRequest", "args must be an array"),
+        },
+        .None => [],
+    }
+    if fn_name == "parseGoalCommand" {
+        return handle_parse_goal(args)
+    }
+    if fn_name == "missingWorkspaceMessage" {
+        let cwd: str = match arg_at(args, 0u64) { .Some(v) => as_str(v) ?? "".clone(), .None => "".clone() }
+        return response_ok(str_value(missing_workspace_message(cwd)))
+    }
+    if fn_name == "missingWorkspacePath" {
+        return response_ok(missing_workspace_path(arg_or_null(args, 0u64)))
+    }
+    if fn_name == "linkOriginIsFenced" {
+        return response_ok(bool_value(link_origin_is_fenced(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "isMovedThreadId" {
+        let id: str = match arg_at(args, 0u64) { .Some(v) => as_str(v) ?? "".clone(), .None => "".clone() }
+        return response_ok(bool_value(is_moved_thread_id(id)))
+    }
+    if fn_name == "sideChatContextThreadId" {
+        return response_ok(side_chat_context_thread_id(arg_or_null(args, 0u64)))
+    }
+    if fn_name == "isListedThreadLineage" {
+        return response_ok(bool_value(is_listed_thread_lineage(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "isDelegatedAppThread" {
+        return response_ok(bool_value(is_delegated_app_thread(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "isProviderNativeSubagentThread" {
+        return response_ok(bool_value(is_provider_native_subagent_thread(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "isCompactionCommandMessage" {
+        return response_ok(bool_value(is_compaction_command_message(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "idleCompactionOf" {
+        return response_ok(idle_compaction_of(arg_or_null(args, 0u64)))
+    }
+    if fn_name == "orchestrationV2SubagentDisplayStatus" {
+        return response_ok(str_value(orchestration_v2_subagent_display_status(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "canStopNativeSubagent" {
+        return response_ok(bool_value(can_stop_native_subagent(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "isOrchestrationV2WorkActive" {
+        let status: str = match arg_at(args, 0u64) { .Some(v) => as_str(v) ?? "".clone(), .None => "".clone() }
+        return response_ok(bool_value(is_orchestration_v2_work_active(status)))
+    }
+    if fn_name == "isDeliveredProviderTurn" {
+        return response_ok(bool_value(is_delivered_provider_turn(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "latestProviderTurnForAttempt" {
+        return response_ok(latest_provider_turn_for_attempt(arg_or_null(args.clone(), 0u64), arg_or_null(args, 1u64)))
+    }
+    if fn_name == "isQueuedProviderThreadPlaceholder" {
+        return response_ok(bool_value(is_queued_provider_thread_placeholder(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "isIntermediateCheckpointBaseline" {
+        return response_ok(bool_value(is_intermediate_checkpoint_baseline(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "repositoryRewindCheckpoint" {
+        return response_ok(repository_rewind_checkpoint(arg_or_null(args.clone(), 0u64), arg_or_null(args, 1u64)))
+    }
+    if fn_name == "latestResultCompletedAt" {
+        return response_ok(latest_result_completed_at(arg_or_null(args, 0u64)))
+    }
+    if fn_name == "isLiveSubagentShell" {
+        return response_ok(bool_value(is_live_subagent_shell(arg_or_null(args, 0u64))))
+    }
+    if fn_name == "orchestrationV2RunWorkStartedAt" {
+        return response_ok(orchestration_v2_run_work_started_at(arg_or_null(args, 0u64)))
+    }
+    if fn_name == "isKnownOrchestrationV2EventType" {
+        let event_type: str = match arg_at(args, 0u64) { .Some(v) => as_str(v) ?? "".clone(), .None => "".clone() }
+        return response_ok(bool_value(is_known_orchestration_v2_event_type(event_type)))
+    }
+    response_err("TypeError", "function '$fn_name' not found")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "response envelope" {
+    let request = std.json.Value.parse("{\"fn\":\"parseGoalCommand\",\"args\":[{\"text\":\"/goal clear\"}]}")?
+    let response = handle(request)
+    let ok = try { response.get("ok")? } catch { _ => std.json.Value.Null }
+    assert ok.as_bool().is_some()
+}
