@@ -1,0 +1,361 @@
+namespace persistence.schema_introspect
+
+pub struct MasterRow {
+    pub kind: str,
+    pub name: str,
+    pub table: str,
+    pub sql: str,
+}
+
+struct IndexColumn {
+    pub seqno: i64,
+    pub name: Option<str>,
+}
+
+struct TableIndex {
+    pub name: str,
+    pub unique: bool,
+    pub origin: str,
+    pub partial: bool,
+    pub columns: Vec<IndexColumn>,
+}
+
+struct ColumnInfo {
+    pub name: str,
+    pub col_type: str,
+    pub not_null: bool,
+    pub default_value: std.json.Value,
+    pub primary_key: i64,
+}
+
+struct ForeignKeyInfo {
+    pub id: i64,
+    pub seq: i64,
+    pub table: str,
+    pub from: str,
+    pub to: Option<str>,
+    pub on_update: str,
+    pub on_delete: str,
+    pub match_kind: str,
+}
+
+struct TableInfo {
+    pub name: str,
+    pub sql: str,
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<TableIndex>,
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+}
+
+fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for item in items {
+        b.push(item.clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+fn json_str(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn json_opt_str(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(value) => std.json.Value.Str { value: value.clone() },
+        .None => std.json.Value.Null,
+    }
+}
+
+fn json_i64(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+fn json_bool(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+/// All rows of sqlite_master with SQL text, in the golden order (type, name).
+pub fn master_rows(mut db: bsqlite.Database) -> Vec<MasterRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name",
+    )?
+    let out: Vec<MasterRow> = []
+    for i in 0..rows.len() {
+        let kind = persistence.sql_util.cell_text(rows, i, 0) ?? ""
+        let name = persistence.sql_util.cell_text(rows, i, 1) ?? ""
+        let table = persistence.sql_util.cell_text(rows, i, 2) ?? ""
+        let sql = persistence.sql_util.cell_text(rows, i, 3) ?? ""
+        out.push(MasterRow { kind, name, table, sql })
+    }
+    out
+}
+
+
+/// SQLite's PRAGMA table_info uppercases the four canonical type keywords
+/// (INTEGER/TEXT/BLOB/REAL) regardless of how they were written in CREATE TABLE; bsqlite
+/// returns the declared spelling. Normalize to match node:sqlite/golden introspection.
+fn normalize_declared_type(declared: str) -> str {
+    if declared == "integer" || declared == "INTEGER" { return "INTEGER" }
+    if declared == "text" || declared == "TEXT" { return "TEXT" }
+    if declared == "blob" || declared == "BLOB" { return "BLOB" }
+    if declared == "real" || declared == "REAL" { return "REAL" }
+    declared.clone()
+}
+
+fn read_columns(mut db: bsqlite.Database, table: str) -> Vec<ColumnInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql: str = "PRAGMA table_info(${persistence.sql_util.quote_ident(table)})"
+    let rows = db.query(sql)?
+    let out: Vec<ColumnInfo> = []
+    for i in 0..rows.len() {
+        let name = persistence.sql_util.cell_text(rows, i, 1) ?? ""
+        let raw_type = persistence.sql_util.cell_text(rows, i, 2) ?? ""
+        let col_type = normalize_declared_type(raw_type)
+        let not_null = match persistence.sql_util.cell_i64(rows, i, 3) {
+            .Some(n) => n != 0,
+            .None => false,
+        }
+        let default_value: std.json.Value = match (rows.cell(i, 4) ?? bsqlite.OwnedVal.Null) {
+            .Null => std.json.Value.Null,
+            .Text(bytes) => std.json.Value.Str { value: std.text.from_utf8_lossy(bytes) },
+            .Int(n) => std.json.Value.Str { value: "${n}" },
+            .Real(f) => std.json.Value.Str { value: "${f}" },
+            .Blob(_) => std.json.Value.Null,
+        }
+        let primary_key = persistence.sql_util.cell_i64(rows, i, 5) ?? 0
+        out.push(ColumnInfo { name: name.clone(), col_type: col_type.clone(), not_null, default_value: default_value.clone(), primary_key })
+    }
+    out
+}
+
+fn read_index_columns(mut db: bsqlite.Database, index_name: str) -> Vec<IndexColumn> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql: str = "PRAGMA index_info(${persistence.sql_util.quote_ident(index_name)})"
+    let rows = db.query(sql)?
+    let out: Vec<IndexColumn> = []
+    for i in 0..rows.len() {
+        let seqno = persistence.sql_util.cell_i64(rows, i, 0) ?? 0
+        let name = persistence.sql_util.cell_text(rows, i, 2)
+        out.push(IndexColumn { seqno, name: name.clone() })
+    }
+    out
+}
+
+fn sort_table_indexes(move items: Vec<TableIndex>) -> Vec<TableIndex> {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && items[j].name < items[j - 1].name {
+            let tmp = items[j].clone()
+            items[j] = items[j - 1].clone()
+            items[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    items
+}
+
+fn read_table_indexes(mut db: bsqlite.Database, table: str) -> Vec<TableIndex> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql: str = "PRAGMA index_list(${persistence.sql_util.quote_ident(table)})"
+    let rows = db.query(sql)?
+    let out: Vec<TableIndex> = []
+    for i in 0..rows.len() {
+        let name = persistence.sql_util.cell_text(rows, i, 1) ?? ""
+        let unique = match persistence.sql_util.cell_i64(rows, i, 2) {
+            .Some(n) => n != 0,
+            .None => false,
+        }
+        let origin = persistence.sql_util.cell_text(rows, i, 3) ?? ""
+        let partial = match persistence.sql_util.cell_i64(rows, i, 4) {
+            .Some(n) => n != 0,
+            .None => false,
+        }
+        let columns = read_index_columns(mut db, name)?
+        out.push(TableIndex { name, unique, origin, partial, columns })
+    }
+    sort_table_indexes(move out)
+}
+
+fn read_foreign_keys(mut db: bsqlite.Database, table: str) -> Vec<ForeignKeyInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql: str = "PRAGMA foreign_key_list(${persistence.sql_util.quote_ident(table)})"
+    let rows = db.query(sql)?
+    let out: Vec<ForeignKeyInfo> = []
+    for i in 0..rows.len() {
+        let id = persistence.sql_util.cell_i64(rows, i, 0) ?? 0
+        let seq = persistence.sql_util.cell_i64(rows, i, 1) ?? 0
+        let ref_table = persistence.sql_util.cell_text(rows, i, 2) ?? ""
+        let from = persistence.sql_util.cell_text(rows, i, 3) ?? ""
+        let to = persistence.sql_util.cell_text(rows, i, 4)
+        let on_update = persistence.sql_util.cell_text(rows, i, 5) ?? ""
+        let on_delete = persistence.sql_util.cell_text(rows, i, 6) ?? ""
+        let match_kind = persistence.sql_util.cell_text(rows, i, 7) ?? ""
+        out.push(ForeignKeyInfo { id, seq, table: ref_table.clone(), from: from.clone(), to: to.clone(), on_update: on_update.clone(), on_delete: on_delete.clone(), match_kind: match_kind.clone() })
+    }
+    out
+}
+
+fn read_table(mut db: bsqlite.Database, name: str, sql: str) -> TableInfo needs { std.sys.Fs } fails { bsqlite.Error } {
+    let columns = read_columns(mut db, name)?
+    let indexes = read_table_indexes(mut db, name)?
+    let foreign_keys = read_foreign_keys(mut db, name)?
+    TableInfo { name: name.clone(), sql: sql.clone(), columns, indexes, foreign_keys }
+}
+
+fn column_json(c: ColumnInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", json_str(c.name.clone()))
+    o.push("type", json_str(c.col_type.clone()))
+    o.push("notNull", json_bool(c.not_null))
+    o.push("defaultValue", c.default_value.clone())
+    o.push("primaryKey", json_i64(c.primary_key))
+    o.finish()
+}
+
+fn table_index_json(idx: TableIndex) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", json_str(idx.name.clone()))
+    o.push("unique", json_bool(idx.unique))
+    o.push("origin", json_str(idx.origin.clone()))
+    o.push("partial", json_bool(idx.partial))
+    let cols: Vec<std.json.Value> = []
+    for col in idx.columns {
+        let co = std.json.object()
+        co.push("seqno", json_i64(col.seqno))
+        co.push("name", json_opt_str(col.name.clone()))
+        cols.push(co.finish())
+    }
+    o.push("columns", json_list(cols))
+    o.finish()
+}
+
+fn foreign_key_json(fk: ForeignKeyInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", json_i64(fk.id))
+    o.push("seq", json_i64(fk.seq))
+    o.push("table", json_str(fk.table.clone()))
+    o.push("from", json_str(fk.from.clone()))
+    o.push("to", json_opt_str(fk.to.clone()))
+    o.push("onUpdate", json_str(fk.on_update.clone()))
+    o.push("onDelete", json_str(fk.on_delete.clone()))
+    o.push("match", json_str(fk.match_kind.clone()))
+    o.finish()
+}
+
+fn table_json(t: TableInfo) -> std.json.Value {
+    let o = std.json.object()
+    o.push("sql", json_str(t.sql.clone()))
+    let cols: Vec<std.json.Value> = []
+    for c in t.columns {
+        cols.push(column_json(c))
+    }
+    o.push("columns", json_list(cols))
+    let idxs: Vec<std.json.Value> = []
+    for idx in t.indexes {
+        idxs.push(table_index_json(idx))
+    }
+    o.push("indexes", json_list(idxs))
+    let fks: Vec<std.json.Value> = []
+    for fk in t.foreign_keys {
+        fks.push(foreign_key_json(fk))
+    }
+    o.push("foreignKeys", json_list(fks))
+    o.finish()
+}
+
+/// Schema JSON matching parity/goldens/L5-persistence/schema-head.json#schema.
+pub fn schema_json(mut db: bsqlite.Database) -> std.json.Value needs { std.sys.Fs } fails { bsqlite.Error } {
+    let master = master_rows(mut db)?
+    let table_names: Vec<str> = []
+    let index_names: Vec<str> = []
+    let index_tables: Vec<str> = []
+    let index_sqls: Vec<str> = []
+    let trigger_names: Vec<str> = []
+    let trigger_tables: Vec<str> = []
+    let trigger_sqls: Vec<str> = []
+    let view_names: Vec<str> = []
+    let view_sqls: Vec<str> = []
+    for row in master {
+        if row.kind == "table" {
+            table_names.push(row.name.clone())
+        } else if row.kind == "index" {
+            index_names.push(row.name.clone())
+            index_tables.push(row.table.clone())
+            index_sqls.push(row.sql.clone())
+        } else if row.kind == "trigger" {
+            trigger_names.push(row.name.clone())
+            trigger_tables.push(row.table.clone())
+            trigger_sqls.push(row.sql.clone())
+        } else if row.kind == "view" {
+            view_names.push(row.name.clone())
+            view_sqls.push(row.sql.clone())
+        }
+    }
+
+    let total_columns: u64 = 0
+    let auto_indexes: u64 = 0
+    let tables_builder = std.json.object()
+    for i in 0..table_names.len() {
+        let name = table_names[i].clone()
+        let sql: str = match find_table_sql(master.view_of(), name) {
+            .Some(value) => value,
+            .None => "",
+        }
+        let info = read_table(mut db, name, sql)?
+        total_columns += info.columns.len()
+        for idx in info.indexes {
+            if idx.origin != "c" {
+                auto_indexes += 1
+            }
+        }
+        tables_builder.push(name.clone(), table_json(info))
+    }
+
+    let index_items: Vec<std.json.Value> = []
+    for i in 0..index_names.len() {
+        let o = std.json.object()
+        o.push("name", json_str(index_names[i].clone()))
+        o.push("table", json_str(index_tables[i].clone()))
+        o.push("sql", json_str(index_sqls[i].clone()))
+        index_items.push(o.finish())
+    }
+    let trigger_items: Vec<std.json.Value> = []
+    for i in 0..trigger_names.len() {
+        let o = std.json.object()
+        o.push("name", json_str(trigger_names[i].clone()))
+        o.push("table", json_str(trigger_tables[i].clone()))
+        o.push("sql", json_str(trigger_sqls[i].clone()))
+        trigger_items.push(o.finish())
+    }
+    let view_items: Vec<std.json.Value> = []
+    for i in 0..view_names.len() {
+        let o = std.json.object()
+        o.push("name", json_str(view_names[i].clone()))
+        o.push("sql", json_str(view_sqls[i].clone()))
+        view_items.push(o.finish())
+    }
+
+    let counts = std.json.object()
+    counts.push("tables", std.json.Value.from_u64(table_names.len()))
+    counts.push("columns", std.json.Value.from_u64(total_columns))
+    counts.push("explicitIndexes", std.json.Value.from_u64(index_names.len()))
+    counts.push("autoIndexes", std.json.Value.from_u64(auto_indexes))
+    counts.push("triggers", std.json.Value.from_u64(trigger_names.len()))
+    counts.push("views", std.json.Value.from_u64(view_names.len()))
+
+    let out = std.json.object()
+    out.push("counts", counts.finish())
+    out.push("tables", tables_builder.finish())
+    out.push("indexes", json_list(index_items))
+    out.push("triggers", json_list(trigger_items))
+    out.push("views", json_list(view_items))
+    out.finish()
+}
+
+fn find_table_sql(rows: [MasterRow], name: str) -> Option<str> {
+    for row in rows {
+        if row.kind == "table" && row.name == name {
+            return .Some(row.sql.clone())
+        }
+    }
+    .None
+}

@@ -1,0 +1,210 @@
+namespace persistence.migration_history
+
+/// One recorded row from `effect_sql_migrations`.
+pub struct HistoryRow {
+    pub id: u64,
+    pub name: str,
+}
+
+pub enum PreviewId {
+    Absent,
+    Invalid,
+    Legacy(u64),
+}
+
+pub enum HistoryCheck {
+    Ok { latest: u64, preview: bool, history: Vec<HistoryRow> },
+    Error { message: str },
+}
+
+fn copy_rows(rows: [HistoryRow]) -> Vec<HistoryRow> {
+    let out: Vec<HistoryRow> = []
+    for row in rows {
+        out.push(HistoryRow { id: row.id, name: row.name.clone() })
+    }
+    out
+}
+
+/// Port of `v2PreviewId` in apps/server/src/persistence/reconcileV2PreviewMigration.ts.
+/// Previews used V2 ids 53/54; main reserves those ids for PullRequestFilesViewed and
+/// ProjectionThreadsAutoSettleDisabledAt.
+pub fn v2_preview_id(history: [HistoryRow]) -> PreviewId {
+    let later: Vec<HistoryRow> = []
+    for row in history {
+        if row.id >= 53 {
+            later.push(HistoryRow { id: row.id, name: row.name.clone() })
+        }
+    }
+    let legacy_index: Option<u64> = .None
+    for i in 0..later.len() {
+        if later[i].name == "OrchestrationV2" && (later[i].id == 53 || later[i].id == 54) {
+            legacy_index = .Some(i)
+            break
+        }
+    }
+    match legacy_index {
+        .None => PreviewId.Absent,
+        .Some(li) => {
+            let legacy_id = later[li].id
+            let valid = true
+            for i in 0..later.len() {
+                if i == li {
+                    continue
+                }
+                let row = later[i]
+                let allowed = legacy_id == 54 &&
+                    ((row.id == 53 && row.name == "PullRequestFilesViewed") ||
+                        (row.id == 55 && row.name == "RemoveRedundantProjectionIndexes"))
+                if !allowed {
+                    valid = false
+                }
+            }
+            if valid {
+                PreviewId.Legacy(legacy_id)
+            } else {
+                PreviewId.Invalid
+            }
+        }
+    }
+}
+
+/// Port of `reconciledV2PreviewHistory`: the history as startup's preview reconciliation
+/// leaves it, or None when startup rejects it.
+pub fn reconciled_v2_preview_history(history: [HistoryRow]) -> Option<Vec<HistoryRow>> {
+    match v2_preview_id(history) {
+        .Absent => .Some(copy_rows(history)),
+        .Invalid => .None,
+        .Legacy(_) => {
+            let out: Vec<HistoryRow> = []
+            for row in history {
+                if row.id < 53 {
+                    out.push(HistoryRow { id: row.id, name: row.name.clone() })
+                }
+            }
+            out.push(HistoryRow { id: 53, name: "PullRequestFilesViewed" })
+            out.push(HistoryRow { id: 54, name: "ProjectionThreadsAutoSettleDisabledAt" })
+            out.push(HistoryRow { id: 55, name: "OrchestrationV2" })
+            let has_55 = false
+            for row in history {
+                if row.id == 55 {
+                    has_55 = true
+                }
+            }
+            if has_55 {
+                out.push(HistoryRow { id: 56, name: "RemoveRedundantProjectionIndexes" })
+            }
+            .Some(out)
+        }
+    }
+}
+
+fn manifest_has(manifest: [persistence.migrations_data.ManifestEntry], id: u64) -> bool {
+    for entry in manifest {
+        if entry.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn manifest_head(manifest: [persistence.migrations_data.ManifestEntry]) -> u64 {
+    let head: u64 = 0
+    for entry in manifest {
+        if entry.id > head {
+            head = entry.id
+        }
+    }
+    head
+}
+
+fn history_name(history: [HistoryRow], id: u64) -> Option<str> {
+    let found: Option<str> = .None
+    for row in history {
+        if row.id == id {
+            found = .Some(row.name.clone())
+        }
+    }
+    found
+}
+
+/// Port of `checkMigrationHistory` in apps/server/src/persistence/Migrations.ts.
+/// `through_id` is the inclusive migration target (BUILD_MIGRATION_HEAD when unrestricted).
+pub fn check_migration_history(
+    recorded: [HistoryRow],
+    through_id: u64,
+    manifest: [persistence.migrations_data.ManifestEntry],
+) -> HistoryCheck {
+    let unknown: Option<HistoryRow> = .None
+    for row in recorded {
+        if row.id >= 55 && !manifest_has(manifest, row.id) {
+            unknown = .Some(HistoryRow { id: row.id, name: row.name.clone() })
+        }
+    }
+    match unknown {
+        .Some(u) => {
+            let head = manifest_head(manifest)
+            return HistoryCheck.Error {
+                message: "This T3 Code build does not support database migration ${u.id}_${u.name}. Its latest migration is ${head}. Start the build that wrote the database or update to a release that includes this migration.",
+            }
+        },
+        .None => (),
+    }
+
+    let history: Vec<HistoryRow> = []
+    let preview: bool = false
+    if through_id < 55 {
+        history = copy_rows(recorded)
+        preview = false
+    } else {
+        match v2_preview_id(recorded) {
+            .Absent => {
+                history = copy_rows(recorded)
+                preview = false
+            },
+            .Invalid => {
+                return HistoryCheck.Error {
+                    message: "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database.",
+                }
+            },
+            .Legacy(_) => {
+                match reconciled_v2_preview_history(recorded) {
+                    .Some(h) => {
+                        history = h
+                        preview = true
+                    },
+                    .None => {
+                        return HistoryCheck.Error {
+                            message: "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database.",
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    let latest: u64 = if history.len() == 0 {
+        0
+    } else {
+        history[history.len() - 1].id
+    }
+
+    for entry in manifest {
+        if entry.id < 55 || entry.id > latest || entry.id > through_id {
+            continue
+        }
+        match history_name(history, entry.id) {
+            .Some(actual) if actual == entry.name => (),
+            actual => {
+                let actual_text: str = match actual {
+                    .Some(name) => name,
+                    .None => "nothing",
+                }
+                return HistoryCheck.Error {
+                    message: "This database's migration history would skip ${entry.id}_${entry.name} (recorded: ${actual_text}). Start the build that wrote it, or report this migration history so an upgrade path can be added.",
+                }
+            },
+        }
+    }
+
+    HistoryCheck.Ok { latest, preview, history }
+}

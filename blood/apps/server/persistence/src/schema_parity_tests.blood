@@ -1,0 +1,226 @@
+namespace persistence.schema_parity_tests
+
+test "manifest matches L5 migrations.json" {
+    provide { std.sys.Host } {
+        let doc = persistence.test_support.read_golden_json("migrations.json")?
+        let counts = persistence.test_support.field(doc.clone(), "counts")
+        assert persistence.test_support.j_u64(counts.clone(), "manifestEntries") == 192
+        assert persistence.test_support.j_u64(counts.clone(), "head") == 192
+        assert persistence.test_support.j_u64(counts.clone(), "v1Head") == 54
+        assert persistence.test_support.j_u64(counts.clone(), "v1SeedPoint") == 52
+        assert persistence.test_support.j_u64(counts.clone(), "v2Entries") == 138
+        assert persistence.test_support.j_u64(counts.clone(), "filesOnDisk") == 192
+        assert persistence.test_support.j_u64(counts.clone(), "appliedAtHead") == 192
+        assert persistence.test_support.j_u64(counts.clone(), "strippedMigrations") == 2
+        assert persistence.test_support.j_u64(counts.clone(), "parityMigrations") == 190
+        assert persistence.test_support.j_u64(doc.clone(), "head") == persistence.migrations_data.MIGRATION_HEAD
+        assert persistence.test_support.j_u64(doc.clone(), "v1Head") == persistence.migrations_data.V1_HEAD
+        assert persistence.test_support.j_u64(doc.clone(), "v1SeedPoint") == persistence.migrations_data.V1_SEED_POINT
+
+        let manifest = persistence.migrations_data.MIGRATION_MANIFEST
+        assert manifest.len() == 192
+        let golden_migrations = persistence.test_support.list_items(persistence.test_support.field(doc.clone(), "migrations"))
+        assert golden_migrations.len() == 192
+        let stripped_seen: u64 = 0
+        for i in 0..golden_migrations.len() {
+            let gm = golden_migrations[i].clone()
+            assert persistence.test_support.j_u64(gm.clone(), "id") == manifest[i].id
+            assert persistence.test_support.j_str(gm.clone(), "name") == manifest[i].name
+            let golden_stripped = persistence.test_support.j_str(gm.clone(), "status") == "stripped"
+            assert golden_stripped == manifest[i].stripped
+            if manifest[i].stripped {
+                stripped_seen += 1
+                assert manifest[i].id == 108 || manifest[i].id == 121
+            }
+        }
+        assert stripped_seen == 2
+        assert persistence.migrations_data.STRIPPED_MIGRATION_IDS[0] == 108
+        assert persistence.migrations_data.STRIPPED_MIGRATION_IDS[1] == 121
+        assert persistence.migrations_data.steps_for(108).len() == 0
+        assert persistence.migrations_data.steps_for(121).len() == 0
+        for i in 0..manifest.len() {
+            if !manifest[i].stripped && manifest[i].id != 9 {
+                assert persistence.migrations_data.steps_for(manifest[i].id).len() > 0
+            }
+        }
+        // 009_ProviderSessionRuntimeMode is a no-op upstream (Effect.asVoid).
+        assert persistence.migrations_data.steps_for(9).len() == 0
+
+        let stripped_meta = persistence.test_support.list_items(
+            persistence.test_support.field(persistence.test_support.field(doc.clone(), "telemetryStripping"), "strippedMigrations"),
+        )
+        assert stripped_meta.len() == 2
+        assert persistence.test_support.j_u64(stripped_meta[0].clone(), "id") == 108
+        assert persistence.test_support.j_str(stripped_meta[0].clone(), "name") == "AgentFeedback"
+        assert persistence.test_support.j_u64(stripped_meta[1].clone(), "id") == 121
+        assert persistence.test_support.j_str(stripped_meta[1].clone(), "name") == "AgentFeedbackErrorCode"
+
+        let applied = persistence.test_support.list_items(persistence.test_support.field(doc.clone(), "appliedAtHead"))
+        assert applied.len() == 192
+        for i in 0..applied.len() {
+            assert persistence.test_support.j_u64(applied[i].clone(), "id") == manifest[i].id
+            assert persistence.test_support.j_str(applied[i].clone(), "name") == manifest[i].name
+        }
+        let files = persistence.test_support.list_items(persistence.test_support.field(doc.clone(), "filesOnDisk"))
+        assert files.len() == 192
+        let coverage = persistence.test_support.field(doc.clone(), "coverage")
+        assert persistence.test_support.list_items(persistence.test_support.field(coverage.clone(), "manifestWithoutFile")).len() == 0
+        assert persistence.test_support.list_items(persistence.test_support.field(coverage.clone(), "fileWithoutManifest")).len() == 0
+        assert persistence.migration_history.manifest_head(manifest) == 192
+    }
+}
+
+test "fresh migration chain reaches head with parity schema and idempotent history" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let outcome = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        let manifest = persistence.migrations_data.MIGRATION_MANIFEST
+        assert outcome.executed.len() == 192
+        for i in 0..outcome.executed.len() {
+            assert outcome.executed[i].id == manifest[i].id
+            assert outcome.executed[i].name == manifest[i].name
+        }
+        assert outcome.skipped.len() == 30
+        let expr_gaps: u64 = 0
+        let fts_gaps: u64 = 0
+        for i in 0..outcome.skipped.len() {
+            let gap = outcome.skipped[i].clone()
+            if gap.kind == "expression_index" {
+                expr_gaps += 1
+            } else if gap.kind == "fts_tokenizer" {
+                fts_gaps += 1
+                assert gap.migration_id == 69
+                assert gap.migration_name == "ThreadMessageSearch"
+            } else {
+                assert false
+            }
+        }
+        assert expr_gaps == 29
+        assert fts_gaps == 1
+
+        let check = persistence.migration_runner.check_migrations(mut db, .None)?
+        assert check.latest == 192
+        assert !check.preview
+        let history = persistence.sql_util.recorded_migrations(mut db)?
+        assert history.len() == 192
+        for i in 0..history.len() {
+            assert history[i].id == manifest[i].id
+            assert history[i].name == manifest[i].name
+        }
+
+        let golden = persistence.test_support.read_golden_json("schema-head.json")?
+        let expected = persistence.test_support.field(golden.clone(), "schema")
+        let ours = persistence.schema_introspect.schema_json(mut db)?
+        assert persistence.test_support.schema_matches_filtered(ours.clone(), expected.clone())
+        let counts = persistence.test_support.field(ours.clone(), "counts")
+        assert persistence.test_support.j_u64(counts.clone(), "tables") == 75
+        assert persistence.test_support.j_u64(counts.clone(), "columns") == 624
+        assert persistence.test_support.j_u64(counts.clone(), "explicitIndexes") == 163
+        assert persistence.test_support.j_u64(counts.clone(), "autoIndexes") == 72
+        assert persistence.test_support.j_u64(counts.clone(), "triggers") == 21
+        assert persistence.test_support.j_u64(counts.clone(), "views") == 0
+
+        // Golden expression indexes (26 unique at head) are absent and each was reported as a gap.
+        let golden_expr_names: Vec<str> = []
+        let golden_tables = persistence.test_support.field(expected.clone(), "tables")
+        for table_name in persistence.test_support.obj_keys(golden_tables.clone()) {
+            let table = persistence.test_support.field(golden_tables.clone(), table_name.clone())
+            let indexes = persistence.test_support.list_items(persistence.test_support.field(table.clone(), "indexes"))
+            for j in 0..indexes.len() {
+                let cols = persistence.test_support.list_items(persistence.test_support.field(indexes[j].clone(), "columns"))
+                let is_expr = false
+                for c in 0..cols.len() {
+                    if persistence.test_support.field(cols[c].clone(), "name").is_null() {
+                        is_expr = true
+                    }
+                }
+                if is_expr {
+                    golden_expr_names.push(persistence.test_support.j_str(indexes[j].clone(), "name"))
+                }
+            }
+        }
+        assert golden_expr_names.len() == 26
+        let our_indexes = persistence.test_support.list_items(persistence.test_support.field(ours.clone(), "indexes"))
+        for g in 0..golden_expr_names.len() {
+            let expr_name = golden_expr_names[g].clone()
+            let found_gap = false
+            for k in 0..outcome.skipped.len() {
+                let gap = outcome.skipped[k].clone()
+                if gap.kind == "expression_index" && std.text.contains(gap.detail.clone(), expr_name.clone()) {
+                    found_gap = true
+                }
+            }
+            assert found_gap
+            for k in 0..our_indexes.len() {
+                assert persistence.test_support.j_str(our_indexes[k].clone(), "name") != expr_name
+            }
+        }
+        let skipped_unique: Vec<str> = []
+        for k in 0..outcome.skipped.len() {
+            let gap = outcome.skipped[k].clone()
+            if gap.kind == "expression_index" {
+                let name = persistence.test_support.index_name_from_create(gap.detail.clone())
+                let seen = false
+                for u in 0..skipped_unique.len() {
+                    if skipped_unique[u] == name { seen = true }
+                }
+                if !seen { skipped_unique.push(name.clone()) }
+            }
+        }
+        assert skipped_unique.len() == 26
+
+        // FTS: message_search (trigram) is absent, cjk search table + 5 triggers exist.
+        assert !persistence.sql_util.table_exists(mut db, "orchestration_v2_message_search")?
+        assert persistence.sql_util.table_exists(mut db, "orchestration_v2_message_cjk_search")?
+        assert !persistence.sql_util.table_exists(mut db, "agent_feedback")?
+
+        // Idempotent rerun.
+        let second = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert second.executed.len() == 0
+        assert second.skipped.len() == 0
+
+    }
+}
+
+test "V1 schema at migrations 52 and 54 matches golden dumps" {
+    provide { std.sys.Host } {
+        let golden = persistence.test_support.read_golden_json("schema-head.json")?
+
+        let db52 = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db52)
+        let outcome52 = persistence.migration_runner.run_migrations(mut db52, to_migration_inclusive: .Some(52))?
+        assert outcome52.executed.len() == 52
+        assert outcome52.skipped.len() == 0
+        let ref52 = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move ref52)
+        persistence.test_support.load_dump(mut ref52, persistence.test_support.read_golden_text("schema-v1-at-52.sql")?)?
+        let ours52 = persistence.schema_introspect.schema_json(mut db52)?
+        let ref_schema52 = persistence.schema_introspect.schema_json(mut ref52)?
+        assert persistence.test_support.json_equal(ours52.clone(), ref_schema52.clone())
+        let counts52 = persistence.test_support.field(ours52.clone(), "counts")
+        let golden52 = persistence.test_support.field(golden.clone(), "v1At52Counts")
+        assert persistence.test_support.j_u64(counts52.clone(), "tables") == persistence.test_support.j_u64(golden52.clone(), "table")
+        assert persistence.test_support.j_u64(counts52.clone(), "explicitIndexes") == persistence.test_support.j_u64(golden52.clone(), "index")
+
+        let db54 = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db54)
+        let outcome54 = persistence.migration_runner.run_migrations(mut db54, to_migration_inclusive: .Some(54))?
+        assert outcome54.executed.len() == 54
+        assert outcome54.skipped.len() == 0
+        let ref54 = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move ref54)
+        persistence.test_support.load_dump(mut ref54, persistence.test_support.read_golden_text("schema-v1-at-54.sql")?)?
+        let ours54 = persistence.schema_introspect.schema_json(mut db54)?
+        let ref_schema54 = persistence.schema_introspect.schema_json(mut ref54)?
+        assert persistence.test_support.json_equal(ours54.clone(), ref_schema54.clone())
+        let counts54 = persistence.test_support.field(ours54.clone(), "counts")
+        let golden54 = persistence.test_support.field(golden.clone(), "v1At54Counts")
+        assert persistence.test_support.j_u64(counts54.clone(), "tables") == persistence.test_support.j_u64(golden54.clone(), "tables")
+        assert persistence.test_support.j_u64(counts54.clone(), "columns") == persistence.test_support.j_u64(golden54.clone(), "columns")
+        assert persistence.test_support.j_u64(counts54.clone(), "explicitIndexes") == persistence.test_support.j_u64(golden54.clone(), "explicitIndexes")
+        assert persistence.test_support.j_u64(counts54.clone(), "autoIndexes") == persistence.test_support.j_u64(golden54.clone(), "autoIndexes")
+        assert persistence.test_support.j_u64(counts54.clone(), "triggers") == 0
+        assert persistence.test_support.j_u64(counts54.clone(), "views") == 0
+    }
+}
