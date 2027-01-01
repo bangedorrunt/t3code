@@ -18,6 +18,10 @@ blood/
       package.blood            Package { name: "contracts", caps: [], test_caps: [.Fs] }
       src/                     .blood sources + *_tests.blood (see source map below)
       fixtures/                TS-generated golden fixtures + generate.mts
+    ws/                        WebSocket server session layer + RPC dispatch skeleton (Phase 2 transport slice 1)
+      package.blood            Package { name: "ws", deps: contracts, http, tls }
+      src/                     session.blood, rpc.blood, live.blood, main.blood + session_tests.blood, live_tests.blood
+      interop/                 node_ws_interop.mjs (Node 26 WebSocket interop + 10k benchmark)
   parity/
     cli_args/                  agnogad blood-anything parity unit (not a workspace member)
     managed_policy/            agnogad blood-anything parity unit (not a workspace member)
@@ -244,18 +248,101 @@ blood check
 blood test
 ```
 
-`blood test` runs **59** tests across the workspace (34 in `packages/contracts`, 8 in
-`packages/i18n`, 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`). The contracts
-suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs,
-canonical JSON/digest vectors, JS number formatting, id table encode/decode/roundtrip, id table
-invalid vectors, method table parity (both tables, including the telemetry strip list), shell wire
-policy parity, shell wire encode/decode/roundtrip vectors, schema-runtime shell-wire decode/encode,
-schema vectors decode/encode/roundtrip and invalid rejection, parity
-catalog/canonical/invalid/function cross-checks, orchestration-v2 catalog/descriptor/JSON-schema
-parity, schema-runtime record id-table fixtures, RPC definitions/golden parity and RPC vectors
-(653 valid / 666 invalid across 641 roots), and pure-function/constants tests for auth,
-providerInstance, providerRuntime, usage, environment, keybindings, providerPolicy, managedPolicy,
-settings, clientRpcPermissions, and orchestrationV2.
+`blood test` runs **78** tests across the workspace at this slice (34 in `packages/contracts`,
+19 in `packages/ws`, 8 in `packages/i18n`, 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in
+`apps/web/ui`). The contracts suite covers base schema vectors, branded IDs, typed branded ID
+structs, ForwardCompatible codecs, canonical JSON/digest vectors, JS number formatting, id table
+encode/decode/roundtrip, id table invalid vectors, method table parity (both tables, including
+the telemetry strip list), shell wire policy parity, shell wire encode/decode/roundtrip vectors,
+schema-runtime shell-wire decode/encode, schema vectors decode/encode/roundtrip and invalid
+rejection, parity catalog/canonical/invalid/function cross-checks, orchestration-v2
+catalog/descriptor/JSON-schema parity, schema-runtime record id-table fixtures, RPC
+definitions/golden parity and RPC vectors (653 valid / 666 invalid across 641 roots), and
+pure-function/constants tests for auth, providerInstance, providerRuntime, usage, environment,
+keybindings, providerPolicy, managedPolicy, settings, clientRpcPermissions, and orchestrationV2.
+The `packages/ws` suite adds 11 pure sans-I/O tests and 8 live loopback tests (see the WebSocket
+section below).
+
+## WebSocket server session layer (`packages/ws`, Phase 2 transport slice 1)
+
+`packages/ws` builds the server-side WebSocket transport and Effect RPC JSON dispatch skeleton on
+top of `pkg/http`'s `Duplex` + frame codec and upgrade hooks. It is transport slice 1: the wire
+protocol, session state machine, live event loop, subscriptions/rooms and three real parity
+handlers (`server.probe`, `server.listTextGeneratorModels`, `subscribeAuthAccess`) plus five demo
+handlers are implemented; the remaining 278 parity methods and real auth/orchestration handlers
+are later slices.
+
+| Blood source | Contents |
+| --- | --- |
+| `src/session.blood` | Sans-I/O `WsServerSession`: handshake negotiation (`negotiate`, `upgrade_head`), incremental frame feeding, masking/fragmentation/UTF-8 validation, interleaved control frames (auto-pong, close echo), limits/backpressure, `WsServerEvent`/`WsPhase`/`WsSendError`. |
+| `src/rpc.blood` | Effect RPC JSON-over-WebSocket codec: `RpcInbound` parsing (requests, acks, interrupts, ping, eof, batches, bad requests), frame builders (`Chunk`/`Exit`/`Defect`/`Pong`), `RpcDispatch`, `known_method_count() == 281` (258 `WS_METHODS` + 23 orchestration-v2 methods), payload/schema validation through `contracts.schema_runtime`, and the eight implemented handlers (`server.probe`, `server.listTextGeneratorModels`, `subscribeAuthAccess`, `demo.echo`, `demo.fail`, `demo.subscribeRoom`, `demo.say`, `demo.rooms`). |
+| `src/live.blood` | `WsExchange` routes `GET /ws` (requires `?orchestrationProtocol=2`, otherwise 426 `orchestration_protocol_incompatible`; optional `ackWindow` clamped 1..4) and `GET /health`; `ws_event_loop` is a single poll loop over `http.BoundServer` upgrades with per-connection sessions, text `{"_tag":"Pong"}` heartbeats, subscription `ackWindow` flow control, room broadcast, bounded outbox with slow-consumer Close 1013, and `WsRuntime` metrics/state. |
+| `src/main.blood` | Runnable demo server: `PORT` (default 7878) and optional `WS_*` limit overrides (`WS_HEARTBEAT_MS`, `WS_SUBSCRIPTION_INTERVAL_MS`, `WS_MAX_FRAME_BYTES`, `WS_MAX_MESSAGE_BYTES`, `WS_MAX_PENDING_TX_BYTES`, `WS_MAX_OUTBOX_BYTES`, `WS_MAX_OUTBOX_MESSAGES`, `WS_MAX_SUBSCRIPTIONS`, `WS_CLOSE_TIMEOUT_MS`, `WS_MAX_CONNECTIONS`). |
+| `src/session_tests.blood` | 11 pure sans-I/O tests: handshake vectors, fragmentation + interleaved control frames, RFC protocol error codes, limits/backpressure, close handshake, RPC parsing/frame builders/dispatch/schema validation/method tables, and `ackWindow` parsing. |
+| `src/live_tests.blood` | 8 live loopback tests with real `http.BoundServer` + `WsExchange` + `ws_event_loop`, raw socket frame crafting and `http.WsConn` clients: upgrade/protocol/handshake checks, unary RPC wire shapes/errors, auth stream/ack window/interrupt/max subscriptions, rooms broadcast/overflow shedding, raw protocol edge cases, heartbeat, `max_connections`, and a 4-client × 2,500-request echo soak. |
+| `interop/node_ws_interop.mjs` | Node 26 built-in `WebSocket` + raw TCP interop harness. Spawns `blood run ws.main`, runs 9 suites (raw HTTP/handshake checks, protocol mismatch, Node WS RPC/errors, auth + `ackWindow=2`, rooms, binary frame Defect, raw close/unmasked/UTF-8/fragmentation+ping, heartbeat, 10,000-request echo benchmark) and exits non-zero on failure. |
+
+Run the demo server and Node interop harness:
+
+```sh
+export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+cd blood
+blood check
+blood test packages/ws
+PORT=7878 blood run ws.main
+# in another shell, with the toolchain on PATH:
+node packages/ws/interop/node_ws_interop.mjs
+```
+
+The harness was verified against Node v26.15.1: 9/9 suites passed on 5 consecutive runs, and the
+benchmark completed 10,000 `demo.echo` round trips (4 Node WebSocket clients × 2,500 sequential)
+in 140.0 ms (≈71,400 req/s on the Mikasa device; repeated runs ranged ≈125–165 ms / ≈60–80k
+req/s). The Blood `WsConn` soak test also passed 10,000 echo round trips (4 clients × 2,500).
+
+### WS slice limitations and decisions
+
+- **Single poll-loop task, not per-connection tasks.** Blood 0.0.28 forbids `fork` outside a
+  scope and cannot capture linear values in a fork; `WsExchange.on_upgrade` hands each detached
+  `http.Duplex` to `ws_event_loop` through shared `WsRuntime` state (`Mutex<WsState>` with a
+  pending linear connection queue + waker). The layer consumes its linear state in a `defer`
+  (`ws_state_dispose`). This is a deliberate 0.0.28 workaround; per-connection tasks can replace
+  the handoff when the compiler supports scoped linear forks.
+- **Plaintext `ws://` only.** `pkg/http` rejects `Outcome.Upgrade` on TLS sessions with `501`
+  because `DetachedConn` carries no TLS session keys, so `wss://` needs a future `pkg/http` TLS
+  upgrade path. `http.Exchange` replies also drop hop-by-hop `Upgrade`/`Connection` headers
+  (`forbidden_response_header`), so the 426 version-mismatch reply carries only
+  `Sec-WebSocket-Version: 13` (the RFC 6455 required header); the 101 response uses the
+  `Outcome.Upgrade` path and carries the full upgrade headers.
+- **Close echo and limits.** Peer Close frames are echoed with the same status code and an empty
+  reason (RFC 6455 allows this). Slow subscribers overflow the bounded outbox or transmit buffer
+  and are closed with 1013; excess connections above `max_connections` are upgraded then closed
+  with 1013; oversized frames/messages close with 1009; invalid UTF-8 closes with 1007; unmasked
+  or malformed frames close with 1002.
+- **Dispatch scope.** The 281-method parity table (`known_method`) is complete for tag
+  classification, but only the three real parity handlers plus five demo handlers are wired.
+  Unknown tags exit `Die` with `Unknown request tag: <tag>`; known-but-unimplemented tags exit
+  `Die` with `RPC method not implemented: <tag>`. Payload validation uses the contracts schema
+  runtime for `server.listTextGeneratorModels` input/result and `auth.AuthAccessStreamEvent`
+  events, with object/custom checks for the other wired handlers; arbitrary JSON payload schemas
+  for the remaining 278 parity methods are not dispatched yet.
+
+### WS gotchas found while porting
+
+- `Vec.push_bytes` / `copy_from_slice` on an empty `Vec` trap `bounds_check`; fragmented message
+  assembly appends bytes with a `Vec.push` loop.
+- A `match` over a linear value must use `match move value`; linear fields in a tuple must be
+  destructured rather than copied; layer linear state needs `defer` cleanup.
+- `std.sys.Stdio.eprintln` returns `()` (no `?? ()`), and `write_err` does not exist (use
+  `eprintln` or `write_err_bytes`).
+- `http.Response` handler headers are sanitized on extraction: `Upgrade` and `Connection` are
+  stripped, and `Content-Type` is emitted once.
+- `ws_decode_frame` returns `Malformed` after unmasking, but `Malformed` carries no reason; when
+  classifying a malformed frame for the Close code (`1007` invalid UTF-8 vs `1002` protocol
+  error), the raw receive buffer still holds masked payload bytes. Unmask the payload before
+  UTF-8 validation and mirror the decoder's header checks first (reserved bits, minimal length
+  encoding, extended-length header offset, control-frame constraints, Close code validity).
+  Random client masks in the Node interop harness caught this: masked bytes can themselves be
+  valid UTF-8, which made an invalid payload intermittently report `1002` instead of `1007`.
 
 ## Telemetry stripped
 

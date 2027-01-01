@@ -1,0 +1,1587 @@
+/// End-to-end loopback tests for the live WebSocket server: real `http.BoundServer` +
+/// `WsExchange` + `ws_event_loop` task, exercised by raw sockets (crafted frames) and
+/// `http.WsConn` clients.
+namespace ws
+
+// ── Raw socket test client ────────────────────────────────────────────────────────────────────
+
+priv struct RawClient {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    buf: std.bytes.Bytes,
+}
+
+priv fn lt_close_poller(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    let _ = try { std.sys.Poll.close(mut p)?; true } catch { _ => false }
+}
+
+priv fn raw_close(move c: RawClient) needs { std.sys.Poll, std.sys.Net } {
+    let RawClient { fd, poller, buf } = move c
+    let _ = buf
+    lt_close_poller(mut poller)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn raw_open(port: u16) -> RawClient needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), Option.None)?
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try { .Ok(std.sys.Poll.open()?) } catch { e => .Err(e) }
+    let poller: std.sys.Poller = match poller_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    let token: std.sys.Token = std.sys.Token { raw: 1u64 }
+    let reg_res: Result<bool, std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+        .Ok(true)
+    } catch {
+        e => .Err(e),
+    }
+    match reg_res {
+        .Ok(_) => (),
+        .Err(e) => {
+            lt_close_poller(mut poller)
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+    RawClient { fd, poller, buf: std.bytes.Bytes.new() }
+}
+
+priv fn raw_send(c: RawClient, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(c.fd, data)?
+}
+
+priv fn raw_send_text(c: RawClient, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(c.fd, text)?
+}
+
+priv fn raw_fill(mut c: RawClient, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let now: u64 = std.sys.Clock.now()
+    let remaining: u64 = if deadline > now { deadline - now } else { 0u64 }
+    let wait_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.wait(mut c.poller, mut events, Option.Some(remaining))?)
+    } catch {
+        e => .Err(e),
+    }
+    let ready: u64 = match wait_res {
+        .Err(_) => 0u64,
+        .Ok(n) => n,
+    }
+    if ready == 0u64 { return false }
+    let recv_res: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(c.fd, mut c.buf, 65_536u64)?)
+    } catch {
+        e => .Err(e),
+    }
+    match recv_res {
+        .Ok(n) => n > 0u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn raw_read_frame(mut c: RawClient, timeout_ms: u64) -> Option<http.WsFrame> needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        match http.ws_decode_frame(c.buf.view_of(), 4_194_304u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                c.buf.consume(consumed)
+                return Option.Some(move frame)
+            },
+            _ => if !raw_fill(mut c, deadline) { return Option.None },
+        }
+    }
+}
+
+priv fn raw_read_head(mut c: RawClient, timeout_ms: u64) -> Option<str> needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let raw: [u8] = c.buf.view_of()
+        let end: u64 = std.bytes.find(raw, 0u64, raw.len, "\r\n\r\n")
+        if end < raw.len {
+            let cut: u64 = end + 4u64
+            let head: str = std.bytes.to_str(raw[0..cut]) ?? ""
+            c.buf.consume(cut)
+            return Option.Some(head)
+        }
+        if !raw_fill(mut c, deadline) { return Option.None }
+    }
+}
+
+priv fn raw_handshake(mut c: RawClient, path: str, extra_headers: str) -> Option<str> needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let req: str = "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${extra_headers}\r\n"
+    let sent: Option<bool> = try { raw_send_text(c, req)?; Option.Some(true) } catch { _ => Option.None }
+    match sent {
+        .None => Option.None,
+        .Some(_) => raw_read_head(mut c, 2_000u64),
+    }
+}
+
+priv fn raw_http_roundtrip(port: u16, request: str) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let opened: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c: RawClient = match opened {
+        .Ok(v) => v,
+        .Err(_) => return "open-failed",
+    }
+    defer raw_close(move c)
+    let sent: Option<bool> = try { raw_send_text(c, request)?; Option.Some(true) } catch { _ => Option.None }
+    match sent {
+        .None => return "send-failed",
+        .Some(_) => (),
+    }
+    let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+    while raw_fill(mut c, deadline) { () }
+    std.bytes.to_str(c.buf.view_of()) ?? ""
+}
+
+priv fn raw_http_head_roundtrip(port: u16, request: str) -> str needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let opened: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c: RawClient = match opened {
+        .Ok(v) => v,
+        .Err(_) => return "open-failed",
+    }
+    defer raw_close(move c)
+    let sent: Option<bool> = try { raw_send_text(c, request)?; Option.Some(true) } catch { _ => Option.None }
+    match sent {
+        .None => return "send-failed",
+        .Some(_) => (),
+    }
+    raw_read_head(mut c, 2_000u64) ?? ""
+}
+
+priv fn raw_send_frame(c: RawClient, fin: bool, opcode: u8, payload: [u8], masked: bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mask: Option<[u8; 4]> = if masked { Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]) } else { Option.None }
+    http.ws_encode_frame_into(mut buf, fin, opcode, payload, mask)
+    raw_send(c, buf.view_of())?
+}
+
+priv fn raw_frame_close_code(frame: http.WsFrame) -> u16 {
+    assert frame.opcode == http.WS_OPCODE_CLOSE
+    let p: [u8] = frame.payload.view_of()
+    assert p.len() >= 2u64
+    (p[0].to_u16() << 8u16) | p[1].to_u16()
+}
+
+// ── WsConn test client helpers ────────────────────────────────────────────────────────────────
+
+priv fn lt_dial(port: u16, extra_query: str) -> http.WsConn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError } {
+    let url: str = "ws://127.0.0.1:${port}/ws?orchestrationProtocol=2${extra_query}"
+    let cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+    http.WsConn.connect(url, [], Option.None, cfg)?
+}
+
+priv fn lt_send(mut conn: http.WsConn, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 2_000u64)
+    let res: Result<(), http.WsConnError> = try {
+        conn.send_text(text, dl)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    res is .Ok
+}
+
+priv fn lt_next_text(mut conn: http.WsConn, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            .Ok(conn.next_event(dl)?)
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Err(_) => return Option.None,
+            .Ok(Option.None) => return Option.None,
+            .Ok(Option.Some(ev)) => match move ev {
+                http.WsEvent.Message(http.WsMessage.Text(text)) => return Option.Some(text),
+                http.WsEvent.Message(http.WsMessage.Binary(_)) => return Option.None,
+                _ => (),
+            },
+        }
+    }
+}
+
+priv fn lt_next_event(mut conn: http.WsConn, timeout_ms: u64) -> Option<http.WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+        .Ok(conn.next_event(dl)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(ev) => ev,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn lt_close_conn(move conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    conn.close(http.WsClose.normal(), 500u64)
+}
+
+priv fn lt_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn lt_get_str(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn lt_req(id: i64, tag: str, payload_json: str) -> str {
+    "{\"_tag\":\"Request\",\"id\":${id},\"tag\":\"${tag}\",\"payload\":${payload_json}}"
+}
+
+// ── Client suites (regular functions so early `return` is allowed) ────────────────────────────
+
+priv fn lt_client_handshake_suite(port: u16) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, WsRuntime } {
+    let ok: bool = true
+    let health: str = raw_http_roundtrip(port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    if !(health.starts_with("HTTP/1.1 200") && std.text.contains(health, "\"ok\":true") && std.text.contains(health, "\"knownMethods\":281")) {
+        ok = false
+    }
+    let bad_proto: str = raw_http_roundtrip(port, "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    if !(bad_proto.starts_with("HTTP/1.1 426") && std.text.contains(bad_proto, "orchestration_protocol_incompatible")) {
+        ok = false
+    }
+    let not_upgrade: str = raw_http_roundtrip(port, "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    if !not_upgrade.starts_with("HTTP/1.1 400") { ok = false }
+    let bad_key: str = raw_http_head_roundtrip(port, "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: nope\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    if !bad_key.starts_with("HTTP/1.1 400") { ok = false }
+    let bad_version: str = raw_http_head_roundtrip(port, "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n")
+    if !(bad_version.starts_with("HTTP/1.1 426") && std.text.contains(bad_version, "Sec-WebSocket-Version: 13")) { ok = false }
+
+    let opened: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let rc: RawClient = match opened {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    defer raw_close(move rc)
+    let hs_opt: Option<str> = raw_handshake(mut rc, "/ws?orchestrationProtocol=2", "")
+    match hs_opt {
+        .None => ok = false,
+        .Some(head) => {
+            if !head.starts_with("HTTP/1.1 101 ") { ok = false }
+            if !std.text.contains(head, "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") { ok = false }
+            if !std.text.contains(head, "Upgrade: websocket") { ok = false }
+            let close_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+            close_payload.push_u16_be(1000u16)
+            close_payload.push_str("bye")
+            let send_res: Option<bool> = try { raw_send_frame(rc, true, http.WS_OPCODE_CLOSE, close_payload.view_of(), true)?; Option.Some(true) } catch { _ => Option.None }
+            match send_res {
+                .None => ok = false,
+                .Some(_) => match raw_read_frame(mut rc, 2_000u64) {
+                    .Some(frame) => {
+                        let code: u16 = raw_frame_close_code(frame)
+                        if code != 1000u16 { ok = false }
+                    },
+                    .None => {
+                        ok = false
+                    },
+                },
+            }
+        },
+    }
+    let m: WsMetrics = WsRuntime.metrics()
+    if m.connections_opened < 1u64 || m.connections_closed < 1u64 { ok = false }
+    if m.rejected_handshakes < 3u64 { ok = false }
+    ok
+}
+
+priv fn lt_client_rpc_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, WsRuntime } {
+    let ok: bool = true
+    let conn_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let conn: http.WsConn = match conn_res {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    defer lt_close_conn(move conn)
+
+    if !lt_send(mut conn, lt_req(1i64, "server.probe", "{}")) { ok = false }
+    let probe_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match probe_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if lt_get_str(v.clone(), "_tag") != "Exit" { ok = false }
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => {
+                    if lt_get_str(ex.clone(), "_tag") != "Success" { ok = false }
+                    match contracts.json_value.get(ex, "value") {
+                        .Some(val) => if lt_get_str(val, "serverTime").len() == 0u64 { ok = false },
+                        .None => ok = false,
+                    }
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    let echo_sent: bool = lt_send(mut conn, lt_req(2i64, "demo.echo", "{\"message\":\"hello\"}"))
+    if !echo_sent { ok = false }
+    let echo_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match echo_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => if lt_get_str(val, "message") != "hello" { ok = false },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    let fail_sent: bool = lt_send(mut conn, "{\"_tag\":\"Request\",\"id\":\"abc\",\"tag\":\"demo.fail\",\"payload\":{\"message\":\"boom\"}}")
+    if !fail_sent { ok = false }
+    let fail_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match fail_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if lt_get_str(v.clone(), "requestId") != "abc" { ok = false }
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => {
+                    if lt_get_str(ex.clone(), "_tag") != "Failure" { ok = false }
+                    match contracts.json_value.get(ex, "cause") {
+                        .Some(cause) => match contracts.json_value.list_items(cause) {
+                            .Some(items) => {
+                                if items.len() != 1u64 { ok = false }
+                                if lt_get_str(items[0].clone(), "_tag") != "Fail" { ok = false }
+                                match contracts.json_value.get(items[0].clone(), "error") {
+                                    .Some(err) => {
+                                        if lt_get_str(err.clone(), "_tag") != "DemoFailure" { ok = false }
+                                        if lt_get_str(err, "message") != "boom" { ok = false }
+                                    },
+                                    .None => ok = false,
+                                }
+                            },
+                            .None => ok = false,
+                        },
+                        .None => ok = false,
+                    }
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    let models_sent: bool = lt_send(mut conn, lt_req(4i64, "server.listTextGeneratorModels", "{\"id\":\"demo-provider\"}"))
+    if !models_sent { ok = false }
+    let models_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match models_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => {
+                    if lt_get_str(ex.clone(), "_tag") != "Success" { ok = false }
+                    match contracts.json_value.get(ex, "value") {
+                        .Some(val) => match contracts.json_value.get(val, "models") {
+                            .Some(list) => match contracts.json_value.list_items(list) {
+                                .Some(items) => if items.len() != 0u64 { ok = false },
+                                .None => ok = false,
+                            },
+                            .None => ok = false,
+                        },
+                        .None => ok = false,
+                    }
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, lt_req(5i64, "server.listTextGeneratorModels", "{}")) { ok = false }
+    let models_bad_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match models_bad_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => {
+                            let defect: str = lt_get_str(items[0].clone(), "defect")
+                            if !std.text.contains(defect, "Invalid payload for server.listTextGeneratorModels") { ok = false }
+                        },
+                        .None => ok = false,
+                    },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, lt_req(6i64, "no.such.method", "{}")) { ok = false }
+    let unknown_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match unknown_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => if lt_get_str(items[0].clone(), "defect") != "Unknown request tag: no.such.method" { ok = false },
+                        .None => ok = false,
+                    },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, lt_req(7i64, "projects.listEntries", "{}")) { ok = false }
+    let unim_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match unim_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => if lt_get_str(items[0].clone(), "defect") != "RPC method not implemented: projects.listEntries" { ok = false },
+                        .None => ok = false,
+                    },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, "{\"_tag\":\"Ping\"}") { ok = false }
+    let ping_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match ping_opt {
+        .Some(text) => if text != "{\"_tag\":\"Pong\"}" { ok = false },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, "{not json") { ok = false }
+    let mal_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match mal_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if lt_get_str(v.clone(), "_tag") != "Defect" { ok = false }
+            if lt_get_str(v, "defect") != "Invalid RPC message JSON" { ok = false }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, "{\"_tag\":\"Request\",\"id\":{},\"tag\":\"demo.echo\",\"payload\":{}}") { ok = false }
+    let badid_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match badid_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if lt_get_str(v.clone(), "_tag") != "Defect" { ok = false }
+            if lt_get_str(v, "defect") != "Invalid request id: {}" { ok = false }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut conn, "{\"_tag\":\"Request\",\"id\":10,\"tag\":\"demo.echo\",\"payload\":{\"message\":\"n\"},\"isNotification\":true}") { ok = false }
+    if !lt_send(mut conn, lt_req(11i64, "demo.echo", "{\"message\":\"after-notify\"}")) { ok = false }
+    let notify_opt: Option<str> = lt_next_text(mut conn, 2_000u64)
+    match notify_opt {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if contracts.json_value.get(v, "requestId") != Option.Some(std.json.Value.from_i64(11i64)) { ok = false }
+        },
+        .None => ok = false,
+    }
+
+    let m: WsMetrics = WsRuntime.metrics()
+    if m.inbound_messages < 10u64 || m.outbound_messages < 10u64 { ok = false }
+    if m.defects < 2u64 { ok = false }
+    ok
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "live server upgrades /ws, serves health, enforces protocol version and handshake checks" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 200u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_handshake_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+test "live RPC unary dispatch works over WsConn with wire-exact frames and errors" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 200u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_rpc_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+// ── Subscription, room and protocol suites ────────────────────────────────────────────────────
+
+priv fn lt_chunk_first(v: std.json.Value) -> Option<std.json.Value> {
+    if lt_get_str(v.clone(), "_tag") != "Chunk" { return Option.None }
+    match contracts.json_value.get(v, "values") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => if items.len() >= 1u64 { Option.Some(items[0].clone()) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn lt_is_exit_success_null(v: std.json.Value) -> bool {
+    if lt_get_str(v.clone(), "_tag") != "Exit" { return false }
+    match contracts.json_value.get(v, "exit") {
+        .Some(ex) => {
+            if lt_get_str(ex.clone(), "_tag") != "Success" { return false }
+            match contracts.json_value.get(ex, "value") {
+                .Some(val) => contracts.json_value.is_null(val),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn lt_is_exit_die_containing(v: std.json.Value, needle: str) -> bool {
+    if lt_get_str(v.clone(), "_tag") != "Exit" { return false }
+    match contracts.json_value.get(v, "exit") {
+        .Some(ex) => {
+            if lt_get_str(ex.clone(), "_tag") != "Failure" { return false }
+            match contracts.json_value.get(ex, "cause") {
+                .Some(cause) => match contracts.json_value.list_items(cause) {
+                    .Some(items) => if items.len() == 1u64 {
+                        if lt_get_str(items[0].clone(), "_tag") != "Die" { return false }
+                        std.text.contains(lt_get_str(items[0].clone(), "defect"), needle)
+                    } else { false },
+                    .None => false,
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+priv fn lt_request_id_is(v: std.json.Value, id: i64) -> bool {
+    contracts.json_value.get(v, "requestId") == Option.Some(std.json.Value.from_i64(id))
+}
+
+priv fn lt_client_auth_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, WsRuntime } {
+    let ok: bool = true
+    let c1_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let c1: http.WsConn = match c1_res {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    defer lt_close_conn(move c1)
+
+    if !lt_send(mut c1, lt_req(100i64, "subscribeAuthAccess", "{}")) { ok = false }
+    match lt_next_text(mut c1, 2_000u64) {
+        .None => ok = false,
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if !lt_request_id_is(v.clone(), 100i64) { ok = false }
+            match lt_chunk_first(v) {
+                .Some(ev) => {
+                    if lt_get_str(ev.clone(), "type") != "snapshot" { ok = false }
+                    if contracts.json_value.get(ev.clone(), "version") != Option.Some(std.json.Value.from_i64(1i64)) { ok = false }
+                    if contracts.json_value.get(ev.clone(), "revision") != Option.Some(std.json.Value.from_i64(1i64)) { ok = false }
+                    match contracts.json_value.get(ev, "payload") {
+                        .Some(p) => {
+                            if contracts.json_value.get(p.clone(), "pairingLinks") != Option.Some(contracts.json_value.empty_list()) { ok = false }
+                            if contracts.json_value.get(p, "clientSessions") != Option.Some(contracts.json_value.empty_list()) { ok = false }
+                        },
+                        .None => ok = false,
+                    }
+                },
+                .None => ok = false,
+            }
+        },
+    }
+
+    if !lt_send(mut c1, "{\"_tag\":\"Ack\",\"requestId\":100}") { ok = false }
+    match lt_next_text(mut c1, 2_000u64) {
+        .None => ok = false,
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match lt_chunk_first(v) {
+                .Some(ev) => {
+                    if lt_get_str(ev.clone(), "type") != "clientRemoved" { ok = false }
+                    if contracts.json_value.get(ev.clone(), "revision") != Option.Some(std.json.Value.from_i64(2i64)) { ok = false }
+                    match contracts.json_value.get(ev, "payload") {
+                        .Some(p) => if lt_get_str(p, "sessionId").len() == 0u64 { ok = false },
+                        .None => ok = false,
+                    }
+                },
+                .None => ok = false,
+            }
+        },
+    }
+
+    if !lt_send(mut c1, "{\"_tag\":\"Ack\",\"requestId\":100}") { ok = false }
+    match lt_next_text(mut c1, 2_000u64) {
+        .None => ok = false,
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match lt_chunk_first(v) {
+                .Some(ev) => {
+                    if lt_get_str(ev.clone(), "type") != "clientRemoved" { ok = false }
+                    if contracts.json_value.get(ev.clone(), "revision") != Option.Some(std.json.Value.from_i64(3i64)) { ok = false }
+                },
+                .None => ok = false,
+            }
+        },
+    }
+
+    if !lt_send(mut c1, "{\"_tag\":\"Interrupt\",\"requestId\":100}") { ok = false }
+    match lt_next_text(mut c1, 2_000u64) {
+        .None => ok = false,
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if !lt_request_id_is(v.clone(), 100i64) { ok = false }
+            if !lt_is_exit_success_null(v) { ok = false }
+        },
+    }
+
+    // ackWindow=2 lets a second chunk arrive without an Ack, then waits for the window.
+    let c2_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "&ackWindow=2")?) } catch { e => .Err(e) }
+    let c2: http.WsConn = match c2_res {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    defer lt_close_conn(move c2)
+    if !lt_send(mut c2, lt_req(7i64, "subscribeAuthAccess", "{}")) { ok = false }
+    match lt_next_text(mut c2, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match lt_chunk_first(v) {
+                .Some(ev) => if contracts.json_value.get(ev, "revision") != Option.Some(std.json.Value.from_i64(1i64)) { ok = false },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+    match lt_next_text(mut c2, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match lt_chunk_first(v) {
+                .Some(ev) => {
+                    if lt_get_str(ev.clone(), "type") != "clientRemoved" { ok = false }
+                    if contracts.json_value.get(ev.clone(), "revision") != Option.Some(std.json.Value.from_i64(2i64)) { ok = false }
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+    if !lt_send(mut c2, "{\"_tag\":\"Ack\",\"requestId\":7}") { ok = false }
+    match lt_next_text(mut c2, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match lt_chunk_first(v) {
+                .Some(ev) => if contracts.json_value.get(ev, "revision") != Option.Some(std.json.Value.from_i64(3i64)) { ok = false },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+    if !lt_send(mut c2, "{\"_tag\":\"Interrupt\",\"requestId\":7}") { ok = false }
+    match lt_next_text(mut c2, 2_000u64) {
+        .Some(text) => if !lt_is_exit_success_null(lt_json(text)) { ok = false },
+        .None => ok = false,
+    }
+
+    // max_subscriptions = 2: the third concurrent subscription fails with a Die exit.
+    let c3_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let c3: http.WsConn = match c3_res {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    defer lt_close_conn(move c3)
+    if !lt_send(mut c3, lt_req(1i64, "subscribeAuthAccess", "{}")) { ok = false }
+    if !lt_send(mut c3, lt_req(2i64, "subscribeAuthAccess", "{}")) { ok = false }
+    if !lt_send(mut c3, lt_req(3i64, "subscribeAuthAccess", "{}")) { ok = false }
+    let saw_chunk_1: bool = false
+    let saw_chunk_2: bool = false
+    let saw_die_3: bool = false
+    for _k in 0..3u64 {
+        match lt_next_text(mut c3, 2_000u64) {
+            .None => ok = false,
+            .Some(text) => {
+                let v: std.json.Value = lt_json(text)
+                if lt_request_id_is(v.clone(), 1i64) && lt_chunk_first(v.clone()) is .Some { saw_chunk_1 = true }
+                if lt_request_id_is(v.clone(), 2i64) && lt_chunk_first(v.clone()) is .Some { saw_chunk_2 = true }
+                if lt_request_id_is(v.clone(), 3i64) && lt_is_exit_die_containing(v, "Too many concurrent subscriptions") { saw_die_3 = true }
+            },
+        }
+    }
+    if !(saw_chunk_1 && saw_chunk_2 && saw_die_3) { ok = false }
+
+    let m: WsMetrics = WsRuntime.metrics()
+    if m.subscriptions_opened < 4u64 { ok = false }
+    if m.subscriptions_closed < 2u64 { ok = false }
+    ok
+}
+
+test "live subscribeAuthAccess streams snapshot/clientRemoved with ack window, interrupt and max_subscriptions" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 200u64, subscription_interval_ms: 10u64, max_subscriptions: 2u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_auth_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+priv fn lt_client_rooms_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, WsRuntime } {
+    let ok: bool = true
+    let a_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let a: http.WsConn = match a_res { .Ok(c) => c, .Err(_) => return false }
+    defer lt_close_conn(move a)
+    let b_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let b: http.WsConn = match b_res { .Ok(c) => c, .Err(_) => return false }
+    defer lt_close_conn(move b)
+    let c_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let c: http.WsConn = match c_res { .Ok(c) => c, .Err(_) => return false }
+    defer lt_close_conn(move c)
+
+    if !lt_send(mut a, lt_req(1i64, "demo.subscribeRoom", "{\"room\":\"lobby\"}")) { ok = false }
+    match lt_next_text(mut a, 2_000u64) {
+        .Some(text) => match lt_chunk_first(lt_json(text)) {
+            .Some(ev) => {
+                if lt_get_str(ev.clone(), "type") != "joined" { ok = false }
+                if lt_get_str(ev, "room") != "lobby" { ok = false }
+            },
+            .None => ok = false,
+        },
+        .None => ok = false,
+    }
+    if !lt_send(mut b, lt_req(1i64, "demo.subscribeRoom", "{\"room\":\"lobby\"}")) { ok = false }
+    match lt_next_text(mut b, 2_000u64) {
+        .Some(text) => match lt_chunk_first(lt_json(text)) {
+            .Some(ev) => if lt_get_str(ev, "type") != "joined" { ok = false },
+            .None => ok = false,
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut c, lt_req(5i64, "demo.rooms", "{}")) { ok = false }
+    match lt_next_text(mut c, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => match contracts.json_value.get(val, "rooms") {
+                        .Some(list) => match contracts.json_value.list_items(list) {
+                            .Some(items) => {
+                                if items.len() != 1u64 { ok = false }
+                                if lt_get_str(items[0].clone(), "name") != "lobby" { ok = false }
+                                if contracts.json_value.get(items[0].clone(), "subscribers") != Option.Some(std.json.Value.from_i64(2i64)) { ok = false }
+                            },
+                            .None => ok = false,
+                        },
+                        .None => ok = false,
+                    },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut a, "{\"_tag\":\"Ack\",\"requestId\":1}") { ok = false }
+    if !lt_send(mut b, "{\"_tag\":\"Ack\",\"requestId\":1}") { ok = false }
+    if !lt_send(mut a, lt_req(2i64, "demo.say", "{\"room\":\"lobby\",\"message\":\"hi\",\"from\":\"alice\"}")) { ok = false }
+    // A receives the Exit reply first, then the broadcast chunk.
+    match lt_next_text(mut a, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            if !lt_request_id_is(v.clone(), 2i64) { ok = false }
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => if contracts.json_value.get(val, "delivered") != Option.Some(std.json.Value.from_i64(2i64)) { ok = false },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+    match lt_next_text(mut a, 2_000u64) {
+        .Some(text) => match lt_chunk_first(lt_json(text)) {
+            .Some(ev) => {
+                if lt_get_str(ev.clone(), "type") != "message" { ok = false }
+                if lt_get_str(ev.clone(), "room") != "lobby" { ok = false }
+                if lt_get_str(ev.clone(), "from") != "alice" { ok = false }
+                if lt_get_str(ev.clone(), "message") != "hi" { ok = false }
+                if contracts.json_value.get(ev, "seq") != Option.Some(std.json.Value.from_i64(1i64)) { ok = false }
+            },
+            .None => ok = false,
+        },
+        .None => ok = false,
+    }
+    match lt_next_text(mut b, 2_000u64) {
+        .Some(text) => match lt_chunk_first(lt_json(text)) {
+            .Some(ev) => {
+                if lt_get_str(ev.clone(), "type") != "message" { ok = false }
+                if lt_get_str(ev.clone(), "message") != "hi" { ok = false }
+            },
+            .None => ok = false,
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut b, "{\"_tag\":\"Interrupt\",\"requestId\":1}") { ok = false }
+    match lt_next_text(mut b, 2_000u64) {
+        .Some(text) => if !lt_is_exit_success_null(lt_json(text)) { ok = false },
+        .None => ok = false,
+    }
+    if !lt_send(mut a, "{\"_tag\":\"Ack\",\"requestId\":1}") { ok = false }
+    if !lt_send(mut a, lt_req(3i64, "demo.say", "{\"room\":\"lobby\",\"message\":\"second\",\"from\":\"bob\"}")) { ok = false }
+    match lt_next_text(mut a, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => if contracts.json_value.get(val, "delivered") != Option.Some(std.json.Value.from_i64(1i64)) { ok = false },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+    match lt_next_text(mut a, 2_000u64) {
+        .Some(text) => match lt_chunk_first(lt_json(text)) {
+            .Some(ev) => {
+                if lt_get_str(ev.clone(), "message") != "second" { ok = false }
+                if contracts.json_value.get(ev, "seq") != Option.Some(std.json.Value.from_i64(2i64)) { ok = false }
+            },
+            .None => ok = false,
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut c, lt_req(6i64, "demo.rooms", "{}")) { ok = false }
+    match lt_next_text(mut c, 2_000u64) {
+        .Some(text) => {
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => match contracts.json_value.get(val, "rooms") {
+                        .Some(list) => match contracts.json_value.list_items(list) {
+                            .Some(items) => {
+                                if items.len() != 1u64 { ok = false }
+                                if contracts.json_value.get(items[0].clone(), "subscribers") != Option.Some(std.json.Value.from_i64(1i64)) { ok = false }
+                            },
+                            .None => ok = false,
+                        },
+                        .None => ok = false,
+                    },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+
+    if !lt_send(mut c, lt_req(7i64, "demo.subscribeRoom", "{}")) { ok = false }
+    match lt_next_text(mut c, 2_000u64) {
+        .Some(text) => if !lt_is_exit_die_containing(lt_json(text), "demo.subscribeRoom requires a string payload.room") { ok = false },
+        .None => ok = false,
+    }
+
+    // Slow subscriber: never Acks after joined; outbox cap is 2 messages.
+    let d_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let d: http.WsConn = match d_res { .Ok(c) => c, .Err(_) => return false }
+    defer lt_close_conn(move d)
+    if !lt_send(mut d, lt_req(9i64, "demo.subscribeRoom", "{\"room\":\"slow\"}")) { ok = false }
+    match lt_next_text(mut d, 2_000u64) {
+        .Some(text) => match lt_chunk_first(lt_json(text)) {
+            .Some(ev) => if lt_get_str(ev, "type") != "joined" { ok = false },
+            .None => ok = false,
+        },
+        .None => ok = false,
+    }
+    for k in 0..3u64 {
+        let say_id: i64 = 20i64 + k.to_i64()
+        if !lt_send(mut c, lt_req(say_id, "demo.say", "{\"room\":\"slow\",\"message\":\"m${k}\"}")) { ok = false }
+        match lt_next_text(mut c, 2_000u64) {
+            .Some(text) => {
+                let v: std.json.Value = lt_json(text)
+                let expected: i64 = if k < 2u64 { 1i64 } else { 0i64 }
+                match contracts.json_value.get(v, "exit") {
+                    .Some(ex) => match contracts.json_value.get(ex, "value") {
+                        .Some(val) => if contracts.json_value.get(val, "delivered") != Option.Some(std.json.Value.from_i64(expected)) { ok = false },
+                        .None => ok = false,
+                    },
+                    .None => ok = false,
+                }
+            },
+            .None => ok = false,
+        }
+    }
+    // D receives Close 1013 for the overflowed outbox.
+    let d_closed: bool = false
+    let d_code_ok: bool = false
+    for _k in 0..6u64 {
+        match lt_next_event(mut d, 2_000u64) {
+            .None => break,
+            .Some(ev) => match move ev {
+                http.WsEvent.Closed(http.WsClosed.Clean(close)) => {
+                    d_closed = true
+                    match close {
+                        http.WsClose.Status { code, reason: _ } => if code == 1013u16 { d_code_ok = true },
+                        http.WsClose.NoStatus => (),
+                    }
+                    break
+                },
+                _ => (),
+            },
+        }
+    }
+    if !(d_closed && d_code_ok) { ok = false }
+
+    let m: WsMetrics = WsRuntime.metrics()
+    if m.broadcast_delivered < 4u64 { ok = false }
+    if m.broadcast_dropped < 1u64 { ok = false }
+    if m.backpressure_closes < 1u64 { ok = false }
+    ok
+}
+
+test "live rooms broadcast, list, interrupt cleanup and outbox overflow shedding" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 200u64, subscription_interval_ms: 10u64, max_outbox_messages: 2u64, max_outbox_bytes: 65_536u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_rooms_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+
+// ── Raw protocol, heartbeat, max-connections and soak suites ──────────────────────────────────
+
+priv fn raw_try_send(c: RawClient, data: [u8]) -> bool needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try { raw_send(c, data)?; .Ok(()) } catch { e => .Err(e) }
+    res is .Ok
+}
+
+priv fn raw_try_text(c: RawClient, text: str) -> bool needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try { raw_send_text(c, text)?; .Ok(()) } catch { e => .Err(e) }
+    res is .Ok
+}
+
+priv fn raw_try_frame(c: RawClient, fin: bool, opcode: u8, payload: [u8], masked: bool) -> bool needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let mask: Option<[u8; 4]> = if masked { Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]) } else { Option.None }
+    http.ws_encode_frame_into(mut buf, fin, opcode, payload, mask)
+    raw_try_send(c, buf.view_of())
+}
+
+priv fn raw_close_frame_bytes(code: u16, reason: str) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u16_be(code)
+    if reason.len() > 0u64 { out.push_str(reason) }
+    out
+}
+
+priv fn lt_client_raw_suite(port: u16) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, WsRuntime } {
+    let ok: bool = true
+    // 1. Fragmented text with an interleaved Ping: server auto-pongs then replies.
+    let c1_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c1: RawClient = match c1_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c1)
+    match raw_handshake(mut c1, "/ws?orchestrationProtocol=2", "") {
+        .Some(head) => if !head.starts_with("HTTP/1.1 101 ") { ok = false },
+        .None => return false,
+    }
+    let req_text: str = "{\"_tag\":\"Request\",\"id\":1,\"tag\":\"demo.echo\",\"payload\":{\"message\":\"frag\"}}"
+    let bytes: [u8] = req_text
+    let mid: u64 = bytes.len / 2u64
+    if !raw_try_frame(c1, false, http.WS_OPCODE_TEXT, bytes[0..mid], true) { ok = false }
+    if !raw_try_frame(c1, true, http.WS_OPCODE_PING, "hb", true) { ok = false }
+    if !raw_try_frame(c1, true, http.WS_OPCODE_CONTINUATION, bytes[mid..bytes.len], true) { ok = false }
+    match raw_read_frame(mut c1, 2_000u64) {
+        .Some(frame) => {
+            if frame.opcode != http.WS_OPCODE_PONG { ok = false }
+            if !frame.payload.view_of().eq(b"hb") { ok = false }
+        },
+        .None => ok = false,
+    }
+    match raw_read_frame(mut c1, 2_000u64) {
+        .Some(frame) => {
+            if frame.opcode != http.WS_OPCODE_TEXT { ok = false }
+            let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+            let v: std.json.Value = lt_json(text)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => if lt_get_str(val, "message") != "frag" { ok = false },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .None => ok = false,
+    }
+    let close1: std.bytes.Bytes = raw_close_frame_bytes(1000u16, "bye")
+    if !raw_try_frame(c1, true, http.WS_OPCODE_CLOSE, close1.view_of(), true) { ok = false }
+    match raw_read_frame(mut c1, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1000u16 { ok = false },
+        .None => ok = false,
+    }
+
+    // 2. Unmasked client frame -> Close 1002.
+    let c2_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c2: RawClient = match c2_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c2)
+    match raw_handshake(mut c2, "/ws?orchestrationProtocol=2", "") {
+        .Some(_) => (),
+        .None => return false,
+    }
+    if !raw_try_frame(c2, true, http.WS_OPCODE_TEXT, "{\"_tag\":\"Ping\"}", false) { ok = false }
+    match raw_read_frame(mut c2, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1002u16 { ok = false },
+        .None => ok = false,
+    }
+
+    // 3. Invalid UTF-8 text -> Close 1007.
+    let c3_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c3: RawClient = match c3_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c3)
+    match raw_handshake(mut c3, "/ws?orchestrationProtocol=2", "") {
+        .Some(_) => (),
+        .None => return false,
+    }
+    if !raw_try_frame(c3, true, http.WS_OPCODE_TEXT, [0xffu8, 0xfeu8, 0xfdu8], true) { ok = false }
+    match raw_read_frame(mut c3, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1007u16 { ok = false },
+        .None => ok = false,
+    }
+
+    // 4. Frame over max_frame_bytes (1024) -> Close 1009.
+    let c4_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c4: RawClient = match c4_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c4)
+    match raw_handshake(mut c4, "/ws?orchestrationProtocol=2", "") {
+        .Some(_) => (),
+        .None => return false,
+    }
+    let big_payload: Vec<u8> = []
+    for _i in 0..1100u64 { big_payload.push(97u8) }
+    if !raw_try_frame(c4, true, http.WS_OPCODE_TEXT, big_payload.view_of(), true) { ok = false }
+    match raw_read_frame(mut c4, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1009u16 { ok = false },
+        .None => ok = false,
+    }
+
+    // 5. Reassembled message over max_message_bytes (1500) -> Close 1009.
+    let c5_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c5: RawClient = match c5_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c5)
+    match raw_handshake(mut c5, "/ws?orchestrationProtocol=2", "") {
+        .Some(_) => (),
+        .None => return false,
+    }
+    let frag: Vec<u8> = []
+    for _i in 0..800u64 { frag.push(97u8) }
+    if !raw_try_frame(c5, false, http.WS_OPCODE_TEXT, frag.view_of(), true) { ok = false }
+    if !raw_try_frame(c5, true, http.WS_OPCODE_CONTINUATION, frag.view_of(), true) { ok = false }
+    match raw_read_frame(mut c5, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1009u16 { ok = false },
+        .None => ok = false,
+    }
+
+    // 6. Binary frame -> Defect text, connection stays usable.
+    let c6_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c6: RawClient = match c6_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c6)
+    match raw_handshake(mut c6, "/ws?orchestrationProtocol=2", "") {
+        .Some(_) => (),
+        .None => return false,
+    }
+    if !raw_try_frame(c6, true, http.WS_OPCODE_BINARY, [1u8, 2u8, 3u8], true) { ok = false }
+    match raw_read_frame(mut c6, 2_000u64) {
+        .Some(frame) => {
+            if frame.opcode != http.WS_OPCODE_TEXT { ok = false }
+            let text: str = std.bytes.to_str(frame.payload.view_of()) ?? ""
+            if !std.text.contains(text, "Binary frames are not supported") { ok = false }
+        },
+        .None => ok = false,
+    }
+    let close6: std.bytes.Bytes = raw_close_frame_bytes(1000u16, "")
+    if !raw_try_frame(c6, true, http.WS_OPCODE_CLOSE, close6.view_of(), true) { ok = false }
+    match raw_read_frame(mut c6, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1000u16 { ok = false },
+        .None => ok = false,
+    }
+
+    // 7. Transmit backpressure: 6 pipelined large echo replies overflow max_pending_tx_bytes (512).
+    let c7_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c7: RawClient = match c7_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c7)
+    match raw_handshake(mut c7, "/ws?orchestrationProtocol=2", "") {
+        .Some(_) => (),
+        .None => return false,
+    }
+    let long_msg: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..6u64 {
+        let req: str = lt_req(i.to_i64() + 1i64, "demo.echo", "{\"message\":\"${long_msg}\"}")
+        let one: std.bytes.Bytes = std.bytes.Bytes.new()
+        http.ws_encode_frame_into(mut one, true, http.WS_OPCODE_TEXT, req, Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]))
+        batch.push_bytes(one.view_of())
+    }
+    if !raw_try_send(c7, batch.view_of()) { ok = false }
+    let saw_reply: bool = false
+    let saw_close_1013: bool = false
+    for _k in 0..12u64 {
+        match raw_read_frame(mut c7, 2_000u64) {
+            .None => break,
+            .Some(frame) => {
+                if frame.opcode == http.WS_OPCODE_CLOSE {
+                    if raw_frame_close_code(frame) == 1013u16 { saw_close_1013 = true }
+                    break
+                }
+                if frame.opcode == http.WS_OPCODE_TEXT { saw_reply = true }
+            },
+        }
+    }
+    if !(saw_reply && saw_close_1013) { ok = false }
+
+    let m: WsMetrics = WsRuntime.metrics()
+    if m.protocol_errors < 4u64 { ok = false }
+    if m.binary_frames < 1u64 { ok = false }
+    if m.backpressure_closes < 1u64 { ok = false }
+    ok
+}
+
+test "live raw protocol edge cases: fragmentation, ping/pong, close codes, limits and backpressure" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { max_frame_bytes: 1024u64, max_message_bytes: 1500u64, max_pending_tx_bytes: 512u64, heartbeat_ms: 0u64, close_timeout_ms: 100u64, subscription_interval_ms: 10u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_raw_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+priv fn lt_client_heartbeat_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let conn_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let conn: http.WsConn = match conn_res { .Ok(c) => c, .Err(_) => return false }
+    defer lt_close_conn(move conn)
+    let ok: bool = true
+    match lt_next_text(mut conn, 1_000u64) {
+        .Some(text) => if text != "{\"_tag\":\"Pong\"}" { ok = false },
+        .None => ok = false,
+    }
+    match lt_next_text(mut conn, 1_000u64) {
+        .Some(text) => if text != "{\"_tag\":\"Pong\"}" { ok = false },
+        .None => ok = false,
+    }
+    let dl: u64 = http.read_deadline(std.sys.Clock.now(), 1_000u64)
+    let ping_res: Result<(), http.WsConnError> = try { conn.send_ping(b"abc", dl)?; .Ok(()) } catch { e => .Err(e) }
+    if !(ping_res is .Ok) { ok = false }
+    match lt_next_event(mut conn, 1_000u64) {
+        .Some(ev) => match move ev {
+            http.WsEvent.Pong(data) => if !data.view_of().eq(b"abc") { ok = false },
+            _ => ok = false,
+        },
+        .None => ok = false,
+    }
+    ok
+}
+
+test "live heartbeat emits t3code Pong text frames and answers WebSocket Ping control frames" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { heartbeat_ms: 20u64, close_timeout_ms: 200u64, subscription_interval_ms: 10u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_heartbeat_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+priv fn lt_client_max_conn_suite(port: u16) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let c1_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c1: RawClient = match c1_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c1)
+    match raw_handshake(mut c1, "/ws?orchestrationProtocol=2", "") {
+        .Some(head) => if !head.starts_with("HTTP/1.1 101 ") { return false },
+        .None => return false,
+    }
+    let c2_res: Result<RawClient, std.sys.IoError> = try { .Ok(raw_open(port)?) } catch { e => .Err(e) }
+    let c2: RawClient = match c2_res { .Ok(c) => c, .Err(_) => return false }
+    defer raw_close(move c2)
+    match raw_handshake(mut c2, "/ws?orchestrationProtocol=2", "") {
+        .Some(head) => if !head.starts_with("HTTP/1.1 101 ") { return false },
+        .None => return false,
+    }
+    let ok: bool = true
+    match raw_read_frame(mut c2, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1013u16 { ok = false },
+        .None => ok = false,
+    }
+    let close1: std.bytes.Bytes = raw_close_frame_bytes(1000u16, "")
+    if !raw_try_frame(c1, true, http.WS_OPCODE_CLOSE, close1.view_of(), true) { ok = false }
+    match raw_read_frame(mut c1, 2_000u64) {
+        .Some(frame) => if raw_frame_close_code(frame) != 1000u16 { ok = false },
+        .None => ok = false,
+    }
+    ok
+}
+
+test "live max_connections sheds excess upgrades with Close 1013" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { max_connections: 1u64, limits: WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 200u64, subscription_interval_ms: 10u64 } }
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lt_client_max_conn_suite(port)
+                WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+priv fn lt_soak_client(port: u16, worker: u64, count: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let conn_res: Result<http.WsConn, http.WsConnError> = try { .Ok(lt_dial(port, "")?) } catch { e => .Err(e) }
+    let conn: http.WsConn = match conn_res { .Ok(c) => c, .Err(_) => return false }
+    defer lt_close_conn(move conn)
+    for i in 0..count {
+        let id: i64 = i.to_i64() + 1i64
+        let expected: str = "w${worker}-${i}"
+        if !lt_send(mut conn, lt_req(id, "demo.echo", "{\"message\":\"${expected}\"}")) { return false }
+        match lt_next_text(mut conn, 5_000u64) {
+            .None => return false,
+            .Some(text) => {
+                let v: std.json.Value = lt_json(text)
+                if contracts.json_value.get(v.clone(), "requestId") != Option.Some(std.json.Value.from_i64(id)) { return false }
+                match contracts.json_value.get(v, "exit") {
+                    .Some(ex) => {
+                        if lt_get_str(ex.clone(), "_tag") != "Success" { return false }
+                        match contracts.json_value.get(ex, "value") {
+                            .Some(val) => if lt_get_str(val, "message") != expected { return false },
+                            .None => return false,
+                        }
+                    },
+                    .None => return false,
+                }
+            },
+        }
+    }
+    true
+}
+
+test "live concurrency soak: four clients exchange 10,000 echo RPC round trips" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: WsServerConfig = WsServerConfig { limits: WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 500u64, subscription_interval_ms: 10u64 } }
+        let (srv_ok, clients_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = scope {
+                    let t1: std.tasks.Task<bool, std.tasks.NoError> = fork { lt_soak_client(port, 1u64, 2500u64) }
+                    let t2: std.tasks.Task<bool, std.tasks.NoError> = fork { lt_soak_client(port, 2u64, 2500u64) }
+                    let t3: std.tasks.Task<bool, std.tasks.NoError> = fork { lt_soak_client(port, 3u64, 2500u64) }
+                    let t4: std.tasks.Task<bool, std.tasks.NoError> = fork { lt_soak_client(port, 4u64, 2500u64) }
+                    let ok1: bool = std.tasks.Task.join_ok<bool>(move t1)
+                    let ok2: bool = std.tasks.Task.join_ok<bool>(move t2)
+                    let ok3: bool = std.tasks.Task.join_ok<bool>(move t3)
+                    let ok4: bool = std.tasks.Task.join_ok<bool>(move t4)
+                    let m: WsMetrics = WsRuntime.metrics()
+                    let all_ok: bool = ok1 && ok2 && ok3 && ok4 &&
+                        m.connections_opened >= 4u64 &&
+                        m.inbound_messages >= 10_000u64 &&
+                        m.outbound_messages >= 10_000u64
+                    WsRuntime.request_shutdown()
+                    h_cli.shutdown()
+                    all_ok
+                }
+                ok
+            }
+            let srv_res: Option<()> = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let clients_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, clients_ok, loop_ok)
+        }
+        assert srv_ok
+        assert clients_ok
+        assert loop_ok
+    }
+    }
+}
