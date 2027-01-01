@@ -1,0 +1,1240 @@
+// Live WebSocket server shell: an `http.Exchange` that accepts `GET /ws` upgrades and hands the
+// detached `http.Duplex` to a single poll-driven event loop task. The loop owns every
+// `WsServerSession`, drives RPC dispatch/subscriptions, broadcasts room messages, enforces
+// backpressure and runs the t3code-compatible Pong heartbeat.
+namespace ws
+
+/// Shared runtime state between the HTTP exchange task (`handle`/`on_upgrade`) and the WebSocket
+/// event-loop task.
+pub struct PendingConn {
+    pub duplex: http.Duplex,
+    pub ack_window: u64,
+}
+
+/// Counters exposed through [[WsRuntime.metrics]].
+@derive(Copy, std.Eq, std.Show)
+pub struct WsMetrics {
+    pub connections_opened: u64 = 0u64,
+    pub connections_closed: u64 = 0u64,
+    pub rejected_handshakes: u64 = 0u64,
+    pub protocol_errors: u64 = 0u64,
+    pub defects: u64 = 0u64,
+    pub binary_frames: u64 = 0u64,
+    pub inbound_bytes: u64 = 0u64,
+    pub inbound_messages: u64 = 0u64,
+    pub outbound_bytes: u64 = 0u64,
+    pub outbound_messages: u64 = 0u64,
+    pub subscriptions_opened: u64 = 0u64,
+    pub subscriptions_closed: u64 = 0u64,
+    pub broadcast_delivered: u64 = 0u64,
+    pub broadcast_dropped: u64 = 0u64,
+    pub backpressure_closes: u64 = 0u64,
+}
+
+struct WsState {
+    pending: Vec<PendingConn>,
+    waker: Option<std.sys.Waker>,
+    ack_windows: Vec<(u64, u64)>,
+    metrics: WsMetrics,
+    rejected_handshakes: u64,
+    shutdown: bool,
+    room_seq: u64,
+}
+
+/// Server-side runtime service backing [[WsExchange]] and [[ws_event_loop]].
+pub service WsRuntime {
+    /// Queues a freshly upgraded connection and wakes the event loop.
+    fn push_pending(move conn: PendingConn);
+    /// Takes every queued connection (the event loop drains this each turn).
+    fn take_pending() -> Vec<PendingConn>;
+    /// Stores the event loop's waker (replacing and releasing any previous one).
+    fn set_waker(move waker: std.sys.Waker);
+    /// Releases the stored waker.
+    fn clear_waker();
+    /// Wakes the event loop if it is parked in `Poll.wait`.
+    fn wake();
+    fn note_rejected_handshake();
+    fn note_connection_opened();
+    fn note_connection_closed();
+    fn note_protocol_error();
+    fn note_defect();
+    fn note_binary_frame();
+    fn note_inbound(bytes: u64, messages: u64);
+    fn note_outbound(bytes: u64, messages: u64);
+    fn note_subscription_opened();
+    fn note_subscription_closed();
+    fn note_broadcast(delivered: u64, dropped: u64);
+    fn note_backpressure_close();
+    fn metrics() -> WsMetrics;
+    fn remember_ack_window(key: u64, window: u64);
+    fn take_ack_window(key: u64) -> u64;
+    fn next_room_seq() -> u64;
+    fn request_shutdown();
+    fn shutdown_requested() -> bool;
+}
+
+priv fn ws_state_dispose(move st: std.sync.Mutex<WsState>) needs { std.sys.Net, tls.Tls } {
+    let state: WsState = std.sync.Mutex.into_inner<WsState>(move st)
+    let WsState { pending, waker, .. } = move state
+    Vec.drain_with<PendingConn>(move pending, |move pc: PendingConn| {
+        let PendingConn { duplex, ack_window: _ } = move pc
+        duplex.close()
+    })
+    match move waker {
+        .Some(w) => w.release(),
+        .None => (),
+    }
+}
+
+/// In-memory [[WsRuntime]] layer; one instance per `provide` scope (tests get fresh state).
+pub layer WsRuntime.Memory: WsRuntime needs { std.sys.Net, tls.Tls } {
+    let st: std.sync.Mutex<WsState> = std.sync.Mutex.new(WsState {
+        pending: Vec.new_linear<PendingConn>(),
+        waker: Option.None,
+        ack_windows: [],
+        metrics: WsMetrics {},
+        rejected_handshakes: 0u64,
+        shutdown: false,
+        room_seq: 0u64,
+    })
+    defer ws_state_dispose(move st)
+
+    fn push_pending(move conn: PendingConn) {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.pending.push_linear(move conn)
+            match s.waker {
+                .Some(w) => w.wake(),
+                .None => (),
+            }
+        })
+    }
+
+    fn take_pending() -> Vec<PendingConn> {
+        std.sync.Mutex.with<WsState, Vec<PendingConn>>(st, |mut s: WsState| {
+            std.mem.replace<Vec<PendingConn>>(mut s.pending, Vec.new_linear<PendingConn>())
+        })
+    }
+
+    fn set_waker(move waker: std.sys.Waker) {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            let old: Option<std.sys.Waker> = std.mem.replace(mut s.waker, Option.Some(move waker))
+            match move old {
+                .Some(ow) => ow.release(),
+                .None => (),
+            }
+        })
+    }
+
+    fn clear_waker() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            let old: Option<std.sys.Waker> = std.mem.take(mut s.waker)
+            match move old {
+                .Some(ow) => ow.release(),
+                .None => (),
+            }
+        })
+    }
+
+    fn wake() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            match s.waker {
+                .Some(w) => w.wake(),
+                .None => (),
+            }
+        })
+    }
+
+    fn note_rejected_handshake() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.rejected_handshakes += 1u64
+        })
+    }
+
+    fn note_connection_opened() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.connections_opened += 1u64
+        })
+    }
+
+    fn note_connection_closed() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.connections_closed += 1u64
+        })
+    }
+
+    fn note_protocol_error() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.protocol_errors += 1u64
+        })
+    }
+
+    fn note_defect() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.defects += 1u64
+        })
+    }
+
+    fn note_binary_frame() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.binary_frames += 1u64
+        })
+    }
+
+    fn note_inbound(bytes: u64, messages: u64) {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.inbound_bytes += bytes
+            s.metrics.inbound_messages += messages
+        })
+    }
+
+    fn note_outbound(bytes: u64, messages: u64) {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.outbound_bytes += bytes
+            s.metrics.outbound_messages += messages
+        })
+    }
+
+    fn note_subscription_opened() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.subscriptions_opened += 1u64
+        })
+    }
+
+    fn note_subscription_closed() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.subscriptions_closed += 1u64
+        })
+    }
+
+    fn note_broadcast(delivered: u64, dropped: u64) {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.broadcast_delivered += delivered
+            s.metrics.broadcast_dropped += dropped
+        })
+    }
+
+    fn note_backpressure_close() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.metrics.backpressure_closes += 1u64
+        })
+    }
+
+    fn metrics() -> WsMetrics {
+        std.sync.Mutex.with<WsState, WsMetrics>(st, |mut s: WsState| {
+            let out: WsMetrics = s.metrics
+            out.rejected_handshakes = s.rejected_handshakes
+            out
+        })
+    }
+
+    fn remember_ack_window(key: u64, window: u64) {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.ack_windows.push((key, window))
+        })
+    }
+
+    fn take_ack_window(key: u64) -> u64 {
+        std.sync.Mutex.with<WsState, u64>(st, |mut s: WsState| {
+            let i: u64 = 0u64
+            while i < s.ack_windows.len() {
+                if s.ack_windows[i].0 == key {
+                    let removed: Result<(u64, u64), std.NotFound> = try {
+                        .Ok(s.ack_windows.remove(i)?)
+                    } catch {
+                        e => .Err(e),
+                    }
+                    match removed {
+                        .Ok(entry) => return entry.1,
+                        .Err(_) => return 1u64,
+                    }
+                }
+                i += 1u64
+            }
+            1u64
+        })
+    }
+
+    fn next_room_seq() -> u64 {
+        std.sync.Mutex.with<WsState, u64>(st, |mut s: WsState| {
+            s.room_seq += 1u64
+            s.room_seq
+        })
+    }
+
+    fn request_shutdown() {
+        std.sync.Mutex.with<WsState, ()>(st, |mut s: WsState| {
+            s.shutdown = true
+            match s.waker {
+                .Some(w) => w.wake(),
+                .None => (),
+            }
+        })
+    }
+
+    fn shutdown_requested() -> bool {
+        std.sync.Mutex.with<WsState, bool>(st, |mut s: WsState| s.shutdown)
+    }
+}
+
+/// Server configuration for [[ws_event_loop]] and [[WsExchange]].
+@derive(Copy, std.Eq, std.Show)
+pub struct WsServerConfig {
+    pub limits: WsLimits = WsLimits {},
+    pub max_connections: u64 = 256u64,
+}
+
+/// Route ids registered by [[WsExchange]].
+const WS_ROUTE_ID: u32 = 1u32
+const HEALTH_ROUTE_ID: u32 = 2u32
+
+/// Parses `ackWindow` like t3code's `parseSocketAckWindow`: default 1, clamp to 1..=4, invalid
+/// values (empty, negative, non-numeric, trailing junk) fall back to 1.
+pub fn parse_ack_window(value: Option<str>) -> u64 {
+    match value {
+        .Some(raw) => {
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(raw.clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => if n < 1u64 { 1u64 } else if n > 4u64 { 4u64 } else { n },
+                .None => 1u64,
+            }
+        },
+        .None => 1u64,
+    }
+}
+
+priv fn query_param(query: [u8], key: str) -> Option<str> {
+    let q: str = std.bytes.to_str(query) ?? ""
+    let n: u64 = q.len()
+    let at: u64 = 0u64
+    while at <= n {
+        let amp: u64 = std.bytes.find_byte(q, at, n, 38u8)
+        let eq: u64 = std.bytes.find_byte(q, at, amp, 61u8)
+        if eq < amp {
+            let k: str = q[at..eq].clone()
+            if k == key {
+                return Option.Some(q[eq + 1u64..amp].clone())
+            }
+        }
+        if amp >= n { break }
+        at = amp + 1u64
+    }
+    Option.None
+}
+
+priv fn json_response(status: u16, body: str) -> http.Response {
+    let res: http.Response = http.Response.text(status, body.clone())
+    res.content_type = "application/json"
+    res
+}
+
+priv fn handshake_error_reply(err: WsHandshakeError) -> http.Response {
+    match err {
+        WsHandshakeError.NotUpgrade => http.Response.text(400u16, "Expected a WebSocket upgrade request"),
+        WsHandshakeError.BadKey => http.Response.text(400u16, "Invalid Sec-WebSocket-Key"),
+        WsHandshakeError.UnsupportedVersion { offered: _ } => {
+            let res: http.Response = http.Response.text(426u16, "Unsupported Sec-WebSocket-Version; expected 13")
+            res.headers = "Sec-WebSocket-Version: 13\r\n"
+            res
+        },
+        WsHandshakeError.BadProtocol => http.Response.text(400u16, "Invalid Sec-WebSocket-Protocol"),
+    }
+}
+
+priv fn protocol_incompatible_body() -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("code", contracts.json_value.str_value("orchestration_protocol_incompatible"))
+    o.append(
+        "message",
+        contracts.json_value.str_value("Update this client to one that supports orchestration protocol ${contracts.environment.orchestration_protocol_version_text()}."),
+    )
+    o.append("orchestrationProtocolVersion", std.json.Value.from_i64(contracts.environment.orchestration_protocol_version().to_i64()))
+    std.json.encode(o.to_value())
+}
+
+/// `http.Exchange` layer serving `GET /ws` (Effect RPC JSON over WebSocket) and `GET /health`.
+///
+/// Mirrors t3code's upgrade contract: the `orchestrationProtocol` query parameter must equal the
+/// contracts protocol version (`2`) or the request is answered `426` with
+/// `orchestration_protocol_incompatible`; the WebSocket opening handshake validates
+/// `Sec-WebSocket-Key`/`Sec-WebSocket-Version: 13` and returns a proper `101`.
+pub layer WsExchange: http.Exchange needs { WsRuntime } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/ws", WS_ROUTE_ID)?
+        b.add(http.Method.Get, "/health", HEALTH_ROUTE_ID)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(move res)
+        }
+        if req.route_id == HEALTH_ROUTE_ID {
+            let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            o.append("ok", std.json.Value.Bool { value: true })
+            o.append("service", contracts.json_value.str_value("ws"))
+            o.append("knownMethods", std.json.Value.from_i64(known_method_count().to_i64()))
+            let methods: Vec<std.json.Value> = []
+            let names: Vec<str> = implemented_methods()
+            for i in 0..names.len() {
+                methods.push(contracts.json_value.str_value(names[i].clone()))
+            }
+            o.append("implementedMethods", contracts.json_value.list_from(move methods))
+            return http.Outcome.Reply(json_response(200u16, std.json.encode(o.to_value())))
+        }
+        let query: [u8] = http.Request.query(req)
+        let protocol_ok: bool = match query_param(query, "orchestrationProtocol") {
+            .Some(v) => v == contracts.environment.orchestration_protocol_version_text(),
+            .None => false,
+        }
+        if !protocol_ok {
+            return http.Outcome.Reply(json_response(426u16, protocol_incompatible_body()))
+        }
+        let head: http.RequestHead = http.Request.head(req)
+        let rx: [u8] = req.rx.view_of()
+        let upgrade_protocol: Option<str> = head.upgrade_protocol(rx)
+        let key_header: Option<str> = http.Request.header(req, "Sec-WebSocket-Key")
+        let version_header: Option<str> = http.Request.header(req, "Sec-WebSocket-Version")
+        let protocol_header: Option<str> = http.Request.header(req, "Sec-WebSocket-Protocol")
+        let hs_res: Result<WsHandshake, WsHandshakeError> = try {
+            .Ok(negotiate(upgrade_protocol, key_header, version_header, protocol_header, [])?)
+        } catch {
+            e => .Err(e),
+        }
+        match hs_res {
+            .Err(err) => {
+                WsRuntime.note_rejected_handshake()
+                http.Outcome.Reply(handshake_error_reply(err))
+            },
+            .Ok(handshake) => match upgrade_head(handshake) {
+                .Some(head_101) => {
+                    let flight: http.FlightId = http.FlightId.new(meta.request_id)
+                    let ack_window: u64 = parse_ack_window(query_param(query, "ackWindow"))
+                    WsRuntime.remember_ack_window(flight.raw(), ack_window)
+                    http.Outcome.Upgrade { head: move head_101, flight }
+                },
+                .None => {
+                    WsRuntime.note_rejected_handshake()
+                    http.Outcome.Reply(http.Response.text(500u16, "Failed to build WebSocket handshake response"))
+                },
+            },
+        }
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        let _ = meta
+        let duplex: http.Duplex = http.Duplex.from_detached(move detached)
+        let ack_window: u64 = WsRuntime.take_ack_window(flight.raw())
+        WsRuntime.push_pending(PendingConn { duplex: move duplex, ack_window })
+        Option.None
+    }
+}
+
+struct Sub {
+    id: RpcRequestId,
+    handler: RpcHandler,
+    room: str,
+    revision: i64,
+    unacked: u64,
+    sent: u64,
+    next_emit_ms: u64,
+}
+
+struct OutboxItem {
+    request_id: RpcRequestId,
+    frame: str,
+    bytes: u64,
+}
+
+struct LiveConn {
+    id: u64,
+    alive: bool,
+    duplex: Option<http.Duplex>,
+    session: WsServerSession,
+    fd: i32,
+    writable_watched: bool,
+    ack_window: u64,
+    subs: Vec<Sub>,
+    outbox: Vec<OutboxItem>,
+    outbox_bytes: u64,
+    last_heartbeat_ms: u64,
+    close_deadline_ms: Option<u64>,
+    eof_seen: bool,
+}
+
+priv fn conn_close(mut poller: std.sys.Poller, mut slots: Vec<LiveConn>, idx: u64) needs { WsRuntime, std.sys.Poll, std.sys.Net, tls.Tls } {
+    if !slots[idx].alive { return }
+    slots[idx].alive = false
+    let fd: i32 = slots[idx].fd
+    let _ = try { std.sys.Poll.deregister(mut poller, fd)?; true } catch { _ => false }
+    let taken: Option<http.Duplex> = std.mem.take(mut slots[idx].duplex)
+    match move taken {
+        .Some(d) => d.close(),
+        .None => (),
+    }
+    for _k in 0..slots[idx].subs.len() {
+        WsRuntime.note_subscription_closed()
+    }
+    slots[idx].subs.clear()
+    slots[idx].outbox.clear()
+    slots[idx].outbox_bytes = 0u64
+    WsRuntime.note_connection_closed()
+}
+
+priv fn loop_cleanup(move slots: Vec<LiveConn>, mut poller: std.sys.Poller) needs { WsRuntime, std.sys.Poll, std.sys.Net, tls.Tls } {
+    for i in 0..slots.len_linear() {
+        if slots[i].alive {
+            conn_close(mut poller, mut slots, i)
+        }
+    }
+    Vec.drain_with<LiveConn>(move slots, |move c: LiveConn| {
+        let LiveConn { duplex, .. } = move c
+        match move duplex {
+            .Some(d) => d.close(),
+            .None => (),
+        }
+    })
+    WsRuntime.clear_waker()
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+}
+
+priv fn conn_sync_interest(mut poller: std.sys.Poller, mut slots: Vec<LiveConn>, idx: u64) needs { std.sys.Poll } {
+    let want_writable: bool = slots[idx].session.has_tx()
+    if want_writable != slots[idx].writable_watched {
+        let interest: std.sys.Interest = if want_writable {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let token: std.sys.Token = std.sys.Token { raw: slots[idx].id }
+        let _ = try { std.sys.Poll.modify(mut poller, slots[idx].fd, token, interest)?; true } catch { _ => false }
+        slots[idx].writable_watched = want_writable
+    }
+}
+
+priv fn conn_abort(mut slots: Vec<LiveConn>, idx: u64, code: u16, reason: str, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    WsRuntime.note_backpressure_close()
+    slots[idx].session.abort(code, reason)
+    if slots[idx].close_deadline_ms is .None {
+        slots[idx].close_deadline_ms = Option.Some(now_ms + config.limits.close_timeout_ms)
+    }
+}
+
+priv fn send_frame(mut slots: Vec<LiveConn>, idx: u64, frame: str, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    if !slots[idx].alive { return }
+    match slots[idx].session.queue_text(frame.clone()) {
+        .Ok(()) => WsRuntime.note_outbound(frame.len(), 1u64),
+        .Err(WsSendError.Backpressure { pending: _, max: _ }) => {
+            conn_abort(mut slots, idx, CLOSE_TRY_AGAIN_LATER, "backpressure: transmit buffer full", config, now_ms)
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn remove_sub_at(mut slots: Vec<LiveConn>, idx: u64, k: u64) needs { WsRuntime } {
+    let removed: Result<Sub, std.NotFound> = try {
+        .Ok(slots[idx].subs.remove(k)?)
+    } catch {
+        e => .Err(e),
+    }
+    match removed {
+        .Ok(sub) => {
+            let rid: RpcRequestId = sub.id
+            let _ = remove_outbox_for(mut slots, idx, rid)
+            WsRuntime.note_subscription_closed()
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn remove_outbox_for(mut slots: Vec<LiveConn>, idx: u64, request_id: RpcRequestId) -> u64 {
+    let removed_count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < slots[idx].outbox.len() {
+        if RpcRequestId.same(slots[idx].outbox[k].request_id, request_id.dup()) {
+            let removed: Result<OutboxItem, std.NotFound> = try {
+                .Ok(slots[idx].outbox.remove(k)?)
+            } catch {
+                e => .Err(e),
+            }
+            match removed {
+                .Ok(item) => {
+                    if slots[idx].outbox_bytes >= item.bytes { slots[idx].outbox_bytes -= item.bytes } else { slots[idx].outbox_bytes = 0u64 }
+                    removed_count += 1u64
+                },
+                .Err(_) => break,
+            }
+        } else {
+            k += 1u64
+        }
+    }
+    removed_count
+}
+
+priv fn find_sub(mut slots: Vec<LiveConn>, idx: u64, request_id: RpcRequestId) -> Option<u64> {
+    for k in 0..slots[idx].subs.len() {
+        if RpcRequestId.same(slots[idx].subs[k].id, request_id.dup()) {
+            return Option.Some(k)
+        }
+    }
+    Option.None
+}
+
+priv fn conn_pump_outbox(mut slots: Vec<LiveConn>, idx: u64, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    let k: u64 = 0u64
+    while k < slots[idx].outbox.len() {
+        if slots[idx].session.is_closed() { break }
+        let rid: RpcRequestId = slots[idx].outbox[k].request_id.dup()
+        match find_sub(mut slots, idx, rid.dup()) {
+            .None => {
+                let _ = remove_outbox_for(mut slots, idx, rid)
+            },
+            .Some(sidx) => {
+                if slots[idx].subs[sidx].unacked >= slots[idx].ack_window {
+                    k += 1u64
+                } else {
+                    let frame: str = slots[idx].outbox[k].frame.clone()
+                    let bytes: u64 = slots[idx].outbox[k].bytes
+                    match slots[idx].session.queue_text(frame.clone()) {
+                        .Ok(()) => {
+                            slots[idx].subs[sidx].unacked += 1u64
+                            slots[idx].subs[sidx].sent += 1u64
+                            WsRuntime.note_outbound(bytes, 1u64)
+                            let removed: Result<OutboxItem, std.NotFound> = try {
+                                .Ok(slots[idx].outbox.remove(k)?)
+                            } catch {
+                                e => .Err(e),
+                            }
+                            match removed {
+                                .Ok(item) => {
+                                    if slots[idx].outbox_bytes >= item.bytes { slots[idx].outbox_bytes -= item.bytes } else { slots[idx].outbox_bytes = 0u64 }
+                                },
+                                .Err(_) => break,
+                            }
+                        },
+                        .Err(WsSendError.Backpressure { pending: _, max: _ }) => {
+                            conn_abort(mut slots, idx, CLOSE_TRY_AGAIN_LATER, "backpressure: transmit buffer full", config, now_ms)
+                            break
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn conn_emit_due_subs(mut slots: Vec<LiveConn>, idx: u64, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    let k: u64 = 0u64
+    while k < slots[idx].subs.len() {
+        if slots[idx].session.is_closed() { break }
+        let due: bool = slots[idx].subs[k].handler is RpcHandler.SubscribeAuthAccess &&
+            slots[idx].subs[k].unacked < slots[idx].ack_window &&
+            now_ms >= slots[idx].subs[k].next_emit_ms
+        if !due {
+            k += 1u64
+        } else {
+            let next_rev: i64 = slots[idx].subs[k].revision + 1i64
+            let session_id: str = "session-${slots[idx].id}-${next_rev}"
+            let raw_event: std.json.Value = auth_access_client_removed_event(next_rev, session_id)
+            match encode_auth_access_event(raw_event) {
+                .Ok(event) => {
+                    let vals: Vec<std.json.Value> = []
+                    vals.push(event)
+                    let rid: RpcRequestId = slots[idx].subs[k].id.dup()
+                    let frame: str = chunk_frame(rid, move vals)
+                    match slots[idx].session.queue_text(frame.clone()) {
+                        .Ok(()) => {
+                            slots[idx].subs[k].revision = next_rev
+                            slots[idx].subs[k].unacked += 1u64
+                            slots[idx].subs[k].sent += 1u64
+                            slots[idx].subs[k].next_emit_ms = now_ms + config.limits.subscription_interval_ms
+                            WsRuntime.note_outbound(frame.len(), 1u64)
+                            k += 1u64
+                        },
+                        .Err(WsSendError.Backpressure { pending: _, max: _ }) => {
+                            conn_abort(mut slots, idx, CLOSE_TRY_AGAIN_LATER, "backpressure: transmit buffer full", config, now_ms)
+                            break
+                        },
+                        .Err(_) => break,
+                    }
+                },
+                .Err(err) => {
+                    let rid: RpcRequestId = slots[idx].subs[k].id.dup()
+                    let frame: str = exit_die_frame(rid, "internal: auth event schema encode failed: ${err.reason}")
+                    WsRuntime.note_defect()
+                    remove_sub_at(mut slots, idx, k)
+                    send_frame(mut slots, idx, frame, config, now_ms)
+                },
+            }
+        }
+    }
+}
+
+priv fn conn_heartbeat(mut slots: Vec<LiveConn>, idx: u64, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    if config.limits.heartbeat_ms == 0u64 { return }
+    if !slots[idx].session.is_open() { return }
+    if now_ms >= slots[idx].last_heartbeat_ms + config.limits.heartbeat_ms {
+        slots[idx].last_heartbeat_ms = now_ms
+        let frame: str = pong_frame()
+        send_frame(mut slots, idx, frame, config, now_ms)
+    }
+}
+
+priv fn conn_write(mut slots: Vec<LiveConn>, idx: u64) needs { WsRuntime, std.sys.Net, tls.Tls } {
+    if !slots[idx].alive { return }
+    if !slots[idx].session.has_tx() { return }
+    let taken: Option<http.Duplex> = std.mem.take(mut slots[idx].duplex)
+    match move taken {
+        .None => (),
+        .Some(d) => {
+            let duplex: http.Duplex = d
+            let blocked: bool = false
+            let peer_gone: bool = false
+            let rounds: u64 = 0u64
+            while slots[idx].session.has_tx() && rounds < 4u64 && !blocked && !peer_gone {
+                let pending: u64 = slots[idx].session.pending_tx_bytes()
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pending)
+                out.push_bytes(slots[idx].session.tx_view())
+                let (d2, flow) = http.Duplex.write(move duplex, out.view_of())
+                duplex = d2
+                match flow {
+                    .Moved { n } => {
+                        if n == 0u64 {
+                            peer_gone = true
+                        } else {
+                            slots[idx].session.consume_tx(n)
+                            WsRuntime.note_outbound(n, 0u64)
+                        }
+                    },
+                    .Blocked => blocked = true,
+                    .Ended => peer_gone = true,
+                    .Failed { error: _ } => peer_gone = true,
+                }
+            }
+            let old: Option<http.Duplex> = std.mem.replace(mut slots[idx].duplex, Option.Some(move duplex))
+            match move old {
+                .Some(od) => od.close(),
+                .None => (),
+            }
+            if peer_gone { slots[idx].eof_seen = true }
+        },
+    }
+}
+
+priv fn conn_tick(mut poller: std.sys.Poller, mut slots: Vec<LiveConn>, idx: u64, config: WsServerConfig, now_ms: u64) needs { WsRuntime, std.sys.Poll, std.sys.Net, tls.Tls } {
+    if !slots[idx].alive { return }
+    if slots[idx].eof_seen && !slots[idx].session.has_tx() {
+        conn_close(mut poller, mut slots, idx)
+        return
+    }
+    conn_write(mut slots, idx)
+    conn_pump_outbox(mut slots, idx, config, now_ms)
+    conn_emit_due_subs(mut slots, idx, config, now_ms)
+    conn_heartbeat(mut slots, idx, config, now_ms)
+    conn_write(mut slots, idx)
+    let phase: WsPhase = slots[idx].session.phase()
+    if phase is WsPhase.Closed {
+        if !slots[idx].session.has_tx() {
+            conn_close(mut poller, mut slots, idx)
+            return
+        }
+        if slots[idx].close_deadline_ms is .None {
+            slots[idx].close_deadline_ms = Option.Some(now_ms + config.limits.close_timeout_ms)
+        }
+    }
+    if slots[idx].session.phase() is WsPhase.Closing && slots[idx].close_deadline_ms is .None {
+        slots[idx].close_deadline_ms = Option.Some(now_ms + config.limits.close_timeout_ms)
+    }
+    match slots[idx].close_deadline_ms {
+        .Some(dl) => if now_ms >= dl {
+            conn_close(mut poller, mut slots, idx)
+            return
+        },
+        .None => (),
+    }
+    if slots[idx].eof_seen && !slots[idx].session.has_tx() {
+        conn_close(mut poller, mut slots, idx)
+        return
+    }
+    conn_sync_interest(mut poller, mut slots, idx)
+}
+
+priv fn handle_live(mut slots: Vec<LiveConn>, idx: u64, id: RpcRequestId, handler: RpcHandler, payload: std.json.Value, suppress: bool, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    match handler {
+        RpcHandler.DemoSay => {
+            let room_opt: Option<str> = contracts.json_value.get_str(payload, "room")
+            let message_opt: Option<str> = contracts.json_value.get_str(payload, "message")
+            match (room_opt, message_opt) {
+                (.Some(room), .Some(message)) => {
+                    if room.len() == 0u64 {
+                        if !suppress {
+                            WsRuntime.note_defect()
+                            let frame: str = exit_die_frame(id, "demo.say requires a non-empty payload.room")
+                            send_frame(mut slots, idx, frame, config, now_ms)
+                        }
+                        return
+                    }
+                    let from: str = contracts.json_value.get_str(payload, "from") ?? "client-${slots[idx].id}"
+                    let seq: u64 = WsRuntime.next_room_seq()
+                    let delivered: u64 = 0u64
+                    let dropped: u64 = 0u64
+                    let total_slots: u64 = slots.len_linear()
+                    for j in 0..total_slots {
+                        if !slots[j].alive || slots[j].session.is_closed() { continue }
+                        let sub_count: u64 = slots[j].subs.len()
+                        for s in 0..sub_count {
+                            let matches: bool = slots[j].subs[s].handler is RpcHandler.SubscribeRoom && slots[j].subs[s].room == room
+                            if !matches { continue }
+                            let event: std.json.Value = room_message_event(room.clone(), from.clone(), message.clone(), seq)
+                            let vals: Vec<std.json.Value> = []
+                            vals.push(event)
+                            let rid: RpcRequestId = slots[j].subs[s].id.dup()
+                            let frame: str = chunk_frame(rid, move vals)
+                            let frame_bytes: u64 = frame.len()
+                            let outbox_full: bool = slots[j].outbox.len() >= config.limits.max_outbox_messages ||
+                                slots[j].outbox_bytes + frame_bytes > config.limits.max_outbox_bytes
+                            if outbox_full {
+                                dropped += 1u64
+                                conn_abort(mut slots, j, CLOSE_TRY_AGAIN_LATER, "backpressure: broadcast outbox overflow", config, now_ms)
+                            } else {
+                                slots[j].outbox.push(OutboxItem { request_id: slots[j].subs[s].id.dup(), frame, bytes: frame_bytes })
+                                slots[j].outbox_bytes += frame_bytes
+                                delivered += 1u64
+                            }
+                        }
+                    }
+                    WsRuntime.note_broadcast(delivered, dropped)
+                    if !suppress {
+                        let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                        o.append("delivered", std.json.Value.from_i64(delivered.to_i64()))
+                        let frame: str = exit_success_frame(id, o.to_value())
+                        send_frame(mut slots, idx, frame, config, now_ms)
+                    }
+                },
+                _ => if !suppress {
+                    WsRuntime.note_defect()
+                    let frame: str = exit_die_frame(id, "demo.say requires string payload.room and payload.message")
+                    send_frame(mut slots, idx, frame, config, now_ms)
+                },
+            }
+        },
+        RpcHandler.DemoRooms => {
+            let names: Vec<str> = []
+            let counts: Vec<u64> = []
+            let total_slots: u64 = slots.len_linear()
+            for j in 0..total_slots {
+                if !slots[j].alive { continue }
+                for s in 0..slots[j].subs.len() {
+                    if !(slots[j].subs[s].handler is RpcHandler.SubscribeRoom) { continue }
+                    let room: str = slots[j].subs[s].room.clone()
+                    let found: Option<u64> = find_name(names, room.clone())
+                    match found {
+                        .Some(ri) => counts[ri] += 1u64,
+                        .None => {
+                            let at: u64 = names.len()
+                            let k: u64 = at
+                            names.push(room.clone())
+                            counts.push(1u64)
+                            while k > 0u64 && names[k - 1u64] > names[k] {
+                                let a: str = names[k - 1u64].clone()
+                                let b: str = names[k].clone()
+                                names[k - 1u64] = b
+                                names[k] = a
+                                let ca: u64 = counts[k - 1u64]
+                                let cb: u64 = counts[k]
+                                counts[k - 1u64] = cb
+                                counts[k] = ca
+                                k -= 1u64
+                            }
+                        },
+                    }
+                }
+            }
+            let pairs: Vec<(str, u64)> = []
+            for i in 0..names.len() {
+                pairs.push((names[i].clone(), counts[i]))
+            }
+            let result: std.json.Value = rooms_result(pairs)
+            if !suppress {
+                let frame: str = exit_success_frame(id, result)
+                send_frame(mut slots, idx, frame, config, now_ms)
+            }
+        },
+        _ => {
+            if !suppress {
+                WsRuntime.note_defect()
+                let frame: str = exit_die_frame(id, "method handler is not a live handler")
+                send_frame(mut slots, idx, frame, config, now_ms)
+            }
+        },
+    }
+}
+
+priv fn find_name(names: Vec<str>, name: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == name { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn start_subscription(mut slots: Vec<LiveConn>, idx: u64, move id: RpcRequestId, spec: RpcMethodSpec, payload: std.json.Value, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    if slots[idx].subs.len() >= config.limits.max_subscriptions {
+        WsRuntime.note_defect()
+        let frame: str = exit_die_frame(id, "Too many concurrent subscriptions (limit ${config.limits.max_subscriptions})")
+        send_frame(mut slots, idx, frame, config, now_ms)
+        return
+    }
+    match spec.handler {
+        RpcHandler.SubscribeAuthAccess => {
+            let raw_event: std.json.Value = auth_access_snapshot_event(1i64)
+            match encode_auth_access_event(raw_event) {
+                .Err(err) => {
+                    WsRuntime.note_defect()
+                    let frame: str = exit_die_frame(id, "internal: auth snapshot schema encode failed: ${err.reason}")
+                    send_frame(mut slots, idx, frame, config, now_ms)
+                },
+                .Ok(event) => {
+                    let vals: Vec<std.json.Value> = []
+                    vals.push(event)
+                    let frame: str = chunk_frame(id.dup(), move vals)
+                    slots[idx].subs.push(Sub {
+                        id,
+                        handler: RpcHandler.SubscribeAuthAccess,
+                        room: "",
+                        revision: 1i64,
+                        unacked: 1u64,
+                        sent: 1u64,
+                        next_emit_ms: now_ms + config.limits.subscription_interval_ms,
+                    })
+                    WsRuntime.note_subscription_opened()
+                    send_frame(mut slots, idx, frame, config, now_ms)
+                },
+            }
+        },
+        RpcHandler.SubscribeRoom => {
+            match contracts.json_value.get_str(payload, "room") {
+                .Some(room) => {
+                    if room.len() == 0u64 || room.len() > 64u64 {
+                        WsRuntime.note_defect()
+                        let frame: str = exit_die_frame(id, "demo.subscribeRoom requires a non-empty payload.room of at most 64 bytes")
+                        send_frame(mut slots, idx, frame, config, now_ms)
+                        return
+                    }
+                    let event: std.json.Value = room_joined_event(room.clone(), slots[idx].id)
+                    let vals: Vec<std.json.Value> = []
+                    vals.push(event)
+                    let frame: str = chunk_frame(id.dup(), move vals)
+                    slots[idx].subs.push(Sub {
+                        id,
+                        handler: RpcHandler.SubscribeRoom,
+                        room,
+                        revision: 0i64,
+                        unacked: 1u64,
+                        sent: 1u64,
+                        next_emit_ms: 0u64,
+                    })
+                    WsRuntime.note_subscription_opened()
+                    send_frame(mut slots, idx, frame, config, now_ms)
+                },
+                .None => {
+                    WsRuntime.note_defect()
+                    let frame: str = exit_die_frame(id, "demo.subscribeRoom requires a string payload.room")
+                    send_frame(mut slots, idx, frame, config, now_ms)
+                },
+            }
+        },
+        _ => {
+            WsRuntime.note_defect()
+            let frame: str = exit_die_frame(id, "method handler is not a subscription")
+            send_frame(mut slots, idx, frame, config, now_ms)
+        },
+    }
+}
+
+priv fn handle_request(mut slots: Vec<LiveConn>, idx: u64, move request: RpcRequest, config: WsServerConfig, now_ms: u64) needs { WsRuntime, std.sys.Clock } {
+    let suppress: bool = request.is_notification || request.discard
+    let id: RpcRequestId = request.id.dup()
+    let server_time: str = std.time.format_rfc3339(std.sys.Clock.wall())
+    match dispatch_request(request, server_time) {
+        .Immediate { frame } => if !suppress { send_frame(mut slots, idx, frame, config, now_ms) },
+        .Stream { spec, payload } => if !suppress { start_subscription(mut slots, idx, move id, spec, payload, config, now_ms) },
+        .Live { handler, payload } => handle_live(mut slots, idx, id, handler, payload, suppress, config, now_ms),
+    }
+}
+
+priv fn handle_ack(mut slots: Vec<LiveConn>, idx: u64, request_id: RpcRequestId, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    match find_sub(mut slots, idx, request_id) {
+        .Some(k) => {
+            if slots[idx].subs[k].unacked > 0u64 { slots[idx].subs[k].unacked -= 1u64 }
+            conn_pump_outbox(mut slots, idx, config, now_ms)
+            conn_emit_due_subs(mut slots, idx, config, now_ms)
+        },
+        .None => (),
+    }
+}
+
+priv fn handle_interrupt(mut slots: Vec<LiveConn>, idx: u64, request_id: RpcRequestId, config: WsServerConfig, now_ms: u64) needs { WsRuntime } {
+    match find_sub(mut slots, idx, request_id) {
+        .Some(k) => {
+            remove_sub_at(mut slots, idx, k)
+            let frame: str = exit_success_null_frame(request_id)
+            send_frame(mut slots, idx, frame, config, now_ms)
+        },
+        .None => (),
+    }
+}
+
+priv fn handle_rpc_text(mut slots: Vec<LiveConn>, idx: u64, text: str, config: WsServerConfig, now_ms: u64) needs { WsRuntime, std.sys.Clock } {
+    let inbound: Vec<RpcInbound> = parse_inbound(text)
+    for msg in move inbound {
+        match move msg {
+            .Request { request } => handle_request(mut slots, idx, move request, config, now_ms),
+            .Ack { request_id } => handle_ack(mut slots, idx, request_id, config, now_ms),
+            .Interrupt { request_id } => handle_interrupt(mut slots, idx, request_id, config, now_ms),
+            .Ping => {
+                let frame: str = pong_frame()
+                send_frame(mut slots, idx, frame, config, now_ms)
+            },
+            .Eof => (),
+            .BadRequest { request_id, defect } => {
+                WsRuntime.note_defect()
+                let frame: str = exit_die_frame(request_id, defect)
+                send_frame(mut slots, idx, frame, config, now_ms)
+            },
+            .Invalid { defect } => {
+                WsRuntime.note_defect()
+                let frame: str = defect_frame(defect)
+                send_frame(mut slots, idx, frame, config, now_ms)
+            },
+        }
+    }
+}
+
+priv fn handle_ws_events(mut slots: Vec<LiveConn>, idx: u64, move events: Vec<WsServerEvent>, config: WsServerConfig, now_ms: u64) needs { WsRuntime, std.sys.Clock } {
+    for ev in move events {
+        match move ev {
+            .Text { data } => {
+                WsRuntime.note_inbound(0u64, 1u64)
+                handle_rpc_text(mut slots, idx, data, config, now_ms)
+            },
+            .Binary { data: _ } => {
+                WsRuntime.note_binary_frame()
+                let frame: str = defect_frame("Binary frames are not supported; use text JSON RPC messages")
+                send_frame(mut slots, idx, frame, config, now_ms)
+            },
+            .Ping { data: _ } => (),
+            .Pong { data: _ } => (),
+            .Close { code: _, reason: _ } => (),
+            .ProtocolError { code: _, why: _ } => WsRuntime.note_protocol_error(),
+        }
+    }
+}
+
+priv fn conn_read(mut slots: Vec<LiveConn>, idx: u64, config: WsServerConfig, now_ms: u64) needs { WsRuntime, std.sys.Net, tls.Tls, std.sys.Clock } {
+    if !slots[idx].alive { return }
+    let taken: Option<http.Duplex> = std.mem.take(mut slots[idx].duplex)
+    match move taken {
+        .None => (),
+        .Some(d) => {
+            let duplex: http.Duplex = d
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let reads: u64 = 0u64
+            let stop: bool = false
+            while reads < 8u64 && !stop {
+                buf.clear()
+                let (d2, flow) = http.Duplex.read(move duplex, mut buf, 65_536u64)
+                duplex = d2
+                match flow {
+                    .Moved { n } => {
+                        if n == 0u64 {
+                            stop = true
+                        } else {
+                            WsRuntime.note_inbound(n, 0u64)
+                            let events: Vec<WsServerEvent> = []
+                            slots[idx].session.feed(buf.view_of(), mut events)
+                            handle_ws_events(mut slots, idx, move events, config, now_ms)
+                            reads += 1u64
+                            if slots[idx].session.is_closed() { stop = true }
+                        }
+                    },
+                    .Blocked => stop = true,
+                    .Ended => {
+                        slots[idx].eof_seen = true
+                        stop = true
+                    },
+                    .Failed { error: _ } => {
+                        slots[idx].eof_seen = true
+                        stop = true
+                    },
+                }
+            }
+            let old: Option<http.Duplex> = std.mem.replace(mut slots[idx].duplex, Option.Some(move duplex))
+            match move old {
+                .Some(od) => od.close(),
+                .None => (),
+            }
+        },
+    }
+}
+
+priv fn poll_timeout_ns(mut slots: Vec<LiveConn>, config: WsServerConfig, now_ms: u64) -> Option<u64> {
+    let best_ms: Option<u64> = Option.None
+    for i in 0..slots.len_linear() {
+        if !slots[i].alive { continue }
+        match slots[i].close_deadline_ms {
+            .Some(dl) => {
+                let cand: u64 = if dl > now_ms { dl - now_ms } else { 0u64 }
+                match best_ms {
+                    .Some(b) => if cand < b { best_ms = Option.Some(cand) },
+                    .None => best_ms = Option.Some(cand),
+                }
+            },
+            .None => (),
+        }
+        if config.limits.heartbeat_ms > 0u64 && slots[i].session.is_open() {
+            let due: u64 = slots[i].last_heartbeat_ms + config.limits.heartbeat_ms
+            let cand: u64 = if due > now_ms { due - now_ms } else { 0u64 }
+            match best_ms {
+                .Some(b) => if cand < b { best_ms = Option.Some(cand) },
+                .None => best_ms = Option.Some(cand),
+            }
+        }
+        for k in 0..slots[i].subs.len() {
+            if slots[i].subs[k].handler is RpcHandler.SubscribeAuthAccess && slots[i].subs[k].unacked < slots[i].ack_window {
+                let due: u64 = slots[i].subs[k].next_emit_ms
+                let cand: u64 = if due > now_ms { due - now_ms } else { 0u64 }
+                match best_ms {
+                    .Some(b) => if cand < b { best_ms = Option.Some(cand) },
+                    .None => best_ms = Option.Some(cand),
+                }
+            }
+        }
+    }
+    match best_ms {
+        .Some(ms) => Option.Some(ms * 1_000_000u64),
+        .None => Option.None,
+    }
+}
+
+priv fn accept_pending(mut poller: std.sys.Poller, mut slots: Vec<LiveConn>, config: WsServerConfig, now_ms: u64) needs { WsRuntime, std.sys.Poll, std.sys.Net, tls.Tls, std.sys.Clock } {
+    let pending: Vec<PendingConn> = WsRuntime.take_pending()
+    for item in move pending {
+        let PendingConn { duplex, ack_window } = move item
+        let alive_count: u64 = count_alive(mut slots)
+        let over_limit: bool = alive_count >= config.max_connections
+        let id: u64 = next_id(mut slots)
+        let fd: i32 = http.Duplex.fd(duplex)
+        let session: WsServerSession = WsServerSession.new(config.limits)
+        if over_limit {
+            session.abort(CLOSE_TRY_AGAIN_LATER, "too many connections")
+        }
+        let token: std.sys.Token = std.sys.Token { raw: id }
+        let _ = try { std.sys.Poll.register(mut poller, fd, token, std.sys.Interest.of(.Readable).with(.Writable))?; true } catch { _ => false }
+        slots.push_linear(LiveConn {
+            id,
+            alive: true,
+            duplex: Option.Some(move duplex),
+            session,
+            fd,
+            writable_watched: true,
+            ack_window,
+            subs: [],
+            outbox: [],
+            outbox_bytes: 0u64,
+            last_heartbeat_ms: now_ms,
+            close_deadline_ms: Option.None,
+            eof_seen: false,
+        })
+        let new_idx: u64 = slots.len_linear() - 1u64
+        WsRuntime.note_connection_opened()
+        if !over_limit {
+            conn_read(mut slots, new_idx, config, now_ms)
+        }
+    }
+}
+
+priv fn count_alive(mut slots: Vec<LiveConn>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..slots.len_linear() {
+        if slots[i].alive { n += 1u64 }
+    }
+    n
+}
+
+priv fn next_id(mut slots: Vec<LiveConn>) -> u64 {
+    let max_id: u64 = 0u64
+    for i in 0..slots.len_linear() {
+        if slots[i].id > max_id { max_id = slots[i].id }
+    }
+    max_id + 1u64
+}
+
+/// Runs the WebSocket event loop until [[WsRuntime.request_shutdown]] is called and every
+/// connection has closed (or its close timeout elapsed). Spawn with `fork` inside a `scope`.
+pub fn ws_event_loop(config: WsServerConfig) needs { WsRuntime, std.sys.Poll, std.sys.Net, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
+    let poller: std.sys.Poller = std.sys.Poll.open()?
+    let waker_res: Result<std.sys.Waker, std.sys.IoError> = try {
+        .Ok(poller.waker(std.sys.Token { raw: 0u64 })?)
+    } catch {
+        e => .Err(e),
+    }
+    let waker: std.sys.Waker = match waker_res {
+        .Ok(w) => w,
+        .Err(e) => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+            fail e
+        },
+    }
+    WsRuntime.set_waker(move waker)
+    let slots: Vec<LiveConn> = Vec.new_linear<LiveConn>()
+    let events: Vec<std.sys.PollEvent> = Vec.new<std.sys.PollEvent>()
+    let shutting_down: bool = false
+    while true {
+        let now_ns: u64 = std.sys.Clock.now()
+        let now_ms: u64 = now_ns / 1_000_000u64
+        accept_pending(mut poller, mut slots, config, now_ms)
+        if !shutting_down && WsRuntime.shutdown_requested() {
+            shutting_down = true
+            for i in 0..slots.len_linear() {
+                if slots[i].alive && slots[i].session.is_open() {
+                    let _ = slots[i].session.close(CLOSE_GOING_AWAY, "server shutting down")
+                }
+            }
+        }
+        for i in 0..slots.len_linear() {
+            conn_tick(mut poller, mut slots, i, config, now_ms)
+        }
+        if shutting_down && count_alive(mut slots) == 0u64 {
+            break
+        }
+        let timeout_ns: Option<u64> = poll_timeout_ns(mut slots, config, now_ms)
+        let wait_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, timeout_ns)?)
+        } catch {
+            e => .Err(e),
+        }
+        match wait_res {
+            .Err(_) => break,
+            .Ok(_) => (),
+        }
+        let event_now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        for e in 0..events.len() {
+            let raw: u64 = events[e].token.raw
+            if raw == 0u64 { continue }
+            let idx: u64 = raw - 1u64
+            if idx < slots.len_linear() && slots[idx].alive {
+                let readable: bool = events[e].readable || events[e].error || events[e].hangup
+                if readable {
+                    conn_read(mut slots, idx, config, event_now_ms)
+                }
+                if events[e].writable {
+                    conn_write(mut slots, idx)
+                }
+            }
+        }
+        let after_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        for i in 0..slots.len_linear() {
+            conn_tick(mut poller, mut slots, i, config, after_ms)
+        }
+    }
+    loop_cleanup(move slots, mut poller)
+}

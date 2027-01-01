@@ -1,0 +1,640 @@
+// Effect RPC JSON-over-WebSocket wire protocol: message parsing, frame encoding, method registry
+// and the pure dispatch skeleton. The live transport layer (live.blood) owns sockets, rooms and
+// subscription timers; this module is sans-I/O and directly unit-testable.
+namespace ws
+
+/// Request identifier: string or integer, matching Effect RPC's `RequestId` schema.
+@derive(std.Show)
+pub enum RpcRequestId {
+    Str { value: str },
+    Num { value: i64 },
+}
+
+/// Returns a copy of `id` (string and integer ids are both owned values).
+pub fn RpcRequestId.dup(id: RpcRequestId) -> RpcRequestId {
+    match id {
+        .Str { value } => RpcRequestId.Str { value: value.clone() },
+        .Num { value } => RpcRequestId.Num { value },
+    }
+}
+
+/// Encodes the id as the JSON value used in `requestId` fields.
+pub fn RpcRequestId.to_json(id: RpcRequestId) -> std.json.Value {
+    match id {
+        .Str { value } => contracts.json_value.str_value(value),
+        .Num { value } => std.json.Value.from_i64(value),
+    }
+}
+
+/// True when both ids have the same tag and value.
+pub fn RpcRequestId.same(a: RpcRequestId, b: RpcRequestId) -> bool {
+    match a {
+        .Str { value: x } => match b {
+            .Str { value: y } => x == y,
+            .Num { value: _ } => false,
+        },
+        .Num { value: x } => match b {
+            .Num { value: y } => x == y,
+            .Str { value: _ } => false,
+        },
+    }
+}
+
+/// A decoded client `Request` message.
+pub struct RpcRequest {
+    pub id: RpcRequestId,
+    pub tag: str,
+    pub payload: std.json.Value,
+    pub headers: Vec<(str, str)>,
+    pub is_notification: bool,
+    pub discard: bool,
+}
+
+/// One decoded client-to-server RPC message.
+pub enum RpcInbound {
+    /// `{"_tag":"Request","id":...,"tag":...,"payload":...}`
+    Request { request: RpcRequest },
+    /// `{"_tag":"Ack","requestId":...}` acknowledging one stream chunk.
+    Ack { request_id: RpcRequestId },
+    /// `{"_tag":"Interrupt","requestId":...}` cancelling an in-flight request/subscription.
+    Interrupt { request_id: RpcRequestId },
+    /// `{"_tag":"Ping"}`.
+    Ping,
+    /// `{"_tag":"Eof"}`: client will send no further requests on this connection.
+    Eof,
+    /// A `Request` whose schema decode failed after the id was known; reply with a Die exit.
+    BadRequest { request_id: RpcRequestId, defect: str },
+    /// Connection-level decode failure; the server sends a `Defect` frame.
+    Invalid { defect: str },
+}
+
+/// Whether a method returns one value (`Exit`) or a stream of `Chunk`s then an `Exit`.
+@derive(std.Eq, std.Show, Copy)
+pub enum RpcMethodKind {
+    Unary,
+    Stream,
+}
+
+/// Payload validation strategy for a method.
+@derive(std.Eq, std.Show, Copy)
+pub enum RpcPayloadRule {
+    /// Any JSON value; the handler validates its own fields.
+    Any,
+    /// Must be a JSON object (Effect `Schema.Struct(...)` payloads).
+    Object,
+    /// Decoded through `contracts.schema_runtime.decode_named` with `RpcMethodSpec.payload_schema`.
+    Named,
+}
+
+/// Concrete handler bound to a method tag in this slice.
+@derive(std.Eq, std.Show, Copy)
+pub enum RpcHandler {
+    ServerProbe,
+    ListTextGeneratorModels,
+    SubscribeAuthAccess,
+    SubscribeRoom,
+    DemoSay,
+    DemoRooms,
+    DemoEcho,
+    DemoFail,
+}
+
+/// One entry in the dispatch table.
+pub struct RpcMethodSpec {
+    pub tag: str,
+    pub kind: RpcMethodKind,
+    pub payload_rule: RpcPayloadRule,
+    pub payload_schema: Option<str>,
+    pub success_schema: Option<str>,
+    pub handler: RpcHandler,
+}
+
+/// Payload validation failure (schema name is empty for non-schema rules).
+pub struct RpcPayloadError {
+    pub schema: str,
+    pub reason: str,
+}
+
+/// Result of dispatching a unary handler.
+pub enum RpcUnaryOutcome {
+    /// Reply with `Exit Success { value }`.
+    Reply { value: std.json.Value },
+    /// Reply with `Exit Failure { cause: [Fail { error }] }`.
+    Fail { error: std.json.Value },
+    /// Reply with `Exit Failure { cause: [Die { defect }] }`.
+    Die { defect: str },
+}
+
+/// Looks up the implemented method spec for `tag`, if this slice handles it.
+pub fn method_spec(tag: str) -> Option<RpcMethodSpec> {
+    match tag {
+        "server.probe" => Option.Some(RpcMethodSpec {
+            tag: "server.probe",
+            kind: RpcMethodKind.Unary,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.None,
+            handler: RpcHandler.ServerProbe,
+        }),
+        "server.listTextGeneratorModels" => Option.Some(RpcMethodSpec {
+            tag: "server.listTextGeneratorModels",
+            kind: RpcMethodKind.Unary,
+            payload_rule: RpcPayloadRule.Named,
+            payload_schema: Option.Some("settings.ListTextGeneratorModelsInput"),
+            success_schema: Option.Some("settings.ListTextGeneratorModelsResult"),
+            handler: RpcHandler.ListTextGeneratorModels,
+        }),
+        "subscribeAuthAccess" => Option.Some(RpcMethodSpec {
+            tag: "subscribeAuthAccess",
+            kind: RpcMethodKind.Stream,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.Some("auth.AuthAccessStreamEvent"),
+            handler: RpcHandler.SubscribeAuthAccess,
+        }),
+        "demo.echo" => Option.Some(RpcMethodSpec {
+            tag: "demo.echo",
+            kind: RpcMethodKind.Unary,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.None,
+            handler: RpcHandler.DemoEcho,
+        }),
+        "demo.fail" => Option.Some(RpcMethodSpec {
+            tag: "demo.fail",
+            kind: RpcMethodKind.Unary,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.None,
+            handler: RpcHandler.DemoFail,
+        }),
+        "demo.subscribeRoom" => Option.Some(RpcMethodSpec {
+            tag: "demo.subscribeRoom",
+            kind: RpcMethodKind.Stream,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.None,
+            handler: RpcHandler.SubscribeRoom,
+        }),
+        "demo.say" => Option.Some(RpcMethodSpec {
+            tag: "demo.say",
+            kind: RpcMethodKind.Unary,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.None,
+            handler: RpcHandler.DemoSay,
+        }),
+        "demo.rooms" => Option.Some(RpcMethodSpec {
+            tag: "demo.rooms",
+            kind: RpcMethodKind.Unary,
+            payload_rule: RpcPayloadRule.Object,
+            payload_schema: Option.None,
+            success_schema: Option.None,
+            handler: RpcHandler.DemoRooms,
+        }),
+        _ => Option.None,
+    }
+}
+
+/// Method tags implemented by this slice.
+pub fn implemented_methods() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("server.probe")
+    out.push("server.listTextGeneratorModels")
+    out.push("subscribeAuthAccess")
+    out.push("demo.echo")
+    out.push("demo.fail")
+    out.push("demo.subscribeRoom")
+    out.push("demo.say")
+    out.push("demo.rooms")
+    out
+}
+
+/// True when `tag` is one of the 281 parity RPC methods (258 `WS_METHODS` + 23 orchestration v2).
+pub fn known_method(tag: str) -> bool {
+    match contracts.rpc.WsMethod.parse(tag) {
+        .Some(_) => true,
+        .None => match contracts.orchestration_v2.OrchestrationV2WsMethod.parse(tag) {
+            .Some(_) => true,
+            .None => false,
+        },
+    }
+}
+
+/// Number of parity methods covered by the contracts method tables.
+pub fn known_method_count() -> u64 {
+    contracts.rpc.WS_METHODS.len() + contracts.orchestration_v2.ORCHESTRATION_V2_WS_METHODS.len()
+}
+
+priv fn codec_error_text(err: contracts.schema_runtime.CodecError) -> str {
+    match err {
+        .UnknownSchema => "unknown schema",
+        .InvalidType => "invalid type",
+        .MissingField => "missing field",
+        .InvalidValue => "invalid value",
+        .PatternMismatch => "pattern mismatch",
+        .TooShort => "too short",
+        .TooLong => "too long",
+        .NotInteger => "not an integer",
+        .OutOfRange => "out of range",
+        .InvalidDate => "invalid date",
+        .InvalidLiteral => "invalid literal",
+        .CustomCheck => "custom check failed",
+    }
+}
+
+/// Validates and normalizes `payload` according to `spec`'s payload rule. For `Named` rules the
+/// returned value is the `contracts.schema_runtime.decode_named` output (unknown keys stripped,
+/// defaults applied) exactly as the Effect RPC server hands decoded payloads to handlers.
+pub fn validate_payload(spec: RpcMethodSpec, payload: std.json.Value) -> Result<std.json.Value, RpcPayloadError> {
+    match spec.payload_rule {
+        .Any => .Ok(payload.clone()),
+        .Object => if contracts.json_value.is_object(payload) {
+            .Ok(payload.clone())
+        } else {
+            .Err(RpcPayloadError { schema: "", reason: "expected JSON object" })
+        },
+        .Named => {
+            let schema: str = match spec.payload_schema {
+                .Some(name) => name.clone(),
+                .None => return .Err(RpcPayloadError { schema: "", reason: "method has no payload schema" }),
+            }
+            let res: Result<std.json.Value, contracts.schema_runtime.CodecError> = try {
+                .Ok(contracts.schema_runtime.decode_named(schema.clone(), payload.clone())?)
+            } catch {
+                e => .Err(e),
+            }
+            match res {
+                .Ok(value) => .Ok(value),
+                .Err(err) => .Err(RpcPayloadError { schema, reason: codec_error_text(err) }),
+            }
+        },
+    }
+}
+
+/// Encodes `value` through `contracts.schema_runtime.encode_named`.
+pub fn encode_schema(schema: str, value: std.json.Value) -> Result<std.json.Value, RpcPayloadError> {
+    let res: Result<std.json.Value, contracts.schema_runtime.CodecError> = try {
+        .Ok(contracts.schema_runtime.encode_named(schema.clone(), value.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(encoded) => .Ok(encoded),
+        .Err(err) => .Err(RpcPayloadError { schema: schema.clone(), reason: codec_error_text(err) }),
+    }
+}
+
+/// Encodes one `auth.AuthAccessStreamEvent` (validates against the contracts registry).
+pub fn encode_auth_access_event(value: std.json.Value) -> Result<std.json.Value, RpcPayloadError> {
+    encode_schema("auth.AuthAccessStreamEvent", value)
+}
+
+/// Encodes a `server.listTextGeneratorModels` success value.
+pub fn encode_list_models_result(value: std.json.Value) -> Result<std.json.Value, RpcPayloadError> {
+    encode_schema("settings.ListTextGeneratorModelsResult", value)
+}
+
+priv fn json_object(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for i in 0..pairs.len() {
+        o.append(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    o.to_value()
+}
+
+/// `{"_tag":"Pong"}` heartbeat reply.
+pub fn pong_frame() -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Pong"))
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Defect","defect":...}` connection-level defect frame.
+pub fn defect_frame(defect: str) -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Defect"))
+    o.append("defect", contracts.json_value.str_value(defect))
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Chunk","requestId":...,"values":[...]}` stream chunk frame.
+pub fn chunk_frame(id: RpcRequestId, move values: Vec<std.json.Value>) -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Chunk"))
+    o.append("requestId", id.to_json())
+    o.append("values", contracts.json_value.list_from(move values))
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Exit","requestId":...,"exit":{"_tag":"Success","value":...}}`.
+pub fn exit_success_frame(id: RpcRequestId, value: std.json.Value) -> str {
+    let exit: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    exit.append("_tag", contracts.json_value.str_value("Success"))
+    exit.append("value", value)
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Exit"))
+    o.append("requestId", id.to_json())
+    o.append("exit", exit.to_value())
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Exit","requestId":...,"exit":{"_tag":"Success","value":null}}` (stream completion).
+pub fn exit_success_null_frame(id: RpcRequestId) -> str {
+    exit_success_frame(id, std.json.Value.Null)
+}
+
+/// `{"_tag":"Exit","requestId":...,"exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":...}]}}`.
+pub fn exit_failure_frame(id: RpcRequestId, error: std.json.Value) -> str {
+    let fail: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    fail.append("_tag", contracts.json_value.str_value("Fail"))
+    fail.append("error", error)
+    let cause: Vec<std.json.Value> = []
+    cause.push(fail.to_value())
+    let exit: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    exit.append("_tag", contracts.json_value.str_value("Failure"))
+    exit.append("cause", contracts.json_value.list_from(move cause))
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Exit"))
+    o.append("requestId", id.to_json())
+    o.append("exit", exit.to_value())
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Exit","requestId":...,"exit":{"_tag":"Failure","cause":[{"_tag":"Die","defect":...}]}}`.
+pub fn exit_die_frame(id: RpcRequestId, defect: str) -> str {
+    let die: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    die.append("_tag", contracts.json_value.str_value("Die"))
+    die.append("defect", contracts.json_value.str_value(defect))
+    let cause: Vec<std.json.Value> = []
+    cause.push(die.to_value())
+    let exit: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    exit.append("_tag", contracts.json_value.str_value("Failure"))
+    exit.append("cause", contracts.json_value.list_from(move cause))
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Exit"))
+    o.append("requestId", id.to_json())
+    o.append("exit", exit.to_value())
+    std.json.encode(o.to_value())
+}
+
+/// Dispatches the pure unary handlers. Streaming and room handlers return `Die` here; the live
+/// loop owns those side effects.
+pub fn dispatch_unary(handler: RpcHandler, payload: std.json.Value, server_time: str) -> RpcUnaryOutcome {
+    match handler {
+        RpcHandler.ServerProbe => {
+            let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            o.append("serverTime", contracts.json_value.str_value(server_time))
+            RpcUnaryOutcome.Reply { value: o.to_value() }
+        },
+        RpcHandler.ListTextGeneratorModels => {
+            let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            o.append("models", contracts.json_value.empty_list())
+            match encode_list_models_result(o.to_value()) {
+                .Ok(value) => RpcUnaryOutcome.Reply { value },
+                .Err(err) => RpcUnaryOutcome.Die { defect: "internal: ListTextGeneratorModelsResult failed schema encode: ${err.reason}" },
+            }
+        },
+        RpcHandler.DemoEcho => match contracts.json_value.get_str(payload, "message") {
+            .Some(message) => {
+                let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                o.append("message", contracts.json_value.str_value(message))
+                RpcUnaryOutcome.Reply { value: o.to_value() }
+            },
+            .None => RpcUnaryOutcome.Die { defect: "demo.echo requires a string payload.message" },
+        },
+        RpcHandler.DemoFail => {
+            let message: str = contracts.json_value.get_str(payload, "message") ?? "demo failure"
+            let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            o.append("_tag", contracts.json_value.str_value("DemoFailure"))
+            o.append("message", contracts.json_value.str_value(message))
+            RpcUnaryOutcome.Fail { error: o.to_value() }
+        },
+        _ => RpcUnaryOutcome.Die { defect: "method is not a unary handler" },
+    }
+}
+
+/// Builds the initial `auth.AuthAccessStreamEvent` snapshot event.
+pub fn auth_access_snapshot_event(revision: i64) -> std.json.Value {
+    let payload: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    payload.append("pairingLinks", contracts.json_value.empty_list())
+    payload.append("clientSessions", contracts.json_value.empty_list())
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("version", std.json.Value.from_i64(1i64))
+    o.append("revision", std.json.Value.from_i64(revision))
+    o.append("type", contracts.json_value.str_value("snapshot"))
+    o.append("payload", payload.to_value())
+    o.to_value()
+}
+
+/// Builds an `auth.AuthAccessStreamEvent` `clientRemoved` event.
+pub fn auth_access_client_removed_event(revision: i64, session_id: str) -> std.json.Value {
+    let payload: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    payload.append("sessionId", contracts.json_value.str_value(session_id))
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("version", std.json.Value.from_i64(1i64))
+    o.append("revision", std.json.Value.from_i64(revision))
+    o.append("type", contracts.json_value.str_value("clientRemoved"))
+    o.append("payload", payload.to_value())
+    o.to_value()
+}
+
+/// Builds the initial `demo.subscribeRoom` chunk event.
+pub fn room_joined_event(room: str, client_id: u64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("type", contracts.json_value.str_value("joined"))
+    o.append("room", contracts.json_value.str_value(room))
+    o.append("clientId", std.json.Value.from_i64(client_id.to_i64()))
+    o.to_value()
+}
+
+/// Builds a broadcast `demo.subscribeRoom` chunk event for a `demo.say` message.
+pub fn room_message_event(room: str, from: str, message: str, seq: u64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("type", contracts.json_value.str_value("message"))
+    o.append("room", contracts.json_value.str_value(room))
+    o.append("from", contracts.json_value.str_value(from))
+    o.append("message", contracts.json_value.str_value(message))
+    o.append("seq", std.json.Value.from_i64(seq.to_i64()))
+    o.to_value()
+}
+
+/// Builds the `demo.rooms` result: `{"rooms":[{"name":...,"subscribers":...}]}`.
+pub fn rooms_result(rooms: Vec<(str, u64)>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for i in 0..rooms.len() {
+        let entry: contracts.json_value.Obj = contracts.json_value.Obj.new()
+        entry.append("name", contracts.json_value.str_value(rooms[i].0.clone()))
+        entry.append("subscribers", std.json.Value.from_i64(rooms[i].1.to_i64()))
+        items.push(entry.to_value())
+    }
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("rooms", contracts.json_value.list_from(move items))
+    o.to_value()
+}
+
+priv fn parse_request_id(v: std.json.Value) -> Option<RpcRequestId> {
+    match v {
+        .Str { value } => Option.Some(RpcRequestId.Str { value: value.clone() }),
+        .Number { value: n } => {
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(n.text.clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(i) => Option.Some(RpcRequestId.Num { value: i }),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn parse_headers(v: std.json.Value) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i].clone()
+                match item {
+                    .List { items: pair } => {
+                        if pair.len() != 2u64 { return Option.None }
+                        let key: str = match pair[0].clone() {
+                            .Str { value } => value,
+                            _ => return Option.None,
+                        }
+                        let val: str = match pair[1].clone() {
+                            .Str { value } => value,
+                            _ => return Option.None,
+                        }
+                        out.push((key, val))
+                    },
+                    _ => return Option.None,
+                }
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn parse_request(value: std.json.Value) -> RpcInbound {
+    let id_value: std.json.Value = contracts.json_value.get(value, "id") ?? std.json.Value.Null
+    let id: RpcRequestId = match parse_request_id(id_value) {
+        .Some(parsed) => parsed,
+        .None => {
+            let rendered: str = std.json.encode(id_value)
+            return RpcInbound.Invalid { defect: "Invalid request id: $rendered" }
+        },
+    }
+    let tag: str = match contracts.json_value.get_str(value, "tag") {
+        .Some(t) => t,
+        .None => return RpcInbound.BadRequest { request_id: id.dup(), defect: "Invalid request tag" },
+    }
+    let headers: Vec<(str, str)> = match contracts.json_value.get(value, "headers") {
+        .Some(raw_headers) => match parse_headers(raw_headers) {
+            .Some(parsed) => parsed,
+            .None => return RpcInbound.BadRequest { request_id: id.dup(), defect: "Invalid request headers" },
+        },
+        .None => [],
+    }
+    let payload: std.json.Value = contracts.json_value.get(value, "payload") ?? std.json.Value.Null
+    let is_notification: bool = contracts.json_value.get_bool(value, "isNotification") ?? false
+    let discard: bool = contracts.json_value.get_bool(value, "discard") ?? false
+    RpcInbound.Request { request: RpcRequest { id, tag, payload, headers, is_notification, discard } }
+}
+
+priv fn parse_message(value: std.json.Value) -> RpcInbound {
+    if !contracts.json_value.is_object(value) {
+        return RpcInbound.Invalid { defect: "Invalid RPC message: expected object" }
+    }
+    let tag: str = match contracts.json_value.get_str(value, "_tag") {
+        .Some(t) => t,
+        .None => return RpcInbound.Invalid { defect: "Invalid RPC message: missing _tag" },
+    }
+    match tag {
+        "Request" => parse_request(value),
+        "Ack" => {
+            let raw: std.json.Value = contracts.json_value.get(value, "requestId") ?? std.json.Value.Null
+            match parse_request_id(raw) {
+                .Some(request_id) => RpcInbound.Ack { request_id },
+                .None => {
+                    let rendered: str = std.json.encode(raw)
+                    RpcInbound.Invalid { defect: "Invalid request id: $rendered" }
+                },
+            }
+        },
+        "Interrupt" => {
+            let raw: std.json.Value = contracts.json_value.get(value, "requestId") ?? std.json.Value.Null
+            match parse_request_id(raw) {
+                .Some(request_id) => RpcInbound.Interrupt { request_id },
+                .None => {
+                    let rendered: str = std.json.encode(raw)
+                    RpcInbound.Invalid { defect: "Invalid request id: $rendered" }
+                },
+            }
+        },
+        "Ping" => RpcInbound.Ping,
+        "Eof" => RpcInbound.Eof,
+        _ => RpcInbound.Invalid { defect: "Unknown RPC message tag: $tag" },
+    }
+}
+
+/// Parses one WebSocket text frame of Effect RPC JSON. Accepts either a single message object or
+/// a JSON array batch (one inbound per element). Malformed JSON yields a single `Invalid`.
+pub fn parse_inbound(text: str) -> Vec<RpcInbound> {
+    let out: Vec<RpcInbound> = []
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text)?) } catch { _ => Option.None }
+    match parsed {
+        .None => out.push(RpcInbound.Invalid { defect: "Invalid RPC message JSON" }),
+        .Some(value) => match value {
+            .List { items } => {
+                for i in 0..items.len() {
+                    out.push(parse_message(items[i].clone()))
+                }
+            },
+            other => out.push(parse_message(other)),
+        },
+    }
+    out
+}
+
+/// What the live server should do with a decoded `Request` after tag lookup and payload
+/// validation.
+pub enum RpcDispatch {
+    /// Send this wire frame immediately (unary reply or error).
+    Immediate { frame: str },
+    /// Start a streaming subscription with its validated payload.
+    Stream { spec: RpcMethodSpec, payload: std.json.Value },
+    /// Run a unary handler that needs live connection state (rooms, broadcasts).
+    Live { handler: RpcHandler, payload: std.json.Value },
+}
+
+/// Applies the dispatch skeleton to a decoded `Request`: unknown/unimplemented tag
+/// classification, payload validation through the contracts schema registry, and unary handler
+/// execution. Streaming and room handlers are returned to the live layer for side effects.
+pub fn dispatch_request(request: RpcRequest, server_time: str) -> RpcDispatch {
+    match method_spec(request.tag.clone()) {
+        .None => {
+            let defect: str = if known_method(request.tag.clone()) {
+                "RPC method not implemented: ${request.tag}"
+            } else {
+                "Unknown request tag: ${request.tag}"
+            }
+            RpcDispatch.Immediate { frame: exit_die_frame(request.id, defect) }
+        },
+        .Some(spec) => match validate_payload(spec.clone(), request.payload.clone()) {
+            .Err(err) => RpcDispatch.Immediate {
+                frame: exit_die_frame(request.id, "Invalid payload for ${request.tag}: ${err.reason}"),
+            },
+            .Ok(payload) => match spec.handler {
+                RpcHandler.SubscribeAuthAccess => RpcDispatch.Stream { spec, payload },
+                RpcHandler.SubscribeRoom => RpcDispatch.Stream { spec, payload },
+                RpcHandler.DemoSay => RpcDispatch.Live { handler: spec.handler, payload },
+                RpcHandler.DemoRooms => RpcDispatch.Live { handler: spec.handler, payload },
+                _ => match dispatch_unary(spec.handler, payload, server_time) {
+                    RpcUnaryOutcome.Reply { value } => RpcDispatch.Immediate { frame: exit_success_frame(request.id, value) },
+                    RpcUnaryOutcome.Fail { error } => RpcDispatch.Immediate { frame: exit_failure_frame(request.id, error) },
+                    RpcUnaryOutcome.Die { defect } => RpcDispatch.Immediate { frame: exit_die_frame(request.id, defect) },
+                },
+            },
+        },
+    }
+}

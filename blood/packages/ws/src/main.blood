@@ -1,0 +1,83 @@
+/// Runnable demo server for the WebSocket session layer + RPC dispatch skeleton.
+///
+/// `blood run ws.main --` (or `PORT=8080 blood run ws.main --`) listens on 127.0.0.1:$PORT
+/// (default 7878) and serves:
+///   GET /health
+///   GET /ws?orchestrationProtocol=2   (Effect RPC JSON over WebSocket; optional &ackWindow=1..4)
+namespace ws
+
+priv fn env_u64(name: str, default: u64) -> u64 needs { std.sys.Env } {
+    let text: str = std.sys.Env.var(name) ?? ""
+    let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(text)?) } catch { _ => Option.None }
+    match parsed {
+        .Some(n) => n,
+        .None => default,
+    }
+}
+
+priv fn main_port() -> u16 needs { std.sys.Env } {
+    let n: u64 = env_u64("PORT", 7878u64)
+    if n > 0u64 && n <= 65535u64 { n.to_u16() } else { 0u16 }
+}
+
+priv fn main_config() -> WsServerConfig needs { std.sys.Env } {
+    let limits: WsLimits = WsLimits {
+        max_frame_bytes: env_u64("WS_MAX_FRAME_BYTES", 1_048_576u64),
+        max_message_bytes: env_u64("WS_MAX_MESSAGE_BYTES", 4_194_304u64),
+        max_pending_tx_bytes: env_u64("WS_MAX_PENDING_TX_BYTES", 1_048_576u64),
+        max_outbox_bytes: env_u64("WS_MAX_OUTBOX_BYTES", 1_048_576u64),
+        max_outbox_messages: env_u64("WS_MAX_OUTBOX_MESSAGES", 256u64),
+        max_subscriptions: env_u64("WS_MAX_SUBSCRIPTIONS", 16u64),
+        heartbeat_ms: env_u64("WS_HEARTBEAT_MS", 20_000u64),
+        subscription_interval_ms: env_u64("WS_SUBSCRIPTION_INTERVAL_MS", 50u64),
+        close_timeout_ms: env_u64("WS_CLOSE_TIMEOUT_MS", 5_000u64),
+    }
+    WsServerConfig { limits, max_connections: env_u64("WS_MAX_CONNECTIONS", 256u64) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let port: u16 = main_port()
+    if port == 0u16 {
+        std.sys.Stdio.eprintln("ws: PORT must be 1..65535")
+        return 1u8
+    }
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        WsRuntime.Memory,
+    } {
+        let pair: (http.BoundServer, http.ServerHandle) = try {
+            http.BoundServer.bind(http.ServerConfig { port, drain_ms: 500u64 })?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("ws: bind failed")
+                return 1u8
+            },
+        }
+        let (srv, handle) = pair
+        let bound_port: u16 = srv.port()
+        let config: WsServerConfig = main_config()
+        let banner: str = "ws server listening on ws://127.0.0.1:${bound_port}/ws?orchestrationProtocol=2 (health: http://127.0.0.1:${bound_port}/health)\n"
+        let _ = try { std.sys.Stdio.write_out(banner)?; true } catch { _ => false }
+        let ok: bool = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let r: bool = try { ws_event_loop(config)?; true } catch { _ => false }
+                r
+            }
+            let srv_ok: bool = provide { WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let res: Option<()> = try srv.run()
+                res is .Some(())
+            }
+            WsRuntime.request_shutdown()
+            handle.shutdown()
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            srv_ok && loop_ok
+        }
+        handle.release()
+        if ok { 0u8 } else { 1u8 }
+    }
+    }
+}
