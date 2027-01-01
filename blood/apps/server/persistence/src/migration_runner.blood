@@ -1,0 +1,417 @@
+namespace persistence.migration_runner
+
+@derive(std.Show)
+pub enum MigrationError {
+    UnsupportedHistory { message: str },
+    Failed { migration_id: u64, migration_name: str, detail: str },
+    UnportedDataTransform { migration_id: u64, migration_name: str, rows: u64 },
+}
+
+pub struct ExecutedMigration {
+    pub id: u64,
+    pub name: str,
+}
+
+pub struct SkippedGap {
+    pub migration_id: u64,
+    pub migration_name: str,
+    pub kind: str,
+    pub detail: str,
+}
+
+pub struct RunOutcome {
+    pub executed: Vec<ExecutedMigration>,
+    pub skipped: Vec<SkippedGap>,
+}
+
+pub struct RunOptions {
+    pub to_migration_inclusive: Option<u64> = .None,
+}
+
+pub struct CheckResult {
+    pub latest: u64,
+    pub preview: bool,
+}
+
+const CREATE_HISTORY_TABLE: str = r#"CREATE TABLE IF NOT EXISTS "effect_sql_migrations" (
+  migration_id integer PRIMARY KEY NOT NULL,
+  created_at datetime NOT NULL DEFAULT current_timestamp,
+  name VARCHAR(255) NOT NULL
+)"#;
+
+pub fn error_message(e: MigrationError) -> str {
+    match e {
+        .UnsupportedHistory { message } => message.clone(),
+        .Failed { migration_id, migration_name, detail } => "Migration \"${migration_id}_${migration_name}\" failed: ${detail}",
+        .UnportedDataTransform { migration_id, migration_name, rows } => "Migration \"${migration_id}_${migration_name}\" needs its JS row transform ported (${rows} row(s) matched)",
+    }
+}
+
+fn map_db_error(migration_id: u64, migration_name: str, e: bsqlite.Error) -> MigrationError {
+    MigrationError.Failed { migration_id, migration_name: migration_name.clone(), detail: "${e}" }
+}
+
+pub fn check_migrations(
+    mut db: bsqlite.Database,
+    to_migration_inclusive: Option<u64>,
+) -> CheckResult needs { std.sys.Fs } fails { MigrationError } {
+    let through_id: u64 = match to_migration_inclusive {
+        .Some(value) => value,
+        .None => persistence.migrations_data.MIGRATION_HEAD,
+    }
+    let exists: bool = match (try persistence.sql_util.history_table_exists(mut db)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_db_error(0, "checkMigrations", e),
+    }
+    if !exists {
+        return CheckResult { latest: 0, preview: false }
+    }
+    let recorded: Vec<persistence.migration_history.HistoryRow> = match (try persistence.sql_util.recorded_migrations(mut db)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_db_error(0, "checkMigrations", e),
+    }
+    let check = persistence.migration_history.check_migration_history(
+        recorded.view_of(),
+        through_id,
+        persistence.migrations_data.MIGRATION_MANIFEST,
+    )
+    match check {
+        .Error { message } => fail MigrationError.UnsupportedHistory { message },
+        .Ok { latest, preview, .. } => CheckResult { latest, preview },
+    }
+}
+
+fn record_gap(
+    mut gaps: Vec<SkippedGap>,
+    migration_id: u64,
+    migration_name: str,
+    kind: str,
+    detail: str,
+) {
+    gaps.push(SkippedGap {
+        migration_id,
+        migration_name: migration_name.clone(),
+        kind: kind.clone(),
+        detail: detail.clone(),
+    })
+}
+
+fn run_steps(
+    mut db: bsqlite.Database,
+    migration_id: u64,
+    migration_name: str,
+    steps: [persistence.migrations_data.Step],
+    mut gaps: Vec<SkippedGap>,
+) -> () needs { std.sys.Fs } fails { MigrationError } {
+    let skip_depth: u64 = 0
+    for step in steps {
+        match step {
+            .Sql { sql } => {
+                if skip_depth == 0 {
+                    match (try db.exec(sql)) {
+                        .Ok(_) => (),
+                        .Err(e) => fail map_db_error(migration_id, migration_name, e),
+                    }
+                }
+            },
+            .CompatIndex { sql } => {
+                if skip_depth == 0 {
+                    match (try db.exec(sql)) {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            if e is .Unsupported {
+                                record_gap(mut gaps, migration_id, migration_name, "expression_index", sql.clone())
+                            } else {
+                                fail map_db_error(migration_id, migration_name, e)
+                            }
+                        },
+                    }
+                }
+            },
+            .ColumnAbsent { table, column } => {
+                if skip_depth > 0 {
+                    skip_depth += 1
+                } else {
+                    let exists: bool = match (try persistence.sql_util.column_exists(mut db, table, column)) {
+                        .Ok(value) => value,
+                        .Err(e) => fail map_db_error(migration_id, migration_name, e),
+                    }
+                    if exists {
+                        skip_depth = 1
+                    }
+                }
+            },
+            .TableExists { table } => {
+                if skip_depth > 0 {
+                    skip_depth += 1
+                } else {
+                    let exists: bool = match (try persistence.sql_util.table_exists(mut db, table)) {
+                        .Ok(value) => value,
+                        .Err(e) => fail map_db_error(migration_id, migration_name, e),
+                    }
+                    if !exists {
+                        skip_depth = 1
+                    }
+                }
+            },
+            .FtsCreate { table, sql } => {
+                if skip_depth > 0 {
+                    skip_depth += 1
+                } else {
+                    match (try db.exec(sql)) {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            if e is .Unsupported {
+                                record_gap(
+                                    mut gaps,
+                                    migration_id,
+                                    migration_name,
+                                    "fts_tokenizer",
+                                    "CREATE VIRTUAL TABLE ${table} USING fts5(...) refused by bsqlite (unsupported tokenizer/options)",
+                                )
+                                skip_depth = 1
+                            } else {
+                                fail map_db_error(migration_id, migration_name, e)
+                            }
+                        },
+                    }
+                }
+            },
+            .FtsDeleteAll { table } => {
+                if skip_depth == 0 {
+                    let sql: str = "DELETE FROM ${persistence.sql_util.quote_ident(table)}"
+                    match (try db.exec(sql)) {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            if e is .Unsupported {
+                                record_gap(mut gaps, migration_id, migration_name, "fts_delete_all", table.clone())
+                            } else {
+                                fail map_db_error(migration_id, migration_name, e)
+                            }
+                        },
+                    }
+                }
+            },
+            .DataGate { sql } => {
+                if skip_depth == 0 {
+                    let rows: bsqlite.RowSet = match (try db.query(sql)) {
+                        .Ok(value) => value,
+                        .Err(e) => fail map_db_error(migration_id, migration_name, e),
+                    }
+                    if rows.len() > 0 {
+                        fail MigrationError.UnportedDataTransform {
+                            migration_id,
+                            migration_name: migration_name.clone(),
+                            rows: rows.len(),
+                        }
+                    }
+                }
+            },
+            .End => {
+                if skip_depth > 0 {
+                    skip_depth -= 1
+                }
+            },
+        }
+    }
+}
+
+fn execute_migration(
+    mut db: bsqlite.Database,
+    entry: persistence.migrations_data.ManifestEntry,
+    mut gaps: Vec<SkippedGap>,
+) -> () needs { std.sys.Fs } fails { MigrationError } {
+    match (try db.exec_params(
+        "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?, ?)",
+        [bsqlite.OwnedVal.Int(entry.id.to_i64()), bsqlite.OwnedVal.text(entry.name)],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail map_db_error(entry.id, entry.name, e),
+    }
+    let steps = persistence.migrations_data.steps_for(entry.id)
+    run_steps(mut db, entry.id, entry.name, steps.view_of(), mut gaps)?
+}
+
+fn rollback_quietly(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match (try db.exec("ROLLBACK")) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Runs the migration chain in manifest order, one transaction per migration, recording
+/// each migration before its statements (inside the transaction) like Effect's Migrator.
+pub fn run_migrations(
+    mut db: bsqlite.Database,
+    options: RunOptions,
+) -> RunOutcome needs { std.sys.Fs } fails { MigrationError } {
+    let through_id: u64 = match options.to_migration_inclusive {
+        .Some(value) => value,
+        .None => persistence.migrations_data.MIGRATION_HEAD,
+    }
+    let check = check_migrations(mut db, options.to_migration_inclusive)?
+    let executed: Vec<ExecutedMigration> = []
+    let skipped: Vec<SkippedGap> = []
+    if check.preview {
+        let preview_executed = reconcile_v2_preview_migration(mut db, mut skipped)?
+        for item in move preview_executed {
+            executed.push(item)
+        }
+    }
+    let pending: Vec<persistence.migrations_data.ManifestEntry> = []
+    for entry in persistence.migrations_data.MIGRATION_MANIFEST {
+        if entry.id > check.latest && entry.id <= through_id {
+            pending.push(entry.clone())
+        }
+    }
+    if pending.len() == 0 {
+        return RunOutcome { executed, skipped }
+    }
+    let exists: bool = match (try persistence.sql_util.history_table_exists(mut db)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_db_error(0, "runMigrations", e),
+    }
+    if !exists {
+        match (try db.exec(CREATE_HISTORY_TABLE)) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(0, "runMigrations", e),
+        }
+    }
+    for entry in pending {
+        match (try db.exec("BEGIN IMMEDIATE")) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(entry.id, entry.name, e),
+        }
+        let migration_gaps: Vec<SkippedGap> = []
+        let result: Result<(), MigrationError> = try {
+            execute_migration(mut db, entry.clone(), mut migration_gaps)?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match result {
+            .Ok(_) => {
+                match (try db.exec("COMMIT")) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        rollback_quietly(mut db)
+                        fail map_db_error(entry.id, entry.name, e)
+                    },
+                }
+                for gap in move migration_gaps {
+                    skipped.push(gap)
+                }
+                executed.push(ExecutedMigration { id: entry.id, name: entry.name.clone() })
+            },
+            .Err(e) => {
+                rollback_quietly(mut db)
+                fail e
+            },
+        }
+    }
+    RunOutcome { executed, skipped }
+}
+
+/// Port of reconcileV2PreviewMigration: previews used V2 ids 53/54; this moves them to main's
+/// ids and runs the two V1 migrations that previews skipped.
+fn reconcile_v2_preview_migration(
+    mut db: bsqlite.Database,
+    mut gaps: Vec<SkippedGap>,
+) -> Vec<ExecutedMigration> needs { std.sys.Fs } fails { MigrationError } {
+    let executed: Vec<ExecutedMigration> = []
+    let exists: bool = match (try persistence.sql_util.history_table_exists(mut db)) {
+        .Ok(value) => value,
+        .Err(e) => fail map_db_error(0, "reconcileV2PreviewMigration", e),
+    }
+    if !exists {
+        return executed
+    }
+    let rows: bsqlite.RowSet = match (try db.query(
+        "SELECT migration_id, name FROM effect_sql_migrations WHERE migration_id >= 53 ORDER BY migration_id",
+    )) {
+        .Ok(value) => value,
+        .Err(e) => fail map_db_error(0, "reconcileV2PreviewMigration", e),
+    }
+    let history: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..rows.len() {
+        let id: u64 = match persistence.sql_util.cell_i64(rows, i, 0) {
+            .Some(n) => n.to_u64(),
+            .None => 0,
+        }
+        let name = persistence.sql_util.cell_text(rows, i, 1) ?? ""
+        history.push(persistence.migration_history.HistoryRow { id, name })
+    }
+    let preview_id: u64 = match persistence.migration_history.v2_preview_id(history.view_of()) {
+        .Absent => return executed,
+        .Invalid => fail MigrationError.UnsupportedHistory {
+            message: "Cannot upgrade V2 preview with unexpected later migrations.",
+        },
+        .Legacy(id) => id,
+    }
+    match (try db.exec("BEGIN IMMEDIATE")) {
+        .Ok(_) => (),
+        .Err(e) => fail map_db_error(preview_id, "reconcileV2PreviewMigration", e),
+    }
+    let work: Result<(), MigrationError> = try {
+        reconcile_preview_body(mut db, preview_id, mut gaps)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match work {
+        .Ok(_) => {
+            match (try db.exec("COMMIT")) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    rollback_quietly(mut db)
+                    fail map_db_error(preview_id, "reconcileV2PreviewMigration", e)
+                },
+            }
+        },
+        .Err(e) => {
+            rollback_quietly(mut db)
+            fail e
+        },
+    }
+    if preview_id == 53 {
+        executed.push(ExecutedMigration { id: 53, name: "PullRequestFilesViewed" })
+    }
+    executed.push(ExecutedMigration { id: 54, name: "ProjectionThreadsAutoSettleDisabledAt" })
+    executed
+}
+
+fn reconcile_preview_body(
+    mut db: bsqlite.Database,
+    preview_id: u64,
+    mut gaps: Vec<SkippedGap>,
+) -> () needs { std.sys.Fs } fails { MigrationError } {
+    if preview_id == 53 {
+        let steps = persistence.migrations_data.steps_for(53)
+        run_steps(mut db, 53, "PullRequestFilesViewed", steps.view_of(), mut gaps)?
+    }
+    let steps54 = persistence.migrations_data.steps_for(54)
+    run_steps(mut db, 54, "ProjectionThreadsAutoSettleDisabledAt", steps54.view_of(), mut gaps)?
+    match (try db.exec(
+        "UPDATE effect_sql_migrations SET migration_id = 56 WHERE migration_id = 55 AND name = 'RemoveRedundantProjectionIndexes'",
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail map_db_error(54, "ProjectionThreadsAutoSettleDisabledAt", e),
+    }
+    match (try db.exec_params(
+        "UPDATE effect_sql_migrations SET migration_id = 55 WHERE migration_id = ? AND name = 'OrchestrationV2'",
+        [bsqlite.OwnedVal.Int(preview_id.to_i64())],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail map_db_error(54, "ProjectionThreadsAutoSettleDisabledAt", e),
+    }
+    if preview_id == 53 {
+        match (try db.exec(
+            "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (53, 'PullRequestFilesViewed')",
+        )) {
+            .Ok(_) => (),
+            .Err(e) => fail map_db_error(53, "PullRequestFilesViewed", e),
+        }
+    }
+    match (try db.exec(
+        "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (54, 'ProjectionThreadsAutoSettleDisabledAt')",
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail map_db_error(54, "ProjectionThreadsAutoSettleDisabledAt", e),
+    }
+}

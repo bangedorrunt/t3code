@@ -1,0 +1,1633 @@
+namespace orchestration_v2.projection_store
+
+// Port of apps/server/src/orchestration-v2/ProjectionStore.ts (read side, in-memory):
+// thread projections, control/runtime reads, record filtering, shell/settlement candidates,
+// recovery thread selection and deleted-thread provider cleanup. The trait is the seam;
+// MemoryProjectionStore mirrors the projection queries the TS tests exercise. SQL-only
+// maintenance bookkeeping (ordinal buckets, history paging, search indexes, checkpoint
+// diffs) stays out of this slice and is listed in blood/README.md.
+
+@derive(std.Show)
+pub struct ProjectionStoreError {
+    pub kind: str,
+    pub thread_id: str,
+    pub detail: str,
+}
+
+pub fn thread_not_found(thread_id: str) -> ProjectionStoreError {
+    ProjectionStoreError { kind: "thread_not_found", thread_id: thread_id.clone(), detail: "No orchestration projection exists for thread.".clone() }
+}
+
+pub fn read_error(thread_id: str, detail: str) -> ProjectionStoreError {
+    ProjectionStoreError { kind: "read", thread_id: thread_id.clone(), detail: detail.clone() }
+}
+
+pub fn apply_error(thread_id: str, detail: str) -> ProjectionStoreError {
+    ProjectionStoreError { kind: "apply", thread_id: thread_id.clone(), detail: detail.clone() }
+}
+
+pub struct ControlTarget {
+    pub provider_thread_id: str,
+    pub provider_turn_id: Option<str> = Option.None,
+    pub attempt_id: Option<str> = Option.None,
+    pub message_id: Option<str> = Option.None,
+}
+
+pub fn control_target(provider_thread_id: str, provider_turn_id: Option<str>, attempt_id: Option<str>, message_id: Option<str>) -> ControlTarget {
+    ControlTarget { provider_thread_id: provider_thread_id.clone(), provider_turn_id: provider_turn_id.clone(), attempt_id: attempt_id.clone(), message_id: message_id.clone() }
+}
+
+pub struct InheritedBackgroundInput {
+    pub thread_id: str,
+    pub current_provider_thread_id: str,
+    pub current_run_ordinal: i64,
+}
+
+pub fn inherited_background_input(thread_id: str, current_provider_thread_id: str, current_run_ordinal: i64) -> InheritedBackgroundInput {
+    InheritedBackgroundInput { thread_id: thread_id.clone(), current_provider_thread_id: current_provider_thread_id.clone(), current_run_ordinal }
+}
+
+pub struct RecordFilter {
+    pub provider_thread_ids: Vec<str> = [],
+    pub provider_turn_ids: Vec<str> = [],
+    pub provider_turn_attempt_id: Option<str> = Option.None,
+    pub provider_turn_attempt_ids: Vec<str> = [],
+    pub provider_turn_thread_ids: Vec<str> = [],
+    pub running_provider_turns_only: bool = false,
+    pub latest_provider_turn_only: bool = false,
+    pub attempt_ids: Vec<str> = [],
+    pub superseded_attempts_only: bool = false,
+    pub message_ids: Vec<str> = [],
+    pub message_run_ids: Vec<str> = [],
+    pub message_roles: Vec<str> = [],
+    pub recent_message_limit: Option<u64> = Option.None,
+    pub turn_item_id: Option<str> = Option.None,
+    pub turn_item_run_id: Option<str> = Option.None,
+    pub turn_item_run_ids: Vec<str> = [],
+    pub turn_item_include_runless: bool = false,
+    pub turn_item_node_ids: Vec<str> = [],
+    pub turn_item_request_ids: Vec<str> = [],
+    pub turn_item_types: Vec<str> = [],
+    pub turn_item_statuses: Vec<str> = [],
+    pub first_user_message_item_for_message_id: Option<str> = Option.None,
+    pub run_ids: Vec<str> = [],
+    pub run_statuses: Vec<str> = [],
+    pub run_for_message_id: Option<str> = Option.None,
+    pub through_run_id: Option<str> = Option.None,
+    pub include_latest_run: bool = false,
+    pub latest_run_limit: Option<u64> = Option.None,
+    pub include_latest_executed_run: bool = false,
+    pub latest_started_run_only: bool = false,
+    pub restart_continuations_only: bool = false,
+    pub include_restart_continuations: bool = false,
+    pub node_ids: Vec<str> = [],
+    pub node_run_id: Option<str> = Option.None,
+    pub runtime_request_statuses: Vec<str> = [],
+    pub context_transfer_statuses: Vec<str> = [],
+    pub subagent_ids: Vec<str> = [],
+    pub subagent_run_ids: Vec<str> = [],
+    pub subagent_statuses: Vec<str> = [],
+    pub subagent_child_thread_ids: Vec<str> = [],
+}
+
+pub fn record_filter() -> RecordFilter {
+    RecordFilter {}
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.get_bool(v, key) ?? false
+}
+
+fn jtime(v: std.json.Value, key: str) -> Option<i64> {
+    orchestration_v2.support.parse_time_field(v, key)
+}
+
+fn jhas(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.has_key(v, key)
+}
+
+fn is_null(v: std.json.Value) -> bool {
+    orchestration_v2.support.is_null(v)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn listv(move items: Vec<std.json.Value>) -> std.json.Value {
+    orchestration_v2.support.list_val(move items)
+}
+
+fn arr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    orchestration_v2.support.get_list(v, key)
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn allows(ids: Vec<str>, value: str) -> bool {
+    if ids.len() == 0u64 { return true }
+    contains_str(ids, value)
+}
+
+fn id_in(items: Vec<std.json.Value>, field: str, ids: Vec<str>) -> Vec<std.json.Value> {
+    if ids.len() == 0u64 { return items.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if contains_str(ids.clone(), jstr(item.clone(), field.clone())) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+fn by_statuses(items: Vec<std.json.Value>, statuses: Vec<str>) -> Vec<std.json.Value> {
+    if statuses.len() == 0u64 { return items.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if contains_str(statuses.clone(), jstr(item.clone(), "status")) {
+            out.push(item)
+        }
+    }
+    out
+}
+
+fn sort_by_ordinal_asc(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out = items.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let current = out[i].clone()
+        let cur_ord = orchestration_v2.support.get_i64(current.clone(), "ordinal") ?? 0i64
+        let j: u64 = i
+        while j > 0u64 {
+            let prev = out[j - 1u64].clone()
+            let prev_ord = orchestration_v2.support.get_i64(prev.clone(), "ordinal") ?? 0i64
+            if prev_ord > cur_ord {
+                out[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        out[j] = current
+        i += 1u64
+    }
+    out
+}
+
+fn sort_by_updated_asc(items: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out = items.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let current = out[i].clone()
+        let cur_ms = jtime(current.clone(), "updatedAt") ?? 0i64
+        let cur_id = jstr(current.clone(), "id")
+        let j: u64 = i
+        while j > 0u64 {
+            let prev = out[j - 1u64].clone()
+            let prev_ms = jtime(prev.clone(), "updatedAt") ?? 0i64
+            let prev_id = jstr(prev.clone(), "id")
+            let swap = prev_ms > cur_ms || (prev_ms == cur_ms && prev_id > cur_id)
+            if swap {
+                out[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        out[j] = current
+        i += 1u64
+    }
+    out
+}
+
+fn highest_ordinal_run(runs: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let ord = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => best = .Some(run),
+            .Some(cur) => {
+                let cur_ord = orchestration_v2.support.get_i64(cur, "ordinal") ?? 0i64
+                if ord > cur_ord { best = .Some(run) }
+            },
+        }
+    }
+    best
+}
+
+fn latest_started_run(runs: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if is_null(jget(run.clone(), "startedAt")) { continue }
+        let ord = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => best = .Some(run),
+            .Some(cur) => {
+                let cur_ord = orchestration_v2.support.get_i64(cur, "ordinal") ?? 0i64
+                if ord > cur_ord { best = .Some(run) }
+            },
+        }
+    }
+    best
+}
+
+/// latestExecutedRun (runRanAfter): the non-queued run that ended last.
+fn latest_executed_run(runs: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    let best_ms: i64 = -9_000_000_000_000_000i64
+    let best_ord: i64 = -9_000_000_000_000_000i64
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if jstr(run.clone(), "status") == "queued" { continue }
+        let completed = jtime(run.clone(), "completedAt")
+        let ms = match completed {
+            .Some(v) => v,
+            .None => -8_000_000_000_000_000i64,
+        }
+        let ord = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        if ms > best_ms || (ms == best_ms && ord > best_ord) {
+            best = .Some(run)
+            best_ms = ms
+            best_ord = ord
+        }
+    }
+    best
+}
+
+fn turn_item_matches(item: std.json.Value, filter: RecordFilter) -> bool {
+    let id = jstr(item.clone(), "id")
+    match filter.turn_item_id.clone() {
+        .Some(v) => if id != v { return false },
+        .None => (),
+    }
+    let run_id = jget(item.clone(), "runId")
+    match filter.turn_item_run_id.clone() {
+        .Some(v) => if is_null(run_id.clone()) || (orchestration_v2.support.as_str(run_id.clone()) ?? "") != v { return false },
+        .None => (),
+    }
+    if filter.turn_item_run_ids.len() > 0u64 || filter.turn_item_include_runless {
+        let allowed = if is_null(run_id.clone()) {
+            filter.turn_item_include_runless
+        } else {
+            allows(filter.turn_item_run_ids.clone(), orchestration_v2.support.as_str(run_id.clone()) ?? "")
+        }
+        if !allowed { return false }
+    }
+    if filter.turn_item_node_ids.len() > 0u64 {
+        let node_id = orchestration_v2.support.as_str(jget(item.clone(), "nodeId")) ?? ""
+        if !contains_str(filter.turn_item_node_ids.clone(), node_id) { return false }
+    }
+    if filter.turn_item_request_ids.len() > 0u64 {
+        let rid = jstr(item.clone(), "requestId")
+        if !contains_str(filter.turn_item_request_ids.clone(), rid) { return false }
+    }
+    if !allows(filter.turn_item_types.clone(), jstr(item.clone(), "type")) { return false }
+    if !allows(filter.turn_item_statuses.clone(), jstr(item.clone(), "status")) { return false }
+    match filter.first_user_message_item_for_message_id.clone() {
+        .Some(v) => {
+            if jstr(item.clone(), "type") != "user_message" { return false }
+            if jstr(item.clone(), "messageId") != v { return false }
+        },
+        .None => (),
+    }
+    true
+}
+
+fn filter_turn_items(items: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let sorted = sort_by_ordinal_asc(items)
+    if filter.first_user_message_item_for_message_id.is_some() {
+        let out: Vec<std.json.Value> = []
+        for i in 0..sorted.len() {
+            if turn_item_matches(sorted[i].clone(), filter.clone()) {
+                out.push(sorted[i].clone())
+                return out
+            }
+        }
+        return out
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..sorted.len() {
+        if turn_item_matches(sorted[i].clone(), filter.clone()) {
+            out.push(sorted[i].clone())
+        }
+    }
+    out
+}
+
+fn filter_runs(runs: Vec<std.json.Value>, messages: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let selected = runs.clone()
+    if filter.run_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.run_ids.clone(), jstr(selected[i].clone(), "id")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    match filter.run_for_message_id.clone() {
+        .Some(message_id) => {
+            let found: Option<std.json.Value> = .None
+            for i in 0..messages.len() {
+                if jstr(messages[i].clone(), "id") == message_id {
+                    let rid = jget(messages[i].clone(), "runId")
+                    if !is_null(rid) { found = .Some(rid) }
+                }
+            }
+            let next: Vec<std.json.Value> = []
+            match found {
+                .Some(rid) => {
+                    for i in 0..selected.len() {
+                        if jstr(selected[i].clone(), "id") == (orchestration_v2.support.as_str(rid.clone()) ?? "") {
+                            next.push(selected[i].clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+            selected = next
+        },
+        .None => (),
+    }
+    match filter.through_run_id.clone() {
+        .Some(through_id) => {
+            let mut_ord: Option<i64> = .None
+            for i in 0..runs.len() {
+                if jstr(runs[i].clone(), "id") == through_id {
+                    mut_ord = orchestration_v2.support.get_i64(runs[i].clone(), "ordinal")
+                }
+            }
+            let next: Vec<std.json.Value> = []
+            match mut_ord {
+                .Some(limit) => {
+                    for i in 0..selected.len() {
+                        let ord = orchestration_v2.support.get_i64(selected[i].clone(), "ordinal") ?? 0i64
+                        if ord <= limit { next.push(selected[i].clone()) }
+                    }
+                },
+                .None => (),
+            }
+            selected = next
+        },
+        .None => (),
+    }
+    if filter.restart_continuations_only {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if !is_null(jget(selected[i].clone(), "restartContinuationOfRunId")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.latest_started_run_only {
+        match latest_started_run(selected.clone()) {
+            .Some(run) => selected = [run].to_vec(),
+            .None => selected = [],
+        }
+    }
+    if filter.run_statuses.len() > 0u64 {
+        let kept: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            let run = selected[i].clone()
+            if contains_str(filter.run_statuses.clone(), jstr(run.clone(), "status")) {
+                kept.push(run)
+            }
+        }
+        if filter.include_latest_run {
+            match highest_ordinal_run(selected.clone()) {
+                .Some(run) => {
+                    let id = jstr(run.clone(), "id")
+                    let mut_present = false
+                    for i in 0..kept.len() {
+                        if jstr(kept[i].clone(), "id") == id { mut_present = true }
+                    }
+                    if !mut_present { kept.push(run) }
+                },
+                .None => (),
+            }
+        }
+        if filter.include_latest_executed_run {
+            match latest_executed_run(selected.clone()) {
+                .Some(run) => {
+                    let id = jstr(run.clone(), "id")
+                    let mut_present = false
+                    for i in 0..kept.len() {
+                        if jstr(kept[i].clone(), "id") == id { mut_present = true }
+                    }
+                    if !mut_present { kept.push(run) }
+                },
+                .None => (),
+            }
+        }
+        selected = kept
+    } else if filter.include_latest_executed_run {
+        match latest_executed_run(selected.clone()) {
+            .Some(run) => selected = [run].to_vec(),
+            .None => selected = [],
+        }
+    }
+    match filter.latest_run_limit.clone() {
+        .Some(limit) => {
+            let sorted = sort_by_ordinal_asc(selected.clone())
+            let picked: Vec<std.json.Value> = []
+            let start = if sorted.len() > limit { sorted.len() - limit } else { 0u64 }
+            let i = start
+            while i < sorted.len() {
+                picked.push(sorted[i].clone())
+                i += 1u64
+            }
+            selected = picked
+        },
+        .None => (),
+    }
+    sort_by_ordinal_asc(selected)
+}
+
+fn filter_messages(messages: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let selected = messages.clone()
+    if filter.message_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.message_ids.clone(), jstr(selected[i].clone(), "id")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.message_run_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            let rid = orchestration_v2.support.as_str(jget(selected[i].clone(), "runId")) ?? ""
+            if contains_str(filter.message_run_ids.clone(), rid) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.message_roles.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.message_roles.clone(), jstr(selected[i].clone(), "role")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    match filter.recent_message_limit.clone() {
+        .Some(limit) => {
+            let sorted = selected.clone()
+            let picked: Vec<std.json.Value> = []
+            let start = if sorted.len() > limit { sorted.len() - limit } else { 0u64 }
+            let i = start
+            while i < sorted.len() {
+                picked.push(sorted[i].clone())
+                i += 1u64
+            }
+            selected = picked
+        },
+        .None => (),
+    }
+    selected
+}
+
+fn filter_provider_turns(turns: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let selected = turns.clone()
+    if filter.provider_turn_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.provider_turn_ids.clone(), jstr(selected[i].clone(), "id")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.provider_turn_thread_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.provider_turn_thread_ids.clone(), jstr(selected[i].clone(), "providerThreadId")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    match filter.provider_turn_attempt_id.clone() {
+        .Some(v) => {
+            let next: Vec<std.json.Value> = []
+            for i in 0..selected.len() {
+                if jstr(selected[i].clone(), "runAttemptId") == v { next.push(selected[i].clone()) }
+            }
+            selected = next
+        },
+        .None => (),
+    }
+    if filter.provider_turn_attempt_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            let aid = orchestration_v2.support.as_str(jget(selected[i].clone(), "runAttemptId")) ?? ""
+            if contains_str(filter.provider_turn_attempt_ids.clone(), aid) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.running_provider_turns_only {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if jstr(selected[i].clone(), "status") == "running" { next.push(selected[i].clone()) }
+        }
+        selected = next
+    }
+    if filter.latest_provider_turn_only {
+        match highest_ordinal_run(selected.clone()) {
+            .Some(turn) => {
+                let tid = jstr(turn.clone(), "providerThreadId")
+                let next: Vec<std.json.Value> = []
+                for i in 0..selected.len() {
+                    if jstr(selected[i].clone(), "providerThreadId") == tid {
+                        next.push(selected[i].clone())
+                    }
+                }
+                selected = next
+            },
+            .None => selected = [],
+        }
+    }
+    sort_by_ordinal_asc(selected)
+}
+
+fn filter_attempts(attempts: Vec<std.json.Value>, runs: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let selected = attempts.clone()
+    if filter.attempt_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.attempt_ids.clone(), jstr(selected[i].clone(), "id")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.superseded_attempts_only {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            let attempt = selected[i].clone()
+            let run_id = jstr(attempt.clone(), "runId")
+            let mut_active = false
+            for j in 0..runs.len() {
+                if jstr(runs[j].clone(), "id") == run_id {
+                    let active = orchestration_v2.support.as_str(jget(runs[j].clone(), "activeAttemptId")) ?? ""
+                    if active == jstr(attempt.clone(), "id") { mut_active = true }
+                }
+            }
+            if !mut_active { next.push(attempt) }
+        }
+        selected = next
+    }
+    selected
+}
+
+fn filter_provider_threads(threads: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let selected = threads.clone()
+    if filter.provider_thread_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.provider_thread_ids.clone(), jstr(selected[i].clone(), "id")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    sort_by_updated_asc(selected)
+}
+
+fn filter_subagents(subagents: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let selected = subagents.clone()
+    if filter.subagent_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            if contains_str(filter.subagent_ids.clone(), jstr(selected[i].clone(), "id")) {
+                next.push(selected[i].clone())
+            }
+        }
+        selected = next
+    }
+    if filter.subagent_run_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            let rid = orchestration_v2.support.as_str(jget(selected[i].clone(), "runId")) ?? ""
+            if contains_str(filter.subagent_run_ids.clone(), rid) { next.push(selected[i].clone()) }
+        }
+        selected = next
+    }
+    if filter.subagent_statuses.len() > 0u64 {
+        selected = by_statuses(selected, filter.subagent_statuses.clone())
+    }
+    if filter.subagent_child_thread_ids.len() > 0u64 {
+        let next: Vec<std.json.Value> = []
+        for i in 0..selected.len() {
+            let cid = orchestration_v2.support.as_str(jget(selected[i].clone(), "childThreadId")) ?? ""
+            if contains_str(filter.subagent_child_thread_ids.clone(), cid) { next.push(selected[i].clone()) }
+        }
+        selected = next
+    }
+    selected
+}
+
+fn filter_nodes(nodes: Vec<std.json.Value>, filter: RecordFilter) -> Vec<std.json.Value> {
+    let mut_nodes = id_in(nodes, "id".clone(), filter.node_ids.clone())
+    match filter.node_run_id.clone() {
+        .Some(rid) => {
+            let next: Vec<std.json.Value> = []
+            for i in 0..mut_nodes.len() {
+                let run_id = orchestration_v2.support.as_str(jget(mut_nodes[i].clone(), "runId")) ?? ""
+                if run_id == rid { next.push(mut_nodes[i].clone()) }
+            }
+            mut_nodes = next
+        },
+        .None => (),
+    }
+    mut_nodes
+}
+
+pub trait ProjectionStore {
+    fn apply(mut this: Self, event: std.json.Value) -> () fails { ProjectionStoreError }
+    fn apply_stored_events(mut this: Self, stored: Vec<orchestration_v2.event_store.StoredEvent>) -> () fails { ProjectionStoreError }
+    fn get_thread(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError }
+    fn find_thread(this: Self, thread_id: str) -> Option<std.json.Value>
+    fn get_thread_projection(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError }
+    fn get_thread_snapshot(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError }
+    fn get_run(this: Self, thread_id: str, run_id: str) -> Option<std.json.Value> fails { ProjectionStoreError }
+    fn get_turn_item(this: Self, thread_id: str, turn_item_id: str) -> Option<std.json.Value>
+    fn get_runtime_request(this: Self, thread_id: str, request_id: str) -> Option<std.json.Value> fails { ProjectionStoreError }
+    fn get_thread_records(this: Self, thread_id: str, fields: Vec<str>, filter: RecordFilter) -> std.json.Value fails { ProjectionStoreError }
+    fn is_node_stored(this: Self, node: std.json.Value) -> bool
+    fn is_run_shown_by_live_fork(this: Self, thread_id: str, run_id: str) -> bool
+    fn get_running_turn_context(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError }
+    fn get_provider_control_context(this: Self, thread_id: str, target: ControlTarget) -> std.json.Value fails { ProjectionStoreError }
+    fn get_thread_provider_context(this: Self, thread_id: str, provider_instance_id: Option<str>) -> std.json.Value fails { ProjectionStoreError }
+    fn get_runtime_response_context(this: Self, thread_id: str, request_id: str) -> std.json.Value fails { ProjectionStoreError }
+    fn get_held_queued_runs(this: Self, thread_id: str) -> Vec<std.json.Value> fails { ProjectionStoreError }
+    fn get_inherited_background_turn_items(this: Self, input: InheritedBackgroundInput) -> Vec<std.json.Value> fails { ProjectionStoreError }
+    fn get_settlement_candidates(this: Self, thread_id: Option<str>) -> Vec<std.json.Value> fails { ProjectionStoreError }
+    fn get_thread_shell(this: Self, thread_id: str) -> Option<std.json.Value> fails { ProjectionStoreError }
+    fn get_shell_snapshot(this: Self) -> std.json.Value
+    fn count_threads(this: Self) -> u64
+    fn list_thread_ids(this: Self) -> Vec<str>
+    fn set_snapshot_sequence(mut this: Self, thread_id: str, sequence: u64) -> ()
+    fn snapshot_sequence(this: Self, thread_id: str) -> u64
+    fn get_recovery_thread_ids(this: Self, kind: str) -> Vec<str>
+    fn end_deleted_thread_provider_work(mut this: Self) -> () fails { ProjectionStoreError }
+    fn get_unreadable_thread_ids(this: Self) -> Vec<str>
+}
+
+pub struct MemoryProjectionStore {
+    pub projections: Vec<std.json.Value>,
+    pub sequences: Vec<(str, u64)>,
+}
+
+pub fn MemoryProjectionStore.new() -> MemoryProjectionStore {
+    MemoryProjectionStore { projections: [], sequences: [] }
+}
+
+fn find_projection_index(projections: Vec<std.json.Value>, thread_id: str) -> Option<u64> {
+    for i in 0..projections.len() {
+        let thread = jget(projections[i].clone(), "thread")
+        if jstr(thread, "id") == thread_id { return .Some(i) }
+    }
+    .None
+}
+
+fn projection_thread_id(projection: std.json.Value) -> str {
+    jstr(jget(projection, "thread"), "id")
+}
+
+fn require_projection(store: MemoryProjectionStore, thread_id: str) -> std.json.Value fails { ProjectionStoreError } {
+    match find_projection_index(store.projections.clone(), thread_id.clone()) {
+        .Some(idx) => store.projections[idx].clone(),
+        .None => {
+            let err = thread_not_found(thread_id)
+            fail err
+        },
+    }
+}
+
+fn all_list(store: MemoryProjectionStore, field: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..store.projections.len() {
+        let items = arr(store.projections[i].clone(), field.clone())
+        for j in 0..items.len() {
+            out.push(items[j].clone())
+        }
+    }
+    out
+}
+
+fn find_in_all(store: MemoryProjectionStore, field: str, id: str) -> Option<std.json.Value> {
+    for i in 0..store.projections.len() {
+        let items = arr(store.projections[i].clone(), field.clone())
+        match orchestration_v2.support.find_by_id(items, id.clone()) {
+            .Some(v) => return .Some(v),
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn thread_side_chat(thread: std.json.Value) -> bool {
+    let lineage = jget(thread, "lineage")
+    jbool(lineage, "sideChat")
+}
+
+pub fn live_fork_last_shown_ordinal(store: MemoryProjectionStore, source_thread_id: str) -> i64 {
+    let last: i64 = -1i64
+    // (showing thread id, ordinal shown in source)
+    let frontier: Vec<(str, i64)> = []
+    for i in 0..store.projections.len() {
+        let projection = store.projections[i].clone()
+        let thread = jget(projection.clone(), "thread")
+        if !is_null(jget(thread.clone(), "deletedAt")) { continue }
+        if thread_side_chat(thread.clone()) { continue }
+        let forked = jget(thread.clone(), "forkedFrom")
+        if jstr(forked.clone(), "type") != "run" { continue }
+        if jstr(forked.clone(), "threadId") != source_thread_id { continue }
+        let source_runs = match find_projection_index(store.projections.clone(), source_thread_id.clone()) {
+            .Some(idx) => arr(store.projections[idx].clone(), "runs"),
+            .None => [],
+        }
+        match orchestration_v2.support.find_by_id(source_runs, jstr(forked.clone(), "runId")) {
+            .Some(run) => {
+                let ord = orchestration_v2.support.get_i64(run, "ordinal") ?? 0i64
+                if ord > last { last = ord }
+                frontier.push((jstr(thread.clone(), "id"), ord))
+            },
+            .None => (),
+        }
+    }
+    // Follow live forks of forks; each inherits the source ordinal its parent shows.
+    let seen: Vec<str> = []
+    let cursor: u64 = 0u64
+    while cursor < frontier.len() {
+        let (parent_id, through) = frontier[cursor].clone()
+        cursor += 1u64
+        if contains_str(seen.clone(), parent_id.clone()) { continue }
+        seen.push(parent_id.clone())
+        for i in 0..store.projections.len() {
+            let projection = store.projections[i].clone()
+            let thread = jget(projection.clone(), "thread")
+            if !is_null(jget(thread.clone(), "deletedAt")) { continue }
+            if thread_side_chat(thread.clone()) { continue }
+            let forked = jget(thread.clone(), "forkedFrom")
+            if jstr(forked.clone(), "type") != "run" { continue }
+            if jstr(forked.clone(), "threadId") != parent_id { continue }
+            if through > last { last = through }
+            frontier.push((jstr(thread.clone(), "id"), through))
+        }
+    }
+    last
+}
+
+impl ProjectionStore for MemoryProjectionStore {
+    fn apply(mut this: Self, event: std.json.Value) -> () fails { ProjectionStoreError } {
+        let thread_id = jstr(event.clone(), "threadId")
+        match find_projection_index(this.projections.clone(), thread_id.clone()) {
+            .Some(idx) => {
+                let projection = this.projections[idx].clone()
+                this.projections[idx] = orchestration_v2.projection.apply_to_projection(projection, event)
+            },
+            .None => {
+                if jstr(event.clone(), "type") != "thread.created" {
+                    let err = apply_error(thread_id, "Projection does not exist for event.".clone())
+                    fail err
+                }
+                let occurred_at = jstr(event.clone(), "occurredAt")
+                let payload = jget(event.clone(), "payload")
+                let empty = orchestration_v2.projection.empty_projection(payload, occurred_at)
+                let next = orchestration_v2.projection.apply_to_projection(empty, event)
+                this.projections.push(next)
+            },
+        }
+    }
+
+    fn apply_stored_events(mut this: Self, stored: Vec<orchestration_v2.event_store.StoredEvent>) -> () fails { ProjectionStoreError } {
+        for i in 0..stored.len() {
+            let item = stored[i].clone()
+            this.apply(item.event.clone())?
+            let thread_id = orchestration_v2.event_store.stored_thread_id(item.clone())
+            this.set_snapshot_sequence(thread_id, item.sequence)
+        }
+    }
+
+    fn get_thread(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        jget(projection, "thread")
+    }
+
+    fn find_thread(this: Self, thread_id: str) -> Option<std.json.Value> {
+        match find_projection_index(this.projections.clone(), thread_id) {
+            .Some(idx) => .Some(jget(this.projections[idx].clone(), "thread")),
+            .None => .None,
+        }
+    }
+
+    fn get_thread_projection(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        projection
+    }
+
+    fn get_thread_snapshot(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id.clone())?
+        let thread = jget(projection.clone(), "thread")
+        if !is_null(jget(thread, "deletedAt")) {
+            let err = thread_not_found(thread_id)
+            fail err
+        }
+        let o = orchestration_v2.support.empty_obj()
+        let o = set(o, "schemaVersion", orchestration_v2.support.int_val(2i64))
+        let o = set(o, "snapshotSequence", orchestration_v2.support.int_val(this.snapshot_sequence(thread_id).to_i64()))
+        set(o, "projection", projection)
+    }
+
+    fn get_run(this: Self, thread_id: str, run_id: str) -> Option<std.json.Value> fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        orchestration_v2.support.find_by_id(arr(projection, "runs"), run_id)
+    }
+
+    fn get_turn_item(this: Self, thread_id: str, turn_item_id: str) -> Option<std.json.Value> {
+        match find_projection_index(this.projections.clone(), thread_id) {
+            .Some(idx) => orchestration_v2.support.find_by_id(arr(this.projections[idx].clone(), "turnItems"), turn_item_id),
+            .None => .None,
+        }
+    }
+
+    fn get_runtime_request(this: Self, thread_id: str, request_id: str) -> Option<std.json.Value> fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        orchestration_v2.support.find_by_id(arr(projection, "runtimeRequests"), request_id)
+    }
+
+    fn get_thread_records(this: Self, thread_id: str, fields: Vec<str>, filter: RecordFilter) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        let mut_pairs: Vec<(str, std.json.Value)> = [("thread".clone(), jget(projection.clone(), "thread"))]
+        for i in 0..fields.len() {
+            let field = fields[i].clone()
+            let value = if field == "runs" {
+                listv(filter_runs(arr(projection.clone(), "runs"), arr(projection.clone(), "messages"), filter.clone()))
+            } else if field == "messages" {
+                listv(filter_messages(arr(projection.clone(), "messages"), filter.clone()))
+            } else if field == "providerTurns" {
+                listv(filter_provider_turns(arr(projection.clone(), "providerTurns"), filter.clone()))
+            } else if field == "providerThreads" {
+                listv(filter_provider_threads(arr(projection.clone(), "providerThreads"), filter.clone()))
+            } else if field == "attempts" {
+                listv(filter_attempts(arr(projection.clone(), "attempts"), arr(projection.clone(), "runs"), filter.clone()))
+            } else if field == "turnItems" {
+                listv(filter_turn_items(arr(projection.clone(), "turnItems"), filter.clone()))
+            } else if field == "nodes" {
+                listv(filter_nodes(arr(projection.clone(), "nodes"), filter.clone()))
+            } else if field == "runtimeRequests" {
+                listv(by_statuses(arr(projection.clone(), "runtimeRequests"), filter.runtime_request_statuses.clone()))
+            } else if field == "subagents" {
+                listv(filter_subagents(arr(projection.clone(), "subagents"), filter.clone()))
+            } else if field == "contextTransfers" {
+                listv(by_statuses(arr(projection.clone(), "contextTransfers"), filter.context_transfer_statuses.clone()))
+            } else {
+                jget(projection.clone(), field.clone())
+            }
+            mut_pairs.push((field, value))
+        }
+        orchestration_v2.support.obj_with(mut_pairs)
+    }
+
+    fn is_node_stored(this: Self, node: std.json.Value) -> bool {
+        let id = jstr(node.clone(), "id")
+        match find_in_all(this, "nodes", id) {
+            .Some(stored) => orchestration_v2.support.json_equal(stored, node),
+            .None => false,
+        }
+    }
+
+    fn is_run_shown_by_live_fork(this: Self, thread_id: str, run_id: str) -> bool {
+        let shown = live_fork_last_shown_ordinal(this, thread_id.clone())
+        match find_projection_index(this.projections.clone(), thread_id) {
+            .Some(idx) => {
+                let runs = arr(this.projections[idx].clone(), "runs")
+                match orchestration_v2.support.find_by_id(runs, run_id) {
+                    .Some(run) => (orchestration_v2.support.get_i64(run, "ordinal") ?? 0i64) <= shown,
+                    .None => false,
+                }
+            },
+            .None => false,
+        }
+    }
+
+    fn get_running_turn_context(this: Self, thread_id: str) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        let runs = sort_by_ordinal_asc(arr(projection.clone(), "runs"))
+        let mut_run: Option<std.json.Value> = .None
+        for i in 0..runs.len() {
+            if jstr(runs[i].clone(), "status") == "running" {
+                mut_run = .Some(runs[i].clone())
+                break
+            }
+        }
+        let mut_pt: Option<std.json.Value> = .None
+        let mut_turn: Option<std.json.Value> = .None
+        match mut_run.clone() {
+            .Some(run) => {
+                let pt_id = jstr(run.clone(), "providerThreadId")
+                mut_pt = find_in_all(this, "providerThreads", pt_id.clone())
+                let active_attempt = orchestration_v2.support.as_str(jget(run.clone(), "activeAttemptId")) ?? ""
+                let root_node = orchestration_v2.support.as_str(jget(run.clone(), "rootNodeId")) ?? ""
+                let turns = all_list(this, "providerTurns")
+                for i in 0..turns.len() {
+                    let turn = turns[i].clone()
+                    if jstr(turn.clone(), "providerThreadId") == pt_id
+                        && (orchestration_v2.support.as_str(jget(turn.clone(), "runAttemptId")) ?? "") == active_attempt
+                        && (orchestration_v2.support.as_str(jget(turn.clone(), "nodeId")) ?? "") == root_node
+                        && jstr(turn.clone(), "status") == "running" {
+                        mut_turn = .Some(turn)
+                        break
+                    }
+                }
+            },
+            .None => (),
+        }
+        let o = orchestration_v2.support.empty_obj()
+        let o = set(o, "run", match mut_run { .Some(v) => v, .None => std.json.Value.Null })
+        let o = set(o, "providerThread", match mut_pt { .Some(v) => v, .None => std.json.Value.Null })
+        set(o, "providerTurn", match mut_turn { .Some(v) => v, .None => std.json.Value.Null })
+    }
+
+    fn get_provider_control_context(this: Self, thread_id: str, target: ControlTarget) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id.clone())?
+        let provider_thread = find_in_all(this, "providerThreads", target.provider_thread_id.clone())
+        let mut_turn: Option<std.json.Value> = .None
+        match target.provider_turn_id.clone() {
+            .Some(tid) => mut_turn = orchestration_v2.support.find_by_id(arr(projection.clone(), "providerTurns"), tid),
+            .None => (),
+        }
+        let mut_attempt: Option<std.json.Value> = .None
+        match target.attempt_id.clone() {
+            .Some(aid) => mut_attempt = orchestration_v2.support.find_by_id(arr(projection.clone(), "attempts"), aid),
+            .None => (),
+        }
+        let mut_message: Option<std.json.Value> = .None
+        match target.message_id.clone() {
+            .Some(mid) => mut_message = orchestration_v2.support.find_by_id(arr(projection.clone(), "messages"), mid),
+            .None => (),
+        }
+        let mut_run: Option<std.json.Value> = .None
+        match target.message_id.clone() {
+            .Some(_) => {
+                match mut_turn.clone() {
+                    .Some(turn) => {
+                        let turn_attempt = orchestration_v2.support.as_str(jget(turn.clone(), "runAttemptId"))
+                        match turn_attempt {
+                            .Some(attempt_id) => {
+                                let runs = arr(projection.clone(), "runs")
+                                for i in 0..runs.len() {
+                                    let active = orchestration_v2.support.as_str(jget(runs[i].clone(), "activeAttemptId")) ?? ""
+                                    if active == attempt_id {
+                                        mut_run = .Some(runs[i].clone())
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let o = orchestration_v2.support.empty_obj()
+        let o = set(o, "providerThread", match provider_thread { .Some(v) => v, .None => std.json.Value.Null })
+        let o = set(o, "providerTurn", match mut_turn { .Some(v) => v, .None => std.json.Value.Null })
+        let o = set(o, "attempt", match mut_attempt { .Some(v) => v, .None => std.json.Value.Null })
+        let o = set(o, "message", match mut_message { .Some(v) => v, .None => std.json.Value.Null })
+        set(o, "run", match mut_run { .Some(v) => v, .None => std.json.Value.Null })
+    }
+
+    fn get_thread_provider_context(this: Self, thread_id: str, provider_instance_id: Option<str>) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id.clone())?
+        let thread = jget(projection.clone(), "thread")
+        let sessions = sort_by_updated_asc(arr(projection.clone(), "providerSessions"))
+        let threads: Vec<std.json.Value> = []
+        match provider_instance_id {
+            .Some(instance_id) => {
+                let active_id = orchestration_v2.support.as_str(jget(thread.clone(), "activeProviderThreadId")) ?? ""
+                let all = arr(projection.clone(), "providerThreads")
+                let mut_fallback: Option<std.json.Value> = .None
+                for i in 0..all.len() {
+                    let pt = all[i].clone()
+                    if jstr(pt.clone(), "providerInstanceId") != instance_id { continue }
+                    if jstr(pt.clone(), "ownerNodeId") != "" && !is_null(jget(pt.clone(), "ownerNodeId")) { continue }
+                    if jstr(pt.clone(), "threadId") != thread_id { continue }
+                    match mut_fallback.clone() {
+                        .None => mut_fallback = .Some(pt),
+                        .Some(cur) => {
+                            let cur_ms = jtime(cur.clone(), "updatedAt") ?? 0i64
+                            let ms = jtime(pt.clone(), "updatedAt") ?? 0i64
+                            if ms > cur_ms || (ms == cur_ms && jstr(pt.clone(), "id") < jstr(cur.clone(), "id")) {
+                                mut_fallback = .Some(pt)
+                            }
+                        },
+                    }
+                }
+                let mut_fallback_id = match mut_fallback {
+                    .Some(v) => jstr(v, "id"),
+                    .None => "".clone(),
+                }
+                for i in 0..all.len() {
+                    let pt = all[i].clone()
+                    let id = jstr(pt.clone(), "id")
+                    if id == active_id || (mut_fallback_id != "" && id == mut_fallback_id) {
+                        threads.push(pt)
+                    }
+                }
+            },
+            .None => (),
+        }
+        let sorted_threads = sort_by_updated_asc(threads)
+        let o = orchestration_v2.support.empty_obj()
+        let o = set(o, "thread", thread)
+        let o = set(o, "providerSessions", listv(sessions))
+        set(o, "providerThreads", listv(sorted_threads))
+    }
+
+    fn get_runtime_response_context(this: Self, thread_id: str, request_id: str) -> std.json.Value fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id.clone())?
+        let request = orchestration_v2.support.find_by_id(arr(projection.clone(), "runtimeRequests"), request_id.clone())
+        let mut_node: Option<std.json.Value> = .None
+        let mut_item: Option<std.json.Value> = .None
+        let mut_session: Option<std.json.Value> = .None
+        match request.clone() {
+            .Some(req) => {
+                let node_id = jstr(req.clone(), "nodeId")
+                mut_node = orchestration_v2.support.find_by_id(arr(projection.clone(), "nodes"), node_id.clone())
+                let items = sort_by_ordinal_asc(arr(projection.clone(), "turnItems"))
+                for i in 0..items.len() {
+                    let item = items[i].clone()
+                    let t = jstr(item.clone(), "type")
+                    if jstr(item.clone(), "nodeId") == node_id
+                        && (t == "approval_request" || t == "user_input_request")
+                        && jstr(item.clone(), "requestId") == request_id {
+                        mut_item = .Some(item)
+                        break
+                    }
+                }
+                let cap = jget(req.clone(), "responseCapability")
+                if jstr(cap.clone(), "type") == "live" {
+                    let sid = jstr(cap, "providerSessionId")
+                    mut_session = orchestration_v2.support.find_by_id(arr(projection.clone(), "providerSessions"), sid)
+                }
+            },
+            .None => (),
+        }
+        let o = orchestration_v2.support.empty_obj()
+        let o = set(o, "request", match request { .Some(v) => v, .None => std.json.Value.Null })
+        let o = set(o, "node", match mut_node { .Some(v) => v, .None => std.json.Value.Null })
+        let o = set(o, "item", match mut_item { .Some(v) => v, .None => std.json.Value.Null })
+        set(o, "session", match mut_session { .Some(v) => v, .None => std.json.Value.Null })
+    }
+
+    fn get_held_queued_runs(this: Self, thread_id: str) -> Vec<std.json.Value> fails { ProjectionStoreError } {
+        let projection = require_projection(this, thread_id)?
+        let runs = sort_by_ordinal_asc(arr(projection, "runs"))
+        let out: Vec<std.json.Value> = []
+        for i in 0..runs.len() {
+            let run = runs[i].clone()
+            if jstr(run.clone(), "status") == "queued" && jbool(run.clone(), "queueHeld") {
+                out.push(run)
+            }
+        }
+        out
+    }
+
+    fn get_inherited_background_turn_items(this: Self, input: InheritedBackgroundInput) -> Vec<std.json.Value> fails { ProjectionStoreError } {
+        let projection = require_projection(this, input.thread_id.clone())?
+        let runs = arr(projection.clone(), "runs")
+        let items = sort_by_ordinal_asc(arr(projection.clone(), "turnItems"))
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            let t = jstr(item.clone(), "type")
+            let s = jstr(item.clone(), "status")
+            if jstr(item.clone(), "providerThreadId") != input.current_provider_thread_id { continue }
+            if !(t == "command_execution" || t == "dynamic_tool" || t == "subagent") { continue }
+            if !(s == "pending" || s == "running" || s == "waiting") { continue }
+            let run_id = orchestration_v2.support.as_str(jget(item.clone(), "runId"))
+            match run_id {
+                .Some(rid) => {
+                    match orchestration_v2.support.find_by_id(runs.clone(), rid) {
+                        .Some(run) => {
+                            let ord = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+                            let rs = jstr(run, "status")
+                            if ord < input.current_run_ordinal && (rs == "interrupted" || rs == "failed" || rs == "cancelled") {
+                                let o = orchestration_v2.support.empty_obj()
+                                let o = set(o, "id", jget(item.clone(), "id"))
+                                let o = set(o, "runId", jget(item.clone(), "runId"))
+                                out.push(set(o, "nodeId", jget(item, "nodeId")))
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+        out
+    }
+
+    fn get_settlement_candidates(this: Self, thread_id: Option<str>) -> Vec<std.json.Value> fails { ProjectionStoreError } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..this.projections.len() {
+            let projection = this.projections[i].clone()
+            let thread = jget(projection.clone(), "thread")
+            if !is_null(jget(thread.clone(), "deletedAt")) { continue }
+            match thread_id.clone() {
+                .Some(tid) => if jstr(thread.clone(), "id") != tid { continue },
+                .None => (),
+            }
+            if !settlement_prefilter(projection.clone()) { continue }
+            let shell = orchestration_v2.projection.thread_shell_from_projection(projection.clone())
+            let candidate = settlement_candidate_from_shell(projection.clone(), shell)
+            out.push(candidate)
+        }
+        out
+    }
+
+    fn get_thread_shell(this: Self, thread_id: str) -> Option<std.json.Value> fails { ProjectionStoreError } {
+        match find_projection_index(this.projections.clone(), thread_id) {
+            .Some(idx) => {
+                let projection = this.projections[idx].clone()
+                .Some(orchestration_v2.projection.thread_shell_from_projection(projection))
+            },
+            .None => .None,
+        }
+    }
+
+    fn get_shell_snapshot(this: Self) -> std.json.Value {
+        let active: Vec<std.json.Value> = []
+        let archived: Vec<std.json.Value> = []
+        for i in 0..this.projections.len() {
+            let shell = orchestration_v2.projection.thread_shell_from_projection(this.projections[i].clone())
+            if is_null(jget(shell.clone(), "archivedAt")) {
+                active.push(shell)
+            } else {
+                archived.push(shell)
+            }
+        }
+        let o = orchestration_v2.support.empty_obj()
+        let o = set(o, "schemaVersion", orchestration_v2.support.int_val(2i64))
+        let o = set(o, "snapshotSequence", orchestration_v2.support.int_val(0i64))
+        let o = set(o, "threads", listv(active))
+        set(o, "archivedThreads", listv(archived))
+    }
+
+    fn count_threads(this: Self) -> u64 {
+        let count: u64 = 0u64
+        for i in 0..this.projections.len() {
+            let thread = jget(this.projections[i].clone(), "thread")
+            if is_null(jget(thread, "deletedAt")) { count += 1u64 }
+        }
+        count
+    }
+
+    fn list_thread_ids(this: Self) -> Vec<str> {
+        let out: Vec<str> = []
+        for i in 0..this.projections.len() {
+            out.push(projection_thread_id(this.projections[i].clone()))
+        }
+        out
+    }
+
+    fn set_snapshot_sequence(mut this: Self, thread_id: str, sequence: u64) -> () {
+        for i in 0..this.sequences.len() {
+            let (tid, _) = this.sequences[i].clone()
+            if tid == thread_id {
+                this.sequences[i] = (thread_id.clone(), sequence)
+                return
+            }
+        }
+        this.sequences.push((thread_id.clone(), sequence))
+    }
+
+    fn snapshot_sequence(this: Self, thread_id: str) -> u64 {
+        for i in 0..this.sequences.len() {
+            let (tid, seq) = this.sequences[i].clone()
+            if tid == thread_id { return seq }
+        }
+        0u64
+    }
+
+    fn get_recovery_thread_ids(this: Self, kind: str) -> Vec<str> {
+        let matched: Vec<(i64, str)> = []
+        for i in 0..this.projections.len() {
+            let projection = this.projections[i].clone()
+            let thread = jget(projection.clone(), "thread")
+            let tid = jstr(thread.clone(), "id")
+            if !is_null(jget(thread.clone(), "deletedAt")) { continue }
+            if kind == "queued-runs" && !is_null(jget(thread.clone(), "archivedAt")) { continue }
+            let mut_hit = false
+            if kind == "queued-runs" {
+                let runs = arr(projection.clone(), "runs")
+                let mut_queued = false
+                let mut_active = false
+                for j in 0..runs.len() {
+                    let s = jstr(runs[j].clone(), "status")
+                    if s == "queued" { mut_queued = true }
+                    if s == "preparing" || s == "starting" || s == "running" || s == "waiting" { mut_active = true }
+                }
+                mut_hit = mut_queued && !mut_active
+            } else if kind == "unread-steers" {
+                let items = arr(projection.clone(), "turnItems")
+                let runs = arr(projection.clone(), "runs")
+                let mut_has_pending = false
+                for j in 0..items.len() {
+                    let s = jstr(items[j].clone(), "status")
+                    if s == "pending" || s == "running" || s == "waiting" { mut_has_pending = true }
+                }
+                if mut_has_pending {
+                    for j in 0..items.len() {
+                        let item = items[j].clone()
+                        let s = jstr(item.clone(), "status")
+                        let t = jstr(item.clone(), "type")
+                        if s != "pending" || (t != "user_message" && t != "notification") { continue }
+                        let rid = orchestration_v2.support.as_str(jget(item.clone(), "runId")) ?? ""
+                        match orchestration_v2.support.find_by_id(runs.clone(), rid) {
+                            .Some(run) => {
+                                let rs = jstr(run, "status")
+                                if !(rs == "completed" || rs == "interrupted" || rs == "failed" || rs == "cancelled") { continue }
+                            },
+                            .None => continue,
+                        }
+                        if t == "user_message" {
+                            let intent = jstr(item.clone(), "inputIntent")
+                            if intent == "steer" || intent == "promoted_queued_to_steer" { mut_hit = true }
+                        } else {
+                            let source = jget(item.clone(), "source")
+                            let sk = jstr(source.clone(), "kind")
+                            if sk == "system" && !is_null(jget(source.clone(), "launchedThreadId")) { mut_hit = true }
+                            if sk == "delegated_task" && jstr(item.clone(), "outcome") != "updated" { mut_hit = true }
+                        }
+                    }
+                }
+            } else if kind == "delegated-completions" {
+                let runs = arr(projection.clone(), "runs")
+                for j in 0..runs.len() {
+                    let dc = jget(runs[j].clone(), "delegatedCompletion")
+                    let delivery = jget(dc, "delivery")
+                    if orchestration_v2.support.is_object(delivery) { mut_hit = true }
+                }
+            } else if kind == "subagent-results" {
+                let lineage = jget(thread.clone(), "lineage")
+                let forked = jget(thread.clone(), "forkedFrom")
+                if jstr(lineage.clone(), "relationshipToParent") == "subagent"
+                    && !is_null(jget(lineage.clone(), "parentThreadId"))
+                    && jstr(forked.clone(), "type") == "node" {
+                    let parent_id = orchestration_v2.support.as_str(jget(lineage.clone(), "parentThreadId")) ?? ""
+                    let runs = arr(projection.clone(), "runs")
+                    let mut_needs = false
+                    for j in 0..runs.len() {
+                        let run = runs[j].clone()
+                        let task_id = orchestration_v2.support.as_str(jget(run.clone(), "delegatedTaskId"))
+                        match task_id {
+                            .Some(tid) => {
+                                let rs = jstr(run.clone(), "status")
+                                if rs == "completed" || rs == "interrupted" || rs == "failed" || rs == "cancelled" || rs == "rolled_back" {
+                                    let tasks = arr(projection.clone(), "subagents")
+                                    match orchestration_v2.support.find_by_id(tasks, tid) {
+                                        .Some(task) => {
+                                            if jstr(task.clone(), "origin") == "app_owned" && is_null(jget(task.clone(), "result")) {
+                                                mut_needs = true
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    if !mut_needs {
+                        let transfers = arr(projection.clone(), "contextTransfers")
+                        let mut_delivered = false
+                        for j in 0..transfers.len() {
+                            let tr = transfers[j].clone()
+                            if jstr(tr.clone(), "type") == "subagent_result"
+                                && jstr(tr.clone(), "targetThreadId") == parent_id {
+                                mut_delivered = true
+                            }
+                        }
+                        if !mut_delivered {
+                            match orchestration_v2.projection.latest_unheld_run(runs) {
+                                .Some(run) => {
+                                    let rs = jstr(run, "status")
+                                    if rs == "completed" || rs == "interrupted" || rs == "failed" || rs == "cancelled" || rs == "rolled_back" {
+                                        mut_needs = true
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                    mut_hit = mut_needs
+                }
+            } else if kind == "restart-continuations" {
+                let runs = arr(projection.clone(), "runs")
+                for j in 0..runs.len() {
+                    if jstr(runs[j].clone(), "status") == "starting" && !is_null(jget(runs[j].clone(), "restartContinuationOfRunId")) {
+                        mut_hit = true
+                    }
+                }
+                if !mut_hit {
+                    let mut_open_work = false
+                    let items = arr(projection.clone(), "turnItems")
+                    for j in 0..items.len() {
+                        let t = jstr(items[j].clone(), "type")
+                        let s = jstr(items[j].clone(), "status")
+                        if (t == "command_execution" || t == "dynamic_tool" || t == "subagent")
+                            && (s == "pending" || s == "running" || s == "waiting") {
+                            mut_open_work = true
+                        }
+                    }
+                    let threads_pt = arr(projection.clone(), "providerThreads")
+                    for j in 0..threads_pt.len() {
+                        if arr(threads_pt[j].clone(), "pendingBackgroundTasks").len() > 0u64 { mut_open_work = true }
+                    }
+                    if mut_open_work {
+                        let sessions = arr(projection.clone(), "providerSessions")
+                        for j in 0..sessions.len() {
+                            let s = jstr(sessions[j].clone(), "status")
+                            if s != "stopped" && s != "error" { mut_hit = true }
+                        }
+                    }
+                }
+            } else if kind == "runtime" {
+                let runs = arr(projection.clone(), "runs")
+                for j in 0..runs.len() {
+                    let run = runs[j].clone()
+                    let s = jstr(run.clone(), "status")
+                    if s == "queued" && jbool(run.clone(), "queueHeld") { continue }
+                    if s != "rolled_back" && s != "completed" && s != "cancelled" && s != "interrupted" && s != "failed" {
+                        mut_hit = true
+                    }
+                }
+                let requests = arr(projection.clone(), "runtimeRequests")
+                for j in 0..requests.len() {
+                    if jstr(requests[j].clone(), "status") == "pending" { mut_hit = true }
+                }
+                let sessions = arr(projection.clone(), "providerSessions")
+                for j in 0..sessions.len() {
+                    let s = jstr(sessions[j].clone(), "status")
+                    if s != "stopped" && s != "error" { mut_hit = true }
+                }
+                let threads_pt = arr(projection.clone(), "providerThreads")
+                for j in 0..threads_pt.len() {
+                    if arr(threads_pt[j].clone(), "pendingBackgroundTasks").len() > 0u64 { mut_hit = true }
+                }
+                let subagents = arr(projection.clone(), "subagents")
+                for j in 0..subagents.len() {
+                    let origin = jstr(subagents[j].clone(), "origin")
+                    let s = jstr(subagents[j].clone(), "status")
+                    if origin == "provider_native" && (s == "pending" || s == "running" || s == "waiting") { mut_hit = true }
+                }
+                let nodes = arr(projection.clone(), "nodes")
+                for j in 0..nodes.len() {
+                    let s = jstr(nodes[j].clone(), "status")
+                    if s == "pending" || s == "starting" || s == "running" || s == "waiting" {
+                        let node = nodes[j].clone()
+                        let run_id = orchestration_v2.support.as_str(jget(node.clone(), "runId"))
+                        let mut_rolled = false
+                        match run_id.clone() {
+                            .Some(rid) => {
+                                match orchestration_v2.support.find_by_id(runs.clone(), rid) {
+                                    .Some(run) => if jstr(run, "status") == "rolled_back" { mut_rolled = true },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !mut_rolled { mut_hit = true }
+                    }
+                }
+                let items = arr(projection.clone(), "turnItems")
+                for j in 0..items.len() {
+                    let t = jstr(items[j].clone(), "type")
+                    let s = jstr(items[j].clone(), "status")
+                    if (t == "command_execution" || t == "dynamic_tool" || t == "subagent")
+                        && (s == "pending" || s == "running" || s == "waiting") {
+                        let rid = orchestration_v2.support.as_str(jget(items[j].clone(), "runId"))
+                        let mut_rolled = false
+                        match rid {
+                            .Some(id) => {
+                                match orchestration_v2.support.find_by_id(runs.clone(), id) {
+                                    .Some(run) => if jstr(run, "status") == "rolled_back" { mut_rolled = true },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !mut_rolled { mut_hit = true }
+                    }
+                }
+            }
+            if mut_hit {
+                matched.push((jtime(thread.clone(), "updatedAt") ?? 0i64, tid.clone()))
+            }
+        }
+        // Sort by updatedAt ASC then id ASC.
+        let i: u64 = 1u64
+        while i < matched.len() {
+            let current = matched[i].clone()
+            let (cur_ms, cur_id) = current.clone()
+            let j: u64 = i
+            while j > 0u64 {
+                let (prev_ms, prev_id) = matched[j - 1u64].clone()
+                if prev_ms > cur_ms || (prev_ms == cur_ms && prev_id > cur_id) {
+                    matched[j] = (prev_ms, prev_id)
+                    j -= 1u64
+                } else {
+                    break
+                }
+            }
+            matched[j] = (cur_ms, cur_id)
+            i += 1u64
+        }
+        let out: Vec<str> = []
+        for k in 0..matched.len() {
+            let (_, tid) = matched[k].clone()
+            out.push(tid)
+        }
+        out
+    }
+
+    fn end_deleted_thread_provider_work(mut this: Self) -> () fails { ProjectionStoreError } {
+        for i in 0..this.projections.len() {
+            let projection = this.projections[i].clone()
+            let thread = jget(projection.clone(), "thread")
+            let deleted_at = jget(thread.clone(), "deletedAt")
+            if is_null(deleted_at.clone()) { continue }
+            let mut_next = projection.clone()
+            let turns = arr(projection.clone(), "providerTurns")
+            let next_turns: Vec<std.json.Value> = []
+            for j in 0..turns.len() {
+                let turn = turns[j].clone()
+                let s = jstr(turn.clone(), "status")
+                if s == "starting" || s == "running" || s == "waiting" {
+                    let updated = set(turn, "status", strv("cancelled"))
+                    next_turns.push(set(updated, "completedAt", deleted_at.clone()))
+                } else {
+                    next_turns.push(turn)
+                }
+            }
+            mut_next = set(mut_next, "providerTurns", listv(next_turns))
+            let threads = arr(projection.clone(), "providerThreads")
+            let next_threads: Vec<std.json.Value> = []
+            for j in 0..threads.len() {
+                let pt = threads[j].clone()
+                if jstr(pt.clone(), "status") == "active" {
+                    next_threads.push(set(pt, "status", strv("idle")))
+                } else {
+                    next_threads.push(pt)
+                }
+            }
+            mut_next = set(mut_next, "providerThreads", listv(next_threads))
+            let sessions = arr(projection.clone(), "providerSessions")
+            let next_sessions: Vec<std.json.Value> = []
+            for j in 0..sessions.len() {
+                let session = sessions[j].clone()
+                let s = jstr(session.clone(), "status")
+                if s != "stopped" && s != "error" {
+                    next_sessions.push(set(session, "status", strv("stopped")))
+                } else {
+                    next_sessions.push(session)
+                }
+            }
+            mut_next = set(mut_next, "providerSessions", listv(next_sessions))
+            this.projections[i] = mut_next
+        }
+    }
+
+    fn get_unreadable_thread_ids(this: Self) -> Vec<str> {
+        []
+    }
+}
+
+/// Settlement candidate built from a shell plus latestResumingMessageAt and
+/// hasUnseenPermissionDenial, matching ProjectionSettlementCandidate.
+pub fn settlement_candidate_from_shell(projection: std.json.Value, shell: std.json.Value) -> std.json.Value {
+    let thread = jget(projection.clone(), "thread")
+    let messages = arr(projection.clone(), "messages")
+    let mut_resuming: Option<i64> = .None
+    let mut_resuming_iso = std.json.Value.Null
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "role") != "user" { continue }
+        if !is_null(contracts.orchestration_v2_pure.idle_compaction_of(message.clone())) { continue }
+        let created_by = jstr(message.clone(), "createdBy")
+        let creation_source = jstr(message.clone(), "creationSource")
+        let resuming = created_by == "user" || (created_by == "agent" && creation_source == "mcp")
+        if !resuming { continue }
+        match jtime(message.clone(), "updatedAt") {
+            .Some(ms) => {
+                match mut_resuming.clone() {
+                    .None => {
+                        mut_resuming = .Some(ms)
+                        mut_resuming_iso = jget(message.clone(), "updatedAt")
+                    },
+                    .Some(cur) => if ms > cur {
+                        mut_resuming = .Some(ms)
+                        mut_resuming_iso = jget(message, "updatedAt")
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    let all_runs = arr(projection.clone(), "runs")
+    let mut_visible_runs: Vec<std.json.Value> = []
+    for i in 0..all_runs.len() {
+        if !orchestration_v2.projection.is_silent_run_for_shell(all_runs[i].clone(), projection.clone()) {
+            mut_visible_runs.push(all_runs[i].clone())
+        }
+    }
+    let latest_run = orchestration_v2.projection.latest_unheld_run(mut_visible_runs)
+    let unseen = orchestration_v2.projection.has_unseen_permission_denial(thread, latest_run.clone())
+    let out = set(shell, "latestResumingMessageAt", mut_resuming_iso)
+    let out = set(out, "hasUnseenPermissionDenial", orchestration_v2.support.bool_val(unseen))
+    let out = set(out, "activityRunStatus", std.json.Value.Null)
+    let out = set(out, "activityRunStartedAt", std.json.Value.Null)
+    set(out, "pendingRuntimeRequest", std.json.Value.Null)
+}
+
+/// SQL-level candidate prefilter from ProjectionStore.getSettlementCandidates.
+fn settlement_prefilter(projection: std.json.Value) -> bool {
+    let thread = jget(projection.clone(), "thread")
+    if !is_null(jget(thread.clone(), "deletedAt")) { return false }
+    if !is_null(jget(thread.clone(), "archivedAt")) { return false }
+    let settled_override = jget(thread.clone(), "settledOverride")
+    if !is_null(settled_override.clone()) {
+        if jstr(thread.clone(), "settledOverride") != "active" { return false }
+        if is_null(jget(thread.clone(), "snoozedUntil")) { return false }
+    }
+    if !is_null(jget(thread.clone(), "pinnedAt")) { return false }
+    if !is_null(jget(thread.clone(), "autoSettleDisabledAt")) { return false }
+    let runs = arr(projection.clone(), "runs")
+    for i in 0..runs.len() {
+        let s = jstr(runs[i].clone(), "status")
+        if s == "preparing" || s == "starting" || s == "running" || s == "waiting" { return false }
+    }
+    let requests = arr(projection.clone(), "runtimeRequests")
+    for i in 0..requests.len() {
+        if jstr(requests[i].clone(), "status") == "pending" { return false }
+    }
+    // A live subagent child settles only once its own run ended and it holds no pending task.
+    let lineage = jget(thread.clone(), "lineage")
+    if jstr(lineage.clone(), "relationshipToParent") == "subagent" {
+        let parent_id = orchestration_v2.support.as_str(jget(lineage.clone(), "parentThreadId"))
+        match parent_id {
+            .Some(pid) => {
+                // The caller checks parent state across projections; here only the task hold is known.
+                let tasks = arr(projection.clone(), "subagents")
+                for i in 0..tasks.len() {
+                    let task = tasks[i].clone()
+                    let s = jstr(task.clone(), "status")
+                    let delivery = jstr(task.clone(), "completionDeliveryState")
+                    if !(s == "completed" || s == "failed" || s == "cancelled" || s == "interrupted" || s == "idle") {
+                        return false
+                    }
+                    if delivery == "pending" || delivery == "claimed" { return false }
+                }
+            },
+            .None => (),
+        }
+    }
+    true
+}

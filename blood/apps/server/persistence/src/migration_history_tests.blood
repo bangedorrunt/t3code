@@ -1,0 +1,546 @@
+namespace persistence.migration_history_tests
+
+fn history_row(id: u64, name: str) -> persistence.migration_history.HistoryRow {
+    persistence.migration_history.HistoryRow { id, name: name.clone() }
+}
+
+fn manifest_name(manifest: [persistence.migrations_data.ManifestEntry], id: u64) -> str {
+    for i in 0..manifest.len() {
+        if manifest[i].id == id { return manifest[i].name.clone() }
+    }
+    ""
+}
+
+fn manifest_prefix(manifest: [persistence.migrations_data.ManifestEntry], upto: u64) -> Vec<persistence.migration_history.HistoryRow> {
+    let out: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..manifest.len() {
+        if manifest[i].id <= upto {
+            out.push(history_row(manifest[i].id, manifest[i].name.clone()))
+        }
+    }
+    out
+}
+
+fn insert_history(mut db: bsqlite.Database, id: u64, name: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO effect_sql_migrations (migration_id, name) VALUES (${id}, ${persistence.test_support.quote_sql_text(name.clone())})"
+    let _ = db.exec(sql)?
+}
+
+fn create_history_table(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS \"effect_sql_migrations\" (migration_id integer PRIMARY KEY NOT NULL, created_at datetime NOT NULL DEFAULT current_timestamp, name VARCHAR(255) NOT NULL)")?
+}
+
+fn apply_steps_for(mut db: bsqlite.Database, migration_id: u64) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let steps = persistence.migrations_data.steps_for(migration_id)
+    let skip_depth: u64 = 0
+    for i in 0..steps.len() {
+        match steps[i].clone() {
+            .Sql { sql } => {
+                if skip_depth == 0 {
+                    let _ = db.exec(sql.clone())?
+                }
+            },
+            .CompatIndex { sql } => {
+                if skip_depth == 0 {
+                    match (try db.exec(sql.clone())) {
+                        .Ok(_) => (),
+                        .Err(e) => {
+                            if e is .Unsupported {
+                                ()
+                            } else {
+                                fail e
+                            }
+                        },
+                    }
+                }
+            },
+            .ColumnAbsent { table, column } => {
+                if skip_depth > 0 {
+                    skip_depth += 1
+                } else {
+                    if persistence.sql_util.column_exists(mut db, table.clone(), column.clone())? {
+                        skip_depth = 1
+                    }
+                }
+            },
+            .TableExists { table: _ } => assert false,
+            .FtsCreate { table: _, sql: _ } => assert false,
+            .FtsDeleteAll { table: _ } => assert false,
+            .DataGate { sql: _ } => assert false,
+            .End => {
+                if skip_depth > 0 { skip_depth -= 1 }
+            },
+        }
+    }
+}
+
+fn assert_rows_equal(actual: Vec<persistence.migration_history.HistoryRow>, expected: Vec<persistence.migration_history.HistoryRow>) -> () {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() {
+        assert actual[i].id == expected[i].id
+        assert actual[i].name == expected[i].name
+    }
+}
+
+test "v2 preview reconciliation pure semantics" {
+    let empty: Vec<persistence.migration_history.HistoryRow> = []
+    assert persistence.migration_history.v2_preview_id(empty.view_of()) is .Absent
+    match persistence.migration_history.reconciled_v2_preview_history(empty.view_of()) {
+        .Some(rows) => assert rows.len() == 0,
+        .None => assert false,
+    }
+
+    let before: Vec<persistence.migration_history.HistoryRow> = []
+    before.push(history_row(1, "OrchestrationEvents"))
+    before.push(history_row(52, "ProjectionThreadsAutoSettleDisabledAt"))
+    assert persistence.migration_history.v2_preview_id(before.view_of()) is .Absent
+    match persistence.migration_history.reconciled_v2_preview_history(before.view_of()) {
+        .Some(rows) => assert_rows_equal(rows, before.clone()),
+        .None => assert false,
+    }
+
+    // Preview 53: OrchestrationV2 ran as 53; reconcile reserves 53/54 and renumbers V2 to 55.
+    let p53: Vec<persistence.migration_history.HistoryRow> = []
+    p53.push(history_row(1, "OrchestrationEvents"))
+    p53.push(history_row(52, "ProjectionThreadsAutoSettleDisabledAt"))
+    p53.push(history_row(53, "OrchestrationV2"))
+    match persistence.migration_history.v2_preview_id(p53.view_of()) {
+        .Legacy(id) => assert id == 53,
+        _ => assert false,
+    }
+    match persistence.migration_history.reconciled_v2_preview_history(p53.view_of()) {
+        .Some(rows) => {
+            assert rows.len() == 5
+            assert rows[0].id == 1 && rows[0].name == "OrchestrationEvents"
+            assert rows[1].id == 52 && rows[1].name == "ProjectionThreadsAutoSettleDisabledAt"
+            assert rows[2].id == 53 && rows[2].name == "PullRequestFilesViewed"
+            assert rows[3].id == 54 && rows[3].name == "ProjectionThreadsAutoSettleDisabledAt"
+            assert rows[4].id == 55 && rows[4].name == "OrchestrationV2"
+        },
+        .None => assert false,
+    }
+
+    // Preview 54 with cleanup: OrchestrationV2 ran as 54 and 55 was RemoveRedundantProjectionIndexes.
+    let p54_cleanup: Vec<persistence.migration_history.HistoryRow> = []
+    p54_cleanup.push(history_row(1, "OrchestrationEvents"))
+    p54_cleanup.push(history_row(53, "PullRequestFilesViewed"))
+    p54_cleanup.push(history_row(54, "OrchestrationV2"))
+    p54_cleanup.push(history_row(55, "RemoveRedundantProjectionIndexes"))
+    match persistence.migration_history.v2_preview_id(p54_cleanup.view_of()) {
+        .Legacy(id) => assert id == 54,
+        _ => assert false,
+    }
+    match persistence.migration_history.reconciled_v2_preview_history(p54_cleanup.view_of()) {
+        .Some(rows) => {
+            assert rows.len() == 5
+            assert rows[0].id == 1
+            assert rows[1].id == 53 && rows[1].name == "PullRequestFilesViewed"
+            assert rows[2].id == 54 && rows[2].name == "ProjectionThreadsAutoSettleDisabledAt"
+            assert rows[3].id == 55 && rows[3].name == "OrchestrationV2"
+            assert rows[4].id == 56 && rows[4].name == "RemoveRedundantProjectionIndexes"
+        },
+        .None => assert false,
+    }
+
+    // Preview 54 without cleanup: no 56 is added during reconciliation.
+    let p54_plain: Vec<persistence.migration_history.HistoryRow> = []
+    p54_plain.push(history_row(53, "PullRequestFilesViewed"))
+    p54_plain.push(history_row(54, "OrchestrationV2"))
+    match persistence.migration_history.reconciled_v2_preview_history(p54_plain.view_of()) {
+        .Some(rows) => {
+            assert rows.len() == 3
+            assert rows[0].id == 53 && rows[0].name == "PullRequestFilesViewed"
+            assert rows[1].id == 54 && rows[1].name == "ProjectionThreadsAutoSettleDisabledAt"
+            assert rows[2].id == 55 && rows[2].name == "OrchestrationV2"
+        },
+        .None => assert false,
+    }
+
+    // 54 with no index row also reconciles to 53/54/55 (no 56 until migration 56 runs).
+    let p54_only: Vec<persistence.migration_history.HistoryRow> = []
+    p54_only.push(history_row(54, "OrchestrationV2"))
+    match persistence.migration_history.reconciled_v2_preview_history(p54_only.view_of()) {
+        .Some(rows) => {
+            assert rows.len() == 3
+            assert rows[0].id == 53 && rows[0].name == "PullRequestFilesViewed"
+            assert rows[1].id == 54 && rows[1].name == "ProjectionThreadsAutoSettleDisabledAt"
+            assert rows[2].id == 55 && rows[2].name == "OrchestrationV2"
+        },
+        .None => assert false,
+    }
+
+    // Invalid preview histories.
+    let invalid_cleanup_for_53: Vec<persistence.migration_history.HistoryRow> = []
+    invalid_cleanup_for_53.push(history_row(53, "OrchestrationV2"))
+    invalid_cleanup_for_53.push(history_row(55, "RemoveRedundantProjectionIndexes"))
+    assert persistence.migration_history.v2_preview_id(invalid_cleanup_for_53.view_of()) is .Invalid
+    match persistence.migration_history.reconciled_v2_preview_history(invalid_cleanup_for_53.view_of()) {
+        .Some(_) => assert false,
+        .None => (),
+    }
+
+    let invalid_later: Vec<persistence.migration_history.HistoryRow> = []
+    invalid_later.push(history_row(54, "OrchestrationV2"))
+    invalid_later.push(history_row(56, "SomeLaterMigration"))
+    assert persistence.migration_history.v2_preview_id(invalid_later.view_of()) is .Invalid
+
+    let invalid_dup_legacy: Vec<persistence.migration_history.HistoryRow> = []
+    invalid_dup_legacy.push(history_row(54, "OrchestrationV2"))
+    invalid_dup_legacy.push(history_row(55, "OrchestrationV2"))
+    assert persistence.migration_history.v2_preview_id(invalid_dup_legacy.view_of()) is .Invalid
+
+    let invalid_53_with_54: Vec<persistence.migration_history.HistoryRow> = []
+    invalid_53_with_54.push(history_row(53, "OrchestrationV2"))
+    invalid_53_with_54.push(history_row(54, "ProjectionThreadsAutoSettleDisabledAt"))
+    assert persistence.migration_history.v2_preview_id(invalid_53_with_54.view_of()) is .Invalid
+
+    let not_legacy_55: Vec<persistence.migration_history.HistoryRow> = []
+    not_legacy_55.push(history_row(55, "OrchestrationV2"))
+    assert persistence.migration_history.v2_preview_id(not_legacy_55.view_of()) is .Absent
+    match persistence.migration_history.reconciled_v2_preview_history(not_legacy_55.view_of()) {
+        .Some(rows) => assert rows.len() == 1 && rows[0].id == 55,
+        .None => assert false,
+    }
+
+    // A valid 54 cleanup with rows out of order is still accepted by v2PreviewId.
+    let unordered_valid: Vec<persistence.migration_history.HistoryRow> = []
+    unordered_valid.push(history_row(54, "OrchestrationV2"))
+    unordered_valid.push(history_row(55, "RemoveRedundantProjectionIndexes"))
+    unordered_valid.push(history_row(53, "PullRequestFilesViewed"))
+    match persistence.migration_history.v2_preview_id(unordered_valid.view_of()) {
+        .Legacy(id) => assert id == 54,
+        _ => assert false,
+    }
+}
+
+test "check_migration_history accepts and rejects recorded histories" {
+    let manifest = persistence.migrations_data.MIGRATION_MANIFEST
+    let full = manifest_prefix(manifest, 192)
+    match persistence.migration_history.check_migration_history(full.view_of(), 192, manifest) {
+        .Ok { latest, preview, .. } => {
+            assert latest == 192
+            assert !preview
+        },
+        .Error { message: _ } => assert false,
+    }
+
+    let empty: Vec<persistence.migration_history.HistoryRow> = []
+    match persistence.migration_history.check_migration_history(empty.view_of(), 192, manifest) {
+        .Ok { latest, preview, .. } => {
+            assert latest == 0
+            assert !preview
+        },
+        .Error { message: _ } => assert false,
+    }
+
+    let prefix52 = manifest_prefix(manifest, 52)
+    match persistence.migration_history.check_migration_history(prefix52.view_of(), 192, manifest) {
+        .Ok { latest, preview, .. } => {
+            assert latest == 52
+            assert !preview
+        },
+        .Error { message: _ } => assert false,
+    }
+
+    // Unknown V2 migration uses the last unknown row and reports the manifest head.
+    let unknown: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..prefix52.len() { unknown.push(prefix52[i].clone()) }
+    unknown.push(history_row(55, "OrchestrationV2"))
+    unknown.push(history_row(998, "FutureMainMigrationA"))
+    unknown.push(history_row(999, "FutureMainMigrationB"))
+    match persistence.migration_history.check_migration_history(unknown.view_of(), 192, manifest) {
+        .Ok { .. } => assert false,
+        .Error { message } => {
+            assert message == "This T3 Code build does not support database migration 999_FutureMainMigrationB. Its latest migration is 192. Start the build that wrote the database or update to a release that includes this migration."
+        },
+    }
+
+    // Unknown rows are rejected even when through_id is below V2.
+    match persistence.migration_history.check_migration_history(unknown.view_of(), 54, manifest) {
+        .Ok { .. } => assert false,
+        .Error { message } => {
+            assert message == "This T3 Code build does not support database migration 999_FutureMainMigrationB. Its latest migration is 192. Start the build that wrote the database or update to a release that includes this migration."
+        },
+    }
+
+    // A gap in the V2 history reports the missing migration name and "nothing" as recorded.
+    let gap: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..prefix52.len() { gap.push(prefix52[i].clone()) }
+    gap.push(history_row(55, "OrchestrationV2"))
+    let name57 = manifest_name(manifest, 57)
+    gap.push(history_row(57, name57.clone()))
+    match persistence.migration_history.check_migration_history(gap.view_of(), 192, manifest) {
+        .Ok { .. } => assert false,
+        .Error { message } => {
+            assert message == "This database's migration history would skip 56_RemoveRedundantProjectionIndexes (recorded: nothing). Start the build that wrote it, or report this migration history so an upgrade path can be added."
+        },
+    }
+
+    // A divergent name at an existing id reports the recorded name.
+    let divergent: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..prefix52.len() { divergent.push(prefix52[i].clone()) }
+    divergent.push(history_row(55, "WrongName"))
+    match persistence.migration_history.check_migration_history(divergent.view_of(), 192, manifest) {
+        .Ok { .. } => assert false,
+        .Error { message } => {
+            assert message == "This database's migration history would skip 55_OrchestrationV2 (recorded: WrongName). Start the build that wrote it, or report this migration history so an upgrade path can be added."
+        },
+    }
+
+    // through_id < 55 keeps raw history: preview rows are not reconciled and no V2 names checked.
+    let raw53: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..prefix52.len() { raw53.push(prefix52[i].clone()) }
+    raw53.push(history_row(53, "OrchestrationV2"))
+    match persistence.migration_history.check_migration_history(raw53.view_of(), 54, manifest) {
+        .Ok { latest, preview, .. } => {
+            assert latest == 53
+            assert !preview
+        },
+        .Error { message: _ } => assert false,
+    }
+
+    // Preview 53 reconciles to latest 55 with preview=true.
+    match persistence.migration_history.check_migration_history(raw53.view_of(), 192, manifest) {
+        .Ok { latest, preview, .. } => {
+            assert latest == 55
+            assert preview
+        },
+        .Error { message: _ } => assert false,
+    }
+
+    // Preview 54 with cleanup reconciles to latest 56.
+    let preview54: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..prefix52.len() { preview54.push(prefix52[i].clone()) }
+    preview54.push(history_row(53, "PullRequestFilesViewed"))
+    preview54.push(history_row(54, "OrchestrationV2"))
+    preview54.push(history_row(55, "RemoveRedundantProjectionIndexes"))
+    match persistence.migration_history.check_migration_history(preview54.view_of(), 192, manifest) {
+        .Ok { latest, preview, .. } => {
+            assert latest == 56
+            assert preview
+        },
+        .Error { message: _ } => assert false,
+    }
+
+    // Invalid preview reports the exact preview error message.
+    let invalid_preview: Vec<persistence.migration_history.HistoryRow> = []
+    for i in 0..prefix52.len() { invalid_preview.push(prefix52[i].clone()) }
+    invalid_preview.push(history_row(53, "OrchestrationV2"))
+    invalid_preview.push(history_row(56, "RemoveRedundantProjectionIndexes"))
+    match persistence.migration_history.check_migration_history(invalid_preview.view_of(), 192, manifest) {
+        .Ok { .. } => assert false,
+        .Error { message } => {
+            assert message == "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database."
+        },
+    }
+}
+
+test "unknown V2 history fails check_migrations with exact message" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_history_table(mut db)?
+        insert_history(mut db, 1, "OrchestrationEvents")?
+        insert_history(mut db, 999, "FutureMainMigration")?
+        match (try persistence.migration_runner.check_migrations(mut db, .None)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let message = persistence.migration_runner.error_message(e)
+                assert message == "This T3 Code build does not support database migration 999_FutureMainMigration. Its latest migration is 192. Start the build that wrote the database or update to a release that includes this migration."
+            },
+        }
+        match (try persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+        let history = persistence.sql_util.recorded_migrations(mut db)?
+        assert history.len() == 2
+    }
+}
+
+test "preview 53 upgrade preserves import progress and renumbers OrchestrationV2" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let base = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .Some(52))?
+        assert base.executed.len() == 52
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        insert_history(mut db, 53, "OrchestrationV2")?
+        apply_steps_for(mut db, 55)?
+        let _ = db.exec("INSERT INTO orchestration_v2_legacy_imports (thread_id, source_updated_at, shell_imported_at, transcript_imported_at, imported_message_count) VALUES ('preview-thread', '2026-09-15', '2026-09-15', '2026-09-16', 42)")?
+        let _ = db.exec("COMMIT")?
+        let _ = db.exec("UPDATE effect_sql_migrations SET created_at = '2026-09-15 00:00:00' WHERE migration_id = 53")?
+
+        let before = persistence.migration_runner.check_migrations(mut db, .None)?
+        assert before.latest == 55
+        assert before.preview
+
+        let outcome = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert outcome.executed.len() == 139
+        assert outcome.executed[0].id == 53 && outcome.executed[0].name == "PullRequestFilesViewed"
+        assert outcome.executed[1].id == 54 && outcome.executed[1].name == "ProjectionThreadsAutoSettleDisabledAt"
+        assert outcome.executed[2].id == 56 && outcome.executed[2].name == "RemoveRedundantProjectionIndexes"
+        assert outcome.executed[139 - 1].id == 192
+        assert outcome.skipped.len() == 30
+
+        let second = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert second.executed.len() == 0
+        assert second.skipped.len() == 0
+
+        let imports = db.query("SELECT thread_id, imported_message_count FROM orchestration_v2_legacy_imports")?
+        assert imports.len() == 1
+        assert (persistence.sql_util.cell_text(imports, 0, 0) ?? "") == "preview-thread"
+        assert (persistence.sql_util.cell_i64(imports, 0, 1) ?? -1) == 42
+
+        let manifest = persistence.migrations_data.MIGRATION_MANIFEST
+        let history = persistence.sql_util.recorded_migrations(mut db)?
+        assert history.len() == 192
+        for i in 0..history.len() {
+            assert history[i].id == manifest[i].id
+            assert history[i].name == manifest[i].name
+        }
+        let created = db.query("SELECT created_at FROM effect_sql_migrations WHERE migration_id = 55")?
+        assert (persistence.sql_util.cell_text(created, 0, 0) ?? "") == "2026-09-15 00:00:00"
+
+        let _ = db.exec("INSERT INTO pull_request_files_viewed (provider, host, repository, number, viewer, path, revision, viewed_at) VALUES ('github', 'github.com', 'owner/repo', 1, 'viewer', 'file.ts', 'revision', '2026-09-17')")?
+        assert persistence.test_support.table_row_count(mut db, "pull_request_files_viewed")? == 1
+
+        let golden = persistence.test_support.read_golden_json("schema-head.json")?
+        let expected = persistence.test_support.field(golden.clone(), "schema")
+        let ours = persistence.schema_introspect.schema_json(mut db)?
+        assert persistence.test_support.schema_matches_filtered(ours.clone(), expected.clone())
+    }
+}
+
+fn preview54_scenario(with_indexes: bool) -> () needs { std.sys.Fs } fails { bsqlite.Error, persistence.migration_runner.MigrationError } {
+    let db = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move db)
+    let base = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .Some(52))?
+    assert base.executed.len() == 52
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    insert_history(mut db, 53, "PullRequestFilesViewed")?
+    apply_steps_for(mut db, 53)?
+    insert_history(mut db, 54, "OrchestrationV2")?
+    apply_steps_for(mut db, 55)?
+    if with_indexes {
+        insert_history(mut db, 55, "RemoveRedundantProjectionIndexes")?
+        apply_steps_for(mut db, 56)?
+    }
+    let _ = db.exec("COMMIT")?
+
+    let before = persistence.migration_runner.check_migrations(mut db, .None)?
+    assert before.preview
+    assert before.latest == if with_indexes { 56 } else { 55 }
+
+    let outcome = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+    let expected_executed: u64 = if with_indexes { 137 } else { 138 }
+    assert outcome.executed.len() == expected_executed
+    assert outcome.executed[0].id == 54
+    assert outcome.executed[0].name == "ProjectionThreadsAutoSettleDisabledAt"
+    assert outcome.skipped.len() == 30
+
+    let second = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+    assert second.executed.len() == 0
+    assert second.skipped.len() == 0
+
+    let manifest = persistence.migrations_data.MIGRATION_MANIFEST
+    let history = persistence.sql_util.recorded_migrations(mut db)?
+    assert history.len() == 192
+    for i in 0..history.len() {
+        assert history[i].id == manifest[i].id
+        assert history[i].name == manifest[i].name
+    }
+    assert persistence.sql_util.column_exists(mut db, "projection_threads", "auto_settle_disabled_at")?
+}
+
+test "preview 54 upgrade runs AutoSettleDisabledAt and renumbers cleanup row" {
+    provide { std.sys.Host } {
+        preview54_scenario(true)?
+        preview54_scenario(false)?
+    }
+}
+
+test "invalid preview history fails loudly and leaves history untouched" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .Some(52))?
+        insert_history(mut db, 53, "OrchestrationV2")?
+        insert_history(mut db, 56, "RemoveRedundantProjectionIndexes")?
+        match (try persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let message = persistence.migration_runner.error_message(e)
+                assert message == "Cannot upgrade V2 preview with unexpected later migrations. Start the build that wrote this database."
+            },
+        }
+        let history = persistence.sql_util.recorded_migrations(mut db)?
+        assert history.len() == 54
+        assert history[52].id == 53 && history[52].name == "OrchestrationV2"
+        assert history[53].id == 56 && history[53].name == "RemoveRedundantProjectionIndexes"
+    }
+}
+
+test "failed migration rolls back and resumes cleanly" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let base = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .Some(84))?
+        assert base.executed.len() == 84
+        assert base.skipped.len() == 5
+
+        let _ = db.exec("CREATE TABLE orchestration_v2_projection_turn_item_counts (wrong TEXT)")?
+        match (try persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)) {
+            .Ok(_) => assert false,
+            .Err(e) => {
+                let message = persistence.migration_runner.error_message(e)
+                assert std.text.contains(message.clone(), "85_TurnItemCounts")
+                assert std.text.contains(message.clone(), "failed")
+            },
+        }
+        let history = persistence.sql_util.recorded_migrations(mut db)?
+        assert history.len() == 84
+        assert history[83].id == 84
+        assert !persistence.sql_util.table_exists(mut db, "orchestration_v2_turn_item_counts_insert")?
+        let cols = persistence.test_support.table_columns(mut db, "orchestration_v2_projection_turn_item_counts")?
+        assert cols.len() == 1
+        assert cols[0] == "wrong"
+
+        let _ = db.exec("DROP TABLE orchestration_v2_projection_turn_item_counts")?
+        let resumed = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert resumed.executed.len() == 108
+        assert resumed.executed[0].id == 85
+        assert resumed.executed[108 - 1].id == 192
+        assert resumed.skipped.len() == 25
+        assert persistence.sql_util.recorded_migrations(mut db)?.len() == 192
+    }
+}
+
+test "read-only connection at head needs no writes and reports current" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let outcome = persistence.migration_runner.run_migrations(mut db, to_migration_inclusive: .None)?
+        assert outcome.executed.len() == 192
+        let bytes = bsqlite.Database.export_bytes(mut db)?
+        assert bytes.len() > 0
+
+        let tmp = std.fs_ops.TempFile.create("t3-persist-ro")?
+        defer std.fs_ops.TempFile.remove(move tmp)
+        let path = std.fs_ops.TempFile.path(tmp)
+        std.fs_ops.TempFile.write_all(tmp, bytes.view_of())?
+
+        let ro = bsqlite.Database.open(path)?
+        defer bsqlite.Database.close(move ro)
+        let check = persistence.migration_runner.check_migrations(mut ro, .None)?
+        assert check.latest == 192
+        assert !check.preview
+        let rerun = persistence.migration_runner.run_migrations(mut ro, to_migration_inclusive: .None)?
+        assert rerun.executed.len() == 0
+        assert rerun.skipped.len() == 0
+        match (try ro.exec("CREATE TABLE should_fail (a TEXT)")) {
+            .Ok(_) => assert false,
+            .Err(_) => (),
+        }
+    }
+}

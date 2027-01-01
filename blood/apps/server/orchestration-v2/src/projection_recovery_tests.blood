@@ -1,0 +1,188 @@
+namespace orchestration_v2.projection_recovery_tests
+
+// Ported from apps/server/src/orchestration-v2/ProjectionRecovery.test.ts (in-memory cases):
+// startup selects unfinished recovery work, ends provider work of deleted threads, recovers
+// terminal subagent results until their transfer exists, and reconciles process-loss effects.
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn ev(t: str, thread_id: str, now: str, payload: std.json.Value) -> std.json.Value {
+    obj([("type", s(t)), ("threadId", s(thread_id)), ("occurredAt", s(now)), ("payload", payload.clone())])
+}
+
+fn thread_payload(id: str, now: str) -> std.json.Value {
+    obj([
+        ("id", s(id)),
+        ("projectId", s("project")),
+        ("title", s("Recovery")),
+        ("providerInstanceId", s("codex")),
+        ("modelSelection", obj([("instanceId", s("codex")), ("model", s("gpt-5"))])),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+        ("runtimeMode", s("full-access")),
+        ("interactionMode", s("default")),
+        ("branch", nul()),
+        ("worktreePath", s("/workspace")),
+        ("activeProviderThreadId", nul()),
+        ("lineage", obj([("parentThreadId", nul()), ("relationshipToParent", nul()), ("rootThreadId", s(id))])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+        ("archivedAt", nul()),
+        ("settledOverride", nul()),
+        ("settledAt", nul()),
+        ("lastVisitedAt", nul()),
+        ("deletedAt", nul()),
+    ])
+}
+
+fn seed(mut store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str, now: str, extra: Vec<(str, std.json.Value)>) -> () {
+    let payload = thread_payload(thread_id.clone(), now.clone())
+    let mut_payload = payload
+    for i in 0..extra.len() {
+        let (key, value) = extra[i].clone()
+        mut_payload = orchestration_v2.support.set_key(mut_payload, key.clone(), value)
+    }
+    let _ = store.apply(ev("thread.created", thread_id.clone(), now.clone(), mut_payload)) catch { _ => () }
+}
+
+fn contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+test "startup recovery ends provider work a deleted thread left open" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let store = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1_000_000i64)
+    seed(mut store, "thread:deleted", now, [])
+    let _ = store.apply(ev("provider-thread.updated", "thread:deleted", now, obj([
+        ("id", s("provider-thread:deleted")),
+        ("appThreadId", s("thread:deleted")),
+        ("threadId", s("thread:deleted")),
+        ("status", s("active")),
+        ("pendingBackgroundTasks", list([])),
+    ]))) catch { _ => () }
+    let _ = store.apply(ev("provider-session.attached", "thread:deleted", now, obj([
+        ("id", s("session:deleted")),
+        ("status", s("ready")),
+    ]))) catch { _ => () }
+    let _ = store.apply(ev("provider-turn.updated", "thread:deleted", now, obj([
+        ("id", s("turn:deleted")),
+        ("providerThreadId", s("provider-thread:deleted")),
+        ("status", s("running")),
+        ("ordinal", n(1i64)),
+    ]))) catch { _ => () }
+    let _ = store.apply(ev("thread.deleted", "thread:deleted", now, obj([
+        ("id", s("thread:deleted")),
+        ("deletedAt", s(now)),
+        ("updatedAt", s(now)),
+    ]))) catch { _ => () }
+    let summary = orchestration_v2.projection_recovery.run_startup_recovery(mut store, mut outbox)
+    assert summary.ended_deleted_provider_work
+    let projection = store.get_thread_projection("thread:deleted".clone()) catch { _ => nul() }
+    let turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    assert jstr(turns[0].clone(), "status") == "cancelled"
+    let threads = orchestration_v2.support.get_list(projection.clone(), "providerThreads")
+    assert jstr(threads[0].clone(), "status") == "idle"
+    let sessions = orchestration_v2.support.get_list(projection, "providerSessions")
+    assert jstr(sessions[0].clone(), "status") == "stopped"
+    assert !contains(summary.runtime.clone(), "thread:deleted".clone())
+    assert !contains(summary.queued_runs.clone(), "thread:deleted".clone())
+}
+
+test "selects unfinished recovery work and excludes settled threads" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let store = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1_000_000i64)
+    seed(mut store, "thread:queued", now, [])
+    let _ = store.apply(ev("run.created", "thread:queued", now, obj([
+        ("id", s("run:queued")), ("threadId", s("thread:queued")), ("ordinal", n(1i64)), ("status", s("queued")),
+    ]))) catch { _ => () }
+    seed(mut store, "thread:settled", now, [])
+    let _ = store.apply(ev("run.created", "thread:settled", now, obj([
+        ("id", s("run:settled")), ("threadId", s("thread:settled")), ("ordinal", n(1i64)), ("status", s("completed")), ("completedAt", s(now)),
+    ]))) catch { _ => () }
+    let summary = orchestration_v2.projection_recovery.run_startup_recovery(mut store, mut outbox)
+    assert summary.queued_runs.len() == 1u64
+    assert summary.queued_runs[0] == "thread:queued"
+    assert !contains(summary.runtime.clone(), "thread:settled".clone())
+    assert contains(summary.runtime.clone(), "thread:queued".clone())
+    let work = orchestration_v2.projection_recovery.pending_recovery_work(store, "thread:queued".clone())
+    let queued = orchestration_v2.support.get_list(work, "queuedRuns")
+    assert queued.len() == 1u64
+    assert jstr(queued[0].clone(), "id") == "run:queued"
+}
+
+test "recovers terminal subagent results until their cross-thread transfer exists" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let store = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1_000_000i64)
+    seed(mut store, "thread:parent", now, [])
+    seed(mut store, "thread:child", now, [
+        ("lineage", obj([("parentThreadId", s("thread:parent")), ("relationshipToParent", s("subagent")), ("rootThreadId", s("thread:parent"))])),
+        ("forkedFrom", obj([("type", s("node")), ("threadId", s("thread:parent")), ("nodeId", s("node:task"))])),
+    ])
+    let _ = store.apply(ev("run.created", "thread:child", now, obj([
+        ("id", s("run:child")), ("threadId", s("thread:child")), ("ordinal", n(1i64)), ("status", s("completed")), ("completedAt", s(now)),
+    ]))) catch { _ => () }
+    let summary = orchestration_v2.projection_recovery.run_startup_recovery(mut store, mut outbox)
+    assert contains(summary.subagent_results.clone(), "thread:child".clone())
+    let _ = store.apply(ev("context-transfer.created", "thread:child", now, obj([
+        ("id", s("transfer:child")),
+        ("type", s("subagent_result")),
+        ("sourceThreadId", s("thread:child")),
+        ("targetThreadId", s("thread:parent")),
+        ("status", s("pending")),
+    ]))) catch { _ => () }
+    let after = store.get_recovery_thread_ids("subagent-results".clone())
+    assert !contains(after, "thread:child".clone())
+}
+
+test "reconciles process-loss effects: process-bound cancelled, replay-safe requeued" {
+    let now_ms: i64 = 1_000_000i64
+    let store = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(now_ms)
+    outbox.enqueue([
+        orchestration_v2.effect_outbox.pending_effect(
+            "effect:bound".clone(), "command:bound".clone(), "thread:r".clone(),
+            obj([("type", s("provider-turn.start")), ("runId", s("run:bound"))]),
+        ),
+        orchestration_v2.effect_outbox.pending_effect(
+            "effect:replay".clone(), "command:replay".clone(), "thread:r".clone(),
+            obj([("type", s("checkpoint.capture"))]),
+        ),
+    ])?
+    // Both rows are running when the process dies.
+    outbox.rows[0].status = "running".clone()
+    outbox.rows[1].status = "running".clone()
+    let summary = orchestration_v2.projection_recovery.run_startup_recovery(mut store, mut outbox)
+    assert summary.cancelled_effects == 1u64
+    assert summary.requeued_effects == 1u64
+    match outbox.get("effect:bound".clone()) {
+        .Some(row) => assert row.status == "cancelled",
+        .None => assert false,
+    }
+    match outbox.get("effect:replay".clone()) {
+        .Some(row) => assert row.status == "pending",
+        .None => assert false,
+    }
+}

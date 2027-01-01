@@ -1,0 +1,959 @@
+namespace orchestration_v2.effect_outbox
+
+// Port of apps/server/src/orchestration-v2/EffectOutbox.ts: durable effect request
+// vocabulary, lane routing, claim ordering/serialization, retry/backoff, cancellation
+// signals, process-loss reconciliation and settled-row retention. The trait is the seam;
+// MemoryEffectOutbox mirrors the TS unit tests' SQLite outbox in memory.
+
+@derive(std.Eq, std.Show, Copy)
+pub enum EffectLane {
+    Control,
+    Turns,
+    Titles,
+    Housekeeping,
+}
+
+pub fn lane_name(lane: EffectLane) -> str {
+    match lane {
+        .Control => "control",
+        .Turns => "turns",
+        .Titles => "titles",
+        .Housekeeping => "housekeeping",
+    }
+}
+
+pub fn parse_lane(name: str) -> Option<EffectLane> {
+    if name == "control" { .Some(.Control) }
+    else if name == "turns" { .Some(.Turns) }
+    else if name == "titles" { .Some(.Titles) }
+    else if name == "housekeeping" { .Some(.Housekeeping) }
+    else { .None }
+}
+
+pub const EFFECT_LANES: [EffectLane; 4] = [.Control, .Turns, .Titles, .Housekeeping]
+
+pub const EFFECT_TYPE_PROVIDER_RUNTIME_CONTINUE: str = "provider-runtime.continue"
+pub const EFFECT_TYPE_PROVIDER_SESSION_DETACH: str = "provider-session.detach"
+pub const EFFECT_TYPE_PROVIDER_SESSION_APPLY_MODEL_SELECTION: str = "provider-session.apply-model-selection"
+pub const EFFECT_TYPE_PROVIDER_SESSION_APPLY_THREAD_TITLE: str = "provider-session.apply-thread-title"
+pub const EFFECT_TYPE_PROVIDER_TURN_START: str = "provider-turn.start"
+pub const EFFECT_TYPE_PROVIDER_TURN_INTERRUPT: str = "provider-turn.interrupt"
+pub const EFFECT_TYPE_PROVIDER_TURN_STEER: str = "provider-turn.steer"
+pub const EFFECT_TYPE_PROVIDER_TURN_RESTART: str = "provider-turn.restart"
+pub const EFFECT_TYPE_RUNTIME_REQUEST_RESPOND: str = "runtime-request.respond"
+pub const EFFECT_TYPE_PROVIDER_THREAD_ROLLBACK: str = "provider-thread.rollback"
+pub const EFFECT_TYPE_CHECKPOINT_CAPTURE: str = "checkpoint.capture"
+pub const EFFECT_TYPE_SCHEDULED_TASKS_CLEANUP: str = "scheduled-tasks.cleanup"
+pub const EFFECT_TYPE_TERMINAL_CLEANUP: str = "terminal.cleanup"
+pub const EFFECT_TYPE_PREVIEW_CLEANUP: str = "preview.cleanup"
+pub const EFFECT_TYPE_ATTACHMENT_CLEANUP: str = "attachment.cleanup"
+pub const EFFECT_TYPE_THREAD_CONTENT_PURGE: str = "thread-content.purge"
+pub const EFFECT_TYPE_THREAD_TITLE_GENERATE: str = "thread-title.generate"
+pub const EFFECT_TYPE_DELEGATED_TASKS_STOP: str = "delegated-tasks.stop"
+
+pub const KNOWN_EFFECT_TYPES: [str; 18] = [
+    "provider-runtime.continue",
+    "provider-session.detach",
+    "provider-session.apply-model-selection",
+    "provider-session.apply-thread-title",
+    "provider-turn.start",
+    "provider-turn.interrupt",
+    "provider-turn.steer",
+    "provider-turn.restart",
+    "runtime-request.respond",
+    "provider-thread.rollback",
+    "checkpoint.capture",
+    "scheduled-tasks.cleanup",
+    "terminal.cleanup",
+    "preview.cleanup",
+    "attachment.cleanup",
+    "thread-content.purge",
+    "thread-title.generate",
+    "delegated-tasks.stop",
+]
+
+pub const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS: [str; 11] = [
+    "provider-runtime.continue",
+    "provider-session.detach",
+    "provider-thread.rollback",
+    "checkpoint.capture",
+    "scheduled-tasks.cleanup",
+    "terminal.cleanup",
+    "preview.cleanup",
+    "attachment.cleanup",
+    "thread-content.purge",
+    "thread-title.generate",
+    "delegated-tasks.stop",
+]
+
+pub const PROCESS_BOUND_EFFECT_TYPES: [str; 7] = [
+    "provider-session.apply-model-selection",
+    "provider-session.apply-thread-title",
+    "provider-turn.start",
+    "provider-turn.interrupt",
+    "provider-turn.steer",
+    "provider-turn.restart",
+    "runtime-request.respond",
+]
+
+/// Receipts deduplicate retries, and restart re-enqueues need far less than a week.
+pub const SETTLED_EFFECT_RETENTION_MS: i64 = 7i64 * 24i64 * 60i64 * 60i64 * 1000i64
+pub const PRUNE_BATCH_SIZE: u64 = 500u64
+pub const MAX_CLAIM_TIME: i64 = 9_000_000_000_000_000i64
+
+pub fn is_known_effect_type(effect_type: str) -> bool {
+    for i in 0..KNOWN_EFFECT_TYPES.len() {
+        if KNOWN_EFFECT_TYPES[i] == effect_type { return true }
+    }
+    false
+}
+
+pub fn is_replay_safe_after_process_loss(effect_type: str) -> bool {
+    for i in 0..REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.len() {
+        if REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS[i] == effect_type { return true }
+    }
+    false
+}
+
+pub fn is_process_bound(effect_type: str) -> bool {
+    for i in 0..PROCESS_BOUND_EFFECT_TYPES.len() {
+        if PROCESS_BOUND_EFFECT_TYPES[i] == effect_type { return true }
+    }
+    false
+}
+
+/// Each lane has its own worker pool, so a wedged provider turn cannot starve a Stop or a cleanup.
+pub fn lane_by_type(effect_type: str) -> EffectLane {
+    match effect_type {
+        "provider-turn.interrupt" => .Control,
+        "runtime-request.respond" => .Control,
+        "provider-session.detach" => .Control,
+        "provider-session.apply-model-selection" => .Control,
+        "provider-session.apply-thread-title" => .Control,
+        "delegated-tasks.stop" => .Control,
+        "provider-thread.rollback" => .Control,
+        "provider-turn.start" => .Turns,
+        "provider-turn.restart" => .Turns,
+        "provider-turn.steer" => .Turns,
+        "provider-runtime.continue" => .Turns,
+        "thread-title.generate" => .Titles,
+        "checkpoint.capture" => .Housekeeping,
+        "scheduled-tasks.cleanup" => .Housekeeping,
+        "terminal.cleanup" => .Housekeeping,
+        "preview.cleanup" => .Housekeeping,
+        "attachment.cleanup" => .Housekeeping,
+        "thread-content.purge" => .Housekeeping,
+        _ => .Housekeeping,
+    }
+}
+
+pub fn effect_types_by_lane(lane: EffectLane) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..KNOWN_EFFECT_TYPES.len() {
+        let t = KNOWN_EFFECT_TYPES[i]
+        if lane_by_type(t) == lane {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+pub fn is_known_lane_member(lane: EffectLane, effect_type: str) -> bool {
+    is_known_effect_type(effect_type) && lane_by_type(effect_type) == lane
+}
+
+/// Ordered distinct lanes of a batch of effect requests (JS Set insertion order).
+pub fn lanes_for_effect_types(types: Vec<str>) -> Vec<EffectLane> {
+    let out: Vec<EffectLane> = []
+    for i in 0..types.len() {
+        let lane = lane_by_type(types[i].clone())
+        let seen = false
+        for j in 0..out.len() {
+            if out[j] == lane { seen = true }
+        }
+        if !seen {
+            out.push(lane)
+        }
+    }
+    out
+}
+
+pub fn lanes_for_requests(requests: Vec<std.json.Value>) -> Vec<EffectLane> {
+    let types: Vec<str> = []
+    for i in 0..requests.len() {
+        types.push(orchestration_v2.support.get_str(requests[i].clone(), "type") ?? "")
+    }
+    lanes_for_effect_types(types)
+}
+
+/// Worker retry backoff: 100ms doubling per attempt, capped at 30s.
+pub fn retry_delay_ms(attempt_count: u64) -> i64 {
+    let exponent: u64 = if attempt_count > 0u64 { attempt_count - 1u64 } else { 0u64 }
+    let delay: i64 = 100i64
+    let i: u64 = 0u64
+    while i < exponent && delay < 30_000i64 {
+        delay = delay * 2i64
+        i += 1u64
+    }
+    if delay > 30_000i64 { 30_000i64 } else { delay }
+}
+
+@derive(std.Show)
+pub struct OutboxError {
+    pub operation: str,
+    pub effect_id: Option<str>,
+    pub detail: str,
+}
+
+pub fn outbox_error(operation: str, effect_id: Option<str>, detail: str) -> OutboxError {
+    OutboxError { operation: operation.clone(), effect_id: effect_id.clone(), detail: detail.clone() }
+}
+
+pub fn error_message(e: OutboxError) -> str {
+    match e.effect_id {
+        .Some(id) => "Orchestration effect outbox ${e.operation} failed for ${id}: ${e.detail}",
+        .None => "Orchestration effect outbox ${e.operation} failed: ${e.detail}",
+    }
+}
+
+pub const STATUS_PENDING: str = "pending"
+pub const STATUS_RUNNING: str = "running"
+pub const STATUS_SUCCEEDED: str = "succeeded"
+pub const STATUS_FAILED: str = "failed"
+pub const STATUS_CANCELLED: str = "cancelled"
+
+pub fn is_known_status(status: str) -> bool {
+    status == "pending" || status == "running" || status == "succeeded" || status == "failed" || status == "cancelled"
+}
+
+pub struct EffectRecord {
+    pub id: str,
+    pub command_id: str,
+    pub thread_id: str,
+    pub request: std.json.Value,
+    pub status: str,
+    pub attempt_count: u64,
+    pub available_at: i64,
+    pub lease_owner: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+    pub last_error: Option<str>,
+    pub deleted_thread_cleanup: bool,
+    pub rowid: u64,
+}
+
+pub struct PendingEffect {
+    pub id: str,
+    pub command_id: str,
+    pub thread_id: str,
+    pub request: std.json.Value,
+    pub available_at: Option<i64> = .None,
+}
+
+pub fn effect_type(record: EffectRecord) -> str {
+    orchestration_v2.support.get_str(record.request, "type") ?? ""
+}
+
+pub fn pending_effect(id: str, command_id: str, thread_id: str, request: std.json.Value) -> PendingEffect {
+    PendingEffect { id: id.clone(), command_id: command_id.clone(), thread_id: thread_id.clone(), request: request.clone(), available_at: .None }
+}
+
+pub trait EffectOutbox {
+    fn now_ms(this: Self) -> i64
+    fn set_now_ms(mut this: Self, now_ms: i64) -> ()
+    fn enqueue(mut this: Self, effects: Vec<PendingEffect>) -> () fails { OutboxError }
+    fn get(this: Self, effect_id: str) -> Option<EffectRecord>
+    fn has_unsettled_checkpoint_capture(this: Self, thread_id: str) -> bool
+    fn has_pending_restart_continuation(this: Self, thread_id: str) -> bool
+    fn list_unsettled_steer_effect_ids(this: Self, thread_id: str, message_id: Option<str>) -> Vec<str>
+    fn list_by_command_id(this: Self, command_id: str) -> Vec<EffectRecord>
+    fn first_steers(this: Self, thread_id: str, message_ids: Vec<str>) -> Vec<EffectRecord>
+    fn cancel_unsettled(mut this: Self, thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str>
+    fn signal_cancellations(mut this: Self, effect_ids: Vec<str>) -> ()
+    fn is_cancellation_signaled(this: Self, effect_id: str) -> bool
+    fn clear_cancellation(mut this: Self, effect_id: str) -> ()
+    fn is_settled(this: Self, effect_id: str) -> bool
+    fn reconcile_after_process_loss(mut this: Self) -> (u64, u64)
+    fn claim_next(mut this: Self, worker_id: str, lane: Option<EffectLane>, exclude_restart_continuations: bool) -> Option<EffectRecord>
+    fn next_claimable_at(mut this: Self, lane: Option<EffectLane>) -> Option<i64>
+    fn set_resend_waiting(mut this: Self, effect_id: str, worker_id: str, waiting: bool) -> bool
+    fn succeed(mut this: Self, effect_id: str, worker_id: str) -> bool fails { OutboxError }
+    fn retry(mut this: Self, effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool fails { OutboxError }
+    fn fail(mut this: Self, effect_id: str, worker_id: str, error: str) -> bool fails { OutboxError }
+    fn prune_settled(mut this: Self) -> u64 fails { OutboxError }
+    fn notify_available(mut this: Self, lanes: Vec<EffectLane>, count: u64) -> ()
+    fn take_available(mut this: Self, lane: EffectLane) -> bool
+}
+
+pub struct MemoryEffectOutbox {
+    pub rows: Vec<EffectRecord>,
+    pub next_rowid: u64 = 1u64,
+    pub now_ms: i64 = 0i64,
+    pub last_claim_ms: i64 = 0i64,
+    pub notifications: Vec<(EffectLane, u64)>,
+    pub cancellation_signaled: Vec<str>,
+    pub settled_signaled: Vec<str>,
+    /// Live restart-continuation recovery runs: (thread_id, source_run_id). Persistence
+    /// implementations read orchestration_v2_projection_runs instead.
+    pub live_recovery_runs: Vec<(str, str)>,
+}
+
+pub fn MemoryEffectOutbox.new(now_ms: i64) -> MemoryEffectOutbox {
+    MemoryEffectOutbox {
+        rows: [],
+        next_rowid: 1u64,
+        now_ms,
+        last_claim_ms: 0i64,
+        notifications: [],
+        cancellation_signaled: [],
+        settled_signaled: [],
+        live_recovery_runs: [],
+    }
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn add_notification(mut outbox: MemoryEffectOutbox, lane: EffectLane, count: u64) {
+    if count == 0u64 { return }
+    for i in 0..outbox.notifications.len() {
+        if outbox.notifications[i].0 == lane {
+            let current = outbox.notifications[i].1
+            outbox.notifications[i].1 = std.num.min<u64>(64u64, current + count)
+            return
+        }
+    }
+    outbox.notifications.push((lane, std.num.min<u64>(64u64, count)))
+}
+
+fn notify_lanes(mut outbox: MemoryEffectOutbox, lanes: Vec<EffectLane>, count: u64) {
+    for i in 0..lanes.len() {
+        add_notification(mut outbox, lanes[i], count)
+    }
+}
+
+/// Rows written later than now predate a clock set back. Restart each row's own delay from
+/// this clock, or its thread waits until the old time comes around again.
+fn reschedule_after_clock_set_back(mut outbox: MemoryEffectOutbox, now_ms: i64) {
+    for i in 0..outbox.rows.len() {
+        if outbox.rows[i].status == STATUS_PENDING && outbox.rows[i].updated_at > now_ms {
+            let delay = std.num.max<i64>(0i64, outbox.rows[i].available_at - outbox.rows[i].updated_at)
+            outbox.rows[i].available_at = now_ms + delay
+            outbox.rows[i].updated_at = now_ms
+        }
+    }
+}
+
+fn request_matches_type(request: std.json.Value, effect_type: str) -> bool {
+    (orchestration_v2.support.get_str(request, "type") ?? "") == effect_type
+}
+
+fn is_title(effect_type: str) -> bool {
+    effect_type == EFFECT_TYPE_THREAD_TITLE_GENERATE
+}
+
+/// SQL claimableCandidatePredicate: available, pending, lane-filtered, not blocked by an
+/// earlier/active effect on the same thread, with the rollback/capture and interrupt/steer
+/// exceptions. Delegate-launch filtering (projection joins) is a persistence concern.
+pub fn candidate_is_claimable(
+    outbox: MemoryEffectOutbox,
+    candidate_index: u64,
+    now_ms: i64,
+    lane: Option<EffectLane>,
+    exclude_restart_continuations: bool,
+) -> bool {
+    let candidate = outbox.rows[candidate_index].clone()
+    let candidate_type = effect_type(candidate.clone())
+    if candidate.available_at > now_ms { return false }
+    if candidate.status != STATUS_PENDING { return false }
+    if exclude_restart_continuations && candidate_type == EFFECT_TYPE_PROVIDER_RUNTIME_CONTINUE {
+        return false
+    }
+    match lane {
+        .Some(.Housekeeping) => {
+            if is_known_effect_type(candidate_type.clone()) && lane_by_type(candidate_type.clone()) != .Housekeeping {
+                return false
+            }
+        },
+        .Some(chosen) => {
+            if !is_known_lane_member(chosen, candidate_type.clone()) {
+                return false
+            }
+        },
+        .None => (),
+    }
+    for i in 0..outbox.rows.len() {
+        if i == candidate_index { continue }
+        let active = outbox.rows[i].clone()
+        if active.thread_id != candidate.thread_id { continue }
+        if active.status != STATUS_RUNNING && active.status != STATUS_PENDING { continue }
+        let active_type = effect_type(active.clone())
+        let blocks = active.status == STATUS_RUNNING
+        if active.status == STATUS_PENDING && active.rowid < candidate.rowid {
+            blocks = !(exclude_restart_continuations && active_type == EFFECT_TYPE_PROVIDER_RUNTIME_CONTINUE)
+        }
+        if !blocks { continue }
+        let same_group = is_title(candidate_type.clone()) == is_title(active_type.clone())
+        if !same_group { continue }
+        // A conversation-only rewind touches no files, and a capture that commits after it
+        // finds its run rolled back and discards itself.
+        if candidate_type == EFFECT_TYPE_PROVIDER_THREAD_ROLLBACK && active_type == EFFECT_TYPE_CHECKPOINT_CAPTURE {
+            let restore_files = match orchestration_v2.support.get(candidate.request, "restoreFiles") {
+                .Some(v) => match v {
+                    .Bool { value } => value,
+                    .Null => true,
+                    _ => true,
+                },
+                .None => true,
+            }
+            if !restore_files { continue }
+        }
+        // A provider can hold a steer for minutes; Stop must not wait for it.
+        if candidate_type == EFFECT_TYPE_PROVIDER_TURN_INTERRUPT && active_type == EFFECT_TYPE_PROVIDER_TURN_STEER {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+fn claimable_index(outbox: MemoryEffectOutbox, now_ms: i64, lane: Option<EffectLane>, exclude_restart_continuations: bool, skip_deleted_cleanup: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..outbox.rows.len() {
+        if !candidate_is_claimable(outbox, i, now_ms, lane, exclude_restart_continuations) { continue }
+        if skip_deleted_cleanup && outbox.rows[i].deleted_thread_cleanup { continue }
+        match best {
+            .None => best = .Some(i),
+            .Some(b) => {
+                let a = outbox.rows[i].clone()
+                let cur = outbox.rows[b].clone()
+                let before = a.available_at < cur.available_at
+                    || (a.available_at == cur.available_at && (a.created_at < cur.created_at
+                        || (a.created_at == cur.created_at && a.id < cur.id)))
+                if before { best = .Some(i) }
+            },
+        }
+    }
+    best
+}
+
+fn wake_after_settling(mut outbox: MemoryEffectOutbox, settled: EffectRecord) {
+    let lanes: Vec<EffectLane> = []
+    let settled_lane = lane_by_type(effect_type(settled.clone()))
+    lanes.push(settled_lane)
+    for i in 0..outbox.rows.len() {
+        let row = outbox.rows[i].clone()
+        if row.thread_id == settled.thread_id && row.status == STATUS_PENDING {
+            let lane = lane_by_type(effect_type(row.clone()))
+            let seen = false
+            for j in 0..lanes.len() {
+                if lanes[j] == lane { seen = true }
+            }
+            if !seen { lanes.push(lane) }
+        }
+    }
+    notify_lanes(mut outbox, lanes, 1u64)
+}
+
+fn mark_cancellation_cleared(mut outbox: MemoryEffectOutbox, effect_id: str) {
+    let kept: Vec<str> = []
+    for i in 0..outbox.cancellation_signaled.len() {
+        if outbox.cancellation_signaled[i] != effect_id {
+            kept.push(outbox.cancellation_signaled[i].clone())
+        }
+    }
+    outbox.cancellation_signaled = kept
+}
+
+fn insert_row(mut outbox: MemoryEffectOutbox, effect: PendingEffect, known_type: bool) {
+    let now = outbox.now_ms
+    let available = match effect.available_at {
+        .Some(at) => at,
+        .None => now,
+    }
+    let rowid = outbox.next_rowid
+    outbox.next_rowid += 1u64
+    outbox.rows.push(EffectRecord {
+        id: effect.id.clone(),
+        command_id: effect.command_id.clone(),
+        thread_id: effect.thread_id.clone(),
+        request: effect.request.clone(),
+        status: STATUS_PENDING,
+        attempt_count: 0u64,
+        available_at: available,
+        lease_owner: .None,
+        created_at: now,
+        updated_at: now,
+        completed_at: .None,
+        last_error: .None,
+        deleted_thread_cleanup: false,
+        rowid,
+    })
+    // `known_type` only matters for schema validation in enqueue; insert_raw bypasses it.
+    if !known_type { () }
+}
+
+impl EffectOutbox for MemoryEffectOutbox {
+    fn now_ms(this: Self) -> i64 { this.now_ms }
+
+    fn set_now_ms(mut this: Self, now_ms: i64) -> () {
+        this.now_ms = now_ms
+    }
+
+    fn enqueue(mut this: Self, effects: Vec<PendingEffect>) -> () fails { OutboxError } {
+        for i in 0..effects.len() {
+            let effect_type = orchestration_v2.support.get_str(effects[i].request.clone(), "type") ?? ""
+            if !is_known_effect_type(effect_type.clone()) {
+                fail outbox_error("enqueue", .Some(effects[i].id.clone()), "unknown effect type ${effect_type}")
+            }
+            let exists = false
+            for j in 0..this.rows.len() {
+                if this.rows[j].id == effects[i].id { exists = true }
+            }
+            if !exists {
+                insert_row(mut this, effects[i].clone(), true)
+            }
+        }
+        // A purge runs only after the thread's earlier jobs, so the mark holds until they are done.
+        for i in 0..effects.len() {
+            if (orchestration_v2.support.get_str(effects[i].request.clone(), "type") ?? "") != EFFECT_TYPE_THREAD_CONTENT_PURGE { continue }
+            let thread_id = effects[i].thread_id.clone()
+            for j in 0..this.rows.len() {
+                let row = this.rows[j].clone()
+                if row.thread_id != thread_id { continue }
+                if row.status != STATUS_PENDING && row.status != STATUS_RUNNING { continue }
+                let t = effect_type(row.clone())
+                if t == "scheduled-tasks.cleanup" || t == "terminal.cleanup" || t == "preview.cleanup" || t == "attachment.cleanup" || t == "thread-content.purge" {
+                    this.rows[j].deleted_thread_cleanup = true
+                }
+            }
+        }
+    }
+
+    fn get(this: Self, effect_id: str) -> Option<EffectRecord> {
+        for i in 0..this.rows.len() {
+            if this.rows[i].id == effect_id { return .Some(this.rows[i].clone()) }
+        }
+        .None
+    }
+
+    fn has_unsettled_checkpoint_capture(this: Self, thread_id: str) -> bool {
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.thread_id == thread_id && (row.status == STATUS_PENDING || row.status == STATUS_RUNNING) && effect_type(row.clone()) == EFFECT_TYPE_CHECKPOINT_CAPTURE {
+                return true
+            }
+        }
+        false
+    }
+
+    fn has_pending_restart_continuation(this: Self, thread_id: str) -> bool {
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.thread_id == thread_id && (row.status == STATUS_PENDING || row.status == STATUS_RUNNING) && effect_type(row.clone()) == EFFECT_TYPE_PROVIDER_RUNTIME_CONTINUE {
+                return true
+            }
+        }
+        false
+    }
+
+    fn list_unsettled_steer_effect_ids(this: Self, thread_id: str, message_id: Option<str>) -> Vec<str> {
+        let matches: Vec<EffectRecord> = []
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.thread_id != thread_id { continue }
+            if row.status != STATUS_PENDING && row.status != STATUS_RUNNING { continue }
+            if effect_type(row.clone()) != EFFECT_TYPE_PROVIDER_TURN_STEER { continue }
+            match message_id {
+                .Some(mid) => {
+                    if (orchestration_v2.support.get_str(row.request.clone(), "messageId") ?? "") != mid { continue }
+                },
+                .None => (),
+            }
+            matches.push(row)
+        }
+        sort_rows(matches)
+        let out: Vec<str> = []
+        for i in 0..matches.len() { out.push(matches[i].id.clone()) }
+        out
+    }
+
+    fn list_by_command_id(this: Self, command_id: str) -> Vec<EffectRecord> {
+        let matches: Vec<EffectRecord> = []
+        for i in 0..this.rows.len() {
+            if this.rows[i].command_id == command_id {
+                matches.push(this.rows[i].clone())
+            }
+        }
+        sort_rows(matches)
+        matches
+    }
+
+    fn first_steers(this: Self, thread_id: str, message_ids: Vec<str>) -> Vec<EffectRecord> {
+        if message_ids.len() == 0u64 { return [] }
+        let out: Vec<EffectRecord> = []
+        let seen: Vec<str> = []
+        let ordered = sorted_rows(this.rows.clone())
+        for i in 0..ordered.len() {
+            let row = ordered[i].clone()
+            if row.thread_id != thread_id { continue }
+            if effect_type(row.clone()) != EFFECT_TYPE_PROVIDER_TURN_STEER { continue }
+            let mid = orchestration_v2.support.get_str(row.request.clone(), "messageId") ?? ""
+            if !contains_str(message_ids.clone(), mid.clone()) { continue }
+            if contains_str(seen.clone(), mid.clone()) { continue }
+            seen.push(mid.clone())
+            out.push(row)
+        }
+        out
+    }
+
+    fn cancel_unsettled(mut this: Self, thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str> {
+        let targets: Vec<str> = []
+        if thread_ids.len() == 0u64 {
+            targets.push(thread_id.clone())
+        } else {
+            for i in 0..thread_ids.len() {
+                if !contains_str(targets.clone(), thread_ids[i].clone()) {
+                    targets.push(thread_ids[i].clone())
+                }
+            }
+        }
+        if effect_types.len() == 0u64 || targets.len() == 0u64 { return [] }
+        let now = this.now_ms
+        let out: Vec<str> = []
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if !contains_str(targets.clone(), row.thread_id.clone()) { continue }
+            if row.status != STATUS_PENDING && row.status != STATUS_RUNNING { continue }
+            if !contains_str(effect_types.clone(), effect_type(row.clone())) { continue }
+            this.rows[i].status = STATUS_CANCELLED.clone()
+            this.rows[i].lease_owner = .None
+            this.rows[i].completed_at = .Some(now)
+            this.rows[i].updated_at = now
+            this.rows[i].last_error = .Some(reason.clone())
+            out.push(row.id.clone())
+        }
+        out
+    }
+
+    fn signal_cancellations(mut this: Self, effect_ids: Vec<str>) -> () {
+        for i in 0..effect_ids.len() {
+            let id = effect_ids[i].clone()
+            if !contains_str(this.cancellation_signaled.clone(), id.clone()) {
+                this.cancellation_signaled.push(id.clone())
+            }
+            if !contains_str(this.settled_signaled.clone(), id.clone()) {
+                this.settled_signaled.push(id.clone())
+            }
+        }
+        if effect_ids.len() > 0u64 {
+            notify_lanes(mut this, EFFECT_LANES.to_vec(), effect_ids.len())
+        }
+    }
+
+    fn is_cancellation_signaled(this: Self, effect_id: str) -> bool {
+        contains_str(this.cancellation_signaled.clone(), effect_id.clone())
+    }
+
+    fn clear_cancellation(mut this: Self, effect_id: str) -> () {
+        mark_cancellation_cleared(mut this, effect_id)
+    }
+
+    fn is_settled(this: Self, effect_id: str) -> bool {
+        match impl_get(this, effect_id) {
+            .Some(row) => row.status != STATUS_PENDING && row.status != STATUS_RUNNING,
+            .None => true,
+        }
+    }
+
+    fn reconcile_after_process_loss(mut this: Self) -> (u64, u64) {
+        let now = this.now_ms
+        let requeued: u64 = 0u64
+        let cancelled: u64 = 0u64
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            let t = effect_type(row.clone())
+            if (row.status == STATUS_PENDING || row.status == STATUS_RUNNING) && is_process_bound(t.clone()) {
+                this.rows[i].status = STATUS_CANCELLED.clone()
+                this.rows[i].lease_owner = .None
+                this.rows[i].completed_at = .Some(now)
+                this.rows[i].updated_at = now
+                this.rows[i].last_error = .Some("Cancelled because the server process ended before the effect completed.".clone())
+                cancelled += 1u64
+            } else if row.status == STATUS_RUNNING && is_replay_safe_after_process_loss(t.clone()) {
+                this.rows[i].status = STATUS_PENDING.clone()
+                this.rows[i].lease_owner = .None
+                this.rows[i].available_at = now
+                this.rows[i].updated_at = now
+                this.rows[i].last_error = .Some("Requeued after the previous server process ended.".clone())
+                requeued += 1u64
+            }
+        }
+        if requeued + cancelled > 0u64 {
+            notify_lanes(mut this, EFFECT_LANES.to_vec(), requeued + cancelled)
+        }
+        (requeued, cancelled)
+    }
+
+    fn claim_next(mut this: Self, worker_id: str, lane: Option<EffectLane>, exclude_restart_continuations: bool) -> Option<EffectRecord> {
+        let now = this.now_ms
+        if now < this.last_claim_ms {
+            reschedule_after_clock_set_back(mut this, now)
+        }
+        this.last_claim_ms = now
+        let can_claim_deleted_cleanup = match lane {
+            .None => true,
+            .Some(.Housekeeping) => true,
+            _ => false,
+        }
+        while true {
+            let picked = claimable_index(this.clone(), now, lane, exclude_restart_continuations, true)
+            if picked.is_none() && can_claim_deleted_cleanup {
+                picked = claimable_index(this.clone(), now, lane, exclude_restart_continuations, false)
+            }
+            match picked {
+                .None => return .None,
+                .Some(index) => {
+                    this.rows[index].status = STATUS_RUNNING.clone()
+                    this.rows[index].attempt_count += 1u64
+                    this.rows[index].lease_owner = .Some(worker_id.clone())
+                    this.rows[index].updated_at = now
+                    this.rows[index].last_error = .None
+                    let claimed = this.rows[index].clone()
+                    mark_cancellation_cleared(mut this, claimed.id.clone())
+                    let t = effect_type(claimed.clone())
+                    if !is_known_effect_type(t.clone()) {
+                        // Left running, an unreadable row would block every later effect on its thread.
+                        let this_mut = this
+                        let _ = this_mut.fail(claimed.id.clone(), worker_id.clone(), "This server build cannot decode the ${t} effect.") catch { _ => false }
+                        this = this_mut
+                        continue
+                    }
+                    return .Some(claimed)
+                },
+            }
+        }
+        .None
+    }
+
+    fn next_claimable_at(mut this: Self, lane: Option<EffectLane>) -> Option<i64> {
+        let now = this.now_ms
+        let index = claimable_index(this.clone(), MAX_CLAIM_TIME, lane, false, true)
+        if index.is_none() {
+            index = claimable_index(this.clone(), MAX_CLAIM_TIME, lane, false, false)
+        }
+        match index {
+            .Some(i) => {
+                let row = this.rows[i].clone()
+                if row.updated_at > now {
+                    // Claims cannot see a clock that was set back while the server was down.
+                    reschedule_after_clock_set_back(mut this, now)
+                    let reindex = claimable_index(this.clone(), MAX_CLAIM_TIME, lane, false, true)
+                    if reindex.is_none() {
+                        let fallback = claimable_index(this.clone(), MAX_CLAIM_TIME, lane, false, false)
+                        return match fallback {
+                            .Some(j) => .Some(this.rows[j].available_at),
+                            .None => .None,
+                        }
+                    }
+                    match reindex {
+                        .Some(j) => .Some(this.rows[j].available_at),
+                        .None => .None,
+                    }
+                } else {
+                    .Some(row.available_at)
+                }
+            },
+            .None => .None,
+        }
+    }
+
+    fn set_resend_waiting(mut this: Self, effect_id: str, worker_id: str, waiting: bool) -> bool {
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.id != effect_id || row.status != STATUS_RUNNING { continue }
+            match row.lease_owner {
+                .Some(owner) => if owner != worker_id { continue },
+                .None => continue,
+            }
+            let expected: u64 = if waiting { 1u64 } else { 0u64 }
+            if row.attempt_count != expected { continue }
+            this.rows[i].attempt_count = if waiting { 0u64 } else { 1u64 }
+            return true
+        }
+        false
+    }
+
+    fn succeed(mut this: Self, effect_id: str, worker_id: str) -> bool fails { OutboxError } {
+        let now = this.now_ms
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.id != effect_id || row.status != STATUS_RUNNING { continue }
+            match row.lease_owner {
+                .Some(owner) => if owner != worker_id { continue },
+                .None => continue,
+            }
+            this.rows[i].status = STATUS_SUCCEEDED.clone()
+            this.rows[i].lease_owner = .None
+            this.rows[i].completed_at = .Some(now)
+            this.rows[i].updated_at = now
+            this.rows[i].last_error = .None
+            let settled = this.rows[i].clone()
+            mark_cancellation_cleared(mut this, effect_id.clone())
+            if !contains_str(this.settled_signaled.clone(), effect_id.clone()) {
+                this.settled_signaled.push(effect_id.clone())
+            }
+            wake_after_settling(mut this, settled)
+            return true
+        }
+        false
+    }
+
+    fn retry(mut this: Self, effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool fails { OutboxError } {
+        let now = this.now_ms
+        let available_at = now + std.num.max<i64>(0i64, delay_ms)
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.id != effect_id || row.status != STATUS_RUNNING { continue }
+            match row.lease_owner {
+                .Some(owner) => if owner != worker_id { continue },
+                .None => continue,
+            }
+            this.rows[i].status = STATUS_PENDING.clone()
+            this.rows[i].available_at = available_at
+            this.rows[i].lease_owner = .None
+            this.rows[i].updated_at = now
+            this.rows[i].last_error = .Some(error.clone())
+            mark_cancellation_cleared(mut this, effect_id.clone())
+            notify_lanes(mut this, EFFECT_LANES.to_vec(), 1u64)
+            return true
+        }
+        false
+    }
+
+    fn fail(mut this: Self, effect_id: str, worker_id: str, error: str) -> bool fails { OutboxError } {
+        let now = this.now_ms
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            if row.id != effect_id || row.status != STATUS_RUNNING { continue }
+            match row.lease_owner {
+                .Some(owner) => if owner != worker_id { continue },
+                .None => continue,
+            }
+            this.rows[i].status = STATUS_FAILED.clone()
+            this.rows[i].lease_owner = .None
+            this.rows[i].completed_at = .Some(now)
+            this.rows[i].updated_at = now
+            this.rows[i].last_error = .Some(error.clone())
+            let settled = this.rows[i].clone()
+            mark_cancellation_cleared(mut this, effect_id.clone())
+            if !contains_str(this.settled_signaled.clone(), effect_id.clone()) {
+                this.settled_signaled.push(effect_id.clone())
+            }
+            wake_after_settling(mut this, settled)
+            return true
+        }
+        false
+    }
+
+    fn prune_settled(mut this: Self) -> u64 fails { OutboxError } {
+        let cutoff = this.now_ms - SETTLED_EFFECT_RETENTION_MS
+        let kept: Vec<EffectRecord> = []
+        let pruned: u64 = 0u64
+        for i in 0..this.rows.len() {
+            let row = this.rows[i].clone()
+            let remove = false
+            if (row.status == STATUS_SUCCEEDED || row.status == STATUS_CANCELLED) {
+                match row.completed_at {
+                    .Some(at) => if at < cutoff { remove = true },
+                    .None => (),
+                }
+            }
+            if remove && effect_type(row.clone()) == EFFECT_TYPE_PROVIDER_RUNTIME_CONTINUE {
+                let source_run = orchestration_v2.support.get_str(row.request.clone(), "sourceRunId") ?? ""
+                for j in 0..this.live_recovery_runs.len() {
+                    let (tid, rid) = this.live_recovery_runs[j].clone()
+                    if tid == row.thread_id && rid == source_run {
+                        remove = false
+                    }
+                }
+            }
+            if remove {
+                pruned += 1u64
+            } else {
+                kept.push(row)
+            }
+        }
+        this.rows = kept
+        pruned
+    }
+
+    fn notify_available(mut this: Self, lanes: Vec<EffectLane>, count: u64) -> () {
+        notify_lanes(mut this, lanes, count)
+    }
+
+    fn take_available(mut this: Self, lane: EffectLane) -> bool {
+        for i in 0..this.notifications.len() {
+            if this.notifications[i].0 == lane && this.notifications[i].1 > 0u64 {
+                this.notifications[i].1 -= 1u64
+                return true
+            }
+        }
+        false
+    }
+}
+
+fn impl_get(outbox: MemoryEffectOutbox, effect_id: str) -> Option<EffectRecord> {
+    for i in 0..outbox.rows.len() {
+        if outbox.rows[i].id == effect_id { return .Some(outbox.rows[i].clone()) }
+    }
+    .None
+}
+
+fn sort_rows(rows: Vec<EffectRecord>) -> Vec<EffectRecord> {
+    let out = rows.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev = out[j - 1u64].clone()
+            let after = cur.created_at < prev.created_at || (cur.created_at == prev.created_at && cur.id < prev.id)
+            if !after { break }
+            out[j] = prev
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+fn sorted_rows(rows: Vec<EffectRecord>) -> Vec<EffectRecord> {
+    let out = rows.clone()
+    let n = out.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = out[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            if out[j - 1u64].rowid <= cur.rowid { break }
+            out[j] = out[j - 1u64].clone()
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+/// Inserts a row without schema validation, mirroring a row written by a newer build.
+pub fn insert_raw(mut outbox: MemoryEffectOutbox, effect: PendingEffect) -> () {
+    insert_row(mut outbox, effect, false)
+}

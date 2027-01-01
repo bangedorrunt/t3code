@@ -1,0 +1,777 @@
+namespace orchestration_v2.event_sink_tests
+
+// Ported from apps/server/src/orchestration-v2/EventSink.test.ts (in-memory slice):
+// planned fork rejection, unchanged-row guards, late usage snapshots, command idempotency,
+// rejected commands, question cancellation race, reactor/replay filters, run-current
+// interrupt guard, provider-thread owner guard and atomic commit rollback.
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null(v: std.json.Value) -> bool { orchestration_v2.support.is_null(v) }
+
+fn ev(eid: str, t: str, thread_id: str, occurred_at: str, payload: std.json.Value) -> std.json.Value {
+    obj([
+        ("id", s(eid)),
+        ("type", s(t)),
+        ("threadId", s(thread_id)),
+        ("occurredAt", s(occurred_at)),
+        ("payload", payload.clone()),
+    ])
+}
+
+fn make_thread(id: str, now: str) -> std.json.Value {
+    obj([
+        ("id", s(id)),
+        ("projectId", s("project")),
+        ("title", s("Thread")),
+        ("providerInstanceId", s("codex")),
+        ("modelSelection", obj([("instanceId", s("codex")), ("model", s("gpt-5"))])),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+        ("runtimeMode", s("full-access")),
+        ("interactionMode", s("default")),
+        ("branch", nul()),
+        ("worktreePath", s("/workspace")),
+        ("activeProviderThreadId", nul()),
+        ("lineage", obj([("parentThreadId", nul()), ("relationshipToParent", nul()), ("rootThreadId", s(id))])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+        ("archivedAt", nul()),
+        ("settledOverride", nul()),
+        ("settledAt", nul()),
+        ("snoozedUntil", nul()),
+        ("snoozedAt", nul()),
+        ("lastVisitedAt", nul()),
+        ("deletedAt", nul()),
+        ("tags", list([])),
+    ])
+}
+
+fn make_provider_thread(thread_id: str, pt_id: str, now: str) -> std.json.Value {
+    obj([
+        ("id", s(pt_id)),
+        ("driver", s("codex")),
+        ("providerInstanceId", s("codex")),
+        ("providerSessionId", s("session:test")),
+        ("appThreadId", s(thread_id)),
+        ("threadId", s(thread_id)),
+        ("ownerNodeId", nul()),
+        ("nativeThreadRef", obj([("driver", s("codex")), ("nativeId", s("native:test")), ("strength", s("strong"))])),
+        ("nativeConversationHeadRef", nul()),
+        ("status", s("active")),
+        ("firstRunOrdinal", n(1i64)),
+        ("lastRunOrdinal", n(1i64)),
+        ("handoffIds", list([])),
+        ("pendingBackgroundTasks", list([])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+    ])
+}
+
+fn make_run(thread_id: str, run_id: str, now: str, status: str, active_attempt: str, pt_id: str) -> std.json.Value {
+    obj([
+        ("id", s(run_id)),
+        ("threadId", s(thread_id)),
+        ("ordinal", n(1i64)),
+        ("providerInstanceId", s("codex")),
+        ("modelSelection", obj([("instanceId", s("codex")), ("model", s("gpt-5"))])),
+        ("providerThreadId", s(pt_id)),
+        ("userMessageId", s("message:run")),
+        ("rootNodeId", s("node:run")),
+        ("activeAttemptId", s(active_attempt)),
+        ("status", s(status)),
+        ("requestedAt", s(now)),
+        ("startedAt", s(now)),
+        ("completedAt", nul()),
+        ("checkpointId", nul()),
+        ("contextHandoffId", nul()),
+    ])
+}
+
+fn make_turn_item(thread_id: str, item_id: str, now: str, item_type: str, status: str, run_id: Option<str>) -> std.json.Value {
+    let run_value = match run_id.clone() {
+        .Some(v) => s(v),
+        .None => nul(),
+    }
+    obj([
+        ("id", s(item_id)),
+        ("threadId", s(thread_id)),
+        ("runId", run_value),
+        ("nodeId", s("node:item")),
+        ("type", s(item_type)),
+        ("status", s(status)),
+        ("title", s("Item")),
+        ("ordinal", n(1i64)),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+        ("completedAt", nul()),
+    ])
+}
+
+fn thread_created(eid: str, thread: std.json.Value, now: str) -> std.json.Value {
+    ev(eid, "thread.created", jstr(thread.clone(), "id"), now, thread)
+}
+
+fn provider_thread_updated(eid: str, thread_id: str, pt: std.json.Value, now: str, run_id: Option<str>) -> std.json.Value {
+    let event = ev(eid, "provider-thread.updated", thread_id, now, pt)
+    match run_id {
+        .Some(v) => orchestration_v2.support.set_key(event, "runId", s(v)),
+        .None => event,
+    }
+}
+
+fn run_event(eid: str, t: str, run_payload: std.json.Value, now: str) -> std.json.Value {
+    ev(eid, t, jstr(run_payload.clone(), "threadId"), now, run_payload)
+}
+
+fn turn_item_event(eid: str, item: std.json.Value, now: str) -> std.json.Value {
+    ev(eid, "turn-item.updated", jstr(item.clone(), "threadId"), now, item)
+}
+
+fn now_ms(now: str) -> i64 {
+    orchestration_v2.support.parse_iso(now) ?? 0i64
+}
+
+test "rejects a planned fork whose source was deleted before it committed" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let source = make_thread("fork-source", now)
+    let created = sink.write(orchestration_v2.event_sink.write_input([thread_created("source-created", source.clone(), now)]))?
+    assert created.len() == 1u64
+    let target_thread = orchestration_v2.support.set_key(source.clone(), "id", s("fork-target"))
+    let target_thread = orchestration_v2.support.set_key(target_thread, "forkedFrom", obj([
+        ("type", s("run")), ("threadId", s("fork-source")), ("runId", s("run")),
+    ]))
+    let deleted_payload = orchestration_v2.support.set_key(source.clone(), "deletedAt", s(now))
+    let deleted = sink.write(orchestration_v2.event_sink.write_input([
+        ev("source-deleted", "thread.deleted", "fork-source", now, deleted_payload),
+    ]))?
+    assert deleted.len() == 1u64
+    let planned = orchestration_v2.event_sink.command_input(
+        "fork".clone(), "fork-target".clone(), "thread.fork".clone(), now.clone(),
+        [thread_created("fork-created", target_thread, now)], [],
+    )
+    let rejected = sink.commit_command(planned.clone())?
+    assert rejected.receipt.status == "rejected"
+    assert !rejected.committed
+    let replayed = sink.commit_command(planned)?
+    assert !replayed.committed
+    assert replayed.receipt.command_id == rejected.receipt.command_id
+    assert replayed.receipt.status == rejected.receipt.status
+    assert replayed.receipt.result_sequence == rejected.receipt.result_sequence
+    assert replayed.receipt.accepted_at == rejected.receipt.accepted_at
+    let missing: Result<std.json.Value, orchestration_v2.projection_store.ProjectionStoreError> = try {
+        .Ok(sink.projections.get_thread("fork-target".clone())?)
+    } catch { e => .Err(e) }
+    match missing {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == "thread_not_found",
+    }
+}
+
+test "guards sparse provider rows without ignoring changes or unknown fields" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread = make_thread("guard", now)
+    let empty = make_provider_thread("guard", "guard-source", now)
+    let with_tasks = orchestration_v2.support.set_key(empty.clone(), "pendingBackgroundTasks", list([
+        obj([("taskId", s("work")), ("kind", s("background_task"))]),
+    ]))
+    let written = sink.write(orchestration_v2.event_sink.write_input([
+        thread_created("create", thread, now),
+        provider_thread_updated("source", "guard", with_tasks, now, Option.None),
+    ]))?
+    assert written.len() == 2u64
+    let f = orchestration_v2.projection_store.record_filter()
+    f.provider_thread_ids = ["guard-source".clone()]
+    let records = sink.projections.get_thread_records("guard".clone(), ["providerThreads".clone()], f)?
+    let pts = orchestration_v2.support.get_list(records, "providerThreads")
+    assert pts.len() == 1u64
+    let expected = pts[0].clone()
+
+    // Simulate SQL-row drift: an unknown field, a nested nativeMetadata field, a task field.
+    let idx = match orchestration_v2.projection_store.find_projection_index(sink.projections.projections.clone(), "guard".clone()) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let base_projection = sink.projections.projections[idx].clone()
+    let base_pt = orchestration_v2.support.find_by_id(orchestration_v2.support.get_list(base_projection.clone(), "providerThreads"), "guard-source".clone()) ?? nul()
+
+    let tampered_future = orchestration_v2.support.set_key(base_pt.clone(), "future", s("new"))
+    sink.projections.projections[idx] = orchestration_v2.support.set_key(
+        base_projection.clone(), "providerThreads",
+        list(orchestration_v2.support.upsert_by_id(orchestration_v2.support.get_list(base_projection.clone(), "providerThreads"), tampered_future)),
+    )
+    assert !(sink.write_if_provider_thread_unchanged(expected.clone(), [
+        provider_thread_updated("cleared-2", "guard", empty.clone(), now, Option.None),
+    ])?.committed)
+
+    let meta = orchestration_v2.support.set_key(obj([("title", s("new"))]), "title", s("new"))
+    let tampered_meta = orchestration_v2.support.set_key(base_pt.clone(), "nativeMetadata", meta)
+    sink.projections.projections[idx] = orchestration_v2.support.set_key(
+        base_projection.clone(), "providerThreads",
+        list(orchestration_v2.support.upsert_by_id(orchestration_v2.support.get_list(base_projection.clone(), "providerThreads"), tampered_meta)),
+    )
+    assert !(sink.write_if_provider_thread_unchanged(expected.clone(), [
+        provider_thread_updated("cleared-3", "guard", empty.clone(), now, Option.None),
+    ])?.committed)
+
+    let tampered_tasks = orchestration_v2.support.set_key(base_pt.clone(), "pendingBackgroundTasks", list([
+        obj([("taskId", s("work")), ("kind", s("new"))]),
+    ]))
+    sink.projections.projections[idx] = orchestration_v2.support.set_key(
+        base_projection.clone(), "providerThreads",
+        list(orchestration_v2.support.upsert_by_id(orchestration_v2.support.get_list(base_projection.clone(), "providerThreads"), tampered_tasks)),
+    )
+    assert !(sink.write_if_provider_thread_unchanged(expected.clone(), [
+        provider_thread_updated("cleared-4", "guard", empty.clone(), now, Option.None),
+    ])?.committed)
+
+    sink.projections.projections[idx] = base_projection.clone()
+    let cleared_final = sink.write_if_provider_thread_unchanged(expected, [
+        provider_thread_updated("cleared-5", "guard", empty, now, Option.None),
+    ])?
+    assert cleared_final.committed
+}
+
+test "keeps usage reported after a turn settled over the run's older snapshots" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let base_ms = now_ms(now)
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(base_ms)
+    let thread = make_thread("late-usage-thread", now)
+    let _ = sink.write(orchestration_v2.event_sink.write_input([thread_created("late-created", thread, now)]))?
+    let pt_base = obj([
+        ("id", s("late-usage-provider-thread")),
+        ("driver", s("acp")),
+        ("providerInstanceId", s("acp")),
+        ("providerSessionId", s("session:acp")),
+        ("appThreadId", s("late-usage-thread")),
+        ("threadId", s("late-usage-thread")),
+        ("ownerNodeId", nul()),
+        ("nativeThreadRef", nul()),
+        ("nativeConversationHeadRef", nul()),
+        ("status", s("active")),
+        ("firstRunOrdinal", n(1i64)),
+        ("lastRunOrdinal", n(1i64)),
+        ("handoffIds", list([])),
+        ("pendingBackgroundTasks", list([])),
+        ("contextUsage", obj([("usedTokens", n(22468i64))])),
+        ("nativeMetadata", obj([("deliveredInstructions", obj([("nativeThreadId", s("late-usage-native")), ("instructions", s("digest"))]))])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+    ])
+    // report-first
+    let pt = orchestration_v2.support.set_key(pt_base.clone(), "id", s("report-first"))
+    let report = orchestration_v2.support.set_key(pt.clone(), "status", s("idle"))
+    let report = orchestration_v2.support.set_key(report, "contextUsage", obj([("usedTokens", n(22521i64))]))
+    let report = orchestration_v2.support.set_key(report, "nativeMetadata", nul())
+    let report = orchestration_v2.support.set_key(report, "updatedAt", s(ts_add(base_ms, 11i64)))
+    let active = orchestration_v2.support.set_key(pt.clone(), "updatedAt", s(now))
+    let closing = orchestration_v2.support.set_key(pt.clone(), "updatedAt", s(ts_add(base_ms, 10i64)))
+    let settled_pt = orchestration_v2.support.set_key(pt.clone(), "status", s("idle"))
+    let settled_pt = orchestration_v2.support.set_key(settled_pt, "updatedAt", s(ts_add(base_ms, 15i64)))
+
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rf-report", "late-usage-thread", report, ts_add(base_ms, 11i64), Option.None),
+    ]))?
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rf-active", "late-usage-thread", active.clone(), ts_add(base_ms, 11i64), Option.Some("late-usage-run".clone())),
+    ]))?
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rf-closing", "late-usage-thread", closing.clone(), ts_add(base_ms, 10i64), Option.Some("late-usage-run".clone())),
+    ]))?
+    let mut_settle = orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rf-settle", "late-usage-thread", settled_pt.clone(), ts_add(base_ms, 15i64), Option.None),
+    ])
+    mut_settle.keep_stored_context_usage = true
+    let _ = sink.write_with_effects(mut_settle)?
+    let stored_first = provider_thread_in(sink, "report-first")
+    assert (orchestration_v2.support.get_i64(jget(stored_first.clone(), "contextUsage"), "usedTokens") ?? 0i64) == 22521i64
+    assert is_null(jget(jget(stored_first, "nativeMetadata"), "deliveredInstructions"))
+
+    // report-last
+    let pt2 = orchestration_v2.support.set_key(pt_base.clone(), "id", s("report-last"))
+    let report2 = orchestration_v2.support.set_key(pt2.clone(), "status", s("idle"))
+    let report2 = orchestration_v2.support.set_key(report2, "contextUsage", obj([("usedTokens", n(22521i64))]))
+    let report2 = orchestration_v2.support.set_key(report2, "nativeMetadata", nul())
+    let report2 = orchestration_v2.support.set_key(report2, "updatedAt", s(ts_add(base_ms, 11i64)))
+    let active2 = orchestration_v2.support.set_key(pt2.clone(), "updatedAt", s(now))
+    let closing2 = orchestration_v2.support.set_key(pt2.clone(), "updatedAt", s(ts_add(base_ms, 10i64)))
+    let settled2 = orchestration_v2.support.set_key(pt2.clone(), "status", s("idle"))
+    let settled2 = orchestration_v2.support.set_key(settled2, "updatedAt", s(ts_add(base_ms, 15i64)))
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rl-active", "late-usage-thread", active2, ts_add(base_ms, 11i64), Option.Some("late-usage-run".clone())),
+    ]))?
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rl-closing", "late-usage-thread", closing2, ts_add(base_ms, 10i64), Option.Some("late-usage-run".clone())),
+    ]))?
+    let mut_settle2 = orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rl-settle", "late-usage-thread", settled2, ts_add(base_ms, 15i64), Option.None),
+    ])
+    mut_settle2.keep_stored_context_usage = true
+    let _ = sink.write_with_effects(mut_settle2)?
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("rl-report", "late-usage-thread", report2, ts_add(base_ms, 11i64), Option.None),
+    ]))?
+    let stored_last = provider_thread_in(sink, "report-last")
+    assert (orchestration_v2.support.get_i64(jget(stored_last.clone(), "contextUsage"), "usedTokens") ?? 0i64) == 22521i64
+
+    // compacted: the closing snapshot resets usage in the same tick as the run's last update.
+    let pt3 = orchestration_v2.support.set_key(pt_base.clone(), "id", s("compacted"))
+    let closing3 = orchestration_v2.support.set_key(pt3.clone(), "updatedAt", s(ts_add(base_ms, 10i64)))
+    let reset = orchestration_v2.support.set_key(pt3.clone(), "contextUsage", nul())
+    let reset = orchestration_v2.support.set_key(reset, "updatedAt", s(ts_add(base_ms, 10i64)))
+    let settled3 = orchestration_v2.support.set_key(pt3.clone(), "status", s("idle"))
+    let settled3 = orchestration_v2.support.set_key(settled3, "updatedAt", s(ts_add(base_ms, 15i64)))
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("cp-closing", "late-usage-thread", closing3, ts_add(base_ms, 10i64), Option.Some("late-usage-run".clone())),
+    ]))?
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        provider_thread_updated("cp-reset", "late-usage-thread", reset, ts_add(base_ms, 10i64), Option.Some("late-usage-run".clone())),
+    ]))?
+    let mut_settle3 = orchestration_v2.event_sink.write_input([
+        provider_thread_updated("cp-settle", "late-usage-thread", settled3, ts_add(base_ms, 15i64), Option.None),
+    ])
+    mut_settle3.keep_stored_context_usage = true
+    let _ = sink.write_with_effects(mut_settle3)?
+    let stored_compacted = provider_thread_in(sink, "compacted")
+    assert is_null(jget(stored_compacted, "contextUsage"))
+}
+
+fn ts_add(base_ms: i64, offset_ms: i64) -> str {
+    orchestration_v2.support.format_iso(base_ms + offset_ms)
+}
+
+fn provider_thread_in(sink: orchestration_v2.event_sink.MemoryEventSink, pt_id: str) -> std.json.Value {
+    let f = orchestration_v2.projection_store.record_filter()
+    f.provider_thread_ids = [pt_id.clone()]
+    let records = sink.projections.get_thread_records("late-usage-thread".clone(), ["providerThreads".clone()], f) ?? nul()
+    let pts = orchestration_v2.support.get_list(records, "providerThreads")
+    if pts.len() > 0u64 { pts[0].clone() } else { nul() }
+}
+
+test "skips a project command's pre-commit write when a thread command owns its id" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let rejected = sink.commit_rejected_command(orchestration_v2.event_sink.RejectedCommandInput {
+        command_id: "shared-command".clone(),
+        thread_id: "thread".clone(),
+        command_type: "thread.archive".clone(),
+        rejected_at: now.clone(),
+        error: "rejected".clone(),
+    })?
+    assert rejected.status == "rejected"
+    let result: Result<orchestration_v2.event_sink.ProjectCommandResult, orchestration_v2.event_sink.EventSinkError> = try {
+        .Ok(sink.commit_project_command(orchestration_v2.event_sink.ProjectCommandInput {
+            command_id: "shared-command".clone(),
+            project_id: "project".clone(),
+            command_type: "project.create".clone(),
+            accepted_at: now.clone(),
+            event: obj([("type", s("project.created")), ("projectId", s("project"))]),
+        })?)
+    } catch { e => .Err(e) }
+    match result {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.detail.contains("thread command"),
+    }
+}
+
+test "drops a turn-end cancellation of a question answered after the terminal read it" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread_id = "question-race"
+    let thread = make_thread(thread_id, now)
+    let _ = sink.write(orchestration_v2.event_sink.write_input([thread_created("q-thread", thread, now)]))?
+    let request_base = obj([
+        ("id", s("request:question-race")),
+        ("nodeId", s("node:question-race")),
+        ("providerTurnId", s("provider-turn:question-race")),
+        ("nativeRequestRef", nul()),
+        ("kind", s("user_input")),
+        ("status", s("pending")),
+        ("responseCapability", obj([("type", s("live")), ("providerSessionId", s("provider-session:question-race"))])),
+        ("createdAt", s(now)),
+        ("resolvedAt", nul()),
+    ])
+    let node_base = obj([
+        ("id", s("node:question-race")),
+        ("threadId", s(thread_id)),
+        ("runId", nul()),
+        ("parentNodeId", nul()),
+        ("kind", s("user_input_request")),
+        ("status", s("waiting")),
+        ("providerThreadId", s("provider-thread:question-race")),
+        ("providerTurnId", s("provider-turn:question-race")),
+        ("runtimeRequestId", s("request:question-race")),
+        ("completedAt", nul()),
+    ])
+    let item_base = obj([
+        ("id", s("item:question-race")),
+        ("threadId", s(thread_id)),
+        ("runId", nul()),
+        ("nodeId", s("node:question-race")),
+        ("providerThreadId", s("provider-thread:question-race")),
+        ("providerTurnId", s("provider-turn:question-race")),
+        ("type", s("user_input_request")),
+        ("status", s("waiting")),
+        ("title", s("Which option?")),
+        ("completedAt", nul()),
+        ("requestId", s("request:question-race")),
+        ("questions", list([])),
+    ])
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        ev("q-pending-1", "runtime-request.updated", thread_id, now, request_base.clone()),
+        ev("q-pending-2", "node.updated", thread_id, now, node_base.clone()),
+        ev("q-pending-3", "turn-item.updated", thread_id, now, item_base.clone()),
+    ]))?
+    let resolved_request = orchestration_v2.support.set_key(request_base.clone(), "status", s("resolved"))
+    let resolved_request = orchestration_v2.support.set_key(resolved_request, "resolvedAt", s(now))
+    let completed_node = orchestration_v2.support.set_key(node_base.clone(), "status", s("completed"))
+    let completed_node = orchestration_v2.support.set_key(completed_node, "completedAt", s(now))
+    let completed_item = orchestration_v2.support.set_key(item_base.clone(), "status", s("completed"))
+    let completed_item = orchestration_v2.support.set_key(completed_item, "completedAt", s(now))
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        ev("q-resolved-1", "runtime-request.updated", thread_id, now, resolved_request),
+        ev("q-resolved-2", "node.updated", thread_id, now, completed_node),
+        ev("q-resolved-3", "turn-item.updated", thread_id, now, completed_item),
+    ]))?
+    let cancelled_request = orchestration_v2.support.set_key(request_base.clone(), "status", s("cancelled"))
+    let cancelled_request = orchestration_v2.support.set_key(cancelled_request, "resolvedAt", s(now))
+    let cancelled_node = orchestration_v2.support.set_key(node_base.clone(), "status", s("cancelled"))
+    let cancelled_node = orchestration_v2.support.set_key(cancelled_node, "completedAt", s(now))
+    let cancelled_item = orchestration_v2.support.set_key(item_base.clone(), "status", s("cancelled"))
+    let cancelled_item = orchestration_v2.support.set_key(cancelled_item, "completedAt", s(now))
+    let mut_input = orchestration_v2.event_sink.write_input([
+        ev("q-cancel-1", "runtime-request.updated", thread_id, now, cancelled_request),
+        ev("q-cancel-2", "node.updated", thread_id, now, cancelled_node),
+        ev("q-cancel-3", "turn-item.updated", thread_id, now, cancelled_item),
+    ])
+    mut_input.guard_pending_request_cancellations = true
+    let stored = sink.write(mut_input)?
+    assert stored.len() == 0u64
+    let projection = sink.projections.get_thread_projection(thread_id.clone())?
+    let requests = orchestration_v2.support.get_list(projection.clone(), "runtimeRequests")
+    assert jstr(requests[0].clone(), "status") == "resolved"
+    let nodes = orchestration_v2.support.get_list(projection.clone(), "nodes")
+    assert jstr(nodes[0].clone(), "status") == "completed"
+    let items = orchestration_v2.support.get_list(projection, "turnItems")
+    assert jstr(items[0].clone(), "status") == "completed"
+}
+
+test "keeps a recorded answer when a resolved question arrives without one" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread_id = "answer-thread"
+    let _ = sink.write(orchestration_v2.event_sink.write_input([thread_created("a-thread", make_thread(thread_id, now), now)]))?
+    let request = obj([
+        ("id", s("request:answer")),
+        ("nodeId", s("node:answer")),
+        ("providerTurnId", s("provider-turn:answer")),
+        ("nativeRequestRef", nul()),
+        ("kind", s("user_input")),
+        ("status", s("pending")),
+        ("answers", obj([("Which?", obj([("answers", list([s("A")]))]))])),
+        ("responseCapability", obj([("type", s("live")), ("providerSessionId", s("session:answer"))])),
+        ("createdAt", s(now)),
+        ("resolvedAt", nul()),
+    ])
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        ev("a-request", "runtime-request.updated", thread_id, now, request),
+    ]))?
+    let resolved = obj([
+        ("id", s("request:answer")),
+        ("nodeId", s("node:answer")),
+        ("providerTurnId", s("provider-turn:answer")),
+        ("nativeRequestRef", nul()),
+        ("kind", s("user_input")),
+        ("status", s("resolved")),
+        ("responseCapability", obj([("type", s("live")), ("providerSessionId", s("session:answer"))])),
+        ("createdAt", s(now)),
+        ("resolvedAt", s(now)),
+    ])
+    let stored = sink.write(orchestration_v2.event_sink.write_input([
+        ev("a-resolve", "runtime-request.updated", thread_id, now, resolved),
+    ]))?
+    assert stored.len() == 1u64
+    let projection = sink.projections.get_thread_projection(thread_id.clone())?
+    let requests = orchestration_v2.support.get_list(projection, "runtimeRequests")
+    assert !is_null(jget(requests[0].clone(), "answers"))
+}
+
+test "refuses a run-current write once an unpaired interrupt request is stored" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread_id = "thread:foundation-interrupt-guard"
+    let run_id = "run:foundation-interrupt-guard"
+    let attempt_id = "run-attempt:foundation-interrupt-guard"
+    let request_id = "turn-item:foundation-interrupt-guard:request"
+    let result_id = "turn-item:foundation-interrupt-guard:result"
+    let run_payload = make_run(thread_id, run_id, now, "running", attempt_id, "provider-thread:guard")
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        thread_created("g-thread", make_thread(thread_id, now), now),
+        run_event("g-run", "run.created", run_payload.clone(), now),
+    ]))?
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        turn_item_event("g-request", make_turn_item(thread_id, request_id, now, "run_interrupt_request", "pending", Option.Some(run_id.clone())), now),
+    ]))?
+    let waiting = orchestration_v2.support.set_key(run_payload.clone(), "status", s("waiting"))
+    let mut_input = orchestration_v2.event_sink.run_current_input(
+        thread_id.clone(), run_id.clone(), attempt_id.clone(), "running".clone(),
+        [run_event("g-waiting-refused", "run.updated", waiting.clone(), now)],
+    )
+    mut_input.unless_interrupt_requested = Option.Some((request_id.clone(), result_id.clone()))
+    let refused = sink.write_if_run_current(mut_input.clone())?
+    assert !refused.committed
+    assert refused.stored_events.len() == 0u64
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        turn_item_event("g-result", make_turn_item(thread_id, result_id, now, "run_interrupt_result", "completed", Option.Some(run_id.clone())), now),
+    ]))?
+    mut_input.events = [run_event("g-waiting-paired", "run.updated", waiting, now)]
+    let paired = sink.write_if_run_current(mut_input)?
+    assert paired.committed
+}
+
+test "guards post-terminal provider-thread writes by attempt and run ordinal" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread_id = "thread:foundation-provider-thread-owner"
+    let run_id = "run:foundation-provider-thread-owner"
+    let attempt_id = "attempt:foundation-provider-thread-owner"
+    let replacement_attempt = "attempt:foundation-provider-thread-owner:replacement"
+    let pt_id = "provider-thread:foundation-provider-thread-owner"
+    let run_payload = make_run(thread_id, run_id, now, "completed", attempt_id, pt_id)
+    let base_pt = orchestration_v2.support.set_key(make_provider_thread(thread_id, pt_id, now), "pendingBackgroundTasks", list([
+        obj([("taskId", s("bg-owner")), ("description", s("sleep 20")), ("kind", s("command"))]),
+    ]))
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        thread_created("o-thread", make_thread(thread_id, now), now),
+        run_event("o-run", "run.created", run_payload.clone(), now),
+        provider_thread_updated("o-pt", thread_id, base_pt.clone(), now, Option.None),
+    ]))?
+    let cleared_pt = orchestration_v2.support.set_key(base_pt.clone(), "pendingBackgroundTasks", list([]))
+    let owned_clear = sink.write_if_provider_thread_owner(orchestration_v2.event_sink.owner_input(
+        pt_id.clone(), run_id.clone(), attempt_id.clone(), 1i64,
+        [provider_thread_updated("o-clear", thread_id, cleared_pt, now, Option.None)],
+    ))?
+    assert owned_clear.committed
+    assert owned_clear.stored_events.len() == 1u64
+
+    let after_replacement = "2027-01-01T00:00:05.000Z"
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        run_event("o-replacement", "run.updated",
+            orchestration_v2.support.set_key(orchestration_v2.support.set_key(run_payload.clone(), "activeAttemptId", s(replacement_attempt)),
+                "status", s("running")), after_replacement),
+    ]))?
+    let superseded_pt = orchestration_v2.support.set_key(base_pt.clone(), "status", s("active"))
+    let superseded_pt = orchestration_v2.support.set_key(superseded_pt, "pendingBackgroundTasks", list([
+        obj([("taskId", s("bg-superseded")), ("description", s("should not land")), ("kind", s("command"))]),
+    ]))
+    let superseded_pt = orchestration_v2.support.set_key(superseded_pt, "updatedAt", s(after_replacement))
+    let superseded = sink.write_if_provider_thread_owner(orchestration_v2.event_sink.owner_input(
+        pt_id.clone(), run_id.clone(), attempt_id.clone(), 1i64,
+        [provider_thread_updated("o-superseded", thread_id, superseded_pt, after_replacement, Option.Some(replacement_attempt.clone()))],
+    ))?
+    assert !superseded.committed
+    assert superseded.stored_events.len() == 0u64
+
+    let completed_replacement = orchestration_v2.support.set_key(run_payload.clone(), "activeAttemptId", s(replacement_attempt))
+    let newer_pt = orchestration_v2.support.set_key(base_pt.clone(), "lastRunOrdinal", n(2i64))
+    let newer_pt = orchestration_v2.support.set_key(newer_pt, "status", s("active"))
+    let newer_pt = orchestration_v2.support.set_key(newer_pt, "pendingBackgroundTasks", list([]))
+    let newer_pt = orchestration_v2.support.set_key(newer_pt, "updatedAt", s(after_replacement))
+    let _ = sink.write(orchestration_v2.event_sink.write_input([
+        run_event("o-replacement-completed", "run.updated", completed_replacement, after_replacement),
+        provider_thread_updated("o-newer-run", thread_id, newer_pt, after_replacement, Option.Some(replacement_attempt.clone())),
+    ]))?
+    let stale = sink.write_if_provider_thread_owner(orchestration_v2.event_sink.owner_input(
+        pt_id.clone(), run_id.clone(), replacement_attempt.clone(), 1i64,
+        [provider_thread_updated("o-stale", thread_id, base_pt, after_replacement, Option.Some(replacement_attempt.clone()))],
+    ))?
+    assert !stale.committed
+    assert stale.stored_events.len() == 0u64
+    let projection = sink.projections.get_thread_projection(thread_id.clone())?
+    let pts = orchestration_v2.support.get_list(projection, "providerThreads")
+    assert pts.len() == 1u64
+    assert (orchestration_v2.support.get_i64(pts[0].clone(), "lastRunOrdinal") ?? 0i64) == 2i64
+    assert jstr(pts[0].clone(), "status") == "active"
+    assert orchestration_v2.support.get_list(pts[0].clone(), "pendingBackgroundTasks").len() == 0u64
+}
+
+test "commits commands and multi-event writes in one atomic round trip" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread_id = "thread:batch-commit"
+    let pt_id = "provider-thread:batch-commit"
+    let thread = make_thread(thread_id, now)
+    let thread = orchestration_v2.support.set_key(thread, "title", s("Keep Me"))
+    let thread = orchestration_v2.support.set_key(thread, "branch", s("feat/keep-branch"))
+    let _ = sink.write(orchestration_v2.event_sink.write_input([thread_created("b-init", thread, now)]))?
+    let pt = make_provider_thread(thread_id, pt_id, now)
+    let effect1 = orchestration_v2.effect_outbox.pending_effect(
+        "effect:batch-commit:1".clone(), "command:batch-commit:1".clone(), thread_id.clone(),
+        obj([("type", s("terminal.cleanup"))]),
+    )
+    let effect2 = orchestration_v2.effect_outbox.pending_effect(
+        "effect:batch-commit:2".clone(), "command:batch-commit:1".clone(), thread_id.clone(),
+        obj([("type", s("preview.cleanup"))]),
+    )
+    let command = orchestration_v2.event_sink.command_input(
+        "command:batch-commit:1".clone(), thread_id.clone(), "thread.turn.start".clone(), now.clone(),
+        [provider_thread_updated("b-pt", thread_id, pt.clone(), now, Option.None)],
+        [effect1.clone(), effect2.clone()],
+    )
+    let res = sink.commit_command(command.clone())?
+    assert res.committed
+    assert res.stored_events.len() == 1u64
+    let dup = sink.commit_command(orchestration_v2.event_sink.command_input(
+        "command:batch-commit:1".clone(), thread_id.clone(), "thread.turn.start".clone(), now.clone(),
+        [provider_thread_updated("b-pt-dup", thread_id, pt.clone(), now, Option.None)], [],
+    ))?
+    assert !dup.committed
+    assert dup.receipt.result_sequence == res.receipt.result_sequence
+    assert dup.stored_events.len() == res.stored_events.len()
+    assert sink.outbox.get("effect:batch-commit:1".clone()).is_some()
+    assert sink.outbox.get("effect:batch-commit:2".clone()).is_some()
+    let stored_receipt = match sink.receipts.get_by_command_id("command:batch-commit:1".clone())? {
+        .Some(r) => r,
+        .None => orchestration_v2.command_receipt_store.CommandReceipt {
+            command_id: "".clone(), thread_id: "".clone(), command_type: "".clone(), accepted_at: 0i64,
+            result_sequence: 0u64, status: "".clone(), error: Option.None,
+        },
+    }
+    assert stored_receipt.result_sequence == res.receipt.result_sequence
+
+    let later = "2027-01-01T00:00:05.000Z"
+    let effect3 = orchestration_v2.effect_outbox.pending_effect(
+        "effect:batch-commit:3".clone(), "command:batch-commit:write".clone(), thread_id.clone(),
+        obj([("type", s("preview.cleanup"))]),
+    )
+    let write_res = sink.write_with_effects(orchestration_v2.event_sink.WriteInput {
+        events: [
+            provider_thread_updated("b-pt2", thread_id, pt.clone(), later, Option.None),
+            run_event("b-run", "run.created", make_run(thread_id, "run:batch-commit:1", later, "running", "attempt:b", pt_id), later),
+        ],
+        effects: [effect3.clone()],
+        command_id: Option.None,
+        guard_pending_request_cancellations: false,
+        keep_stored_context_usage: false,
+        update_delegated_completion_only: false,
+        only_if: true,
+        unless_native_thread_owned: Option.None,
+    })?
+    assert write_res.len() == 2u64
+    assert sink.outbox.get("effect:batch-commit:3".clone()).is_some()
+    let stored_thread = sink.projections.get_thread(thread_id.clone())?
+    assert jstr(stored_thread.clone(), "activeProviderThreadId") == pt_id
+    assert jstr(stored_thread.clone(), "title") == "Keep Me"
+    assert jstr(stored_thread.clone(), "branch") == "feat/keep-branch"
+
+    // A failing outbox write rolls back the event, its projection and the receipt.
+    let failed_cmd = "command:batch-commit:fail"
+    let failed_pt = "provider-thread:batch-commit:fail"
+    let bad_effect = orchestration_v2.effect_outbox.pending_effect(
+        "effect:batch-commit:fail".clone(), failed_cmd.clone(), thread_id.clone(),
+        obj([("type", s("future.effect"))]),
+    )
+    let failed: Result<orchestration_v2.event_sink.CommandResult, orchestration_v2.event_sink.EventSinkError> = try {
+        .Ok(sink.commit_command(orchestration_v2.event_sink.command_input(
+            failed_cmd.clone(), thread_id.clone(), "thread.turn.start".clone(), later.clone(),
+            [provider_thread_updated("b-pt-fail", thread_id, make_provider_thread(thread_id, failed_pt, later), later, Option.None)],
+            [bad_effect],
+        ))?)
+    } catch { e => .Err(e) }
+    match failed {
+        .Ok(_) => assert false,
+        .Err(_) => (),
+    }
+    let after = sink.projections.get_thread(thread_id.clone())?
+    assert jstr(after, "activeProviderThreadId") == pt_id
+    assert sink.receipts.get_by_command_id(failed_cmd.clone())?.is_none()
+    assert sink.read_by_command_id(failed_cmd)?.len() == 0u64
+}
+
+test "filters worker replay by thread, type and reactor" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let sink = orchestration_v2.event_sink.MemoryEventSink.new(now_ms(now))
+    let thread_id = "thread:filtered-worker"
+    let other_id = "thread:filtered-worker-other"
+    let thread = make_thread(thread_id, now)
+    let other = make_thread(other_id, now)
+    let run_payload = make_run(thread_id, "run:filtered-worker", now, "running", "attempt:w", "provider-thread:w")
+    let other_run = make_run(other_id, "run:filtered-worker-other", now, "running", "attempt:wo", "provider-thread:wo")
+    let history = sink.write(orchestration_v2.event_sink.write_input([
+        thread_created("event:w:created", thread, now),
+        thread_created("event:w:other", other, now),
+        run_event("event:w:history", "run.updated", run_payload.clone(), now),
+        run_event("event:w:other-history", "run.updated", other_run.clone(), now),
+    ]))?
+    assert history.len() == 4u64
+    let mut_input = orchestration_v2.event_sink.stream_input()
+    mut_input.thread_id = Option.Some(thread_id.clone())
+    mut_input.event_type = Option.Some("run.updated".clone())
+    let filtered = sink.stream(mut_input.clone())?
+    assert filtered.len() == 1u64
+    assert filtered[0].sequence == history[2].sequence
+
+    let mut_more = orchestration_v2.event_sink.stream_input()
+    mut_more.thread_id = Option.Some(thread_id.clone())
+    mut_more.event_type = Option.Some("run.updated".clone())
+    mut_more.after_sequence = history[2].sequence
+    let mut_live_run = orchestration_v2.support.set_key(run_payload, "status", s("interrupted"))
+    let mut_other_live = orchestration_v2.support.set_key(other_run, "status", s("interrupted"))
+    let live = sink.write(orchestration_v2.event_sink.write_input([
+        run_event("event:w:live:1", "run.updated", mut_live_run, now),
+        run_event("event:w:other-live", "run.updated", mut_other_live, now),
+        run_event("event:w:live:2", "run.updated", orchestration_v2.support.set_key(make_run(thread_id, "run:filtered-worker", now, "failed", "attempt:w", "provider-thread:w"), "ordinal", n(2i64)), now),
+    ]))?
+    let next = sink.stream(mut_more)?
+    assert next.len() == 2u64
+    assert next[0].sequence == live[0].sequence
+    assert next[1].sequence == live[2].sequence
+
+    // Reactor filters: withTurnItems keeps turn-item.updated, lifecycle drops it; both drop
+    // message.updated and node.updated and keep every other event in commit order.
+    let message_event = ev("event:w:message", "message.updated", thread_id, now, obj([
+        ("id", s("message:w")), ("threadId", s(thread_id)), ("runId", nul()), ("nodeId", nul()),
+        ("role", s("assistant")), ("text", s("hi")), ("attachments", list([])), ("streaming", b(true)),
+        ("createdBy", s("agent")), ("creationSource", s("provider")), ("createdAt", s(now)), ("updatedAt", s(now)),
+    ]))
+    let node_event = ev("event:w:node", "node.updated", thread_id, now, obj([
+        ("id", s("node:w")), ("threadId", s(thread_id)), ("kind", s("root_turn")), ("status", s("running")),
+    ]))
+    let tool_event = turn_item_event("event:w:tool", make_turn_item(thread_id, "tool:w", now, "dynamic_tool", "running", Option.None), now)
+    let _ = sink.write(orchestration_v2.event_sink.write_input([message_event, tool_event, node_event]))?
+    let after_all = sink.latest_sequence(Option.Some(thread_id.clone()))?
+    let mut_with = orchestration_v2.event_sink.stream_input()
+    mut_with.thread_id = Option.Some(thread_id.clone())
+    mut_with.after_sequence = history[0].sequence
+    mut_with.reactor = Option.Some("withTurnItems".clone())
+    let with_items = sink.stream(mut_with)?
+    let mut_life = orchestration_v2.event_sink.stream_input()
+    mut_life.thread_id = Option.Some(thread_id.clone())
+    mut_life.after_sequence = history[0].sequence
+    mut_life.reactor = Option.Some("lifecycle".clone())
+    let lifecycle = sink.stream(mut_life)?
+    assert with_items.len() == 4u64
+    assert lifecycle.len() == 3u64
+    let _ = after_all
+}
