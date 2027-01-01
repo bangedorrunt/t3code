@@ -1,0 +1,836 @@
+/// Pure tests for the sans-I/O WebSocket server session, opening handshake, RPC wire framing,
+/// contracts schema validation and the dispatch skeleton.
+namespace ws
+
+priv const TEST_MASK: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+
+priv fn test_masked_frame(fin: bool, opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    test_masked_frame_with_mask(fin, opcode, payload, TEST_MASK)
+}
+
+priv fn test_masked_frame_with_mask(fin: bool, opcode: u8, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut buf, fin, opcode, payload, Option.Some(mask))
+    buf
+}
+
+priv fn test_unmasked_frame(fin: bool, opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut buf, fin, opcode, payload, Option.None)
+    buf
+}
+
+priv fn test_feed(move session: WsServerSession, data: [u8]) -> (WsServerSession, Vec<WsServerEvent>) {
+    let events: Vec<WsServerEvent> = []
+    session.feed(data, mut events)
+    (session, move events)
+}
+
+priv fn test_tx_frame(session: WsServerSession) -> http.WsDecoded {
+    http.ws_decode_frame(session.tx_view(), 1_048_576u64)
+}
+
+priv fn test_close_code_of(session: WsServerSession) -> u16 {
+    match test_tx_frame(session) {
+        http.WsDecoded.Frame { frame, consumed: _ } => {
+            assert frame.opcode == http.WS_OPCODE_CLOSE
+            let p: [u8] = frame.payload.view_of()
+            assert p.len() >= 2u64
+            (p[0].to_u16() << 8u16) | p[1].to_u16()
+        },
+        _ => 0u16,
+    }
+}
+
+test "handshake negotiation validates upgrade, key, version and subprotocol" {
+    let ok: Result<WsHandshake, WsHandshakeError> = try {
+        .Ok(negotiate(
+            Option.Some("websocket"),
+            Option.Some("dGhlIHNhbXBsZSBub25jZQ=="),
+            Option.Some("13"),
+            Option.None,
+            [],
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    let hs: WsHandshake = match ok {
+        .Ok(h) => h,
+        .Err(_) => {
+            assert false
+            WsHandshake { accept: "", protocol: Option.None }
+        },
+    }
+    assert hs.accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert hs.protocol is Option.None
+    let head_opt: Option<http.ResponseHead> = upgrade_head(hs)
+    let head: http.ResponseHead = match head_opt {
+        .Some(h) => h,
+        .None => {
+            assert false
+            http.ResponseHead.new(500u16)
+        },
+    }
+    assert head.status == 101u16
+    assert head.header("Connection") == Option.Some("Upgrade")
+    assert head.header("Upgrade") == Option.Some("websocket")
+    assert head.header("Sec-WebSocket-Accept") == Option.Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    assert head.header("Sec-WebSocket-Protocol") is Option.None
+
+    let sub: Result<WsHandshake, WsHandshakeError> = try {
+        .Ok(negotiate(
+            Option.Some("WebSocket"),
+            Option.Some("dGhlIHNhbXBsZSBub25jZQ=="),
+            Option.Some("13"),
+            Option.Some("other, chat, superchat"),
+            ["chat", "superchat"],
+        )?)
+    } catch {
+        e => .Err(e),
+    }
+    match sub {
+        .Ok(h) => {
+            assert h.protocol == Option.Some("chat")
+            match upgrade_head(h) {
+                .Some(hh) => assert hh.header("Sec-WebSocket-Protocol") == Option.Some("chat"),
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+
+    let not_upgrade: Option<WsHandshakeError> = try {
+        let _ = negotiate(Option.Some("h2c"), Option.Some("dGhlIHNhbXBsZSBub25jZQ=="), Option.Some("13"), Option.None, [])?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert not_upgrade == Option.Some(WsHandshakeError.NotUpgrade)
+
+    let missing_upgrade: Option<WsHandshakeError> = try {
+        let _ = negotiate(Option.None, Option.Some("dGhlIHNhbXBsZSBub25jZQ=="), Option.Some("13"), Option.None, [])?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert missing_upgrade == Option.Some(WsHandshakeError.NotUpgrade)
+
+    let bad_key: Option<WsHandshakeError> = try {
+        let _ = negotiate(Option.Some("websocket"), Option.Some("not-a-key"), Option.Some("13"), Option.None, [])?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert bad_key == Option.Some(WsHandshakeError.BadKey)
+
+    let missing_key: Option<WsHandshakeError> = try {
+        let _ = negotiate(Option.Some("websocket"), Option.None, Option.Some("13"), Option.None, [])?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert missing_key == Option.Some(WsHandshakeError.BadKey)
+
+    let bad_version: Option<WsHandshakeError> = try {
+        let _ = negotiate(Option.Some("websocket"), Option.Some("dGhlIHNhbXBsZSBub25jZQ=="), Option.Some("8"), Option.None, [])?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert bad_version == Option.Some(WsHandshakeError.UnsupportedVersion { offered: "8" })
+
+    let bad_proto: Option<WsHandshakeError> = try {
+        let _ = negotiate(Option.Some("websocket"), Option.Some("dGhlIHNhbXBsZSBub25jZQ=="), Option.Some("13"), Option.Some(""), [])?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    assert bad_proto == Option.Some(WsHandshakeError.BadProtocol)
+}
+
+test "session reassembles fragmented text and binary with interleaved control frames" {
+    let s: WsServerSession = WsServerSession.new()
+    let f1: std.bytes.Bytes = test_masked_frame(false, http.WS_OPCODE_TEXT, "hel")
+    let (s1, ev1) = test_feed(move s, f1.view_of())
+    assert ev1.len() == 0u64
+    assert s1.frames_in() == 1u64 && s1.messages_in() == 0u64
+
+    // Split the next frame across two feeds and interleave a Ping between fragments.
+    let ping: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_PING, "p")
+    let (s2, ev2) = test_feed(move s1, ping.view_of())
+    assert ev2.len() == 1u64 && ev2[0] is WsServerEvent.Ping { data: _ }
+    assert s2.has_tx()
+    match test_tx_frame(s2) {
+        http.WsDecoded.Frame { frame, consumed: _ } => {
+            assert frame.opcode == http.WS_OPCODE_PONG && !frame.masked && frame.fin
+            assert frame.payload.view_of().eq(b"p")
+        },
+        _ => assert false,
+    }
+    s2.consume_tx(s2.pending_tx_bytes())
+
+    let f2: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_CONTINUATION, "lo")
+    let raw2: [u8] = f2.view_of()
+    let (s3, ev3) = test_feed(move s2, raw2[0..3u64])
+    assert ev3.len() == 0u64
+    let (s4, ev4) = test_feed(move s3, raw2[3u64..raw2.len])
+    assert ev4.len() == 1u64
+    match ev4[0] {
+        WsServerEvent.Text { data } => assert data == "hello",
+        _ => assert false,
+    }
+    assert s4.messages_in() == 1u64
+
+    let bin: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_BINARY, b"\xde\xad\xbe\xef")
+    let (s5, ev5) = test_feed(move s4, bin.view_of())
+    assert ev5.len() == 1u64
+    match ev5[0] {
+        WsServerEvent.Binary { data } => assert data.view_of().eq(b"\xde\xad\xbe\xef"),
+        _ => assert false,
+    }
+    assert s5.messages_in() == 2u64
+}
+
+test "session rejects unmasked client frames, malformed frames and invalid UTF-8 with RFC codes" {
+    let s: WsServerSession = WsServerSession.new()
+    let unmasked: std.bytes.Bytes = test_unmasked_frame(true, http.WS_OPCODE_TEXT, "hi")
+    let (s1, ev1) = test_feed(move s, unmasked.view_of())
+    assert ev1.len() == 1u64 && ev1[0] is WsServerEvent.ProtocolError { code: 1002u16, why: _ }
+    assert s1.failed() && s1.is_closed()
+    assert test_close_code_of(s1) == 1002u16
+
+    let s2: WsServerSession = WsServerSession.new()
+    let bad_utf8: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_TEXT, [0xffu8, 0xfeu8])
+    let (s3, ev3) = test_feed(move s2, bad_utf8.view_of())
+    assert ev3.len() == 1u64 && ev3[0] is WsServerEvent.ProtocolError { code: 1007u16, why: _ }
+    assert s3.failed()
+    assert test_close_code_of(s3) == 1007u16
+
+    let s4: WsServerSession = WsServerSession.new()
+    let frag1: std.bytes.Bytes = test_masked_frame(false, http.WS_OPCODE_TEXT, "ok")
+    let frag2: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_CONTINUATION, [0xffu8])
+    let (s5, _e1) = test_feed(move s4, frag1.view_of())
+    let (s6, ev6) = test_feed(move s5, frag2.view_of())
+    assert ev6.len() == 1u64 && ev6[0] is WsServerEvent.ProtocolError { code: 1007u16, why: _ }
+    assert test_close_code_of(s6) == 1007u16
+
+    let s7: WsServerSession = WsServerSession.new()
+    let reserved: [u8; 6] = [0x83u8, 0x80u8, 0u8, 0u8, 0u8, 0u8]
+    let (s8, ev8) = test_feed(move s7, reserved)
+    assert ev8.len() == 1u64 && ev8[0] is WsServerEvent.ProtocolError { code: 1002u16, why: _ }
+    assert test_close_code_of(s8) == 1002u16
+
+    let s9: WsServerSession = WsServerSession.new()
+    let stray: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_CONTINUATION, "x")
+    let (s10, ev10) = test_feed(move s9, stray.view_of())
+    assert ev10.len() == 1u64 && ev10[0] is WsServerEvent.ProtocolError { code: 1002u16, why: _ }
+    assert test_close_code_of(s10) == 1002u16
+
+    // Regression: the masked bytes of invalid UTF-8 can themselves look like valid UTF-8.
+    // Classification must unmask before validating the payload.
+    let s11: WsServerSession = WsServerSession.new()
+    let masked_valid: std.bytes.Bytes = test_masked_frame_with_mask(true, http.WS_OPCODE_TEXT, [0xffu8, 0xfeu8], [0x3du8, 0x5eu8, 0x00u8, 0x00u8])
+    let (s12, ev12) = test_feed(move s11, masked_valid.view_of())
+    assert ev12.len() == 1u64 && ev12[0] is WsServerEvent.ProtocolError { code: 1007u16, why: _ }
+    assert test_close_code_of(s12) == 1007u16
+
+    // Regression: malformed header (reserved bit) takes precedence over payload UTF-8.
+    let s13: WsServerSession = WsServerSession.new()
+    let reserved_bad: [u8; 8] = [0xc1u8, 0x82u8, 0x37u8, 0xfau8, 0x21u8, 0x3du8, 0xc8u8, 0x04u8]
+    let (s14, ev14) = test_feed(move s13, reserved_bad)
+    assert ev14.len() == 1u64 && ev14[0] is WsServerEvent.ProtocolError { code: 1002u16, why: _ }
+    assert test_close_code_of(s14) == 1002u16
+
+    // Regression: invalid Close reason UTF-8 with a mask that hides it in the raw bytes.
+    let s15: WsServerSession = WsServerSession.new()
+    let close_bad: std.bytes.Bytes = test_masked_frame_with_mask(true, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8, 0xffu8, 0xfeu8], [0x00u8, 0x00u8, 0x3du8, 0x5eu8])
+    let (s16, ev16) = test_feed(move s15, close_bad.view_of())
+    assert ev16.len() == 1u64 && ev16[0] is WsServerEvent.ProtocolError { code: 1007u16, why: _ }
+    assert test_close_code_of(s16) == 1007u16
+
+    // Regression: extended 16-bit length header payload must be read after the length field.
+    let s17: WsServerSession = WsServerSession.new()
+    let long_bad: Vec<u8> = Vec.with_capacity(126u64)
+    long_bad.push(0xffu8)
+    long_bad.push(0xfeu8)
+    for _i in 0..124u64 { long_bad.push(0x61u8) }
+    let long_bad_frame: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_TEXT, long_bad.view_of())
+    let (s18, ev18) = test_feed(move s17, long_bad_frame.view_of())
+    assert ev18.len() == 1u64 && ev18[0] is WsServerEvent.ProtocolError { code: 1007u16, why: _ }
+    assert test_close_code_of(s18) == 1007u16
+}
+
+test "session enforces frame/message limits and data backpressure while control frames bypass" {
+    let s: WsServerSession = WsServerSession.new(WsLimits { max_frame_bytes: 8u64, max_message_bytes: 64u64 })
+    let big: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_TEXT, "123456789")
+    let (s1, ev1) = test_feed(move s, big.view_of())
+    assert ev1.len() == 1u64 && ev1[0] is WsServerEvent.ProtocolError { code: 1009u16, why: _ }
+    assert test_close_code_of(s1) == 1009u16
+
+    let s2: WsServerSession = WsServerSession.new(WsLimits { max_frame_bytes: 100u64, max_message_bytes: 8u64 })
+    let a: std.bytes.Bytes = test_masked_frame(false, http.WS_OPCODE_TEXT, "12345")
+    let b: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_CONTINUATION, "67890")
+    let (s3, _e2) = test_feed(move s2, a.view_of())
+    let (s4, ev4) = test_feed(move s3, b.view_of())
+    assert ev4.len() == 1u64 && ev4[0] is WsServerEvent.ProtocolError { code: 1009u16, why: _ }
+    assert test_close_code_of(s4) == 1009u16
+
+    let s5: WsServerSession = WsServerSession.new(WsLimits { max_pending_tx_bytes: 24u64 })
+    match s5.queue_text("hello") {
+        .Ok(()) => (),
+        .Err(_) => assert false,
+    }
+    match s5.queue_text("world") {
+        .Err(WsSendError.Backpressure { pending: _, max: _ }) => (),
+        _ => assert false,
+    }
+    match s5.queue_ping("p") {
+        .Ok(()) => (),
+        .Err(_) => assert false,
+    }
+    match s5.queue_ping("012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345") {
+        .Err(WsSendError.ControlTooLarge { len: _ }) => (),
+        _ => assert false,
+    }
+    match s5.queue_pong("012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345") {
+        .Err(WsSendError.ControlTooLarge { len: _ }) => (),
+        _ => assert false,
+    }
+}
+
+test "session close handshake echoes peer close, initiates close and validates codes/reasons" {
+    let s: WsServerSession = WsServerSession.new()
+    let close_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    close_buf.push_u16_be(1000u16)
+    close_buf.push_str("bye")
+    let f: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_CLOSE, close_buf.view_of())
+    let (s1, ev1) = test_feed(move s, f.view_of())
+    assert ev1.len() == 1u64
+    match ev1[0] {
+        WsServerEvent.Close { code, reason } => {
+            assert code is Option.Some { value: 1000u16 }
+            assert reason == "bye"
+        },
+        _ => assert false,
+    }
+    assert s1.is_closed() && s1.peer_close_code() is Option.Some { value: 1000u16 }
+    assert s1.peer_close_reason() == "bye"
+    assert test_close_code_of(s1) == 1000u16
+
+    let s2: WsServerSession = WsServerSession.new()
+    match s2.close(1001u16, "going away") {
+        .Ok(()) => (),
+        .Err(_) => assert false,
+    }
+    assert s2.phase() is WsPhase.Closing
+    assert s2.close_code() is Option.Some { value: 1001u16 }
+    assert s2.close_reason() == "going away"
+    match test_tx_frame(s2) {
+        http.WsDecoded.Frame { frame, consumed: _ } => {
+            assert frame.opcode == http.WS_OPCODE_CLOSE && !frame.masked
+            let p: [u8] = frame.payload.view_of()
+            let code: u16 = (p[0].to_u16() << 8u16) | p[1].to_u16()
+            assert code == 1001u16
+            assert (std.bytes.to_str(p[2..p.len()]) ?? "") == "going away"
+        },
+        _ => assert false,
+    }
+    s2.consume_tx(s2.pending_tx_bytes())
+    let echo: std.bytes.Bytes = std.bytes.Bytes.new()
+    echo.push_u16_be(1001u16)
+    let ef: std.bytes.Bytes = test_masked_frame(true, http.WS_OPCODE_CLOSE, echo.view_of())
+    let (s3, ev3) = test_feed(move s2, ef.view_of())
+    assert ev3.len() == 1u64 && ev3[0] is WsServerEvent.Close { code: Option.Some { value: 1001u16 }, reason: _ }
+    assert s3.is_closed()
+
+    let s4: WsServerSession = WsServerSession.new()
+    match s4.close(1005u16, "") {
+        .Err(WsSendError.BadCloseCode { code: 1005u16 }) => (),
+        _ => assert false,
+    }
+    match s4.close(1000u16, "012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345") {
+        .Err(WsSendError.BadCloseReason { len: _ }) => (),
+        _ => assert false,
+    }
+    match s4.close(1000u16, "") {
+        .Ok(()) => (),
+        .Err(_) => assert false,
+    }
+    match s4.queue_text("after close") {
+        .Err(WsSendError.Closed) => (),
+        _ => assert false,
+    }
+}
+
+test "RPC inbound parser decodes requests, acks, interrupts, pings, batches and errors" {
+    let single: Vec<RpcInbound> = parse_inbound("{\"_tag\":\"Request\",\"id\":7,\"tag\":\"demo.echo\",\"payload\":{\"message\":\"hi\"},\"headers\":[[\"x-a\",\"1\"]]}")
+    assert single.len() == 1u64
+    match single[0] {
+        RpcInbound.Request { request } => {
+            assert request.id is RpcRequestId.Num { value: 7i64 }
+            assert request.tag == "demo.echo"
+            assert contracts.json_value.get_str(request.payload, "message") == Option.Some("hi")
+            assert request.headers.len() == 1u64 && request.headers[0].0 == "x-a" && request.headers[0].1 == "1"
+            assert !request.is_notification && !request.discard
+        },
+        _ => assert false,
+    }
+
+    let batch: Vec<RpcInbound> = parse_inbound("[{\"_tag\":\"Request\",\"id\":\"abc\",\"tag\":\"server.probe\",\"payload\":{}},{\"_tag\":\"Ping\"},{\"_tag\":\"Ack\",\"requestId\":\"abc\"},{\"_tag\":\"Interrupt\",\"requestId\":9}]")
+    assert batch.len() == 4u64
+    match batch[0] {
+        RpcInbound.Request { request } => {
+            assert request.id is RpcRequestId.Str { value: "abc" }
+            assert request.tag == "server.probe"
+        },
+        _ => assert false,
+    }
+    assert batch[1] is RpcInbound.Ping
+    assert batch[2] is RpcInbound.Ack { request_id: RpcRequestId.Str { value: "abc" } }
+    assert batch[3] is RpcInbound.Interrupt { request_id: RpcRequestId.Num { value: 9i64 } }
+
+    let bad_id: Vec<RpcInbound> = parse_inbound("{\"_tag\":\"Request\",\"id\":{},\"tag\":\"demo.echo\",\"payload\":{}}")
+    match bad_id[0] {
+        RpcInbound.Invalid { defect } => assert defect == "Invalid request id: {}",
+        _ => assert false,
+    }
+
+    let bad_headers: Vec<RpcInbound> = parse_inbound("{\"_tag\":\"Request\",\"id\":1,\"tag\":\"demo.echo\",\"payload\":{},\"headers\":[[\"k\",1]]}")
+    match bad_headers[0] {
+        RpcInbound.BadRequest { request_id: _, defect } => assert defect == "Invalid request headers",
+        _ => assert false,
+    }
+
+    let bad_tag: Vec<RpcInbound> = parse_inbound("{\"_tag\":\"Request\",\"id\":1,\"payload\":{}}")
+    match bad_tag[0] {
+        RpcInbound.BadRequest { defect, .. } => assert defect == "Invalid request tag",
+        _ => assert false,
+    }
+
+    let unknown: Vec<RpcInbound> = parse_inbound("{\"_tag\":\"Nope\"}")
+    match unknown[0] {
+        RpcInbound.Invalid { defect } => assert defect == "Unknown RPC message tag: Nope",
+        _ => assert false,
+    }
+
+    let malformed: Vec<RpcInbound> = parse_inbound("{not json")
+    match malformed[0] {
+        RpcInbound.Invalid { defect } => assert defect == "Invalid RPC message JSON",
+        _ => assert false,
+    }
+
+    let eof: Vec<RpcInbound> = parse_inbound("{\"_tag\":\"Eof\"}")
+    assert eof[0] is RpcInbound.Eof
+}
+
+priv fn test_parse_frame(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "RPC frame builders produce Effect wire shapes" {
+    assert pong_frame() == "{\"_tag\":\"Pong\"}"
+    let defect: std.json.Value = test_parse_frame(defect_frame("boom"))
+    assert contracts.json_value.get_str(defect, "_tag") == Option.Some("Defect")
+    assert contracts.json_value.get_str(defect, "defect") == Option.Some("boom")
+
+    let vals: Vec<std.json.Value> = []
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("n", std.json.Value.from_i64(1i64))
+    vals.push(o.to_value())
+    let chunk: std.json.Value = test_parse_frame(chunk_frame(RpcRequestId.Num { value: 3i64 }, move vals))
+    assert contracts.json_value.get_str(chunk, "_tag") == Option.Some("Chunk")
+    assert contracts.json_value.get(chunk, "requestId") == Option.Some(std.json.Value.from_i64(3i64))
+    match contracts.json_value.get(chunk, "values") {
+        .Some(v) => match contracts.json_value.list_items(v) {
+            .Some(items) => {
+                assert items.len() == 1u64
+                assert contracts.json_value.get(items[0].clone(), "n") == Option.Some(std.json.Value.from_i64(1i64))
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+
+    let ok: std.json.Value = test_parse_frame(exit_success_frame(RpcRequestId.Str { value: "id-1" }, std.json.Value.Bool { value: true }))
+    assert contracts.json_value.get_str(ok, "_tag") == Option.Some("Exit")
+    assert contracts.json_value.get_str(ok, "requestId") == Option.Some("id-1")
+    match contracts.json_value.get(ok, "exit") {
+        .Some(ex) => {
+            assert contracts.json_value.get_str(ex.clone(), "_tag") == Option.Some("Success")
+            assert contracts.json_value.get_bool(ex, "value") == Option.Some(true)
+        },
+        .None => assert false,
+    }
+
+    let fail_err: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    fail_err.append("_tag", contracts.json_value.str_value("DemoFailure"))
+    let fail_frame: std.json.Value = test_parse_frame(exit_failure_frame(RpcRequestId.Num { value: 1i64 }, fail_err.to_value()))
+    match contracts.json_value.get(fail_frame, "exit") {
+        .Some(ex) => {
+            assert contracts.json_value.get_str(ex.clone(), "_tag") == Option.Some("Failure")
+            match contracts.json_value.get(ex, "cause") {
+                .Some(cause) => match contracts.json_value.list_items(cause) {
+                    .Some(items) => {
+                        assert items.len() == 1u64
+                        assert contracts.json_value.get_str(items[0].clone(), "_tag") == Option.Some("Fail")
+                        match contracts.json_value.get(items[0].clone(), "error") {
+                            .Some(err) => assert contracts.json_value.get_str(err, "_tag") == Option.Some("DemoFailure"),
+                            .None => assert false,
+                        }
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+
+    let die_frame: std.json.Value = test_parse_frame(exit_die_frame(RpcRequestId.Num { value: 2i64 }, "Unknown request tag: x"))
+    match contracts.json_value.get(die_frame, "exit") {
+        .Some(ex) => match contracts.json_value.get(ex, "cause") {
+            .Some(cause) => match contracts.json_value.list_items(cause) {
+                .Some(items) => {
+                    assert contracts.json_value.get_str(items[0].clone(), "_tag") == Option.Some("Die")
+                    assert contracts.json_value.get_str(items[0].clone(), "defect") == Option.Some("Unknown request tag: x")
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+priv fn test_request(id: RpcRequestId, tag: str, payload: std.json.Value) -> RpcRequest {
+    RpcRequest { id: RpcRequestId.dup(id), tag: tag.clone(), payload: payload.clone(), headers: [], is_notification: false, discard: false }
+}
+
+test "dispatch skeleton routes unary methods, validates schemas and classifies unknown tags" {
+    let probe: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 1i64 }, "server.probe", test_parse_frame("{}")),
+        "2027-01-01T00:00:00Z",
+    )
+    match probe {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => {
+                    assert contracts.json_value.get_str(ex.clone(), "_tag") == Option.Some("Success")
+                    match contracts.json_value.get(ex, "value") {
+                        .Some(val) => assert contracts.json_value.get_str(val, "serverTime") == Option.Some("2027-01-01T00:00:00Z"),
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let echo: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 2i64 }, "demo.echo", test_parse_frame("{\"message\":\"ping\"}")),
+        "t",
+    )
+    match echo {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "value") {
+                    .Some(val) => assert contracts.json_value.get_str(val, "message") == Option.Some("ping"),
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let echo_bad: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 3i64 }, "demo.echo", test_parse_frame("{\"message\":5}")),
+        "t",
+    )
+    match echo_bad {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => {
+                            assert contracts.json_value.get_str(items[0].clone(), "_tag") == Option.Some("Die")
+                            match contracts.json_value.get_str(items[0].clone(), "defect") {
+                                .Some(d) => assert d.contains("demo.echo requires a string payload.message"),
+                                .None => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let fail_res: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 4i64 }, "demo.fail", test_parse_frame("{\"message\":\"kaboom\"}")),
+        "t",
+    )
+    match fail_res {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => {
+                            assert contracts.json_value.get_str(items[0].clone(), "_tag") == Option.Some("Fail")
+                            match contracts.json_value.get(items[0].clone(), "error") {
+                                .Some(err) => {
+                                    assert contracts.json_value.get_str(err.clone(), "_tag") == Option.Some("DemoFailure")
+                                    assert contracts.json_value.get_str(err, "message") == Option.Some("kaboom")
+                                },
+                                .None => assert false,
+                            }
+                        },
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let models: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 5i64 }, "server.listTextGeneratorModels", test_parse_frame("{\"id\":\"demo-provider\"}")),
+        "t",
+    )
+    match models {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => {
+                    assert contracts.json_value.get_str(ex.clone(), "_tag") == Option.Some("Success")
+                    match contracts.json_value.get(ex, "value") {
+                        .Some(val) => match contracts.json_value.get(val, "models") {
+                            .Some(list) => match contracts.json_value.list_items(list) {
+                                .Some(items) => assert items.len() == 0u64,
+                                .None => assert false,
+                            },
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    }
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let models_bad: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 6i64 }, "server.listTextGeneratorModels", test_parse_frame("{}")),
+        "t",
+    )
+    match models_bad {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => match contracts.json_value.get_str(items[0].clone(), "defect") {
+                            .Some(d) => assert d.contains("Invalid payload for server.listTextGeneratorModels"),
+                            .None => assert false,
+                        },
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let unknown: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 7i64 }, "no.such.method", test_parse_frame("{}")),
+        "t",
+    )
+    match unknown {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => assert contracts.json_value.get_str(items[0].clone(), "defect") == Option.Some("Unknown request tag: no.such.method"),
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let unimplemented: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 8i64 }, "projects.listEntries", test_parse_frame("{}")),
+        "t",
+    )
+    match unimplemented {
+        RpcDispatch.Immediate { frame } => {
+            let v: std.json.Value = test_parse_frame(frame)
+            match contracts.json_value.get(v, "exit") {
+                .Some(ex) => match contracts.json_value.get(ex, "cause") {
+                    .Some(cause) => match contracts.json_value.list_items(cause) {
+                        .Some(items) => assert contracts.json_value.get_str(items[0].clone(), "defect") == Option.Some("RPC method not implemented: projects.listEntries"),
+                        .None => assert false,
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+
+    let auth_stream: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 9i64 }, "subscribeAuthAccess", test_parse_frame("{}")),
+        "t",
+    )
+    match auth_stream {
+        RpcDispatch.Stream { spec, payload: _ } => {
+            assert spec.handler is RpcHandler.SubscribeAuthAccess
+            assert spec.kind is RpcMethodKind.Stream
+        },
+        _ => assert false,
+    }
+
+    let auth_bad: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 10i64 }, "subscribeAuthAccess", test_parse_frame("[]")),
+        "t",
+    )
+    match auth_bad {
+        RpcDispatch.Immediate { frame } => assert frame.contains("expected JSON object"),
+        _ => assert false,
+    }
+
+    let room_stream: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 11i64 }, "demo.subscribeRoom", test_parse_frame("{\"room\":\"lobby\"}")),
+        "t",
+    )
+    match room_stream {
+        RpcDispatch.Stream { spec, payload } => {
+            assert spec.handler is RpcHandler.SubscribeRoom
+            assert contracts.json_value.get_str(payload, "room") == Option.Some("lobby")
+        },
+        _ => assert false,
+    }
+
+    let say: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 12i64 }, "demo.say", test_parse_frame("{\"room\":\"lobby\",\"message\":\"hi\"}")),
+        "t",
+    )
+    assert say is RpcDispatch.Live { handler: RpcHandler.DemoSay, payload: _ }
+
+    let rooms: RpcDispatch = dispatch_request(
+        test_request(RpcRequestId.Num { value: 13i64 }, "demo.rooms", test_parse_frame("{}")),
+        "t",
+    )
+    assert rooms is RpcDispatch.Live { handler: RpcHandler.DemoRooms, payload: _ }
+}
+
+test "auth access and list-models values validate against the contracts schema registry" {
+    let snap: std.json.Value = auth_access_snapshot_event(1i64)
+    match encode_auth_access_event(snap) {
+        .Ok(v) => {
+            assert contracts.json_value.get_str(v.clone(), "type") == Option.Some("snapshot")
+            assert contracts.json_value.get(v.clone(), "revision") == Option.Some(std.json.Value.from_i64(1i64))
+            match contracts.json_value.get(v, "payload") {
+                .Some(p) => {
+                    assert contracts.json_value.get(p.clone(), "pairingLinks") == Option.Some(contracts.json_value.empty_list())
+                    assert contracts.json_value.get(p, "clientSessions") == Option.Some(contracts.json_value.empty_list())
+                },
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    match encode_auth_access_event(auth_access_client_removed_event(2i64, "session-1-2")) {
+        .Ok(v) => {
+            assert contracts.json_value.get_str(v.clone(), "type") == Option.Some("clientRemoved")
+            match contracts.json_value.get(v, "payload") {
+                .Some(p) => assert contracts.json_value.get_str(p, "sessionId") == Option.Some("session-1-2"),
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    let bad_event: std.json.Value = test_parse_frame("{\"version\":2,\"revision\":1,\"type\":\"snapshot\",\"payload\":{}}")
+    match encode_auth_access_event(bad_event) {
+        .Err(err) => assert err.schema == "auth.AuthAccessStreamEvent",
+        .Ok(_) => assert false,
+    }
+
+    let models_ok: std.json.Value = test_parse_frame("{\"models\":[]}")
+    match encode_list_models_result(models_ok) {
+        .Ok(v) => assert contracts.json_value.get(v, "models") == Option.Some(contracts.json_value.empty_list()),
+        .Err(_) => assert false,
+    }
+    let models_bad: std.json.Value = test_parse_frame("{\"models\":\"nope\"}")
+    match encode_list_models_result(models_bad) {
+        .Err(err) => assert err.schema == "settings.ListTextGeneratorModelsResult",
+        .Ok(_) => assert false,
+    }
+}
+
+test "method tables cover 281 parity methods and expose the eight implemented skeleton methods" {
+    assert known_method_count() == 281u64
+    assert contracts.rpc.WS_METHODS.len() == 258u64
+    assert contracts.orchestration_v2.ORCHESTRATION_V2_WS_METHODS.len() == 23u64
+    for i in 0..contracts.rpc.WS_METHODS.len() {
+        let name: str = contracts.rpc.WS_METHODS[i].wire_name()
+        assert known_method(name)
+        if name != "server.probe" && name != "server.listTextGeneratorModels" && name != "subscribeAuthAccess" {
+            assert method_spec(name) is Option.None
+        }
+    }
+    for i in 0..contracts.orchestration_v2.ORCHESTRATION_V2_WS_METHODS.len() {
+        let name: str = contracts.orchestration_v2.ORCHESTRATION_V2_WS_METHODS[i].wire_name()
+        assert known_method(name)
+        assert method_spec(name) is Option.None
+    }
+    let implemented: Vec<str> = implemented_methods()
+    assert implemented.len() == 8u64
+    assert known_method("projects.listEntries")
+    assert known_method("orchestration.searchThreadStream")
+    assert !known_method("demo.echo")
+    assert known_method("server.probe")
+    assert !known_method("demo.say")
+    for i in 0..implemented.len() {
+        assert method_spec(implemented[i]) is Option.Some { .. }
+    }
+    let specs: Vec<str> = ["server.probe", "server.listTextGeneratorModels", "subscribeAuthAccess", "demo.echo", "demo.fail", "demo.subscribeRoom", "demo.say", "demo.rooms"]
+    for i in 0..specs.len() {
+        assert method_spec(specs[i]) is Option.Some { .. }
+    }
+    match method_spec("subscribeAuthAccess") {
+        .Some(spec) => assert spec.kind is RpcMethodKind.Stream,
+        .None => assert false,
+    }
+}
+
+test "ackWindow parsing matches t3code parseSocketAckWindow clamping" {
+    assert parse_ack_window(Option.None) == 1u64
+    assert parse_ack_window(Option.Some("")) == 1u64
+    assert parse_ack_window(Option.Some("0")) == 1u64
+    assert parse_ack_window(Option.Some("-4")) == 1u64
+    assert parse_ack_window(Option.Some("abc")) == 1u64
+    assert parse_ack_window(Option.Some("4abc")) == 1u64
+    assert parse_ack_window(Option.Some("1")) == 1u64
+    assert parse_ack_window(Option.Some("2")) == 2u64
+    assert parse_ack_window(Option.Some("4")) == 4u64
+    assert parse_ack_window(Option.Some("99")) == 4u64
+}
