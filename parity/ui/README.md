@@ -9,10 +9,10 @@ with `parity/ledger.json`.
 
 | File | Layer | Contents |
 | --- | --- | --- |
-| `features.json` | L6.1 | 103 TCOD-3 features × 5 client surfaces (`web`, `desktop`, `mobile`, `mobile-nitro`, `cli`) = 515 cells. Each cell has `status`, `screens[]`, `components[]`, `tests[]`, `goldens[]`, `waiver`, `note`. Seed: 380 `unported`, 130 `not-applicable` (surface not listed upstream), 5 `stripped` (F-SETTINGS-05, telemetry hard rule). |
+| `features.json` | L6.1 | 103 TCOD-3 features × 5 client surfaces (`web`, `desktop`, `mobile`, `mobile-nitro`, `cli`) = 515 cells. Each cell has `status`, `screens[]`, `components[]`, `tests[]`, `goldens[]`, `waiver`, `note`. Current: 378 `unported`, 2 `partial` (F-SETTINGS-02 and F-SETTINGS-04 web cells), 130 `not-applicable` (surface not listed upstream), 5 `stripped` (F-SETTINGS-05, telemetry hard rule). |
 | `browser-tests.json` | L6.4 | Disposition skeleton for all 241 `apps/web/src/**/*.browser.test.{ts,tsx}` files (`pending`, ~1,191 test blocks). Dispositions: `pending` → `ported` \| `logic-moved` \| `acceptance` \| `waived`. |
 | `waivers.json` | L6.5 | Empty waiver schema (`waivers: []`); each entry requires `id`, `scope`, `feature`, `surface`, `reason`, `owner`, `reviewDate` (`YYYY-MM-DD`), `status`. |
-| `goldens/web/` | L6.3 | Demo web golden `web/home` (`home.png`, `home.a11y.json`, `manifest.json` with sha256 checksums). |
+| `goldens/web/` | L6.3 | Demo web goldens `web/home` (`home.png`, `home.a11y.json`) and `web/ui-kit` (`ui-kit.png`, `ui-kit.a11y.json`), plus `manifest.json` with sha256 checksums. |
 | `scripts/validate-ui-ledgers.mjs` | CI | Dependency-free validator for all ledgers + golden checksums. |
 | `scripts/capture-goldens.mjs` | L6.3 | Capture (`--check` to verify) the demo web golden via headless Chromium. |
 | `scripts/render-web.mjs` | L6.3 | Headless Chromium render helper (screenshot + optional a11y tree). |
@@ -42,7 +42,7 @@ needs `reason`, `replacement`, and a `browser-test` waiver in `waivers.json`).
 node parity/ui/scripts/validate-ui-ledgers.mjs
 ```
 
-Checks (currently 11,434 checks):
+Checks (currently 11,449 checks):
 
 - `features.json`: 103 features in TCOD-3 order, exact 5-surface cells, status/waiver rules,
   applicability vs upstream surfaces, stripped features (`F-SETTINGS-05` from `parity/ledger.json`),
@@ -59,8 +59,8 @@ Build the web host first (Blood 0.0.28; `BLOOD_WASM_LD` required on Mikasa):
 
 ```sh
 blood/apps/web/scripts/build.sh
-node parity/ui/scripts/capture-goldens.mjs          # capture web/home into parity/ui/goldens/web/
-node parity/ui/scripts/capture-goldens.mjs --check  # re-capture + compare a11y tree (exact) and PNG sha256
+node parity/ui/scripts/capture-goldens.mjs          # capture web/home + web/ui-kit into parity/ui/goldens/web/
+node parity/ui/scripts/capture-goldens.mjs --check  # re-capture + compare a11y trees (exact) and PNG sha256
 ```
 
 Ad-hoc renders / a11y snapshots (start `blood/target/webhost-server` automatically unless `--base` is passed):
@@ -76,8 +76,10 @@ node parity/ui/scripts/a11y-snapshot.mjs --url / --out /tmp/home.a11y.json
 `data-bw-hydrated="1"`, SSE `hello` frame `connected`, animations/transitions disabled, fixed
 1280×900 viewport, `en-US`, `UTC`, `reducedMotion: reduce`).
 
-The demo golden is a skeleton for the L6.3 pipeline: a11y trees compare exact; screenshots compare by
-sha256 on the same environment (a thresholded pixel-diff tool is a follow-up). Native `pkg/ui`
+The demo goldens are a skeleton for the L6.3 pipeline: `web/home` covers the initial shell and
+`web/ui-kit` covers the `/ui-kit` design-token + primitive demo route (theme/locale/controls state).
+A11y trees compare exact; screenshots compare by sha256 on the same environment (a thresholded
+pixel-diff tool is a follow-up). Native `pkg/ui`
 goldens (desktop/mobile) will use `--headless-render` / `present_offscreen` in C2/C3 and add
 `goldens/native/` with the same manifest/checksum shape.
 

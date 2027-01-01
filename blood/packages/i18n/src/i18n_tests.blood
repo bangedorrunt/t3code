@@ -1,0 +1,399 @@
+/// i18n runtime tests: generated catalog fingerprints, GT oracle render vectors, ICU plural
+/// categories, TS locale-resolution oracle vectors, RTL flags, and runtime edge cases.
+namespace i18n
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let p1: str = "packages/i18n/fixtures/$name"
+    if std.sys.Fs.exists(p1)? { return std.sys.Fs.read_text(p1)? }
+    return std.sys.Fs.read_text("fixtures/$name")?
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return values[i].clone() }
+            }
+            std.json.Value.Null
+        },
+        _ => std.json.Value.Null,
+    }
+}
+
+priv fn has_field(v: std.json.Value, key: str) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { out.push(items[i].clone()) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn as_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn as_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        _ => "",
+    }
+}
+
+priv fn as_num(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 },
+        _ => 0.0,
+    }
+}
+
+priv fn as_bool(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+priv fn vars_from_json(v: std.json.Value) -> Vars {
+    let vars = Vars.new()
+    match v {
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                match values[i] {
+                    .Number { value } => {
+                        let x: f64 = try { std.num.parse_f64(value.text)? } catch { std.Malformed { .. } => 0.0 }
+                        Vars.num(mut vars, keys[i].clone(), x)
+                    },
+                    .Str { value } => Vars.text(mut vars, keys[i].clone(), value.clone()),
+                    .Bool { value } => Vars.text(mut vars, keys[i].clone(), if value { "true" } else { "false" }),
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    vars
+}
+
+test "catalog data fingerprints, key table and pre-resolution" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("i18n_vectors.json")?) ?? std.json.Value.Null
+        let manifest = field(doc, "manifest")
+        assert as_num(field(manifest, "keyCount")) == 12052.0
+        assert i18n.catalog_data.KEY_COUNT == 12052u64
+        assert i18n.catalog_data.KEY_WIDTH == 16u64
+        let locales = i18n.catalog_data.locales()
+        assert locales.len() == 11u64
+        assert locales[0u64] == "en"
+        assert i18n.catalog_data.DEFAULT_LOCALE == "en"
+
+        let fp = field(manifest, "fingerprints")
+        assert i18n.fnv1a64_hex(i18n.catalog_data.keys()) == as_str(field(fp, "keys"))
+        for li in 0..locales.len() {
+            let locale = locales[li]
+            assert i18n.fnv1a64_hex(i18n.catalog_data.offsets(locale)) == as_str(field(field(fp, "offsets"), locale))
+            assert i18n.fnv1a64_hex(i18n.catalog_data.messages(locale)) == as_str(field(field(fp, "messages"), locale))
+        }
+
+        let cat = Catalog.default()
+        assert cat.locale == "en"
+        assert Catalog.len(cat) == 12052u64
+        let samples = as_str_list(field(manifest, "keySamples"))
+        assert samples.len() == 5u64
+        assert Catalog.key_at(cat, 0u64) == samples[0u64]
+        assert Catalog.key_at(cat, 1u64) == samples[1u64]
+        assert Catalog.key_at(cat, 12052u64 - 1u64) == samples[4u64]
+
+        // Every key resolves to its own index through the sorted-table binary search, and
+        // pre-resolution round-trips (hashed-key pre-resolution).
+        for i in 0..12052u64 {
+            let key = i18n.key_at(i18n.catalog_data.keys(), i)
+            assert Catalog.index_of(cat, key) is .Some(idx) && idx == i
+        }
+        let k0 = Catalog.key_at(cat, 100u64)
+        let resolved = Catalog.pre_resolve(cat, k0) ?? KeyId { index: 99999u64 }
+        assert resolved.index == 100u64
+        assert Catalog.pre_resolve(cat, "not-a-real-key!") is .None
+        assert Catalog.pre_resolve(cat, "0000000000000000") is .None
+        assert !Catalog.has_key(cat, "zzzzzzzzzzzzzzzz")
+        assert Catalog.t(cat, "zzzzzzzzzzzzzzzz", Vars.new()) == "zzzzzzzzzzzzzzzz"
+    }
+}
+
+test "every embedded message line is well formed in all 11 locales" {
+    let locales = i18n.catalog_data.locales()
+    for li in 0..locales.len() {
+        let locale = locales[li]
+        let cat = Catalog.load(locale.clone())
+        assert cat.locale == locale
+        assert Catalog.len(cat) == 12052u64
+        let text_count: u64 = 0u64
+        let template_count: u64 = 0u64
+        for i in 0..12052u64 {
+            let line = Catalog.message_at(cat, i)
+            assert line.len() > 0u64
+            let tag = line.byte(0u64)
+            if tag == 's' {
+                text_count += 1u64
+            } else if tag == 'j' {
+                template_count += 1u64
+                let parsed = std.json.Value.parse(line[1..line.len()].clone()) ?? std.json.Value.Null
+                assert !(parsed is .Null)
+            } else {
+                assert false
+            }
+        }
+        assert text_count == 9033u64
+        assert template_count == 3019u64
+    }
+    // Unknown locales fall back to the default catalog.
+    let fallback = Catalog.load("xx")
+    assert fallback.locale == "en"
+    assert i18n.t("xx", "000365af57580164", Vars.new()) == "Confusing"
+}
+
+test "render vectors match the GT compiled-message oracle" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("i18n_vectors.json")?) ?? std.json.Value.Null
+        let cases = as_list(field(doc, "render"))
+        assert cases.len() == 1342u64
+        for ci in 0..cases.len() {
+            let c = cases[ci]
+            let locale = as_str(field(c, "locale"))
+            let key = as_str(field(c, "key"))
+            let vars = vars_from_json(field(c, "vars"))
+            let expected = as_str(field(c, "expected"))
+            let cat = Catalog.load(locale.clone())
+            let got = cat.t(key.clone(), vars)
+            if got != expected {
+                std.test.assert_eq("render ${as_str(field(c, "name"))}", got, expected)
+            }
+        }
+    }
+}
+
+test "plural categories match Node Intl.PluralRules across all locales" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("i18n_vectors.json")?) ?? std.json.Value.Null
+        let cases = as_list(field(doc, "plural"))
+        assert cases.len() == 704u64
+        for ci in 0..cases.len() {
+            let c = cases[ci]
+            let locale = as_str(field(c, "locale"))
+            let ordinal = as_bool(field(c, "ordinal"))
+            let n = as_num(field(c, "n"))
+            let expected = as_str(field(c, "category"))
+            let got = i18n.plural_category(locale, n, ordinal).key()
+            if got != expected {
+                std.test.assert_eq("plural ${locale} n=${n} ordinal=${ordinal}", got, expected)
+            }
+        }
+        // Categories parse round-trip.
+        for cat in [PluralCategory.Zero, .One, .Two, .Few, .Many, .Other] {
+            assert PluralCategory.parse(cat.key()) is .Some(parsed) && parsed == cat
+        }
+        assert PluralCategory.parse("nope") is .None
+    }
+}
+
+test "locale resolution matches the TS client-runtime oracle" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("i18n_vectors.json")?) ?? std.json.Value.Null
+        let cases = as_list(field(doc, "localeResolution"))
+        assert cases.len() == 1348u64
+        for ci in 0..cases.len() {
+            let c = cases[ci]
+            let language = as_str(field(c, "language"))
+            let system = as_str_list(field(c, "systemLocales"))
+            let supported = as_str_list(field(c, "supported"))
+            let expected = field(c, "expected")
+            let exp_catalog = as_str(field(expected, "catalogLocale"))
+            let exp_formatting = as_str(field(expected, "formattingLocale"))
+            let got = i18n.resolve_locale_selection(language.clone(), system.clone(), supported.clone(), "en")
+            if got.catalog_locale != exp_catalog {
+                std.test.assert_eq("catalog ${language} ${system[0u64]}", got.catalog_locale, exp_catalog)
+            }
+            match got.formatting_locale {
+                .Some(f) => assert f == exp_formatting,
+                .None => assert false,
+            }
+            assert i18n.resolve_locale(language, system, supported, "en") == exp_catalog
+        }
+    }
+}
+
+test "web locale selection matches resolveWebLocaleSelection" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("i18n_vectors.json")?) ?? std.json.Value.Null
+        let cases = as_list(field(doc, "webLocale"))
+        assert cases.len() == 16u64
+        for ci in 0..cases.len() {
+            let c = cases[ci]
+            let language = as_str(field(c, "language"))
+            let browser = as_str_list(field(c, "browserLocales"))
+            let system = as_str_list(field(c, "systemLocales"))
+            let expected = field(c, "expected")
+            let got = i18n.resolve_web_locale_selection(language.clone(), browser.clone(), system.clone())
+            assert got.catalog_locale == as_str(field(expected, "catalogLocale"))
+            let exp_formatting = field(expected, "formattingLocale")
+            if exp_formatting is .Null {
+                assert got.formatting_locale is .None
+            } else {
+                match got.formatting_locale {
+                    .Some(f) => assert f == as_str(exp_formatting),
+                    .None => assert false,
+                }
+            }
+        }
+    }
+}
+
+test "language names, search terms, RTL flags and direction" {
+    provide { std.sys.Host } {
+        let doc = std.json.Value.parse(read_fixture("i18n_vectors.json")?) ?? std.json.Value.Null
+        let cases = as_list(field(doc, "languageNames"))
+        assert cases.len() == 11u64
+        for ci in 0..cases.len() {
+            let c = cases[ci]
+            let locale = as_str(field(c, "locale"))
+            assert i18n.native_language_name(locale.clone()) == as_str(field(c, "native"))
+            let terms = i18n.language_search_terms([locale.clone()])
+            let expected = as_str_list(field(c, "searchTerms"))
+            assert terms.len() == expected.len()
+            for i in 0..terms.len() { assert terms[i] == expected[i] }
+        }
+        for locale in ["en", "de", "es", "fr", "ja", "ko", "pl", "pt-BR", "ru", "sv", "zh"] {
+            assert !i18n.is_rtl(locale)
+            assert i18n.direction(locale) == "ltr"
+        }
+        for locale in ["ar", "ar-EG", "he", "fa-IR", "ur", "ps", "yi", "az-arab", "pa-Arab"] {
+            assert i18n.is_rtl(locale)
+            assert i18n.direction(locale) == "rtl"
+        }
+        assert i18n.language_of("pt-BR") == "pt"
+        assert i18n.language_of("zh_Hans_CN") == "zh"
+        assert i18n.normalize_tag("  EN_us ") == "en-us"
+        assert i18n.resolve_catalog_locale("de", []) == "de"
+        assert i18n.resolve_catalog_locale("system", ["sv-SE", "en-US"]) == "sv"
+        assert i18n.resolve_catalog_locale("system", ["pt-PT"]) == "en"
+        assert i18n.resolve_catalog_locale("system", ["pt-BR"]) == "pt-BR"
+    }
+}
+
+test "runtime edge cases: interpolation, plural exact branches, select, elements, escapes" {
+    // Plain text + named interpolation.
+    let cat = Catalog.default()
+    assert cat.t("000365af57580164", Vars.new()) == "Confusing"
+    let vars = Vars.new()
+    Vars.text(mut vars, "item", "Alpha")
+    Vars.text(mut vars, "line", "L1")
+    Vars.num(mut vars, "position", 2.0)
+    Vars.num(mut vars, "count", 3.0)
+    assert cat.t("003cad5b2c49ed2b", vars) == "Alpha moved to L1, position 2 of 3."
+
+    // Plural: exact =0 branch, one/other, and locale categories (pl many/few, ru).
+    let outline = "002e57c78faf6dad"
+    let en_zero = Vars.new()
+    Vars.num(mut en_zero, "turns", 0.0)
+    Vars.num(mut en_zero, "textTurns", 0.0)
+    let zero_text = cat.t(outline, en_zero)
+    assert zero_text.contains("no message text")
+    let en_one = Vars.new()
+    Vars.num(mut en_one, "turns", 1.0)
+    Vars.num(mut en_one, "textTurns", 1.0)
+    assert cat.t(outline, en_one).contains("1 recent turn, message text of the last turn")
+    let en_many = Vars.new()
+    Vars.num(mut en_many, "turns", 5.0)
+    Vars.num(mut en_many, "textTurns", 5.0)
+    assert cat.t(outline, en_many).contains("5 recent turns, message text of the last 5 turns")
+    let ru_cat = Catalog.load("ru")
+    let ru_vars = Vars.new()
+    Vars.num(mut ru_vars, "count", 2.0)
+    let ru_two = ru_cat.t("00206b6e8a67534b", ru_vars)
+    assert ru_two.len() > 0u64
+    let ru_many_vars = Vars.new()
+    Vars.num(mut ru_many_vars, "count", 5.0)
+    assert ru_cat.t("00206b6e8a67534b", ru_many_vars) != ru_two
+
+    // Selectordinal (1st/2nd/3rd/th try) across locales.
+    let ordinal = "a7cada74ffde72c4"
+    let pairs: [(f64, str)] = [(1.0, "1st try"), (2.0, "2nd try"), (3.0, "3rd try"), (4.0, "4th try"), (11.0, "11th try"), (21.0, "21st try")]
+    for pair in pairs {
+        let ov = Vars.new()
+        Vars.num(mut ov, "count", pair.0)
+        assert cat.t(ordinal, ov) == pair.1
+    }
+    let de_ord = Catalog.load("de")
+    let de_vars = Vars.new()
+    Vars.num(mut de_vars, "count", 1.0)
+    assert de_ord.t(ordinal, de_vars) == "1. Versuch"
+
+    // Select + element/indexed slot nodes.
+    let de = Catalog.load("de")
+    let sel = Vars.new()
+    Vars.text(mut sel, "term", "cr")
+    assert de.t("0105dde41a49394c", sel).contains("Änderungsanfrage")
+    let sel_other = Vars.new()
+    Vars.text(mut sel_other, "term", "unknown")
+    assert de.t("0105dde41a49394c", sel_other).contains("Pull-Request-Links")
+    let slot_vars = Vars.new()
+    Vars.text(mut slot_vars, "$1", "Ada")
+    assert cat.t("00b7a02b9d565b82", slot_vars) == "Merge stack (Ada)"
+    let slot_missing = cat.t("00b7a02b9d565b82", Vars.new())
+    assert slot_missing == "Merge stack ()"
+
+    // Escapes: newline and backslash text messages decode.
+    let nl = cat.t("3675d866837f3ca0", Vars.new())
+    assert nl.contains("\n\n")
+    let bs = cat.t("b39959839820cb3f", Vars.new())
+    assert bs.contains("\\[x^2\\]")
+
+    // Pre-resolved KeyId renders identically to a direct lookup.
+    let resolved = Catalog.pre_resolve(cat, "003cad5b2c49ed2b") ?? KeyId { index: 0u64 }
+    assert cat.render_key(resolved, vars) == cat.t("003cad5b2c49ed2b", vars)
+    assert cat.t_at(resolved.index, vars) == cat.t("003cad5b2c49ed2b", vars)
+
+    // Vars: last write wins; missing vars render empty.
+    let dup = Vars.new()
+    Vars.text(mut dup, "name", "first")
+    Vars.text(mut dup, "name", "second")
+    assert Vars.get(dup, "name") is .Some(Var.Text("second"))
+    assert Vars.len(dup) == 2u64
+    assert i18n.number_text(0.0) == "0"
+    assert i18n.number_text(1.0) == "1"
+    assert i18n.number_text(12.5) == "12.5"
+    assert i18n.unescape_text("a\\nb\\\\c") == "a\nb\\c"
+    assert i18n.unescape_text("caf\\u00e9\\nok") == "café\nok"
+    assert i18n.unescape_text("Grüße\\n\\u4e16\\u754c") == "Grüße\n世界"
+    assert i18n.unescape_text("plain ünïcode") == "plain ünïcode"
+    assert i18n.ascii_lower("De_AT-Ö") == "de_at-Ö"
+    assert i18n.normalize_tag(" PT_br ") == "pt-br"
+}
