@@ -25,6 +25,12 @@ blood/
     client-runtime/            Client runtime core (C0 slice 3): state, query cache, selectors, subscription multiplexer, outbox/command queue, RPC client bridge, connection supervisor
       package.blood            Package { name: "client_runtime", deps: contracts, http, tls; test_deps: ws }
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
+    provider-core/             @t3tools/provider-core (Phase 3 provider-core slice 1)
+      package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
+      src/                     provider adapter types, failure normalization, ID derivation, model catalog, maintenance resolver, latest-version cache, replay/prompt helpers + *_tests.blood
+    provider-testing/          @t3tools/provider-testing pure helpers (Phase 3 provider-core slice 1)
+      package.blood            Package { name: "provider_testing", caps: [], deps: contracts, shared, provider_core, regex }
+      src/                     replay gate/transcript/workspace, fake CLI plan, TestProviderHost helpers + *_tests.blood
     shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
       package.blood            Package { name: "shared", deps: contracts, md, html, regex }
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
@@ -798,6 +804,115 @@ clientRemoved chunks with revision progress (ack window 4), `demo.say delivered=
 - `std.sys.Stdio.eprintln`/`write_out` require `std.sys.Stdio`; non-entry helper functions cannot
   provide `std.sys.Net.Live`-style layers, so the live loopback harness provides them in the test
   body and forks the server loop and client suite inside a `scope { ... }` block.
+
+## Provider-core slice 1 (`packages/provider-core`, `packages/provider-testing`)
+
+Phase 3 slice 1 ports the pure surface of `packages/provider-core` plus the provider-testing
+equivalents its unit tests need. Both packages are pure (`caps: []`); tests are plain Blood tests
+(`blood test packages/provider-core packages/provider-testing`). Telemetry was not ported (no
+event projection, OTLP export, relay tracing, crash reporting or install-identity hashing appears
+in this slice; local provider usage/maintenance data stays).
+
+### Source map (`packages/provider-core`, 26 source files + 17 test files)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `server/providerAdapter.ts` (types, errors, turn input/message) | `provider_adapter.blood` | Runtime policy env/key digests, session status wire values, error constructors, stub adapter. |
+| `server/failure.ts` | `failure.blood` | Curated cause-chain messages, URL/credential redaction, grapheme-bounded messages, HTTP 413 handling, trusted Google verification URL check, usage-limit resetAt formatting. |
+| `server/IdAllocator.ts` (pure derivation) | `id_allocator.blood` | `derive*` IDs with URI-encoded parts, SHA-256 subagent/attempt digests, delegated-task detection. Effect `allocate` (UUIDv7) stays in TS. |
+| `server/modelShortName.ts` | `model_short_name.blood` | Family short names and vendor prefix stripping. |
+| `server/ModelCatalog.ts` | `model_catalog.blood` | `catalogServerModel`, `classifyCatalogModels`, `applyCatalogDefault`, `applyModelCatalog` over JSON drafts. |
+| `server/ProviderLatestVersions.ts` | `provider_latest_versions.blood` | Synchronous cache state machine: FOUND/MISSING TTLs, in-flight sharing, `lastKnown` retention, invalidation, stale fallback. |
+| `server/maintenanceResolver.ts` (pure surface) | `maintenance_resolver.blood` | Capability/action construction, shell quoting, npm prefix derivation, Homebrew/Chocolatey parsing, mise/pnpm/bun/yarn/nix/WinGet path classification, env cache key, advisory creation. FS/process probing stays in TS. |
+| `server/compatibility.ts` | `compatibility.blood` | Broken-version detail with recommended version/range and action. |
+| `server/listenerOwner.ts` | `listener_owner.blood` | `LISTENER_OWNER_ENV` and encoded listener owner. |
+| `server/nativeProtocolLogging.ts` | `native_protocol_logging.blood` | Structural method/tag validation and payload summaries without values. |
+| `server/instanceIdentity.ts` | `instance_identity.blood` | `withInstanceIdentity` draft stamping. |
+| `server/snapshotSettings.ts` | `snapshot_settings.blood` | Provider snapshot settings construction/change detection. |
+| `server/pathExpansion.ts` | `path_expansion.blood` | Home path/variable expansion. |
+| `server/selectionTransition.ts` | `selection_transition.blood` | Turn-scoped and ACP selection transition planning. |
+| `server/errors.ts`, `adapterDriver.ts` errors | `errors.blood` | Driver/credential/adapter-create error messages. |
+| `server/processGroup.ts` | `process_group.blood` | Process-group helper values. |
+| `server/collectStreamText.ts` | `collect_stream_text.blood` | Stream text collection and UTF-8 handling helpers. |
+| `server/client.ts` | `client.blood` | Provider client registry/definition helpers. |
+| `server/mcpSession.ts` | `mcp_session.blood` | MCP session config/relay helpers. |
+| `server/mcpToolPresentation.ts` + `shared/t3McpToolPresentation.ts` | `mcp_tool_presentation.blood` | Tool-name tables and MCP tool presentation normalization. |
+| `server/runtimeInstructions.ts` | `runtime_instructions.blood` | Runtime instruction envelope parsing/building. |
+| `server/orchestrationInstructions.ts` | `orchestration_instructions.blood` | Orchestration instruction envelopes and first-range parsing. |
+| `server/notification.ts` | `notification.blood` | Notification projection helpers. |
+| `server/promptSuggestion.ts` | `prompt_suggestion.blood` | Prompt suggestion filters and latest-sampler state machine. |
+| `server/attachmentPrompt.ts` | `attachment_prompt.blood` | Attachment prompt rendering/accessibility compaction and WAV header checks. |
+| shared helpers | `support.blood` | JSON object accessors, JS trim/lowercase/slice, SHA-256/base64url digests, ISO formatting/parsing, UTF-16 grapheme prefix, UTF-8 decode. |
+
+Test coverage: 20 `*_tests.blood` files, 75 test cases (ported from `failure.test.ts`,
+`IdAllocator.test.ts`, `ModelCatalog.test.ts`, `ProviderLatestVersions.test.ts`,
+`maintenanceResolver.test.ts`, `attachmentPrompt.test.ts`, `collectStreamText.test.ts`,
+`mcpSession.test.ts`, `mcpToolPresentation.test.ts`, `notification.test.ts`,
+`orchestrationInstructions.test.ts`, `processGroup.test.ts`, `promptSuggestion.test.ts`,
+`runtimeInstructions.test.ts`, plus coverage for modules without upstream unit files such as
+`compatibility`, `listenerOwner`, `nativeProtocolLogging`, `instanceIdentity`,
+`snapshotSettings`, `errors`, `providerAdapter`, `client`).
+
+### Source map (`packages/provider-testing`, 5 source files + 3 test files)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `replayTranscript.ts` | `replay_transcript.blood` | `<workspace>` placeholder materialization in `expect_outbound` frames and NDJSON decoding (header/fallback metadata, empty/missing-header/line-parse errors). |
+| `replayGate.ts` | `replay_gate.blood` | Gate label state machine: duplicate detection, reached/released, releaseAll, finish-armed debounce records. Promise/AbortSignal plumbing stays in TS. |
+| `fakeCli.ts` | `fake_cli.blood` | Pure file plan (stub, env sidecar, POSIX launcher or Windows `.cmd` shim). |
+| `replayWorkspace.ts` + `shared/testing/gitRepositoryEnv.ts` | `replay_workspace.blood` | Fixture git args, README content, git error message, inherited repository env selector/unset lists. |
+| `TestProviderHost.ts` | `test_provider_host.blood` | Path layout, credential key, attachment path, background-work default. |
+
+11 test cases cover these helpers; `replayWorkspace.test.ts` itself needs a real git repository and
+is deferred with the Effect/Node harness.
+
+### Provider-core agnogad gate (telemetry stripped)
+
+A standalone `provider_core` agnogad unit was recorded against the TS oracle snapshot of
+`npmGlobalPrefixFromCommandPath` from `maintenanceResolver.ts` (scratch copy at
+`~/.capy/work/tcod3/agnogad_provider_core`, kept outside `parity/` so the read-only parity corpus
+is untouched). `blood-anything gate provider_core --json` on Blood 0.0.28 reports **PASS**:
+31/31 replay cases matched (11 manual + 20 generated edge cases), 16/16 held-out differential
+inputs matched, recording verified, `blood check`, `blood build` and `blood test` passed;
+`drift` 31/31 unchanged and `canary` 31/31 accepted / 31/31 altered rejected. No telemetry code is
+present in the oracle snapshot or the Blood port.
+
+### Remaining provider-core work (not in slice 1)
+
+- Effect-service orchestration modules: `ProviderHost`, `driver.ts`, `adapterDriver.ts`,
+  `managedProvider.ts`, `providerAuthFlow.ts`, `McpProviderSessions.ts`, `lazyAdapter.ts`,
+  `snapshotProbe.ts`, `snapshot.ts`, `auth.ts`, `maintenance.ts`, `ProviderEventLoggers.ts`,
+  `ProviderContinuationRequests.ts`, `randomUuid.ts`.
+- Pure logic still unported: `instanceEnvironment.ts` (AppImage env strip + vendor CLI PATH),
+  `handoffBudget.ts`, `subagentProjection.ts`, `textGeneration*.ts`, `usage.ts`, `usageLimits.ts`,
+  `threadTitleContext.ts`.
+- `provider-testing` Effect harness: `adapterContract.ts`, `adapterHarness.ts`,
+  `TestProviderHost.layer`, `replayWorkspace.checkpointWorkspace` (git process), and the
+  `writeFakeCli` filesystem writer.
+
+### Provider-core gotchas found while porting
+
+- Effect services and fibers are not ported directly: `ProviderLatestVersions` became a
+  synchronous begin/settle state machine with explicit TTLs, and `replayGate` tracks
+  reached/released state without promises. Keep those TS host layers until the Effect runtime
+  slice lands.
+- `str` has no `+`; use `std.text.push` on a `let` string. `.len` is a field on `str` but a method
+  on `Vec`/`buf`. `let` is mutable; write `let` (never `let mut`).
+- `std.test.assert_eq(label, got, want)` takes the label first; `assert_msg(ok, label)` takes the
+  condition first. Test helper functions that assert need `needs { std.test.Asserts }`.
+- Read parameters are borrows: storing a parameter in a struct/JSON value or returning it needs
+  `.clone()` (or a `move` parameter). Match bindings over cloned values are views and need
+  `.clone()` before being kept.
+- `std.url.Url.href` returns the stored `text` rather than rebuilding from cleared fields, so
+  failure URL redaction reconstructs `scheme://host[:port]path` from parsed fields.
+- `support.grapheme_prefix` must compute the first excluded code point and pass it to
+  `shared.string.grapheme_cut_index` (it walks back over extenders/ZWJ/regional-indicator pairs);
+  passing an included count splits flags and joined emoji.
+- `std.json.Value.parse` yields `Option`-style `?? Null`; parse failure handling checks
+  `is_object`. PCRE lookbehind/backreferences work through `regex.compile_pcre`, but callbacks are
+  unavailable, so redaction loops over `captures_at` spans and rebuilds text manually.
+- `std.text.from_utf8` raises `std.Malformed` in 0.0.28 rather than returning a `Result`; wrap it
+  in `try { ...? } catch { std.Malformed { .. } => ... }`.
 
 ## Telemetry stripped
 

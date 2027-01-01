@@ -1,0 +1,352 @@
+namespace provider_core.maintenance_resolver_tests
+
+// Ported from packages/provider-core/src/server/maintenanceResolver.test.ts (pure cases).
+
+fn npm_caps() -> provider_core.maintenance_resolver.ProviderMaintenanceCapabilities {
+    provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "packageTool".clone(),
+            package_name: .Some("@example/package-tool".clone()),
+            update_executable: .Some("npm".clone()),
+            update_args: ["install".clone(), "-g".clone(), "@example/package-tool@latest".clone()],
+            update_lock_key: .Some("npm-global:/usr/local".clone()),
+        },
+    )
+}
+
+test "names the install to update when it is behind but unowned" {
+    let manual: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_manual_only_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ManualCapabilitiesInput {
+            provider: "packageTool".clone(),
+            package_name: .Some("@example/package-tool".clone()),
+            install_path: .Some("/Applications/Tool.app/Contents/Resources/bin/package-tool".clone()),
+        },
+    )
+    let advisory: std.json.Value = provider_core.maintenance_resolver.create_provider_version_advisory(
+        provider_core.maintenance_resolver.VersionAdvisoryInput {
+            driver: "packageTool".clone(),
+            current_version: .Some("2.1.110".clone()),
+            latest_version: .Some("2.1.117".clone()),
+            maintenance_capabilities: .Some(manual),
+        },
+    )
+    std.test.assert_eq_str("status", provider_core.support.get_str(advisory.clone(), "status") ?? "", "behind_latest")
+    std.test.assert_eq_str("latest", provider_core.support.get_str(advisory.clone(), "latestVersion") ?? "", "2.1.117")
+    std.test.assert_msg(!provider_core.support.has_key(advisory.clone(), "updateCommand") || provider_core.support.is_null(provider_core.support.get(advisory.clone(), "updateCommand") ?? std.json.Value.Null), "no update command")
+    std.test.assert_msg(!(provider_core.support.get_bool(advisory.clone(), "canUpdate") ?? true), "cannot update")
+    std.test.assert_eq_str(
+        "manual message",
+        provider_core.support.get_str(advisory, "message") ?? "",
+        "Version 2.1.117 is out. T3 Code runs /Applications/Tool.app/Contents/Resources/bin/package-tool; update it with the app or tool that installed it.",
+    )
+}
+
+test "offers the update when an owned install is behind" {
+    let advisory: std.json.Value = provider_core.maintenance_resolver.create_provider_version_advisory(
+        provider_core.maintenance_resolver.VersionAdvisoryInput {
+            driver: "packageTool".clone(),
+            current_version: .Some("2.1.110".clone()),
+            latest_version: .Some("2.1.117".clone()),
+            maintenance_capabilities: .Some(npm_caps()),
+        },
+    )
+    std.test.assert_eq_str("status", provider_core.support.get_str(advisory.clone(), "status") ?? "", "behind_latest")
+    std.test.assert_msg(provider_core.support.get_bool(advisory.clone(), "canUpdate") ?? false, "can update")
+    std.test.assert_eq_str("toast", provider_core.support.get_str(advisory.clone(), "message") ?? "", "Install the update now or review provider settings.")
+    std.test.assert_eq_str("command", provider_core.support.get_str(advisory.clone(), "updateCommand") ?? "", "npm install -g @example/package-tool@latest")
+    std.test.assert_msg(provider_core.support.get_bool(advisory, "canInstallVersion") ?? false, "can install a targeted version")
+}
+
+test "derives the npm prefix only from the global lib/node_modules layout" {
+    let ok: Option<str> = provider_core.maintenance_resolver.npm_global_prefix_from_command_path("/usr/local/lib/node_modules/@openai/codex/bin/codex.js".clone(), "@openai/codex".clone())
+    std.test.assert_eq_str("prefix", ok ?? "", "/usr/local")
+    let nested: Option<str> = provider_core.maintenance_resolver.npm_global_prefix_from_command_path("/usr/local/lib/node_modules/other/node_modules/@openai/codex/bin/codex.js".clone(), "@openai/codex".clone())
+    std.test.assert_msg(nested.is_none(), "nested node_modules is not a global prefix")
+    let root: Option<str> = provider_core.maintenance_resolver.npm_global_prefix_from_command_path("/lib/node_modules/@openai/codex/bin/codex.js".clone(), "@openai/codex".clone())
+    std.test.assert_eq_str("root prefix", root ?? "", "/")
+    let project: Option<str> = provider_core.maintenance_resolver.npm_global_prefix_from_command_path("/work/app/node_modules/@openai/codex/bin/codex.js".clone(), "@openai/codex".clone())
+    std.test.assert_msg(project.is_none(), "project node_modules is not a global prefix")
+    let mise: Option<str> = provider_core.maintenance_resolver.npm_global_prefix_from_command_path("/root/.local/share/mise/installs/other/1.0/lib/node_modules/@openai/codex/bin/codex.js".clone(), "@openai/codex".clone())
+    std.test.assert_msg(mise.is_none(), "mise non-node tool layout is not npm")
+    let mise_node: Option<str> = provider_core.maintenance_resolver.npm_global_prefix_from_command_path("/root/.local/share/mise/installs/node/22.0.0/lib/node_modules/@openai/codex/bin/codex.js".clone(), "@openai/codex".clone())
+    std.test.assert_eq_str("mise node prefix", mise_node ?? "", "/root/.local/share/mise/installs/node/22.0.0")
+}
+
+test "recognizes Homebrew kegs and casks from the real executable path" {
+    let formula: Option<provider_core.maintenance_resolver.HomebrewOwnership> = provider_core.maintenance_resolver.homebrew_ownership_from_command_path("/opt/homebrew/Cellar/claude-code@latest/2.1.0/bin/claude".clone())
+    match formula {
+        .Some(f) => {
+            std.test.assert_eq_str("kind", f.kind, "formula")
+            std.test.assert_eq_str("name", f.name, "claude-code@latest")
+            std.test.assert_eq_str("prefix", f.prefix, "/opt/homebrew")
+        },
+        .None => std.test.fail_msg("expected formula ownership"),
+    }
+    let cask: Option<provider_core.maintenance_resolver.HomebrewOwnership> = provider_core.maintenance_resolver.homebrew_ownership_from_command_path("/usr/local/Caskroom/codex/0.148.0/codex".clone())
+    match cask {
+        .Some(c) => {
+            std.test.assert_eq_str("kind", c.kind, "cask")
+            std.test.assert_eq_str("name", c.name, "codex")
+            std.test.assert_eq_str("prefix", c.prefix, "/usr/local")
+        },
+        .None => std.test.fail_msg("expected cask ownership"),
+    }
+    std.test.assert_msg(provider_core.maintenance_resolver.homebrew_ownership_from_command_path("/usr/local/bin/codex".clone()).is_none(), "plain bin is not homebrew")
+    match provider_core.maintenance_resolver.homebrew_ownership_from_command_path("/srv/Cellar/claude/1.0.0/bin/claude".clone()) {
+        .Some(s) => std.test.assert_eq_str("srv prefix", s.prefix, "/srv"),
+        .None => std.test.fail_msg("expected srv cellar"),
+    }
+}
+
+test "reads the stable formula version from brew info" {
+    let formula: provider_core.maintenance_resolver.HomebrewOwnership = provider_core.maintenance_resolver.HomebrewOwnership {
+        kind: "formula".clone(),
+        name: "claude-code".clone(),
+        prefix: "/opt/homebrew".clone(),
+    }
+    let info: str = r#"{"formulae":[{"versions":{"stable":"2.1.5"}}]}"#
+    let parsed: Option<str> = provider_core.maintenance_resolver.parse_homebrew_latest_version(info.clone(), formula.clone())
+    std.test.assert_eq_str("formula version", parsed ?? "", "2.1.5")
+    std.test.assert_msg(provider_core.maintenance_resolver.parse_homebrew_latest_version("not json".clone(), formula).is_none(), "invalid json returns null")
+    let cask: provider_core.maintenance_resolver.HomebrewOwnership = provider_core.maintenance_resolver.HomebrewOwnership {
+        kind: "cask".clone(),
+        name: "codex".clone(),
+        prefix: "/usr/local".clone(),
+    }
+    let cask_info: str = r#"{"casks":[{"version":"0.148.0,1a2b3c"}]}"#
+    let cask_parsed: Option<str> = provider_core.maintenance_resolver.parse_homebrew_latest_version(cask_info, cask)
+    std.test.assert_eq_str("cask version before comma", cask_parsed ?? "", "0.148.0")
+    let latest: provider_core.maintenance_resolver.HomebrewOwnership = provider_core.maintenance_resolver.HomebrewOwnership {
+        kind: "formula".clone(),
+        name: "codex".clone(),
+        prefix: "/opt/homebrew".clone(),
+    }
+    std.test.assert_msg(
+        provider_core.maintenance_resolver.parse_homebrew_latest_version(r#"{"formulae":[{"versions":{"stable":"latest"}}]}"#.clone(), latest).is_none(),
+        "latest version has nothing to compare",
+    )
+}
+
+test "quotes update commands per platform and honours explicit commands" {
+    let posix: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "codex".clone(),
+            package_name: .Some("@example/tool".clone()),
+            update_executable: .Some("/opt/My Tools/tool".clone()),
+            update_args: ["install".clone(), "it's".clone()],
+            update_lock_key: .Some("custom".clone()),
+            platform: "linux".clone(),
+        },
+    )
+    match posix.update {
+        .Some(u) => std.test.assert_eq_str("posix command", u.command, "'/opt/My Tools/tool' install 'it'\\''s'"),
+        .None => std.test.fail_msg("expected update action"),
+    }
+    let win: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "codex".clone(),
+            package_name: .Some("@example/tool".clone()),
+            update_executable: .Some("C:\\Program Files\\Tool\\tool.exe".clone()),
+            update_args: ["update".clone()],
+            update_lock_key: .Some("custom".clone()),
+            platform: "win32".clone(),
+        },
+    )
+    match win.update {
+        .Some(u) => std.test.assert_eq_str("win32 command", u.command, "& 'C:\\Program Files\\Tool\\tool.exe' update"),
+        .None => std.test.fail_msg("expected win32 update action"),
+    }
+    let explicit: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "codex".clone(),
+            update_executable: .Some("npm".clone()),
+            update_args: ["install".clone()],
+            update_lock_key: .Some("npm-global".clone()),
+            update_command: .Some("custom update command".clone()),
+        },
+    )
+    match explicit.update {
+        .Some(u) => std.test.assert_eq_str("explicit command", u.command, "custom update command"),
+        .None => std.test.fail_msg("expected explicit update action"),
+    }
+    let no_lock: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "codex".clone(),
+            update_executable: .Some("npm".clone()),
+            update_lock_key: .None,
+        },
+    )
+    std.test.assert_msg(no_lock.update.is_none(), "missing lock key disables update")
+}
+
+test "pins npm updates to an exact version and only for supported lock keys" {
+    let caps: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = npm_caps()
+    let targeted: Option<provider_core.maintenance_resolver.ProviderMaintenanceCommandAction> = provider_core.maintenance_resolver.make_targeted_provider_update_action(caps.clone(), "2.1.117".clone())
+    match targeted {
+        .Some(a) => {
+            std.test.assert_eq_str("command", a.command, "npm install -g @example/package-tool@2.1.117")
+            std.test.assert_eq_str("arg", a.args[2], "@example/package-tool@2.1.117")
+            std.test.assert_eq_str("lock key", a.lock_key, "npm-global:/usr/local")
+        },
+        .None => std.test.fail_msg("expected targeted update"),
+    }
+    std.test.assert_msg(provider_core.maintenance_resolver.make_targeted_provider_update_action(caps.clone(), "latest".clone()).is_none(), "non-semver version rejected")
+    std.test.assert_msg(provider_core.maintenance_resolver.make_targeted_provider_update_action(caps.clone(), "1.2".clone()).is_none(), "partial version rejected")
+
+    let unsupported: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "packageTool".clone(),
+            package_name: .Some("@example/package-tool".clone()),
+            update_executable: .Some("custom".clone()),
+            update_args: ["@example/package-tool@latest".clone()],
+            update_lock_key: .Some("custom".clone()),
+        },
+    )
+    std.test.assert_msg(provider_core.maintenance_resolver.make_targeted_provider_update_action(unsupported, "2.1.117".clone()).is_none(), "unsupported lock key rejected")
+
+    let pnpm: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "packageTool".clone(),
+            package_name: .Some("@example/package-tool".clone()),
+            update_executable: .Some("pnpm".clone()),
+            update_args: ["add".clone(), "-g".clone(), "@example/package-tool@latest".clone()],
+            update_lock_key: .Some("pnpm-global".clone()),
+        },
+    )
+    match provider_core.maintenance_resolver.resolve_latest_provider_update_action(pnpm.clone(), .Some("2.1.117".clone())) {
+        .Some(a) => std.test.assert_eq_str("pnpm pinned", a.command, "pnpm add -g @example/package-tool@2.1.117"),
+        .None => std.test.fail_msg("expected pnpm update action"),
+    }
+    match provider_core.maintenance_resolver.resolve_latest_provider_update_action(pnpm.clone(), .None) {
+        .Some(a) => std.test.assert_eq_str("pnpm latest spec", a.command, "pnpm add -g @example/package-tool@latest"),
+        .None => std.test.fail_msg("expected pnpm latest action"),
+    }
+    match provider_core.maintenance_resolver.resolve_latest_provider_update_action(caps.clone(), .Some("2.1.117".clone())) {
+        .Some(a) => std.test.assert_eq_str("npm not pinned", a.command, "npm install -g @example/package-tool@latest"),
+        .None => std.test.fail_msg("expected npm action"),
+    }
+}
+
+test "manual-only capabilities carry install path and optional lookup state" {
+    let manual: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_manual_only_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ManualCapabilitiesInput {
+            provider: "claudeAgent".clone(),
+            package_name: .Some("@anthropic-ai/claude-code".clone()),
+            install_path: .Some("/usr/local/bin/claude".clone()),
+            lookup_latest_version: true,
+            manual_command: .Some("choco upgrade claude-code".clone()),
+        },
+    )
+    std.test.assert_msg(manual.update.is_none(), "manual install has no update action")
+    std.test.assert_msg(manual.lookup_latest_version, "lookup enabled")
+    match manual.latest_version {
+        .Some(.None) => (),
+        _ => std.test.fail_msg("manual capabilities with lookup set latestVersion null"),
+    }
+    std.test.assert_eq_str("install path", manual.install_path ?? "", "/usr/local/bin/claude")
+    std.test.assert_eq_str("manual command", manual.manual_command ?? "", "choco upgrade claude-code")
+    let keys: Vec<str> = provider_core.maintenance_resolver.latest_provider_version_cache_keys(manual.clone())
+    std.test.assert_msg(provider_core.support.index_of_str(keys.clone(), "@anthropic-ai/claude-code".clone()).is_some(), "package key present")
+    std.test.assert_msg(provider_core.support.contains_str(keys, "manual\0/usr/local/bin/claude".clone()), "manual installer cache key")
+
+    let plain: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_manual_only_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ManualCapabilitiesInput {
+            provider: "codex".clone(),
+            package_name: .Some("@openai/codex".clone()),
+        },
+    )
+    std.test.assert_msg(plain.latest_version.is_none(), "absent latestVersion without lookup")
+    let plain_keys: Vec<str> = provider_core.maintenance_resolver.latest_provider_version_cache_keys(plain)
+    std.test.assert_eq("plain keys", plain_keys.len(), 1u64)
+    std.test.assert_eq_str("package key", plain_keys[0].clone(), "@openai/codex")
+}
+
+test "cache keys distinguish installers and environment hashing is order insensitive" {
+    let plain_keys: Vec<str> = provider_core.maintenance_resolver.latest_provider_version_cache_keys(npm_caps())
+    std.test.assert_eq("no lookup key without a lookup", plain_keys.len(), 1u64)
+    let lookup_caps: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ProviderMaintenanceCapabilitiesInput {
+            provider: "packageTool".clone(),
+            package_name: .Some("@example/package-tool".clone()),
+            update_executable: .Some("npm".clone()),
+            update_args: ["install".clone(), "-g".clone(), "@example/package-tool@latest".clone()],
+            update_lock_key: .Some("npm-global:/usr/local".clone()),
+            lookup_latest_version: true,
+        },
+    )
+    let keys: Vec<str> = provider_core.maintenance_resolver.latest_provider_version_cache_keys(lookup_caps)
+    std.test.assert_eq("two keys", keys.len(), 2u64)
+    std.test.assert_eq_str("installer key", keys[1].clone(), "npm-global:/usr/local\0npm\0install\0-g\0@example/package-tool@latest")
+
+    let a: str = provider_core.maintenance_resolver.environment_cache_key([("PATH".clone(), "/bin".clone()), ("HOME".clone(), "/home/me".clone())])
+    let b: str = provider_core.maintenance_resolver.environment_cache_key([("HOME".clone(), "/home/me".clone()), ("PATH".clone(), "/bin".clone())])
+    let c: str = provider_core.maintenance_resolver.environment_cache_key([("PATH".clone(), "/usr/bin".clone()), ("HOME".clone(), "/home/me".clone())])
+    std.test.assert_eq_str("same hash regardless of order", a.clone(), b)
+    std.test.assert_msg(a != c, "different env hashes differently")
+    std.test.assert_eq("sha256 hex length", a.len, 64u64)
+}
+
+test "normalizes command paths and classifies package-manager locations" {
+    std.test.assert_eq_str("normalized", provider_core.maintenance_resolver.normalize_command_path("C:\\Users\\Me\\AppData\\Local\\Claude.EXE".clone()), "c:/users/me/appdata/local/claude.exe")
+    std.test.assert_msg(provider_core.maintenance_resolver.is_nix_store_command_path("/nix/store/abc/bin/codex".clone()), "nix store path")
+    std.test.assert_msg(!provider_core.maintenance_resolver.is_nix_store_command_path("/usr/local/bin/codex".clone()), "non-nix path")
+
+    let choco: Option<str> = provider_core.maintenance_resolver.parse_chocolatey_latest_version(
+        "other|1.0.0\r\nclaude-code|2.1.117\r\n".clone(),
+        "claude-code".clone(),
+    )
+    std.test.assert_eq_str("chocolatey version", choco ?? "", "2.1.117")
+    std.test.assert_msg(provider_core.maintenance_resolver.parse_chocolatey_latest_version("other|1.0.0".clone(), "claude-code".clone()).is_none(), "missing package row")
+}
+
+test "version advisory handles unknown, current, failed checks and manual commands" {
+    let unknown: std.json.Value = provider_core.maintenance_resolver.create_provider_version_advisory(
+        provider_core.maintenance_resolver.VersionAdvisoryInput { driver: "codex".clone() },
+    )
+    std.test.assert_eq_str("unknown status", provider_core.support.get_str(unknown.clone(), "status") ?? "", "unknown")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(unknown.clone(), "message") ?? std.json.Value.Null), "unknown has no message")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(unknown.clone(), "currentVersion") ?? std.json.Value.Null), "null current version")
+
+    let current: std.json.Value = provider_core.maintenance_resolver.create_provider_version_advisory(
+        provider_core.maintenance_resolver.VersionAdvisoryInput {
+            driver: "codex".clone(),
+            current_version: .Some("2.1.117".clone()),
+            latest_version: .Some("2.1.117".clone()),
+            checked_at: .Some("2026-04-10T00:00:00.000Z".clone()),
+        },
+    )
+    std.test.assert_eq_str("current status", provider_core.support.get_str(current.clone(), "status") ?? "", "current")
+    std.test.assert_eq_str("checkedAt", provider_core.support.get_str(current.clone(), "checkedAt") ?? "", "2026-04-10T00:00:00.000Z")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(current, "message") ?? std.json.Value.Null), "current has no message")
+
+    let failed: std.json.Value = provider_core.maintenance_resolver.create_provider_version_advisory(
+        provider_core.maintenance_resolver.VersionAdvisoryInput {
+            driver: "codex".clone(),
+            current_version: .Some("2.1.117".clone()),
+            check_failed: true,
+        },
+    )
+    std.test.assert_msg(provider_core.support.get_bool(failed.clone(), "checkFailed") ?? false, "checkFailed flag set")
+
+    let manual: provider_core.maintenance_resolver.ProviderMaintenanceCapabilities = provider_core.maintenance_resolver.make_manual_only_provider_maintenance_capabilities(
+        provider_core.maintenance_resolver.ManualCapabilitiesInput {
+            provider: "claudeAgent".clone(),
+            package_name: .Some("@anthropic-ai/claude-code".clone()),
+            manual_command: .Some("choco upgrade claude-code".clone()),
+        },
+    )
+    let behind: std.json.Value = provider_core.maintenance_resolver.create_provider_version_advisory(
+        provider_core.maintenance_resolver.VersionAdvisoryInput {
+            driver: "claudeAgent".clone(),
+            current_version: .Some("1.0.0".clone()),
+            latest_version: .Some("2.0.0".clone()),
+            maintenance_capabilities: .Some(manual),
+        },
+    )
+    std.test.assert_eq_str("manual command advertised", provider_core.support.get_str(behind.clone(), "updateCommand") ?? "", "choco upgrade claude-code")
+    std.test.assert_eq_str(
+        "manual message without path",
+        provider_core.support.get_str(behind, "message") ?? "",
+        "Version 2.0.0 is out. Update it with the app or tool that installed it.",
+    )
+}
