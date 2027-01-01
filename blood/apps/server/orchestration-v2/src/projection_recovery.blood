@@ -1,0 +1,115 @@
+namespace orchestration_v2.projection_recovery
+
+// Port of the projection-recovery seam in ProjectionStore.ts / Orchestrator.ts startup:
+// getRecoveryThreadIds kinds (queued-runs, runtime, restart-continuations, subagent-results,
+// delegated-completions, unread-steers), endDeletedThreadProviderWork and process-loss
+// reconciliation of the effect outbox. ProviderRuntimeRecoveryService's provider-specific
+// runtime recovery handlers (session reload, native subagent cancellation, usage limits)
+// live with the provider services and are deferred; see blood/README.md.
+
+pub const RECOVERY_KINDS: [str; 6] = [
+    "queued-runs",
+    "runtime",
+    "restart-continuations",
+    "subagent-results",
+    "delegated-completions",
+    "unread-steers",
+]
+
+@derive(std.Show)
+pub struct RecoverySummary {
+    pub ended_deleted_provider_work: bool,
+    pub requeued_effects: u64,
+    pub cancelled_effects: u64,
+    pub queued_runs: Vec<str>,
+    pub runtime: Vec<str>,
+    pub restart_continuations: Vec<str>,
+    pub subagent_results: Vec<str>,
+    pub delegated_completions: Vec<str>,
+    pub unread_steers: Vec<str>,
+}
+
+pub fn recovery_threads(store: orchestration_v2.projection_store.MemoryProjectionStore, kind: str) -> Vec<str> {
+    store.get_recovery_thread_ids(kind.clone())
+}
+
+/// Runs the startup recovery pass: ends provider work left open by deleted threads, reconciles
+/// outbox rows left behind by the previous process, then lists threads needing recovery by kind.
+pub fn run_startup_recovery(
+    mut projections: orchestration_v2.projection_store.MemoryProjectionStore,
+    mut outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox,
+) -> RecoverySummary {
+    let ended = try { projections.end_deleted_thread_provider_work()?; true } catch { _ => false }
+    let (requeued, cancelled) = outbox.reconcile_after_process_loss()
+    RecoverySummary {
+        ended_deleted_provider_work: ended,
+        requeued_effects: requeued,
+        cancelled_effects: cancelled,
+        queued_runs: projections.get_recovery_thread_ids("queued-runs".clone()),
+        runtime: projections.get_recovery_thread_ids("runtime".clone()),
+        restart_continuations: projections.get_recovery_thread_ids("restart-continuations".clone()),
+        subagent_results: projections.get_recovery_thread_ids("subagent-results".clone()),
+        delegated_completions: projections.get_recovery_thread_ids("delegated-completions".clone()),
+        unread_steers: projections.get_recovery_thread_ids("unread-steers".clone()),
+    }
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null(v: std.json.Value) -> bool {
+    orchestration_v2.support.is_null(v)
+}
+
+fn str_list(projection: std.json.Value, field: str, predicate: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let items = orchestration_v2.support.get_list(projection, field)
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let mut_keep = false
+        if predicate == "queued" {
+            let s = jstr(item.clone(), "status")
+            mut_keep = s == "queued" && !(orchestration_v2.support.get_bool(item.clone(), "queueHeld") ?? false)
+        } else if predicate == "pending" {
+            mut_keep = jstr(item.clone(), "status") == "pending"
+        } else if predicate == "delegated-completion" {
+            let dc = jget(item.clone(), "delegatedCompletion")
+            let delivery = jget(dc, "delivery")
+            mut_keep = orchestration_v2.support.is_object(delivery)
+        } else if predicate == "pending-background" {
+            let t = jstr(item.clone(), "type")
+            let s = jstr(item.clone(), "status")
+            mut_keep = (t == "command_execution" || t == "dynamic_tool" || t == "subagent")
+                && (s == "pending" || s == "running" || s == "waiting")
+        } else if predicate == "pending-provider-threads" {
+            mut_keep = orchestration_v2.support.get_list(item.clone(), "pendingBackgroundTasks").len() > 0u64
+        }
+        if mut_keep { out.push(item) }
+    }
+    out
+}
+
+/// What a startup recovery pass would act on for one thread, mirroring the recovery queries.
+pub fn pending_recovery_work(store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str) -> std.json.Value {
+    let projection = match orchestration_v2.projection_store.find_projection_index(store.projections.clone(), thread_id.clone()) {
+        .Some(idx) => store.projections[idx].clone(),
+        .None => return orchestration_v2.support.empty_obj(),
+    };
+    let o = orchestration_v2.support.empty_obj()
+    let o = orchestration_v2.support.set_key(o, "queuedRuns", orchestration_v2.support.list_val(str_list(projection.clone(), "runs".clone(), "queued".clone())))
+    let o = orchestration_v2.support.set_key(o, "pendingRuntimeRequests", orchestration_v2.support.list_val(str_list(projection.clone(), "runtimeRequests".clone(), "pending".clone())))
+    let o = orchestration_v2.support.set_key(o, "pendingBackgroundItems", orchestration_v2.support.list_val(str_list(projection.clone(), "turnItems".clone(), "pending-background".clone())))
+    let o = orchestration_v2.support.set_key(o, "delegatedCompletionRuns", orchestration_v2.support.list_val(str_list(projection.clone(), "runs".clone(), "delegated-completion".clone())))
+    let o = orchestration_v2.support.set_key(o, "pendingProviderThreads", orchestration_v2.support.list_val(str_list(projection.clone(), "providerThreads".clone(), "pending-provider-threads".clone())))
+    let thread = jget(projection.clone(), "thread")
+    let o = orchestration_v2.support.set_key(o, "thread", thread)
+    o
+}

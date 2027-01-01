@@ -1,0 +1,245 @@
+/// Sans-I/O RPC client core tests: typed bridge, correlation, stream ack batching, timeouts.
+namespace client_runtime.rpc_client
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "typed unary call correlates success and decodes through the method schema" {
+    let c: RpcClientCore = RpcClientCore.new()
+    let b: BeginResult = match RpcClientCore.begin_typed(mut c, "server.probe", jv("{}"), 1_000u64, 5_000u64) {
+        .Ok(b) => b,
+        .Err(e) => { assert false; let _ = e; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } },
+    }
+    assert b.id == 1u64
+    assert b.tag == "server.probe"
+    assert !b.stream
+    assert b.request_id is client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" }
+    assert b.frame.contains("\"tag\":\"server.probe\"")
+    assert RpcClientCore.pending_len(c) == 1u64
+    assert RpcClientCore.is_pending(c, 1u64)
+    assert RpcClientCore.pending_tag(c, 1u64) == Option.Some("server.probe")
+    assert RpcClientCore.pending_ids(c) == [1u64]
+    assert RpcClientCore.chunks_received(c, 1u64) == 0u64
+    let res: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"2026-04-10T00:00:00.000Z\"}}}", 1_010u64)
+    assert res.send.len() == 0u64
+    assert res.events.len() == 1u64
+    match res.events[0].clone() {
+        .Success { id, tag, value } => {
+            assert id == 1u64
+            assert tag == "server.probe"
+            assert (contracts.json_value.get_str(value, "serverTime") ?? "") == "2026-04-10T00:00:00.000Z"
+        },
+        _ => assert false,
+    }
+    assert RpcClientCore.pending_len(c) == 0u64
+    let again: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"x\"}}}", 1_020u64)
+    assert again.events.len() == 1u64
+    match again.events[0] {
+        .Unexpected { request_id } => match request_id { .Str { value } => assert value == "r1", _ => assert false },
+        _ => assert false,
+    }
+}
+
+test "typed begin rejects unknown, stripped and invalid payloads without allocating ids" {
+    let c: RpcClientCore = RpcClientCore.new()
+    match RpcClientCore.begin_typed(mut c, "not.a.method", jv("{}"), 0u64, 0u64) {
+        .Err(err) => assert client_runtime.rpc_codec.rpc_error_tag(err) == "UnknownMethod",
+        .Ok(_) => assert false,
+    }
+    match RpcClientCore.begin_typed(mut c, "server.setTelemetryTier", jv("{}"), 0u64, 0u64) {
+        .Err(err) => assert client_runtime.rpc_codec.rpc_error_tag(err) == "StrippedMethod",
+        .Ok(_) => assert false,
+    }
+    match RpcClientCore.begin_typed(mut c, "server.listTextGeneratorModels", jv("{}"), 0u64, 0u64) {
+        .Err(err) => assert client_runtime.rpc_codec.rpc_error_tag(err) == "InvalidPayload",
+        .Ok(_) => assert false,
+    }
+    assert RpcClientCore.pending_len(c) == 0u64
+    // Next valid call still gets id 1.
+    match RpcClientCore.begin_typed(mut c, "server.probe", jv("{}"), 0u64, 0u64) {
+        .Ok(b) => assert b.id == 1u64,
+        .Err(_) => assert false,
+    }
+}
+
+test "raw calls pass payloads and errors through untyped" {
+    let c: RpcClientCore = RpcClientCore.new()
+    let b: BeginResult = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{\"message\":\"hi\"}"), false, 0u64, 0u64)
+    assert b.id == 1u64
+    assert b.frame.contains("\"tag\":\"demo.echo\"")
+    let res: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"message\":\"hi\"}}}", 10u64)
+    match res.events[0] {
+        .Success { value, .. } => assert (contracts.json_value.get_str(value, "message") ?? "") == "hi",
+        _ => assert false,
+    }
+    let b2: BeginResult = RpcClientCore.begin_raw(mut c, "demo.fail", jv("{\"message\":\"nope\"}"), false, 0u64, 0u64)
+    assert b2.id == 2u64
+    let res2: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"DemoFailure\",\"message\":\"nope\"}}]}}", 20u64)
+    match res2.events[0] {
+        .Failed { id, tag, error } => {
+            assert id == 2u64
+            assert tag == "demo.fail"
+            assert client_runtime.rpc_codec.rpc_error_tag(error) == "Failure"
+            match error {
+                client_runtime.rpc_codec.RpcError.Failure { error, .. } => assert (contracts.json_value.get_str(error, "_tag") ?? "") == "DemoFailure",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert RpcClientCore.pending_len(c) == 0u64
+}
+
+test "typed failures decode the error schema and fall back to raw errors" {
+    let c: RpcClientCore = RpcClientCore.new()
+    let _ = match RpcClientCore.begin_typed(mut c, "server.probe", jv("{}"), 0u64, 0u64) { .Ok(b) => b, .Err(_) => { assert false; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } } }
+    let res: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"2026-04-10T00:00:00.000Z\",\"requiredScope\":\"orchestration:read\"}}]}}", 10u64)
+    match res.events[0] {
+        .Failed { error, .. } => match error {
+            client_runtime.rpc_codec.RpcError.Failure { error, .. } => {
+                assert (contracts.json_value.get_str(error, "_tag") ?? "") == "EnvironmentAuthorizationError"
+                assert (contracts.json_value.get_str(error, "requiredScope") ?? "") == "orchestration:read"
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let _ = match RpcClientCore.begin_typed(mut c, "server.probe", jv("{}"), 0u64, 0u64) { .Ok(b) => b, .Err(_) => { assert false; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } } }
+    let res2: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"SomethingElse\"}}]}}", 20u64)
+    match res2.events[0] {
+        .Failed { error, .. } => match error {
+            client_runtime.rpc_codec.RpcError.Failure { error, .. } => assert (contracts.json_value.get_str(error, "_tag") ?? "") == "SomethingElse",
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    // Die cause maps to Defect; Interrupt cause maps to Cancelled.
+    let _ = match RpcClientCore.begin_typed(mut c, "server.probe", jv("{}"), 0u64, 0u64) { .Ok(b) => b, .Err(_) => { assert false; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } } }
+    let res3: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r3\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":\"kaboom\"}]}}", 30u64)
+    match res3.events[0] {
+        .Failed { error, .. } => {
+            assert client_runtime.rpc_codec.rpc_error_tag(error) == "Defect"
+            assert client_runtime.rpc_codec.rpc_error_message(error).contains("kaboom")
+        },
+        _ => assert false,
+    }
+    let _ = match RpcClientCore.begin_typed(mut c, "server.probe", jv("{}"), 0u64, 0u64) { .Ok(b) => b, .Err(_) => { assert false; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } } }
+    let res4: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r4\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\"}]}}", 40u64)
+    match res4.events[0] {
+        .Failed { error, .. } => assert client_runtime.rpc_codec.rpc_error_tag(error) == "Cancelled",
+        _ => assert false,
+    }
+}
+
+test "stream chunks batch acks by the configured ack window" {
+    let c: RpcClientCore = RpcClientCore.with_ack_window(2u64)
+    assert RpcClientCore.with_ack_window(0u64).ack_window == 1u64
+    assert RpcClientCore.with_ack_window(99u64).ack_window == 4u64
+    let b: BeginResult = match RpcClientCore.begin_typed(mut c, "subscribeAuthAccess", jv("{}"), 0u64, 0u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } },
+    }
+    assert b.stream
+    let r1: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"version\":1,\"revision\":0,\"type\":\"snapshot\",\"payload\":{\"pairingLinks\":[],\"clientSessions\":[]}}]}", 10u64)
+    assert r1.events.len() == 1u64
+    assert r1.send.len() == 0u64
+    match r1.events[0] {
+        .Chunk { id, tag, value } => {
+            assert id == 1u64
+            assert tag == "subscribeAuthAccess"
+            assert (contracts.json_value.get_str(value, "type") ?? "") == "snapshot"
+        },
+        _ => assert false,
+    }
+    assert RpcClientCore.chunks_received(c, 1u64) == 1u64
+    let r2: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"version\":1,\"revision\":1,\"type\":\"clientRemoved\",\"payload\":{\"sessionId\":\"s-1\"}}]}", 20u64)
+    assert r2.events.len() == 1u64
+    assert r2.send.len() == 1u64
+    assert r2.send[0] == "[{\"_tag\":\"Ack\",\"requestId\":\"r1\"},{\"_tag\":\"Ack\",\"requestId\":\"r1\"}]"
+    assert RpcClientCore.chunks_received(c, 1u64) == 2u64
+    let r3: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}", 30u64)
+    assert r3.events.len() == 1u64
+    match r3.events[0] {
+        .Success { id, tag, value } => {
+            assert id == 1u64
+            assert tag == "subscribeAuthAccess"
+            assert value is std.json.Value.Null
+        },
+        _ => assert false,
+    }
+    assert RpcClientCore.pending_len(c) == 0u64
+    // A typed chunk that fails the success schema fails the request immediately.
+    let _ = match RpcClientCore.begin_typed(mut c, "subscribeAuthAccess", jv("{}"), 0u64, 0u64) { .Ok(b) => b, .Err(_) => { assert false; BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } } }
+    let r4: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Chunk\",\"requestId\":\"r2\",\"values\":[{\"version\":1}]}", 40u64)
+    match r4.events[0] {
+        .Failed { error, .. } => assert client_runtime.rpc_codec.rpc_error_tag(error) == "InvalidResponse",
+        _ => assert false,
+    }
+    assert RpcClientCore.pending_len(c) == 0u64
+}
+
+test "timeouts emit interrupts and cancel removes pending requests" {
+    let c: RpcClientCore = RpcClientCore.new()
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 1_000u64, 500u64)
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 1_000u64, 0u64)
+    assert RpcClientCore.next_deadline_ms(c) == Option.Some(1_500u64)
+    let early: HandleResult = RpcClientCore.expire_timeouts(mut c, 1_499u64)
+    assert early.events.len() == 0u64
+    assert early.send.len() == 0u64
+    let due: HandleResult = RpcClientCore.expire_timeouts(mut c, 1_500u64)
+    assert due.events.len() == 1u64
+    match due.events[0] {
+        .Timeout { id, tag, timeout_ms } => {
+            assert id == 1u64
+            assert tag == "demo.echo"
+            assert timeout_ms == 500u64
+        },
+        _ => assert false,
+    }
+    assert due.send.len() == 1u64
+    assert due.send[0] == "{\"_tag\":\"Interrupt\",\"requestId\":\"r1\"}"
+    assert RpcClientCore.pending_len(c) == 1u64
+    assert RpcClientCore.next_deadline_ms(c) is .None
+    assert RpcClientCore.cancel(mut c, 2u64) == Option.Some("{\"_tag\":\"Interrupt\",\"requestId\":\"r2\"}")
+    assert RpcClientCore.cancel(mut c, 2u64) is .None
+    assert RpcClientCore.pending_len(c) == 0u64
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 0u64, 0u64)
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 0u64, 0u64)
+    let frames: Vec<str> = RpcClientCore.cancel_all(mut c)
+    assert frames.len() == 2u64
+    assert frames[0].contains("\"Interrupt\"")
+    assert RpcClientCore.pending_len(c) == 0u64
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 0u64, 0u64)
+    RpcClientCore.clear_pending(mut c)
+    assert RpcClientCore.pending_len(c) == 0u64
+}
+
+test "defect invalid frames pongs and batches are handled in order" {
+    let c: RpcClientCore = RpcClientCore.new()
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 0u64, 0u64)
+    let _ = RpcClientCore.begin_raw(mut c, "demo.echo", jv("{}"), false, 0u64, 0u64)
+    let defect: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Defect\",\"defect\":\"server crashed\"}", 10u64)
+    assert defect.events.len() == 3u64
+    match defect.events[0] { .Defect { defect } => assert defect == "server crashed", _ => assert false }
+    match defect.events[1] { .Failed { id, error, .. } => { assert id == 1u64; assert client_runtime.rpc_codec.rpc_error_tag(error) == "Defect" }, _ => assert false }
+    match defect.events[2] { .Failed { id, .. } => assert id == 2u64, _ => assert false }
+    assert RpcClientCore.pending_len(c) == 0u64
+    let pong: HandleResult = RpcClientCore.handle_frame(mut c, "{\"_tag\":\"Pong\"}", 20u64)
+    assert pong.events[0] is RpcEvent.Pong
+    let invalid: HandleResult = RpcClientCore.handle_frame(mut c, "not json", 30u64)
+    match invalid.events[0] { .Invalid { .. } => (), _ => assert false }
+    // Batch: a chunk then an exit for a stream in one text frame.
+    let _ = RpcClientCore.begin_raw(mut c, "demo.subscribeRoom", jv("{\"room\":\"r\"}"), true, 0u64, 0u64)
+    let batch: HandleResult = RpcClientCore.handle_frame(mut c, "[{\"_tag\":\"Chunk\",\"requestId\":\"r3\",\"values\":[{\"type\":\"joined\"}]},{\"_tag\":\"Exit\",\"requestId\":\"r3\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}]", 40u64)
+    assert batch.events.len() == 2u64
+    match batch.events[0] { .Chunk { id, .. } => assert id == 3u64, _ => assert false }
+    match batch.events[1] { .Success { id, .. } => assert id == 3u64, _ => assert false }
+    assert batch.send.len() == 1u64
+    assert RpcClientCore.pending_len(c) == 0u64
+}
+
+test "wire ids are r-prefixed strings" {
+    assert wire_id_of(1u64) is client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" }
+    assert wire_id_of(42u64) is client_runtime.rpc_codec.RpcRequestId.Str { value: "r42" }
+}

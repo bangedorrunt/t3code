@@ -1,0 +1,572 @@
+// Blood port for the agnogad unit orchestration_v2_core.
+// Pure functions from apps/server/src/orchestration-v2 (ProjectionStore.ts,
+// ThreadSettlementService.ts, EffectOutbox.ts) ported in the orchestration-v2 core slice:
+//   isSnoozed, threadHasQueuedTurnStart, isAutoSettlementCandidate, lanesForEffects.
+// Self-contained (no workspace deps), mirroring the other parity units.
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"isSnoozed","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace orchestration_v2_core
+
+// --- JSON helpers ---
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn int_value(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some(item) => as_str(item),
+        .None => .None,
+    }
+}
+
+priv fn get_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match obj_get(v, key) {
+        .Some(item) => match item { .Bool { value } => .Some(value), _ => .None },
+        .None => .None,
+    }
+}
+
+priv fn get_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match obj_get(v, key) {
+        .Some(item) => std.json.Value.as_i64(item),
+        .None => .None,
+    }
+}
+
+priv fn as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn get_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match obj_get(v, key) {
+        .Some(item) => as_list(item),
+        .None => [],
+    }
+}
+
+priv fn is_null(v: std.json.Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+priv fn has_key(v: std.json.Value, key: str) -> bool {
+    match obj_get(v, key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+// --- Time parsing (ISO-8601 UTC, epoch millis) ---
+
+priv fn digits(s: str, start: u64, len: u64) -> Option<i64> {
+    if start + len > s.len() { return .None }
+    let value: i64 = 0i64
+    for i in start..(start + len) {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(value)
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn parse_iso(text: str) -> Option<i64> {
+    let s = text.trim()
+    if s.len() < 20u64 { return .None }
+    let year = digits(s, 0u64, 4u64) ?? return .None
+    if s.byte(4u64) != 45u8 || s.byte(7u64) != 45u8 { return .None }
+    let month = digits(s, 5u64, 2u64) ?? return .None
+    let day = digits(s, 8u64, 2u64) ?? return .None
+    let sep = s.byte(10u64)
+    if sep != 84u8 && sep != 32u8 { return .None }
+    if s.byte(13u64) != 58u8 || s.byte(16u64) != 58u8 { return .None }
+    let hour = digits(s, 11u64, 2u64) ?? return .None
+    let minute = digits(s, 14u64, 2u64) ?? return .None
+    let second = digits(s, 17u64, 2u64) ?? return .None
+    let idx = 19u64
+    let millis: i64 = 0i64
+    if idx < s.len() && s.byte(idx) == 46u8 {
+        idx += 1u64
+        let count = 0u64
+        let acc: i64 = 0i64
+        while idx < s.len() && s.byte(idx) >= 48u8 && s.byte(idx) <= 57u8 && count < 3u64 {
+            acc = acc * 10i64 + (s.byte(idx) - 48u8).to_i64()
+            count += 1u64
+            idx += 1u64
+        }
+        while idx < s.len() && s.byte(idx) >= 48u8 && s.byte(idx) <= 57u8 {
+            idx += 1u64
+        }
+        while count < 3u64 {
+            acc = acc * 10i64
+            count += 1u64
+        }
+        millis = acc
+    }
+    let offset_ms: i64 = 0i64
+    if idx < s.len() {
+        if s.byte(idx) == 90u8 || s.byte(idx) == 122u8 {
+            idx += 1u64
+        } else if s.byte(idx) == 43u8 || s.byte(idx) == 45u8 {
+            let sign: i64 = if s.byte(idx) == 43u8 { 1i64 } else { -1i64 }
+            idx += 1u64
+            let oh = digits(s, idx, 2u64) ?? return .None
+            idx += 2u64
+            if idx < s.len() && s.byte(idx) == 58u8 { idx += 1u64 }
+            let om = digits(s, idx, 2u64) ?? 0i64
+            idx += 2u64
+            offset_ms = sign * (oh * 3600i64 + om * 60i64) * 1000i64
+        } else {
+            return .None
+        }
+    }
+    if idx != s.len() { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 { return .None }
+    let days = days_from_civil(year, month, day)
+    let secs = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second
+    .Some(secs * 1000i64 + millis - offset_ms)
+}
+
+priv fn parse_time_ms(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Str { value } => parse_iso(value.clone()),
+        .Number { .. } => std.json.Value.as_i64(v),
+        _ => .None,
+    }
+}
+
+priv fn parse_time_field(obj: std.json.Value, key: str) -> Option<i64> {
+    match obj_get(obj, key) {
+        .Some(v) => parse_time_ms(v),
+        .None => .None,
+    }
+}
+
+// --- JS coercion for arbitrary protocol arguments (held-out differential pool) ---
+
+priv fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => keys.len() == 1u64 && keys[0] == r#"$undefined"#,
+        _ => false,
+    }
+}
+
+priv fn is_protocol_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, .. } => {
+            if keys.len() != 1u64 { return false }
+            let k = keys[0].clone()
+            k == r#"$undefined"# || k == r#"$num"# || k == r#"$bigint"# || k == r#"$utf16"#
+                || k == r#"$map"# || k == r#"$set"# || k == r#"$date"# || k == r#"$regexp"#
+                || k == r#"$bytes"# || k == r#"$buffer"# || k == r#"$typed"# || k == r#"$object"#
+                || k == r#"$int"# || k == r#"$float"# || k == r#"$tuple"# || k == r#"$hash"#
+        },
+        _ => false,
+    }
+}
+
+/// 0 = null, 1 = undefined marker, 2 = primitive/array/marker (no properties), 3 = plain object.
+priv fn thread_kind(v: std.json.Value) -> i64 {
+    match v.clone() {
+        .Null => 0i64,
+        .Object { .. } => {
+            if is_undefined_marker(v.clone()) { 1i64 }
+            else if is_protocol_marker(v) { 2i64 }
+            else { 3i64 }
+        },
+        _ => 2i64,
+    }
+}
+
+priv fn js_string_to_number(text: str) -> Option<f64> {
+    let trimmed = std.text.trim(text)
+    if trimmed.len() == 0u64 { return .Some(0.0) }
+    if trimmed == "Infinity" || trimmed == "+Infinity" { return .Some(std.f64.INFINITY) }
+    if trimmed == "-Infinity" { return .Some(std.f64.NEG_INFINITY) }
+    let parsed: Option<f64> = try { .Some(std.num.parse_f64(trimmed)?) } catch { _ => .None }
+    parsed
+}
+
+/// JS ToNumber over the json-function protocol value pool. None represents NaN.
+priv fn js_to_number(v: std.json.Value) -> Option<f64> {
+    match v.clone() {
+        .Null => .Some(0.0),
+        .Bool { value } => if value { .Some(1.0) } else { .Some(0.0) },
+        .Number { .. } => std.json.Value.as_f64(v),
+        .Str { value } => js_string_to_number(value),
+        .List { items } => {
+            if items.len() == 0u64 { .Some(0.0) } else { .None }
+        },
+        .Object { .. } => {
+            if is_undefined_marker(v.clone()) { return .None }
+            match obj_get(v.clone(), r#"$num"#) {
+                .Some(marker) => match as_str(marker) {
+                    .Some(text) => {
+                        if text == "NaN" { .None }
+                        else if text == "Infinity" { .Some(std.f64.INFINITY) }
+                        else if text == "-Infinity" { .Some(std.f64.NEG_INFINITY) }
+                        else if text == "-0" { .Some(0.0) }
+                        else { js_string_to_number(text) }
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+// --- Ported pure functions ---
+
+pub const QUEUED_TURN_START_GRACE_MS: i64 = 120_000i64
+
+/// Match client effectiveSnoozed so agents and sidebar agree (ProjectionStore.ts isSnoozed).
+pub fn is_snoozed(thread: std.json.Value, now_ms: Option<f64>) -> bool {
+    let snoozed_until = parse_time_field(thread.clone(), "snoozedUntil")
+    match snoozed_until {
+        .Some(until) => match now_ms {
+            .Some(now) => if until.to_f64() <= now { return false },
+            .None => (),
+        },
+        .None => return false,
+    }
+    let guest_count = get_i64(thread.clone(), "pendingGuestMessageCount") ?? 0i64
+    if guest_count > 0i64 { return false }
+    let snoozed_at = parse_time_field(thread.clone(), "snoozedAt")
+    let pending_request = match obj_get(thread.clone(), "pendingRuntimeRequest") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if !is_null(pending_request.clone()) {
+        let kind = get_str(pending_request.clone(), "kind") ?? ""
+        let created_at = parse_time_field(pending_request, "createdAt")
+        let snoozed_at_ms = match snoozed_at {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+        let created_ms = match created_at {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        if kind != "user_input" || snoozed_at.is_none() || created_ms > snoozed_at_ms {
+            return false
+        }
+    }
+    let tasks = get_list(thread.clone(), "pendingBackgroundTasks")
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        if !(get_bool(task.clone(), "needsUserAction") ?? false) { continue }
+        let marked = parse_time_field(task, "needsUserActionAt")
+        let snoozed_at_ms = match snoozed_at {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+        let ok = match marked {
+            .Some(m) => snoozed_at.is_some() && m <= snoozed_at_ms,
+            .None => false,
+        }
+        if !ok { return false }
+    }
+    let completed_at = parse_time_field(thread.clone(), "latestRunCompletedAt")
+    let status = get_str(thread.clone(), "status") ?? ""
+    let woke_on_error = status == "failed" && (snoozed_at.is_none() || match completed_at {
+        .Some(c) => match snoozed_at {
+            .Some(s) => c > s,
+            .None => true,
+        },
+        .None => false,
+    })
+    !woke_on_error
+}
+
+/// Absolute age bounds clock skew in both directions (ThreadSettlementService.ts).
+pub fn thread_has_queued_turn_start(thread: std.json.Value, now_ms: Option<f64>) -> bool {
+    let message_at = parse_time_field(thread.clone(), "latestUserMessageAt")
+    let message_ms = match message_at {
+        .Some(ms) => ms,
+        .None => return false,
+    }
+    if (get_str(thread.clone(), "status") ?? "") == "failed" { return false }
+    let now = match now_ms {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let age = now - message_ms.to_f64()
+    if std.f64.is_nan(age) { return false }
+    let abs_age = if age < 0.0 { 0.0 - age } else { age }
+    if abs_age > QUEUED_TURN_START_GRACE_MS.to_f64() { return false }
+    let latest_run_id = match obj_get(thread.clone(), "latestRunId") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if is_null(latest_run_id) { return true }
+    let candidates: [Option<i64>; 3] = [
+        parse_time_field(thread.clone(), "latestRunRequestedAt"),
+        parse_time_field(thread.clone(), "latestRunStartedAt"),
+        parse_time_field(thread.clone(), "latestRunCompletedAt"),
+    ]
+    for i in 0..3u64 {
+        match candidates[i] {
+            .Some(ms) => if ms >= message_ms { return false },
+            .None => (),
+        }
+    }
+    true
+}
+
+priv fn is_delegated_app_thread(thread: std.json.Value) -> bool {
+    let lineage = match obj_get(thread.clone(), "lineage") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    };
+    if (get_str(lineage, "relationshipToParent") ?? "") == "subagent" { return true }
+    match obj_get(thread, "delegatedFrom") {
+        .Some(v) => !is_null(v),
+        .None => false,
+    }
+}
+
+priv fn background_work_holds_completion(tasks: Vec<std.json.Value>) -> bool {
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        if get_bool(task.clone(), "awaited") ?? false { return true }
+        let kind = get_str(task.clone(), "kind") ?? ""
+        if kind == "subagent" || kind == "background_task" { return true }
+    }
+    false
+}
+
+priv fn is_pull_request_watch_task(task: std.json.Value) -> bool {
+    (get_str(task, "taskId") ?? "").starts_with("pull-request-watch:")
+}
+
+/// ThreadSettlementService.ts isAutoSettlementCandidate (latestResumingMessageAt excluded).
+pub fn is_auto_settlement_candidate(thread: std.json.Value, now_ms: Option<f64>) -> bool {
+    let archived = match obj_get(thread.clone(), "archivedAt") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    };
+    if !is_null(archived) { return false }
+    let settled_override = get_str(thread.clone(), "settledOverride") ?? ""
+    if settled_override == "settled" { return false }
+    if settled_override == "active" {
+        let has_snoozed_at = parse_time_field(thread.clone(), "snoozedAt").is_some()
+        if !has_snoozed_at || !is_snoozed(thread.clone(), now_ms.clone()) { return false }
+    }
+    let pinned = match obj_get(thread.clone(), "pinnedAt") { .Some(v) => v, .None => std.json.Value.Null }
+    if !is_null(pinned) { return false }
+    let disabled = match obj_get(thread.clone(), "autoSettleDisabledAt") { .Some(v) => v, .None => std.json.Value.Null }
+    if !is_null(disabled) { return false }
+    let pending_request = match obj_get(thread.clone(), "pendingRuntimeRequest") { .Some(v) => v, .None => std.json.Value.Null }
+    if !is_null(pending_request) { return false }
+    if (get_bool(thread.clone(), "hasUnseenPermissionDenial") ?? false) && !is_delegated_app_thread(thread.clone()) {
+        return false
+    }
+    let guest_count = get_i64(thread.clone(), "pendingGuestMessageCount") ?? 0i64
+    if guest_count > 0i64 { return false }
+    let activity = match obj_get(thread.clone(), "activityRunStatus") { .Some(v) => v, .None => std.json.Value.Null }
+    if !is_null(activity) { return false }
+    let pending_tasks = get_list(thread.clone(), "pendingBackgroundTasks")
+    if background_work_holds_completion(pending_tasks.clone()) { return false }
+    for i in 0..pending_tasks.len() {
+        if is_pull_request_watch_task(pending_tasks[i].clone()) { return false }
+    }
+    !thread_has_queued_turn_start(thread, now_ms)
+}
+
+/// EffectOutbox.ts EFFECT_LANE_BY_TYPE (unknown types stay absent, as in JS).
+priv fn lane_for_type(effect_type: str) -> Option<str> {
+    if effect_type == "provider-turn.interrupt"
+        || effect_type == "runtime-request.respond"
+        || effect_type == "provider-session.detach"
+        || effect_type == "provider-session.apply-model-selection"
+        || effect_type == "provider-session.apply-thread-title"
+        || effect_type == "delegated-tasks.stop"
+        || effect_type == "provider-thread.rollback" {
+        return .Some("control".clone())
+    }
+    if effect_type == "provider-turn.start"
+        || effect_type == "provider-turn.restart"
+        || effect_type == "provider-turn.steer"
+        || effect_type == "provider-runtime.continue" {
+        return .Some("turns".clone())
+    }
+    if effect_type == "thread-title.generate" { return .Some("titles".clone()) }
+    if effect_type == "checkpoint.capture"
+        || effect_type == "scheduled-tasks.cleanup"
+        || effect_type == "terminal.cleanup"
+        || effect_type == "preview.cleanup"
+        || effect_type == "attachment.cleanup"
+        || effect_type == "thread-content.purge" {
+        return .Some("housekeeping".clone())
+    }
+    .None
+}
+
+/// EffectOutbox.ts lanesForEffects: distinct lanes in first-seen order.
+pub fn lanes_for_effects(effects: Vec<std.json.Value>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = []
+    for i in 0..effects.len() {
+        let request = match obj_get(effects[i].clone(), "request") { .Some(v) => v, .None => std.json.Value.Null }
+        let t = get_str(request, "type") ?? ""
+        let lane = lane_for_type(t)
+        let mut_seen = false
+        for j in 0..out.len() {
+            let same = match out[j].clone() {
+                .Some(existing) => match lane.clone() {
+                    .Some(candidate) => existing == candidate,
+                    .None => false,
+                },
+                .None => lane.is_none(),
+            }
+            if same { mut_seen = true }
+        }
+        if !mut_seen { out.push(lane) }
+    }
+    out
+}
+
+// --- json-function handler ---
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let fn_name: str = get_str(request.clone(), "fn") ?? "isSnoozed".clone()
+    let args: Vec<std.json.Value> = match obj_get(request.clone(), "args") {
+        .Some(v) => match v {
+            .Null => [],
+            .List { .. } => as_list(v),
+            _ => return response_err("BadRequest", "args must be an array"),
+        },
+        .None => [],
+    }
+    let arg0 = if args.len() > 0u64 { args[0].clone() } else { std.json.Value.Null }
+    if fn_name == "isSnoozed" {
+        let kind = thread_kind(arg0.clone())
+        if kind == 0i64 { return response_err("TypeError", "Cannot read properties of null (reading 'snoozedUntil')".clone()) }
+        if kind == 1i64 { return response_err("TypeError", "Cannot read properties of undefined (reading 'snoozedUntil')".clone()) }
+        if kind == 2i64 { return response_ok(bool_value(false)) }
+        let now: Option<f64> = if args.len() > 1u64 { js_to_number(args[1].clone()) } else { .None }
+        return response_ok(bool_value(is_snoozed(arg0, now)))
+    }
+    if fn_name == "threadHasQueuedTurnStart" {
+        let kind = thread_kind(arg0.clone())
+        if kind == 0i64 { return response_err("TypeError", "Cannot read properties of null (reading 'latestUserMessageAt')".clone()) }
+        if kind == 1i64 { return response_err("TypeError", "Cannot read properties of undefined (reading 'latestUserMessageAt')".clone()) }
+        if kind == 2i64 { return response_ok(bool_value(false)) }
+        let now: Option<f64> = if args.len() > 1u64 { js_to_number(args[1].clone()) } else { .None }
+        return response_ok(bool_value(thread_has_queued_turn_start(arg0, now)))
+    }
+    if fn_name == "isAutoSettlementCandidate" {
+        let kind = thread_kind(arg0.clone())
+        if kind == 0i64 { return response_err("TypeError", "Cannot read properties of null (reading 'archivedAt')".clone()) }
+        if kind == 1i64 { return response_err("TypeError", "Cannot read properties of undefined (reading 'archivedAt')".clone()) }
+        if kind == 2i64 { return response_ok(bool_value(false)) }
+        let now: Option<f64> = if args.len() > 1u64 { js_to_number(args[1].clone()) } else { .None }
+        return response_ok(bool_value(is_auto_settlement_candidate(arg0, now)))
+    }
+    if fn_name == "lanesForEffects" {
+        let lanes = lanes_for_effects(as_list(arg0))
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 0..lanes.len() {
+            match lanes[i].clone() {
+                .Some(lane) => items.push(str_value(lane)),
+                .None => {
+                    let marker = std.json.object()
+                    marker.push(r#"$undefined"#, std.json.Value.Bool { value: true })
+                    items.push(marker.finish())
+                },
+            }
+        }
+        return response_ok(std.json.Value.List { items: items })
+    }
+    response_err("TypeError", "function '${fn_name}' not found")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "isSnoozed response envelope" {
+    let request = std.json.Value.parse("{\"fn\":\"isSnoozed\",\"args\":[{\"snoozedUntil\":\"2027-01-02T00:00:00.000Z\",\"snoozedAt\":\"2027-01-01T00:00:00.000Z\",\"latestRunCompletedAt\":null,\"status\":\"idle\",\"pendingRuntimeRequest\":null,\"pendingBackgroundTasks\":[],\"pendingGuestMessageCount\":0},1798761600000]}")?
+    let response = handle(request)
+    let ok = try { response.get("ok")?.as_bool() ?? false } catch { _ => false }
+    assert ok
+}

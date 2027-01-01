@@ -1,0 +1,182 @@
+namespace orchestration_v2.timeline
+
+// Port of packages/shared/src/orchestrationV2Timeline.ts visibility helpers used by the
+// projection reducer (applyToProjection -> withLocalVisibleTurnItems).
+
+fn field_str(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn field_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.as_str(x),
+        .None => .None,
+    }
+}
+
+fn is_null_field(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => true,
+    }
+}
+
+/// A run that started received its queued input, even if recovery cancelled it later.
+pub fn is_held_run(run: std.json.Value) -> bool {
+    let status = field_str(run.clone(), "status")
+    if status == "queued" { return true }
+    if status == "cancelled" {
+        let started = orchestration_v2.support.get(run, "startedAt")
+        match started {
+            .Some(x) => return orchestration_v2.support.is_null(x),
+            .None => return true,
+        }
+    }
+    false
+}
+
+pub struct TurnItemVisibility {
+    /// Runs whose items are hidden: (runId, status) for rolled_back/held runs.
+    pub hidden_runs: Vec<(str, str)>,
+    /// Superseded attempts: (runId, rootNodeId).
+    pub superseded_roots: Vec<(str, str)>,
+    /// Runs with a non-cancelled run_interrupt_request.
+    pub interrupt_runs: Vec<str>,
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn hidden_status(vis: TurnItemVisibility, run_id: str) -> Option<str> {
+    for i in 0..vis.hidden_runs.len() {
+        if vis.hidden_runs[i].0 == run_id { return .Some(vis.hidden_runs[i].1.clone()) }
+    }
+    .None
+}
+
+fn superseded_contains(vis: TurnItemVisibility, run_id: str, node_id: str) -> bool {
+    for i in 0..vis.superseded_roots.len() {
+        if vis.superseded_roots[i].0 == run_id && vis.superseded_roots[i].1 == node_id {
+            return true
+        }
+    }
+    false
+}
+
+fn is_superseded_interrupt(vis: TurnItemVisibility, item: std.json.Value) -> bool {
+    if field_str(item.clone(), "type") != "run_interrupt_result" { return false }
+    if is_null_field(item.clone(), "runId") || is_null_field(item.clone(), "nodeId") { return false }
+    let run_id = field_str(item.clone(), "runId")
+    let node_id = field_str(item, "nodeId")
+    if !superseded_contains(vis.clone(), run_id.clone(), node_id) { return false }
+    // Show paired stop-then-steer results; hide legacy plain-steer results without matching requests.
+    !contains_str(vis.interrupt_runs, run_id)
+}
+
+pub fn create_visibility(runs: Vec<std.json.Value>, attempts: Vec<std.json.Value>, items: Vec<std.json.Value>) -> TurnItemVisibility {
+    let hidden_runs: Vec<(str, str)> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let status = field_str(run.clone(), "status")
+        if status == "rolled_back" || is_held_run(run.clone()) {
+            let id = field_str(run, "id")
+            let replaced = false
+            for j in 0..hidden_runs.len() {
+                if hidden_runs[j].0 == id {
+                    hidden_runs[j].1 = status.clone()
+                    replaced = true
+                }
+            }
+            if !replaced { hidden_runs.push((id, status.clone())) }
+        } else {
+            let id = field_str(run, "id")
+            let kept: Vec<(str, str)> = []
+            for j in 0..hidden_runs.len() {
+                if hidden_runs[j].0 != id { kept.push(hidden_runs[j].clone()) }
+            }
+            hidden_runs = kept
+        }
+    }
+    let superseded_roots: Vec<(str, str)> = []
+    for i in 0..attempts.len() {
+        let attempt = attempts[i].clone()
+        if field_str(attempt.clone(), "status") != "superseded" { continue }
+        let pair = (field_str(attempt.clone(), "runId"), field_str(attempt, "rootNodeId"))
+        let exists = false
+        for j in 0..superseded_roots.len() {
+            if superseded_roots[j].0 == pair.0 && superseded_roots[j].1 == pair.1 { exists = true }
+        }
+        if !exists { superseded_roots.push(pair) }
+    }
+    let interrupt_runs: Vec<str> = []
+    if superseded_roots.len() > 0u64 {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            if field_str(item.clone(), "type") == "run_interrupt_request" && field_str(item.clone(), "status") != "cancelled" {
+                let run_id = field_str(item, "runId")
+                if !contains_str(interrupt_runs.clone(), run_id.clone()) {
+                    interrupt_runs.push(run_id)
+                }
+            }
+        }
+    }
+    TurnItemVisibility { hidden_runs, superseded_roots, interrupt_runs }
+}
+
+pub fn is_visible(vis: TurnItemVisibility, item: std.json.Value) -> bool {
+    if vis.hidden_runs.len() == 0u64 && vis.superseded_roots.len() == 0u64 { return true }
+    let run_id = if is_null_field(item.clone(), "runId") { "" } else { field_str(item.clone(), "runId") }
+    if run_id != "" {
+        match hidden_status(vis.clone(), run_id.clone()) {
+            .Some(status) => {
+                if status == "rolled_back" { return false }
+                if (status == "queued" || status == "cancelled")
+                    && field_str(item.clone(), "type") == "user_message"
+                    && field_str(item.clone(), "inputIntent") == "queued_turn" {
+                    return false
+                }
+            },
+            .None => (),
+        }
+    }
+    !is_superseded_interrupt(vis, item)
+}
+
+/// Port of `withPreviousProviderTurnUsage`: a terminal update that omits tokenUsage keeps the
+/// stored turn's usage, except an OpenCode final step report after a compaction.
+pub fn with_previous_provider_turn_usage(turns: Vec<std.json.Value>, next: std.json.Value) -> std.json.Value {
+    if orchestration_v2.support.has_key(next.clone(), "tokenUsage") {
+        let present = match orchestration_v2.support.get(next.clone(), "tokenUsage") {
+            .Some(x) => !orchestration_v2.support.is_null(x),
+            .None => false,
+        }
+        if present { return next.clone() }
+    }
+    let native_ref = orchestration_v2.support.get(next.clone(), "nativeTurnRef") ?? std.json.Value.Null
+    let driver = field_str(native_ref, "driver")
+    if driver == "opencode" && !is_null_field(next.clone(), "completedAt") && orchestration_v2.support.has_key(next.clone(), "turnTokenUsage") {
+        let present = match orchestration_v2.support.get(next.clone(), "turnTokenUsage") {
+            .Some(x) => !orchestration_v2.support.is_null(x),
+            .None => false,
+        }
+        if present { return next.clone() }
+    }
+    let next_id = field_str(next.clone(), "id")
+    for i in 0..turns.len() {
+        let turn = turns[i].clone()
+        if field_str(turn.clone(), "id") == next_id {
+            match orchestration_v2.support.get(turn, "tokenUsage") {
+                .Some(usage) => {
+                    if orchestration_v2.support.is_null(usage) { return next.clone() }
+                    return orchestration_v2.support.set_key(next.clone(), "tokenUsage", usage)
+                },
+                .None => return next.clone(),
+            }
+        }
+    }
+    next.clone()
+}

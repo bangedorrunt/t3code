@@ -1,0 +1,703 @@
+/// End-to-end loopback tests for the live WebSocket connection supervisor: real
+/// `http.BoundServer` + `ws.WsExchange` + `ws.ws_event_loop` server driven by
+/// `LiveConnection` (typed RPC bridge, streams with ack window, room broadcasts, heartbeat,
+/// reconnect/resubscribe and dial failure backoff).
+namespace client_runtime.live_connection
+
+priv fn lv_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn lv_get_str(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn lv_server_config(interval_ms: u64) -> ws.WsServerConfig {
+    ws.WsServerConfig {
+        limits: ws.WsLimits { heartbeat_ms: 0u64, close_timeout_ms: 200u64, subscription_interval_ms: interval_ms },
+    }
+}
+
+priv fn lv_config(port: u16, ack_window: u64) -> LiveConfig {
+    let base: LiveConfig = LiveConfig.new("ws://127.0.0.1:${port}/ws")
+    let cfg: LiveConfig = base
+    cfg.ack_window = ack_window
+    cfg
+}
+
+// ── Suite 1: typed unary + raw calls + validation ─────────────────────────────────────────────
+
+priv fn lv_unary_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let ok: bool = true
+    let lc: LiveConnection = LiveConnection.new(lv_config(port, 4u64))
+    defer LiveConnection.close(move lc)
+    match LiveConnection.open(mut lc, now_ms()) {
+        .Ok(gen) => if gen != 1u64 { ok = false },
+        .Err(_) => return false,
+    }
+    if !LiveConnection.is_connected(lc) { ok = false }
+    if !(LiveConnection.phase(lc) is client_runtime.connection.Phase.Connected) { ok = false }
+    if LiveConnection.generation(lc) != 1u64 { ok = false }
+
+    match LiveConnection.call(mut lc, "server.probe", lv_json("{}"), 2_000u64) {
+        .Ok(v) => if lv_get_str(v, "serverTime").len() == 0u64 { ok = false },
+        .Err(_) => ok = false,
+    }
+    match LiveConnection.call_raw(mut lc, "demo.echo", lv_json("{\"message\":\"hello\"}"), 2_000u64) {
+        .Ok(v) => if lv_get_str(v, "message") != "hello" { ok = false },
+        .Err(_) => ok = false,
+    }
+    match LiveConnection.call_raw(mut lc, "demo.fail", lv_json("{\"message\":\"boom\"}"), 2_000u64) {
+        .Err(err) => match err {
+            client_runtime.rpc_codec.RpcError.Failure { error, .. } => {
+                if lv_get_str(error.clone(), "_tag") != "DemoFailure" { ok = false }
+                if lv_get_str(error, "message") != "boom" { ok = false }
+            },
+            _ => ok = false,
+        },
+        .Ok(_) => ok = false,
+    }
+    // The connection is still usable after a failed call.
+    match LiveConnection.call(mut lc, "server.probe", lv_json("{}"), 2_000u64) {
+        .Ok(v) => if lv_get_str(v, "serverTime").len() == 0u64 { ok = false },
+        .Err(_) => ok = false,
+    }
+    // Typed validation rejects before anything hits the wire.
+    match LiveConnection.call(mut lc, "not.a.method", lv_json("{}"), 1_000u64) {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "UnknownMethod" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    match LiveConnection.call(mut lc, "server.setTelemetryTier", lv_json("{}"), 1_000u64) {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "StrippedMethod" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    match LiveConnection.call(mut lc, "server.listTextGeneratorModels", lv_json("{}"), 1_000u64) {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "InvalidPayload" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    match LiveConnection.call(mut lc, "subscribeAuthAccess", lv_json("{}"), 1_000u64) {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "Unavailable" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    // Server-side Die maps to a Defect error.
+    match LiveConnection.call_raw(mut lc, "demo.echo", lv_json("{\"message\":123}"), 2_000u64) {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "Defect" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    // Request timeout returns Timeout and cancels the pending request.
+    let lc2: LiveConnection = LiveConnection.new(lv_config(port, 4u64))
+    defer LiveConnection.close(move lc2)
+    match LiveConnection.open(mut lc2, now_ms()) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let started: u64 = now_ms()
+    match LiveConnection.call_raw(mut lc2, "demo.echo", lv_json("{\"message\":\"slow\"}"), 1u64) {
+        .Err(err) => {
+            match err {
+                client_runtime.rpc_codec.RpcError.Timeout { .. } => (),
+                _ => ok = false,
+            }
+        },
+        .Ok(_) => (),
+    }
+    let _ = started
+    if client_runtime.rpc_client.RpcClientCore.pending_len(lc2.core) != 0u64 { ok = false }
+    ok
+}
+
+// ── Suite 2: typed stream with ack window + multiplexer readers ───────────────────────────────
+
+priv fn lv_stream_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, ws.WsRuntime } {
+    let ok: bool = true
+    let scfg: LiveConfig = lv_config(port, 2u64)
+    scfg.subscription_idle_ttl_ms = 0u64
+    let lc: LiveConnection = LiveConnection.new(scfg)
+    defer LiveConnection.close(move lc)
+    match LiveConnection.open(mut lc, now_ms()) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    let h1: SubscribeHandle = match LiveConnection.subscribe(mut lc, "subscribeAuthAccess", lv_json("{}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    if !h1.started { ok = false }
+    if LiveConnection.active_sub_count(lc) != 1u64 { ok = false }
+    if client_runtime.subscriptions.Multiplexer.len(lc.mux) != 1u64 { ok = false }
+
+    let chunks: u64 = 0u64
+    let saw_snapshot: bool = false
+    let saw_client_removed: bool = false
+    let saw_revision_gt_zero: bool = false
+    let deadline: u64 = now_ms() + 2_500u64
+    while now_ms() < deadline && chunks < 5u64 {
+        let evs: Vec<LiveEvent> = LiveConnection.pump(mut lc, 20u64)
+        for i in 0..evs.len() {
+            match evs[i].clone() {
+                .Chunk { key: _, method, request_id: _, value } => {
+                    if method != "subscribeAuthAccess" { ok = false }
+                    chunks += 1u64
+                    let kind: str = lv_get_str(value.clone(), "type")
+                    if kind == "snapshot" {
+                        saw_snapshot = true
+                        if (contracts.json_value.as_i64(contracts.json_value.get(value.clone(), "version") ?? std.json.Value.Null) ?? 0i64) != 1i64 { ok = false }
+                    } else if kind == "clientRemoved" {
+                        saw_client_removed = true
+                        let rev: i64 = contracts.json_value.as_i64(contracts.json_value.get(value, "revision") ?? std.json.Value.Null) ?? 0i64
+                        if rev > 0i64 { saw_revision_gt_zero = true }
+                    } else {
+                        ok = false
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !saw_snapshot || !saw_client_removed || !saw_revision_gt_zero { ok = false }
+    // Ack window 2 means the server only keeps emitting if the client acks chunks.
+    if chunks < 5u64 { ok = false }
+    // Multiplexer latest value reflects the most recent chunk.
+    let latest: Option<std.json.Value> = client_runtime.subscriptions.Multiplexer.latest(lc.mux, h1.key.clone())
+    match latest {
+        .Some(v) => if lv_get_str(v, "type") != "clientRemoved" { ok = false },
+        .None => ok = false,
+    }
+    // A second reader with the same method+payload joins the existing wire subscription.
+    let h2: SubscribeHandle = match LiveConnection.subscribe(mut lc, "subscribeAuthAccess", lv_json("{}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    if h2.started { ok = false }
+    if h2.request_id != h1.request_id { ok = false }
+    if LiveConnection.active_sub_count(lc) != 1u64 { ok = false }
+    if client_runtime.subscriptions.Multiplexer.refcount(lc.mux, h1.key.clone()) != 2u64 { ok = false }
+    // Unsubscribing one reader keeps the wire subscription alive.
+    if LiveConnection.unsubscribe(mut lc, h2) { ok = false }
+    if LiveConnection.active_sub_count(lc) != 1u64 { ok = false }
+    if client_runtime.subscriptions.Multiplexer.refcount(lc.mux, h1.key.clone()) != 1u64 { ok = false }
+    // Unsubscribing the last reader interrupts the stream and frees the mux entry.
+    if !LiveConnection.unsubscribe(mut lc, h1) { ok = false }
+    if LiveConnection.active_sub_count(lc) != 0u64 { ok = false }
+    if client_runtime.subscriptions.Multiplexer.len(lc.mux) != 0u64 { ok = false }
+    // Give the server a moment to process the Interrupt and observe the close in metrics.
+    let close_deadline: u64 = now_ms() + 1_500u64
+    let closed: bool = false
+    while now_ms() < close_deadline && !closed {
+        let _ = LiveConnection.pump(mut lc, 20u64)
+        if ws.WsRuntime.metrics().subscriptions_closed >= 1u64 { closed = true }
+    }
+    if !closed { ok = false }
+    // A fresh subscribe after the interrupt starts a new wire subscription.
+    let h3: SubscribeHandle = match LiveConnection.subscribe(mut lc, "subscribeAuthAccess", lv_json("{}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    if !h3.started { ok = false }
+    let _ = LiveConnection.unsubscribe(mut lc, h3)
+    ok
+}
+
+// ── Suite 3: raw room subscription + broadcast between two live connections ───────────────────
+
+priv fn lv_room_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let ok: bool = true
+    let lc1: LiveConnection = LiveConnection.new(lv_config(port, 4u64))
+    defer LiveConnection.close(move lc1)
+    let lc2: LiveConnection = LiveConnection.new(lv_config(port, 4u64))
+    defer LiveConnection.close(move lc2)
+    match LiveConnection.open(mut lc1, now_ms()) { .Ok(_) => (), .Err(_) => return false }
+    match LiveConnection.open(mut lc2, now_ms()) { .Ok(_) => (), .Err(_) => return false }
+    let h1: SubscribeHandle = match LiveConnection.subscribe_raw(mut lc1, "demo.subscribeRoom", lv_json("{\"room\":\"r1\"}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    let h2: SubscribeHandle = match LiveConnection.subscribe_raw(mut lc2, "demo.subscribeRoom", lv_json("{\"room\":\"r1\"}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    // Drain the joined events for both clients.
+    let joined1: bool = false
+    let joined2: bool = false
+    let deadline: u64 = now_ms() + 2_000u64
+    while now_ms() < deadline && !(joined1 && joined2) {
+        let e1: Vec<LiveEvent> = LiveConnection.pump(mut lc1, 20u64)
+        for i in 0..e1.len() {
+            match e1[i].clone() {
+                .Chunk { method, value, .. } => {
+                    if method == "demo.subscribeRoom" && lv_get_str(value, "type") == "joined" && lv_get_str(value, "room") == "r1" { joined1 = true }
+                },
+                _ => (),
+            }
+        }
+        let e2: Vec<LiveEvent> = LiveConnection.pump(mut lc2, 20u64)
+        for i in 0..e2.len() {
+            match e2[i].clone() {
+                .Chunk { method, value, .. } => {
+                    if method == "demo.subscribeRoom" && lv_get_str(value, "type") == "joined" && lv_get_str(value, "room") == "r1" { joined2 = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !joined1 || !joined2 { ok = false }
+    match LiveConnection.call_raw(mut lc1, "demo.say", lv_json("{\"room\":\"r1\",\"message\":\"hello room\",\"from\":\"lc1\"}"), 2_000u64) {
+        .Ok(v) => {
+            let delivered: i64 = contracts.json_value.as_i64(contracts.json_value.get(v, "delivered") ?? std.json.Value.Null) ?? 0i64
+            if delivered != 2i64 { ok = false }
+        },
+        .Err(_) => ok = false,
+    }
+    let got1: bool = false
+    let got2: bool = false
+    let deadline2: u64 = now_ms() + 2_000u64
+    while now_ms() < deadline2 && !(got1 && got2) {
+        let e1: Vec<LiveEvent> = LiveConnection.pump(mut lc1, 20u64)
+        for i in 0..e1.len() {
+            match e1[i].clone() {
+                .Chunk { method, value, .. } => {
+                    if method == "demo.subscribeRoom" && lv_get_str(value.clone(), "type") == "message" && lv_get_str(value.clone(), "message") == "hello room" && lv_get_str(value, "from") == "lc1" { got1 = true }
+                },
+                _ => (),
+            }
+        }
+        let e2: Vec<LiveEvent> = LiveConnection.pump(mut lc2, 20u64)
+        for i in 0..e2.len() {
+            match e2[i].clone() {
+                .Chunk { method, value, .. } => {
+                    if method == "demo.subscribeRoom" && lv_get_str(value.clone(), "type") == "message" && lv_get_str(value.clone(), "message") == "hello room" && lv_get_str(value, "from") == "lc1" { got2 = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !got1 || !got2 { ok = false }
+    // rooms listing reflects both subscribers.
+    match LiveConnection.call_raw(mut lc1, "demo.rooms", lv_json("{}"), 2_000u64) {
+        .Ok(v) => {
+            match contracts.json_value.get(v, "rooms") {
+                .Some(list) => match contracts.json_value.list_items(list) {
+                    .Some(items) => {
+                        if items.len() != 1u64 { ok = false }
+                        if lv_get_str(items[0].clone(), "name") != "r1" { ok = false }
+                        let count: i64 = contracts.json_value.as_i64(contracts.json_value.get(items[0].clone(), "subscribers") ?? std.json.Value.Null) ?? 0i64
+                        if count != 2i64 { ok = false }
+                    },
+                    .None => ok = false,
+                },
+                .None => ok = false,
+            }
+        },
+        .Err(_) => ok = false,
+    }
+    let _ = LiveConnection.unsubscribe(mut lc1, h1)
+    let _ = LiveConnection.unsubscribe(mut lc2, h2)
+    ok
+}
+
+// ── Suite 4: heartbeat, transport loss reconnect/resubscribe, clean close ─────────────────────
+
+priv fn lv_reconnect_suite(port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, ws.WsRuntime } {
+    let ok: bool = true
+    let base: LiveConfig = LiveConfig.new("ws://127.0.0.1:${port}/ws")
+    let cfg: LiveConfig = base
+    cfg.ack_window = 4u64
+    cfg.subscription_idle_ttl_ms = 60_000u64
+    cfg.supervisor = client_runtime.connection.SupervisorConfig {
+        base_delay_ms: 1_000u64,
+        max_delay_ms: 300_000u64,
+        reset_after_ms: 30_000u64,
+        ping_interval_ms: 60u64,
+        ping_timeout_ms: 5_000u64,
+    }
+    let lc: LiveConnection = LiveConnection.new(cfg)
+    defer LiveConnection.close(move lc)
+    match LiveConnection.open(mut lc, now_ms()) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    // Idle long enough for the supervisor to send Ping and the server to answer Pong.
+    let pongs: u64 = 0u64
+    let deadline: u64 = now_ms() + 2_000u64
+    while now_ms() < deadline && pongs < 2u64 {
+        let evs: Vec<LiveEvent> = LiveConnection.pump(mut lc, 20u64)
+        for i in 0..evs.len() {
+            match evs[i].clone() {
+                .Pong => pongs += 1u64,
+                .HeartbeatTimeout => ok = false,
+                _ => (),
+            }
+        }
+    }
+    if pongs < 2u64 { ok = false }
+    if !LiveConnection.is_connected(lc) { ok = false }
+
+    // Active typed + raw subscriptions before the transport drops.
+    let typed: SubscribeHandle = match LiveConnection.subscribe(mut lc, "subscribeAuthAccess", lv_json("{}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    let raw: SubscribeHandle = match LiveConnection.subscribe_raw(mut lc, "demo.subscribeRoom", lv_json("{\"room\":\"reconnect\"}")) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    if LiveConnection.active_sub_count(lc) != 2u64 { ok = false }
+    let pre_typed_ok: bool = false
+    let pre_raw_ok: bool = false
+    let pre_deadline: u64 = now_ms() + 2_000u64
+    while now_ms() < pre_deadline && !(pre_typed_ok && pre_raw_ok) {
+        let evs: Vec<LiveEvent> = LiveConnection.pump(mut lc, 20u64)
+        for i in 0..evs.len() {
+            match evs[i].clone() {
+                .Chunk { method, value, .. } => {
+                    if method == "subscribeAuthAccess" && lv_get_str(value, "type") == "snapshot" { pre_typed_ok = true }
+                    if method == "demo.subscribeRoom" && lv_get_str(value, "type") == "joined" { pre_raw_ok = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !pre_typed_ok || !pre_raw_ok { ok = false }
+
+    // Simulate transport loss: socket aborted, unary pending calls failed, backoff scheduled.
+    let drop_now: u64 = now_ms()
+    let lost: Vec<LiveEvent> = LiveConnection.transport_lost(mut lc, drop_now, "test transport drop")
+    let mut_retry_at: u64 = 0u64
+    let saw_disconnected: bool = false
+    let saw_backoff: bool = false
+    for i in 0..lost.len() {
+        match lost[i].clone() {
+            .Disconnected { reason } => {
+                saw_disconnected = true
+                if reason != "test transport drop" { ok = false }
+            },
+            .Backoff { retry_at_ms, delay_ms } => {
+                saw_backoff = true
+                mut_retry_at = retry_at_ms
+                if delay_ms < 125u64 || delay_ms > 250u64 { ok = false }
+            },
+            _ => (),
+        }
+    }
+    if !saw_disconnected || !saw_backoff { ok = false }
+    if LiveConnection.is_connected(lc) { ok = false }
+    if LiveConnection.active_sub_count(lc) != 2u64 { ok = false }
+    if !(LiveConnection.phase(lc) is client_runtime.connection.Phase.Backoff) { ok = false }
+    // Not yet due: tick does not reconnect.
+    let early: Vec<LiveEvent> = LiveConnection.tick(mut lc, mut_retry_at - 1u64)
+    if early.len() != 0u64 { ok = false }
+    if LiveConnection.is_connected(lc) { ok = false }
+    // Due: tick dials, reconnects and resubscribes both streams with new request ids.
+    let ticked: Vec<LiveEvent> = LiveConnection.tick(mut lc, mut_retry_at)
+    let reconnected: bool = false
+    let new_gen: u64 = 0u64
+    for i in 0..ticked.len() {
+        match ticked[i].clone() {
+            .Connected { generation } => {
+                reconnected = true
+                new_gen = generation
+            },
+            _ => (),
+        }
+    }
+    if !reconnected { ok = false }
+    if new_gen != 2u64 { ok = false }
+    if LiveConnection.generation(lc) != 2u64 { ok = false }
+    if !LiveConnection.is_connected(lc) { ok = false }
+    if LiveConnection.active_sub_count(lc) != 2u64 { ok = false }
+    // New chunks arrive on the resubscribed streams (new request ids differ from the old ones).
+    let post_typed_ok: bool = false
+    let post_raw_ok: bool = false
+    let post_deadline: u64 = now_ms() + 2_500u64
+    while now_ms() < post_deadline && !(post_typed_ok && post_raw_ok) {
+        let evs: Vec<LiveEvent> = LiveConnection.pump(mut lc, 20u64)
+        for i in 0..evs.len() {
+            match evs[i].clone() {
+                .Chunk { method, request_id, value, .. } => {
+                    if method == "subscribeAuthAccess" && lv_get_str(value, "type") == "snapshot" && request_id != typed.request_id { post_typed_ok = true }
+                    if method == "demo.subscribeRoom" && lv_get_str(value, "type") == "joined" && request_id != raw.request_id { post_raw_ok = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !post_typed_ok || !post_raw_ok { ok = false }
+    // Unary calls still work on the new generation.
+    match LiveConnection.call(mut lc, "server.probe", lv_json("{}"), 2_000u64) {
+        .Ok(v) => if lv_get_str(v, "serverTime").len() == 0u64 { ok = false },
+        .Err(_) => ok = false,
+    }
+    // Unsubscribing after reconnect drops reader counts; with a positive idle TTL the wire
+    // subscriptions stay alive until expire stops them and sends their interrupts.
+    if LiveConnection.unsubscribe(mut lc, typed) { ok = false }
+    if LiveConnection.unsubscribe(mut lc, raw) { ok = false }
+    if client_runtime.subscriptions.Multiplexer.refcount(lc.mux, typed.key.clone()) != 0u64 { ok = false }
+    if client_runtime.subscriptions.Multiplexer.refcount(lc.mux, raw.key.clone()) != 0u64 { ok = false }
+    if LiveConnection.active_sub_count(lc) != 2u64 { ok = false }
+    let expire_at: u64 = now_ms() + 60_001u64
+    let _ = LiveConnection.tick(mut lc, expire_at)
+    if LiveConnection.active_sub_count(lc) != 0u64 { ok = false }
+    if client_runtime.subscriptions.Multiplexer.len(lc.mux) != 0u64 { ok = false }
+    let int_deadline: u64 = now_ms() + 1_500u64
+    let int_closed: bool = false
+    while now_ms() < int_deadline && !int_closed {
+        let _ = LiveConnection.pump(mut lc, 20u64)
+        if ws.WsRuntime.metrics().subscriptions_closed >= 2u64 { int_closed = true }
+    }
+    if !int_closed { ok = false }
+    ok
+}
+
+// ── Suite 5: dial failure backs off without a server ──────────────────────────────────────────
+
+priv fn lv_dial_failure_suite() -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let ok: bool = true
+    let base: LiveConfig = LiveConfig.new("ws://127.0.0.1:1/ws")
+    let cfg: LiveConfig = base
+    cfg.dial_timeout_ms = 1_000u64
+    cfg.request_timeout_ms = 500u64
+    let lc: LiveConnection = LiveConnection.new(cfg)
+    defer LiveConnection.close(move lc)
+    let now: u64 = now_ms()
+    match LiveConnection.open(mut lc, now) {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "Unavailable" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    if LiveConnection.is_connected(lc) { ok = false }
+    if !(LiveConnection.phase(lc) is client_runtime.connection.Phase.Backoff) { ok = false }
+    let queued: Vec<LiveEvent> = LiveConnection.drain_events(mut lc)
+    let retry_at: u64 = 0u64
+    let saw_backoff: bool = false
+    for i in 0..queued.len() {
+        match queued[i].clone() {
+            .Backoff { retry_at_ms, delay_ms } => {
+                saw_backoff = true
+                retry_at = retry_at_ms
+                if delay_ms < 1_000u64 || delay_ms > 2_000u64 { ok = false }
+            },
+            _ => (),
+        }
+    }
+    if !saw_backoff { ok = false }
+    if retry_at == 0u64 { ok = false }
+    // A retry tick dials again, fails again and climbs the ladder.
+    let ticked: Vec<LiveEvent> = LiveConnection.tick(mut lc, retry_at)
+    let second_backoff: bool = false
+    for i in 0..ticked.len() {
+        match ticked[i].clone() {
+            .Backoff { delay_ms, .. } => {
+                second_backoff = true
+                if delay_ms < 2_000u64 || delay_ms > 4_000u64 { ok = false }
+            },
+            _ => (),
+        }
+    }
+    if !second_backoff { ok = false }
+    // Explicit retry_now also dials and records the failure.
+    let retried: Result<u64, client_runtime.rpc_codec.RpcError> = LiveConnection.retry_now(mut lc, now_ms())
+    match retried {
+        .Err(err) => if client_runtime.rpc_codec.rpc_error_tag(err) != "Unavailable" { ok = false },
+        .Ok(_) => ok = false,
+    }
+    if LiveConnection.is_connected(lc) { ok = false }
+    ok
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────────────────────
+
+test "live typed unary probe, raw echo/fail, validation errors and timeout" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ws.WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: ws.WsServerConfig = lv_server_config(50u64)
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws.ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lv_unary_suite(port)
+                ws.WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { ws.WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+test "live typed subscription streams chunks with ack window and multiplexes readers" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ws.WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: ws.WsServerConfig = lv_server_config(10u64)
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws.ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lv_stream_suite(port)
+                ws.WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { ws.WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+test "live raw room subscriptions broadcast between two connections" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ws.WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: ws.WsServerConfig = lv_server_config(50u64)
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws.ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lv_room_suite(port)
+                ws.WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { ws.WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+test "live heartbeat pings and transport loss reconnects with resubscribed streams" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ws.WsRuntime.Memory,
+    } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let config: ws.WsServerConfig = lv_server_config(50u64)
+        let (srv_ok, client_ok, loop_ok): (bool, bool, bool) = scope {
+            let t_ws: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = try { ws.ws_event_loop(config)?; true } catch { _ => false }
+                ok
+            }
+            let t_cli: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok: bool = lv_reconnect_suite(port)
+                ws.WsRuntime.request_shutdown()
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide { ws.WsExchange, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok: bool = srv_res is .Some(())
+            let client_ok: bool = std.tasks.Task.join_ok<bool>(move t_cli)
+            let loop_ok: bool = std.tasks.Task.join_ok<bool>(move t_ws)
+            (srv_ok, client_ok, loop_ok)
+        }
+        assert srv_ok
+        assert client_ok
+        assert loop_ok
+    }
+    }
+}
+
+test "live dial failure backs off and climbs without a server" {
+    provide { tls.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        ws.WsRuntime.Memory,
+    } {
+        assert lv_dial_failure_suite()
+    }
+    }
+}

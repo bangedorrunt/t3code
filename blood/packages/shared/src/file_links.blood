@@ -1,0 +1,331 @@
+namespace shared.file_links
+
+// Port of the pure file-link helpers in packages/shared/src/fileLinks.ts used by the
+// shared slice: parseFileUrlHref, splitFilePathPosition, formatFilePathPosition, joinPath.
+
+pub struct FilePathPosition {
+    pub path: str,
+    pub hash: str,
+    pub line: Option<i64>,
+    pub column: Option<i64>,
+    pub end_line: Option<i64>,
+}
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+fn parse_digits_i64(s: str, start: u64) -> Option<(i64, u64)> {
+    if start >= s.len || !is_digit(s.byte(start)) { return .None }
+    let i: u64 = start
+    let value: i64 = 0i64
+    while i < s.len && is_digit(s.byte(i)) {
+        value = value * 10i64 + (s.byte(i) - '0').to_i64()
+        i = i + 1u64
+    }
+    .Some((value, i))
+}
+
+fn quote_stray_percents(path: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == '%' {
+            let ok: bool = i + 2u64 < path.len && is_hex(path.byte(i + 1u64)) && is_hex(path.byte(i + 2u64))
+            if ok {
+                std.text.push(mut out, "%")
+                i = i + 1u64
+            } else {
+                std.text.push(mut out, "%25")
+                i = i + 1u64
+            }
+        } else {
+            let start: u64 = i
+            while i < path.len && path.byte(i) != '%' { i = i + 1u64 }
+            std.text.push(mut out, path[start..i].clone())
+        }
+    }
+    out
+}
+
+fn url_hash(parsed: std.url.Url) -> str {
+    match parsed.fragment {
+        .Some(f) => if f.len == 0u64 { "".clone() } else { std.text.concat("#", f) },
+        .None => "".clone(),
+    }
+}
+
+pub fn parse_file_url_href(href: str, local_hostname: Option<str>) -> Option<FilePathPosition> {
+    let trimmed: str = shared.text.js_trim(href)
+    let lower: str = shared.text.js_lowercase(trimmed)
+    if !std.text.starts_with(lower, "file:") { return .None }
+    let parsed: std.url.Url = try { std.url.parse(href)? } catch { std.Malformed { .. } => return .None }
+    if parsed.scheme != "file" { return .None }
+    let host: str = parsed.host.clone()
+    let local_host: str = ""
+    match local_hostname {
+        .Some(name) => {
+            if host.len > 0u64 {
+                let encoded: str = shared.text.js_encode_uri_component(name)
+                let url_text: str = "file://${encoded}/"
+                let local_parsed: Option<std.url.Url> = try { .Some(std.url.parse(url_text)?) } catch { std.Malformed { .. } => .None }
+                match local_parsed {
+                    .Some(lp) => local_host = lp.host,
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let unc_hostname: str = if host == "localhost" || host == local_host { "".clone() } else { parsed.host.clone() }
+    let path: str = if unc_hostname.len > 0u64 {
+        let p: str = "\\\\"
+        std.text.push(mut p, unc_hostname)
+        let pathname: str = parsed.path.replace("/", "\\")
+        std.text.push(mut p, pathname)
+        p
+    } else {
+        parsed.path.clone()
+    }
+    if path.len == 0u64 { return .None }
+    let quoted: str = quote_stray_percents(path)
+    let final_path: str = match shared.text.js_decode_uri_component(quoted) {
+        .Some(_) => shared.path.strip_slash_prefixed_windows_drive(quoted),
+        .None => shared.path.strip_slash_prefixed_windows_drive(path),
+    }
+    .Some(FilePathPosition { path: final_path, hash: url_hash(parsed), line: .None, column: .None, end_line: .None })
+}
+
+// POSITION_SUFFIX_CAPTURE_PATTERN = /:(\d+)(?::(\d+)|[-\u2013](\d+))?$/
+fn match_suffix_position(path: str) -> Option<(u64, i64, Option<i64>, Option<i64>)> {
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == ':' {
+            match parse_digits_i64(path, i + 1u64) {
+                .Some((line, after)) => {
+                    if after == path.len {
+                        return .Some((i, line, .None, .None))
+                    }
+                    if path.byte(after) == ':' {
+                        match parse_digits_i64(path, after + 1u64) {
+                            .Some((col, after2)) => {
+                                if after2 == path.len {
+                                    return .Some((i, line, .Some(col), .None))
+                                }
+                            },
+                            .None => (),
+                        }
+                    } else if path.byte(after) == '-' {
+                        match parse_digits_i64(path, after + 1u64) {
+                            .Some((end_line, after2)) => {
+                                if after2 == path.len {
+                                    return .Some((i, line, .None, .Some(end_line)))
+                                }
+                            },
+                            .None => (),
+                        }
+                    } else if after + 3u64 <= path.len && path.byte(after) == 0xe2u8 && path.byte(after + 1u64) == 0x80u8 && path.byte(after + 2u64) == 0x93u8 {
+                        match parse_digits_i64(path, after + 3u64) {
+                            .Some((end_line, after2)) => {
+                                if after2 == path.len {
+                                    return .Some((i, line, .None, .Some(end_line)))
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn eq_ci(a: u8, b: u8) -> bool {
+    let al: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+    let bl: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+    al == bl
+}
+
+// POSITION_HASH_PATTERN = /^#L(\d+)(?:C(\d+))?(?:[-\u2013]L?(\d+)(?:C\d+)?)?$/i
+fn match_hash_position(hash: str) -> Option<(i64, Option<i64>, Option<i64>)> {
+    if hash.len < 3u64 || hash.byte(0u64) != '#' || !eq_ci(hash.byte(1u64), 'L') { return .None }
+    let line: (i64, u64) = match parse_digits_i64(hash, 2u64) { .Some(x) => x, .None => return .None }
+    let i: u64 = line.1
+    let column: Option<i64> = .None
+    let end_line: Option<i64> = .None
+    let at: u64 = i
+    if at < hash.len && eq_ci(hash.byte(at), 'C') {
+        match parse_digits_i64(hash, at + 1u64) {
+            .Some((c, after)) => {
+                column = .Some(c)
+                at = after
+            },
+            .None => (),
+        }
+    }
+    if at == hash.len {
+        return .Some((line.0, column, end_line))
+    }
+    let range_start: Option<u64> = .None
+    if hash.byte(at) == '-' {
+        range_start = .Some(at + 1u64)
+    } else if at + 3u64 <= hash.len && hash.byte(at) == 0xe2u8 && hash.byte(at + 1u64) == 0x80u8 && hash.byte(at + 2u64) == 0x93u8 {
+        range_start = .Some(at + 3u64)
+    }
+    match range_start {
+        .Some(rs) => {
+            let rs2: u64 = rs
+            if rs2 < hash.len && eq_ci(hash.byte(rs2), 'L') { rs2 = rs2 + 1u64 }
+            match parse_digits_i64(hash, rs2) {
+                .Some((el, after)) => {
+                    end_line = .Some(el)
+                    let at2: u64 = after
+                    if at2 < hash.len && eq_ci(hash.byte(at2), 'C') {
+                        match parse_digits_i64(hash, at2 + 1u64) {
+                            .Some((_, after2)) => at2 = after2,
+                            .None => return .None,
+                        }
+                    }
+                    if at2 == hash.len {
+                        return .Some((line.0, column, end_line))
+                    }
+                    return .None
+                },
+                .None => return .None,
+            }
+        },
+        .None => return .None,
+    }
+}
+
+pub fn split_file_path_position(path: str, hash: str) -> FilePathPosition {
+    match match_suffix_position(path) {
+        .Some(m) => {
+            let line: i64 = m.1
+            let column: Option<i64> = m.2
+            let end_line: Option<i64> = m.3
+            let final_path: str = path[0u64..m.0].clone()
+            FilePathPosition {
+                path: final_path,
+                hash: "".clone(),
+                line: if line > 0i64 { .Some(line) } else { .None },
+                column: match column {
+                    .Some(c) => if c > 0i64 { .Some(c) } else { .None },
+                    .None => .None,
+                },
+                end_line: match end_line {
+                    .Some(el) => if line > 0i64 && el > line { .Some(el) } else { .None },
+                    .None => .None,
+                },
+            }
+        },
+        .None => match match_hash_position(hash) {
+            .Some(m) => {
+                let line: i64 = m.0
+                let column: Option<i64> = m.1
+                let end_line: Option<i64> = m.2
+                FilePathPosition {
+                    path: path.clone(),
+                    hash: "".clone(),
+                    line: if line > 0i64 { .Some(line) } else { .None },
+                    column: match column {
+                        .Some(c) => if c > 0i64 { .Some(c) } else { .None },
+                        .None => .None,
+                    },
+                    end_line: match end_line {
+                        .Some(el) => if line > 0i64 && el > line { .Some(el) } else { .None },
+                        .None => .None,
+                    },
+                }
+            },
+            .None => FilePathPosition { path: path.clone(), hash: "".clone(), line: .None, column: .None, end_line: .None },
+        },
+    }
+}
+
+pub fn format_file_path_position(position: FilePathPosition) -> str {
+    match position.line {
+        .Some(line) => {
+            if line == 0i64 { return position.path.clone() }
+            let out: str = position.path.clone()
+            std.text.push(mut out, ":")
+            std.text.push_i64(mut out, line)
+            match position.column {
+                .Some(c) => {
+                    if c != 0i64 {
+                        std.text.push(mut out, ":")
+                        std.text.push_i64(mut out, c)
+                    }
+                },
+                .None => (),
+            }
+            out
+        },
+        .None => position.path.clone(),
+    }
+}
+
+pub fn position_to_json(position: FilePathPosition) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("path", contracts.json_value.str_value(position.path.clone()))
+    match position.line {
+        .Some(line) => o.append("line", std.json.Value.from_i64(line)),
+        .None => (),
+    }
+    match position.column {
+        .Some(c) => o.append("column", std.json.Value.from_i64(c)),
+        .None => (),
+    }
+    match position.end_line {
+        .Some(el) => o.append("endLine", std.json.Value.from_i64(el)),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn position_from_json(value: std.json.Value) -> FilePathPosition {
+    let path: str = contracts.json_value.get_str(value.clone(), "path") ?? "".clone()
+    let line: Option<i64> = match contracts.json_value.get(value.clone(), "line") {
+        .Some(x) => contracts.json_value.as_i64(x),
+        .None => .None,
+    }
+    let column: Option<i64> = match contracts.json_value.get(value.clone(), "column") {
+        .Some(x) => contracts.json_value.as_i64(x),
+        .None => .None,
+    }
+    let end_line: Option<i64> = match contracts.json_value.get(value, "endLine") {
+        .Some(x) => contracts.json_value.as_i64(x),
+        .None => .None,
+    }
+    FilePathPosition { path: path, hash: "".clone(), line: line, column: column, end_line: end_line }
+}
+
+pub fn join_path(base: str, next: str, separator: str) -> str {
+    if separator == "\\" {
+        let end: u64 = base.len
+        while end > 0u64 {
+            let b: u8 = base.byte(end - 1u64)
+            if b == '\\' || b == '/' { end = end - 1u64 } else { break }
+        }
+        let clean_base: str = base[0u64..end].clone()
+        let out: str = clean_base
+        std.text.push(mut out, "\\")
+        std.text.push(mut out, next.replace("/", "\\"))
+        out
+    } else {
+        let end: u64 = base.len
+        while end > 0u64 && base.byte(end - 1u64) == '/' { end = end - 1u64 }
+        let clean_base: str = base[0u64..end].clone()
+        let out: str = clean_base
+        std.text.push(mut out, "/")
+        let next_str: str = next
+        let start: u64 = 0u64
+        while start < next_str.len && next_str.byte(start) == '/' { start = start + 1u64 }
+        std.text.push(mut out, next_str[start..next_str.len].clone())
+        out
+    }
+}

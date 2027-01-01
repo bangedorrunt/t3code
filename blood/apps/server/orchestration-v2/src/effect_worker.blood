@@ -1,0 +1,230 @@
+namespace orchestration_v2.effect_worker
+
+// Port of apps/server/src/orchestration-v2/EffectWorker.ts (worker loop slice):
+// claim -> cancellation check -> execute -> settle/retry/fail, exponential retry backoff,
+// non-retryable provider-turn.interrupt classification, restart-continuation exclusion and
+// process-bound settlement recovery. The executor is a trait seam; concrete effect handlers
+// (provider turns, checkpoints, cleanup services) arrive with the services slices.
+
+@derive(std.Show)
+pub struct EffectWorkerError {
+    pub operation: str,
+    pub effect_id: str,
+    pub detail: str,
+}
+
+fn worker_error(operation: str, effect_id: str, detail: str) -> EffectWorkerError {
+    EffectWorkerError { operation: operation.clone(), effect_id: effect_id.clone(), detail: detail.clone() }
+}
+
+@derive(std.Show)
+pub struct EffectExecutionError {
+    pub effect_id: str,
+    pub effect_type: str,
+    pub detail: str,
+}
+
+pub fn execution_error(effect_id: str, effect_type: str, detail: str) -> EffectExecutionError {
+    EffectExecutionError { effect_id: effect_id.clone(), effect_type: effect_type.clone(), detail: detail.clone() }
+}
+
+pub trait EffectExecutor {
+    fn execute(mut this: Self, effect: std.json.Value, will_retry: bool) -> () fails { EffectExecutionError }
+}
+
+pub fn retry_delay_for_attempt(attempt_count: u64) -> i64 {
+    let exponent = if attempt_count == 0u64 { 0u64 } else { attempt_count - 1u64 }
+    let mut_delay: i64 = 100i64
+    let i: u64 = 0u64
+    while i < exponent && mut_delay < 30_000i64 {
+        mut_delay = mut_delay * 2i64
+        i += 1u64
+    }
+    if mut_delay > 30_000i64 { 30_000i64 } else { mut_delay }
+}
+
+pub fn is_non_retryable_provider_turn_control_failure(effect_type: str, error_text: str) -> bool {
+    if effect_type != "provider-turn.interrupt" { return false }
+    error_text.contains("is not active")
+        || error_text.contains("hard teardown is already in progress")
+        || error_text.contains("treating as already interrupted")
+        || error_text.contains("treating as already stopped")
+}
+
+pub fn owns_starting_run(request: std.json.Value) -> bool {
+    let t = orchestration_v2.support.get_str(request.clone(), "type") ?? ""
+    if t == "provider-turn.start" || t == "provider-turn.restart" { return true }
+    if t == "provider-session.detach" {
+        match orchestration_v2.support.get(request, "handoffRunId") {
+            .Some(v) => if !orchestration_v2.support.is_null(v) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn cannot_settle_run(error_text: str) -> bool {
+    error_text.contains("run state is missing")
+}
+
+pub fn effect_to_json(record: orchestration_v2.effect_outbox.EffectRecord) -> std.json.Value {
+    let o = orchestration_v2.support.empty_obj()
+    let o = orchestration_v2.support.set_key(o, "id", orchestration_v2.support.str_val(record.id.clone()))
+    let o = orchestration_v2.support.set_key(o, "commandId", orchestration_v2.support.str_val(record.command_id.clone()))
+    let o = orchestration_v2.support.set_key(o, "threadId", orchestration_v2.support.str_val(record.thread_id.clone()))
+    let o = orchestration_v2.support.set_key(o, "request", record.request.clone())
+    let o = orchestration_v2.support.set_key(o, "status", orchestration_v2.support.str_val(record.status.clone()))
+    let o = orchestration_v2.support.set_key(o, "attemptCount", orchestration_v2.support.int_val(record.attempt_count.to_i64()))
+    let o = orchestration_v2.support.set_key(o, "availableAt", orchestration_v2.support.str_val(orchestration_v2.support.format_iso(record.available_at)))
+    let o = orchestration_v2.support.set_key(o, "createdAt", orchestration_v2.support.str_val(orchestration_v2.support.format_iso(record.created_at)))
+    let o = orchestration_v2.support.set_key(o, "updatedAt", orchestration_v2.support.str_val(orchestration_v2.support.format_iso(record.updated_at)))
+    let o = match record.completed_at {
+        .Some(at) => orchestration_v2.support.set_key(o, "completedAt", orchestration_v2.support.str_val(orchestration_v2.support.format_iso(at))),
+        .None => orchestration_v2.support.set_key(o, "completedAt", std.json.Value.Null),
+    }
+    let o = match record.last_error.clone() {
+        .Some(err) => orchestration_v2.support.set_key(o, "lastError", orchestration_v2.support.str_val(err)),
+        .None => orchestration_v2.support.set_key(o, "lastError", std.json.Value.Null),
+    }
+    orchestration_v2.support.set_key(o, "leaseOwner", match record.lease_owner {
+        .Some(owner) => orchestration_v2.support.str_val(owner),
+        .None => std.json.Value.Null,
+    })
+}
+
+fn was_cancelled<O: orchestration_v2.effect_outbox.EffectOutbox>(outbox: O, effect_id: str) -> bool {
+    match outbox.get(effect_id) {
+        .Some(row) => row.status == "cancelled",
+        .None => false,
+    }
+}
+
+fn request_type(request: std.json.Value) -> str {
+    orchestration_v2.support.get_str(request, "type") ?? ""
+}
+
+fn recover_post_success_settlement<O: orchestration_v2.effect_outbox.EffectOutbox>(mut outbox: O, effect: orchestration_v2.effect_outbox.EffectRecord, error_text: str) -> () {
+    let effect_type = request_type(effect.request.clone())
+    let replay_safe = orchestration_v2.support.contains_str(
+        orchestration_v2.effect_outbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.to_vec(),
+        effect_type.clone(),
+    )
+    if replay_safe {
+        let _ = try { let _ = outbox.retry(effect.id.clone(), effect.lease_owner ?? "worker".clone(), "Worker failed before settling the claimed effect: ${error_text}", 0i64)?; true } catch { _ => false }
+    } else {
+        let message = "Worker failed to settle a process-bound effect after execution started: ${error_text}"
+        let _ = try { let _ = outbox.fail(effect.id.clone(), effect.lease_owner ?? "worker".clone(), message)?; true } catch { _ => false }
+    }
+}
+
+/// Settles one already-claimed effect. Cancellation registered before or during execution
+/// wins: the row stays cancelled and no settlement runs.
+pub fn run_claimed_once<O: orchestration_v2.effect_outbox.EffectOutbox, X: EffectExecutor>(
+    mut outbox: O,
+    mut executor: X,
+    worker_id: str,
+    max_attempts: u64,
+    effect: orchestration_v2.effect_outbox.EffectRecord,
+) -> bool fails { EffectWorkerError } {
+    let effect_id = effect.id.clone()
+    if was_cancelled(outbox, effect_id.clone()) {
+        outbox.clear_cancellation(effect_id.clone())
+        return true
+    }
+    let will_retry = effect.attempt_count < max_attempts
+    let outcome: Result<(), EffectExecutionError> = try {
+        executor.execute(effect_to_json(effect.clone()), will_retry)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if was_cancelled(outbox, effect_id.clone()) {
+        outbox.clear_cancellation(effect_id.clone())
+        return true
+    }
+    match outcome {
+        .Ok(_) => {
+            let completed: Result<bool, orchestration_v2.effect_outbox.OutboxError> = try {
+                .Ok(outbox.succeed(effect_id.clone(), worker_id.clone())?)
+            } catch { e => .Err(e) }
+            match completed {
+                .Err(err) => {
+                    recover_post_success_settlement(mut outbox, effect.clone(), err.detail.clone())
+                    fail worker_error("complete", effect_id.clone(), err.detail.clone())
+                },
+                .Ok(true) => true,
+                .Ok(false) => {
+                    if was_cancelled(outbox, effect_id.clone()) { return true }
+                    fail worker_error("complete", effect_id.clone(), "The worker no longer owns the effect lease.".clone())
+                },
+            }
+        },
+        .Err(exec_error) => {
+            let error_text = exec_error.detail.clone()
+            let effect_type = request_type(effect.request.clone())
+            let non_retryable = is_non_retryable_provider_turn_control_failure(effect_type.clone(), error_text.clone())
+            let updated: Result<bool, orchestration_v2.effect_outbox.OutboxError> = if non_retryable {
+                try { .Ok(outbox.succeed(effect_id.clone(), worker_id.clone())?) } catch { e => .Err(e) }
+            } else if effect.attempt_count >= max_attempts && (!owns_starting_run(effect.request.clone()) || cannot_settle_run(error_text.clone())) {
+                try { .Ok(outbox.fail(effect_id.clone(), worker_id.clone(), error_text.clone())?) } catch { e => .Err(e) }
+            } else {
+                let delay = retry_delay_for_attempt(effect.attempt_count)
+                try { .Ok(outbox.retry(effect_id.clone(), worker_id.clone(), error_text.clone(), delay)?) } catch { e => .Err(e) }
+            }
+            match updated {
+                .Err(err) => {
+                    let message = "Worker failed to settle a process-bound effect after execution started: ${err.detail}"
+                    let _ = try { let _ = outbox.fail(effect_id.clone(), worker_id.clone(), message)?; true } catch { _ => false }
+                    fail worker_error("reschedule", effect_id.clone(), err.detail.clone())
+                },
+                .Ok(true) => true,
+                .Ok(false) => {
+                    if was_cancelled(outbox, effect_id.clone()) { return true }
+                    fail worker_error("reschedule", effect_id.clone(), "The worker no longer owns the effect lease.".clone())
+                },
+            }
+        },
+    }
+}
+
+pub fn run_once<O: orchestration_v2.effect_outbox.EffectOutbox, X: EffectExecutor>(
+    mut outbox: O,
+    mut executor: X,
+    worker_id: str,
+    max_attempts: u64,
+    lane: Option<orchestration_v2.effect_outbox.EffectLane>,
+    exclude_restart_continuations: bool,
+) -> bool fails { EffectWorkerError } {
+    match outbox.claim_next(worker_id.clone(), lane, exclude_restart_continuations) {
+        .None => false,
+        .Some(effect) => {
+            let ran = run_claimed_once(mut outbox, mut executor, worker_id.clone(), max_attempts, effect)?
+            ran
+        },
+    }
+}
+
+pub fn run_recovery_once<O: orchestration_v2.effect_outbox.EffectOutbox, X: EffectExecutor>(
+    mut outbox: O,
+    mut executor: X,
+    worker_id: str,
+    max_attempts: u64,
+    lane: Option<orchestration_v2.effect_outbox.EffectLane>,
+) -> bool fails { EffectWorkerError } {
+    let ran = run_once(mut outbox, mut executor, worker_id.clone(), max_attempts, lane, true)?
+    ran
+}
+
+pub fn drain<O: orchestration_v2.effect_outbox.EffectOutbox, X: EffectExecutor>(
+    mut outbox: O,
+    mut executor: X,
+    worker_id: str,
+    max_attempts: u64,
+    max_effects: u64,
+) -> u64 fails { EffectWorkerError } {
+    let completed: u64 = 0u64
+    while completed < max_effects {
+        let ran = run_once(mut outbox, mut executor, worker_id.clone(), max_attempts, Option.None, false)?
+        if !ran { break }
+        completed += 1u64
+    }
+    completed
+}

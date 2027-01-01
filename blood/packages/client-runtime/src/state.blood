@@ -1,0 +1,190 @@
+/// Blood-native reactive state primitives replacing Effect Atom/zustand (C0 slice 3).
+/// Shared<Mutex<S>> stores, revisioned query caching, structural equality and memoized
+/// selectors. Pure module: no I/O and no host capabilities.
+namespace client_runtime.state
+
+/// State cell behind `Shared<Mutex<S>>`: the value plus a monotonic revision counter.
+pub struct StoreState<T> {
+    pub value: T,
+    pub revision: u64,
+}
+
+/// Shared mutable store: `Shared<Mutex<StoreState<T>>>`. Linear: release with [[Store.release]].
+/// `inner` is public so callers can run capturing closures with `std.sync.Shared.with_mutex`.
+pub struct Store<T> {
+    pub inner: std.sync.Shared<std.sync.Mutex<StoreState<T>>>,
+}
+
+/// Creates a store holding `value` at revision 0.
+pub fn Store.new<T: std.Portable>(move value: T) -> Store<T> {
+    Store {
+        inner: std.sync.Shared.new_mutex<StoreState<T>>(StoreState<T> { value: move value, revision: 0u64 }),
+    }
+}
+
+/// Replaces the value and bumps the revision; returns the new revision.
+pub fn Store.set<T: std.Portable + std.Clone>(s: Store<T>, value: T) -> u64 {
+    std.sync.Shared.with_mutex<StoreState<T>, u64>(s.inner, |mut st: StoreState<T>| {
+        st.value = value.clone()
+        st.revision += 1u64
+        st.revision
+    })
+}
+
+/// Reads the current revision.
+pub fn Store.revision<T: std.Portable>(s: Store<T>) -> u64 {
+    std.sync.Shared.with_mutex<StoreState<T>, u64>(s.inner, |mut st: StoreState<T>| st.revision)
+}
+
+/// Releases the store's shared state.
+pub fn Store.release<T: std.Portable>(move s: Store<T>) {
+    std.sync.Shared.release_mutex<StoreState<T>>(move s.inner)
+}
+
+/// JSON specialization: reads the current JSON value (decoded wire data is JSON-shaped).
+pub fn json_get(s: Store<std.json.Value>) -> std.json.Value {
+    std.sync.Shared.with_mutex<StoreState<std.json.Value>, std.json.Value>(s.inner, |mut st: StoreState<std.json.Value>| st.value.clone())
+}
+
+/// JSON specialization: reads value and revision together.
+pub fn json_snapshot(s: Store<std.json.Value>) -> (std.json.Value, u64) {
+    std.sync.Shared.with_mutex<StoreState<std.json.Value>, (std.json.Value, u64)>(s.inner, |mut st: StoreState<std.json.Value>| (st.value.clone(), st.revision))
+}
+
+/// Structural equality for decoded JSON wire data (port of state/sameData.ts).
+/// Plain objects compare by content and ignore key order; arrays compare element-wise.
+pub fn same_data(left: std.json.Value, right: std.json.Value) -> bool {
+    match left.clone() {
+        .Null => match right.clone() { .Null => true, _ => false },
+        .Bool { value: a } => match right.clone() { .Bool { value: b } => a == b, _ => false },
+        .Number { value: a } => match right.clone() { .Number { value: b } => contracts.json_value.num_eq(std.json.Value.Number { value: a }, std.json.Value.Number { value: b }), _ => false },
+        .Str { value: a } => match right.clone() { .Str { value: b } => a == b, _ => false },
+        .List { items: a } => match right.clone() {
+            .List { items: b } => {
+                if a.len() != b.len() { return false }
+                for i in 0..a.len() {
+                    if !same_data(a[i].clone(), b[i].clone()) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        .Object { keys: ka, values: va } => match right.clone() {
+            .Object { keys: kb, values: vb } => {
+                if ka.len() != kb.len() { return false }
+                for i in 0..ka.len() {
+                    match contracts.json_value.get(std.json.Value.Object { keys: kb.clone(), values: vb.clone() }, ka[i]) {
+                        .Some(rv) => if !same_data(va[i].clone(), rv) { return false },
+                        .None => return false,
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+priv fn str_in_list(list: [str], needle: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+/// Structural equality for top-level objects while ignoring `ignored_keys` (port of sameDataIgnoring).
+pub fn same_data_ignoring(left: std.json.Value, right: std.json.Value, ignored_keys: [str]) -> bool {
+    match left.clone() {
+        .Object { keys: ka, values: va } => match right.clone() {
+            .Object { keys: kb, values: vb } => {
+                for i in 0..ka.len() {
+                    let key: str = ka[i]
+                    if str_in_list(ignored_keys, key) { continue }
+                    match contracts.json_value.get(std.json.Value.Object { keys: kb.clone(), values: vb.clone() }, key) {
+                        .Some(rv) => if !same_data(va[i].clone(), rv) { return false },
+                        .None => return false,
+                    }
+                }
+                for j in 0..kb.len() {
+                    let key: str = kb[j]
+                    if str_in_list(ignored_keys, key) { continue }
+                    if !contracts.json_value.has(std.json.Value.Object { keys: ka.clone(), values: va.clone() }, key) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => same_data(left, right),
+    }
+}
+
+priv fn json_num(v: std.json.Value) -> std.json.Value {
+    v.clone()
+}
+
+priv fn opt_str_value(v: Option<str>) -> std.json.Value {
+    match v {
+        .Some(s) => contracts.json_value.str_value(s),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Revision detail for a working-tree diff read (port of `workingTreeStatusRevision`):
+/// `JSON.stringify([refName, headSha, insertions, deletions, filesDigestOrCountOrFiles])`.
+/// A commit or checkout changes Git status without changing the workspace mutation id.
+pub fn working_tree_status_revision(status: std.json.Value) -> Option<str> {
+    if !contracts.json_value.is_object(status.clone()) { return Option.None }
+    let ref_name: Option<str> = contracts.json_value.get_str(status.clone(), "refName")
+    let head_sha: Option<str> = contracts.json_value.get_str(status.clone(), "headSha")
+    let wt: std.json.Value = contracts.json_value.get(status.clone(), "workingTree") ?? std.json.Value.Null
+    if !contracts.json_value.is_object(wt.clone()) { return Option.None }
+    let insertions: std.json.Value = contracts.json_value.get(wt.clone(), "insertions") ?? std.json.Value.from_i64(0i64)
+    let deletions: std.json.Value = contracts.json_value.get(wt.clone(), "deletions") ?? std.json.Value.from_i64(0i64)
+    let omitted: bool = contracts.json_value.get_bool(wt.clone(), "filesOmitted") ?? false
+    let last: std.json.Value = if omitted {
+        match contracts.json_value.get(wt.clone(), "filesDigest") {
+            .Some(d) => if contracts.json_value.is_str(d.clone()) { d } else { match contracts.json_value.get(wt.clone(), "fileCount") { .Some(n) => n, .None => std.json.Value.from_i64(0i64) } },
+            .None => match contracts.json_value.get(wt.clone(), "fileCount") {
+                .Some(n) => n,
+                .None => std.json.Value.from_i64(0i64),
+            },
+        }
+    } else {
+        let files: Vec<std.json.Value> = match contracts.json_value.get(wt.clone(), "files") {
+            .Some(list) => match contracts.json_value.list_items(list) {
+                .Some(items) => items,
+                .None => [],
+            },
+            .None => [],
+        }
+        let entries: Vec<std.json.Value> = []
+        for i in 0..files.len() {
+            let f: std.json.Value = files[i].clone()
+            let path: Option<str> = contracts.json_value.get_str(f.clone(), "path")
+            let fi: std.json.Value = contracts.json_value.get(f.clone(), "insertions") ?? std.json.Value.from_i64(0i64)
+            let fd: std.json.Value = contracts.json_value.get(f.clone(), "deletions") ?? std.json.Value.from_i64(0i64)
+            let row: Vec<std.json.Value> = [opt_str_value(path), fi, fd]
+            entries.push(contracts.json_value.list_from(move row))
+        }
+        contracts.json_value.list_from(move entries)
+    }
+    let top: Vec<std.json.Value> = [opt_str_value(ref_name), opt_str_value(head_sha), insertions, deletions, last]
+    Option.Some(std.json.encode(contracts.json_value.list_from(move top)))
+}
+
+/// Revision detail for a branch-range diff read (port of `branchChangesStatusRevision`):
+/// `JSON.stringify([workingTreeRevision, baseRef, insertions, deletions])`.
+pub fn branch_changes_status_revision(status: std.json.Value) -> Option<str> {
+    if !contracts.json_value.is_object(status.clone()) { return Option.None }
+    let working: Option<str> = working_tree_status_revision(status.clone())
+    let base: std.json.Value = match working {
+        .Some(s) => contracts.json_value.str_value(s),
+        .None => std.json.Value.Null,
+    }
+    let bc: std.json.Value = contracts.json_value.get(status.clone(), "branchChanges") ?? std.json.Value.Null
+    let base_ref: Option<str> = if contracts.json_value.is_object(bc.clone()) { contracts.json_value.get_str(bc.clone(), "baseRef") } else { Option.None }
+    let ins: std.json.Value = if contracts.json_value.is_object(bc.clone()) { contracts.json_value.get(bc.clone(), "insertions") ?? std.json.Value.Null } else { std.json.Value.Null }
+    let del: std.json.Value = if contracts.json_value.is_object(bc.clone()) { contracts.json_value.get(bc.clone(), "deletions") ?? std.json.Value.Null } else { std.json.Value.Null }
+    let top: Vec<std.json.Value> = [base, opt_str_value(base_ref), ins, del]
+    Option.Some(std.json.encode(contracts.json_value.list_from(move top)))
+}

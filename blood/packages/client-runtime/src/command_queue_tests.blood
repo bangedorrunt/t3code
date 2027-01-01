@@ -1,0 +1,91 @@
+/// Command queue + optimistic pending update tests (state/threadCommandQueue.ts).
+namespace client_runtime.command_queue
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "lanes serialize commands per thread and run in FIFO order" {
+    let q: CommandQueue = CommandQueue.new()
+    let id1: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"first\"}"))
+    let id2: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"second\"}"))
+    let other: u64 = CommandQueue.enqueue(mut q, "env-1", "th-2", jv("{\"title\":\"other\"}"))
+    assert id1 == 1u64
+    assert id2 == 2u64
+    assert other == 3u64
+    assert CommandQueue.queued_len(q, "env-1", "th-1") == 2u64
+    // Another thread's lane runs independently.
+    assert CommandQueue.begin_next(mut q, "env-1", "th-2") == Option.Some(other)
+    assert CommandQueue.begin_next(mut q, "env-1", "th-1") == Option.Some(id1)
+    assert CommandQueue.is_running(q, "env-1", "th-1")
+    // Same lane stays busy until complete.
+    assert CommandQueue.begin_next(mut q, "env-1", "th-1") is .None
+    CommandQueue.complete(mut q, "env-1", "th-1")
+    assert CommandQueue.begin_next(mut q, "env-1", "th-1") == Option.Some(id2)
+    assert CommandQueue.begin_next(mut q, "env-1", "th-1") is .None
+}
+
+test "optimistic patches apply until the snapshot reflects the accepted sequence" {
+    let q: CommandQueue = CommandQueue.new()
+    let id: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"renamed\",\"archivedAt\":\"2026-04-10T00:00:00.000Z\"}"))
+    let snapshot: std.json.Value = jv("{\"snapshotSequence\":10,\"threads\":[{\"id\":\"th-1\",\"title\":\"old\",\"archivedAt\":null},{\"id\":\"th-2\",\"title\":\"other\"}]}")
+    let pending: Vec<PendingUpdate> = CommandQueue.pending_all(q)
+    let applied: std.json.Value = apply_pending_thread_updates(snapshot.clone(), pending.clone())
+    match contracts.json_value.get(applied.clone(), "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => {
+                assert (contracts.json_value.get_str(items[0].clone(), "title") ?? "") == "renamed"
+                assert (contracts.json_value.get_str(items[0].clone(), "archivedAt") ?? "") == "2026-04-10T00:00:00.000Z"
+                assert (contracts.json_value.get_str(items[1].clone(), "title") ?? "") == "other"
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    let pending_ids: Vec<str> = pending_thread_ids(snapshot.clone(), pending.clone())
+    assert pending_ids.len() == 1u64
+    assert pending_ids[0] == "th-1"
+    // Accept at sequence 11: still shown while snapshotSequence < 11.
+    assert CommandQueue.accept(mut q, id, 11u64)
+    assert CommandQueue.get(q, id) is .Some(PendingUpdate { accepted: true, sequence: .Some(11u64), .. })
+    assert pending_thread_ids(snapshot.clone(), CommandQueue.pending_all(q)).len() == 1u64
+    // Snapshot at sequence 11 reflects it: confirm removes the pending update.
+    let snapshot_11: std.json.Value = jv("{\"snapshotSequence\":11,\"threads\":[{\"id\":\"th-1\",\"title\":\"renamed\"}]}")
+    let applied_11: std.json.Value = apply_pending_thread_updates(snapshot_11.clone(), CommandQueue.pending_all(q))
+    match contracts.json_value.get(applied_11.clone(), "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => assert (contracts.json_value.get_str(items[0].clone(), "title") ?? "") == "renamed",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert CommandQueue.confirm(mut q, 11u64) == 1u64
+    assert CommandQueue.len(q) == 0u64
+}
+
+test "failed command drops its optimistic patch and frees its lane" {
+    let q: CommandQueue = CommandQueue.new()
+    let id: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"bad\"}"))
+    let _ = CommandQueue.begin_next(mut q, "env-1", "th-1")
+    assert CommandQueue.fail(mut q, id)
+    assert CommandQueue.get(q, id) is .None
+    assert !CommandQueue.is_running(q, "env-1", "th-1")
+    assert CommandQueue.len(q) == 0u64
+    // A second command can start after the failure.
+    let id2: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"good\"}"))
+    assert CommandQueue.begin_next(mut q, "env-1", "th-1") == Option.Some(id2)
+}
+
+test "rewind drops accepted patches the shell no longer contains" {
+    let q: CommandQueue = CommandQueue.new()
+    let id1: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"a\"}"))
+    let id2: u64 = CommandQueue.enqueue(mut q, "env-1", "th-1", jv("{\"title\":\"b\"}"))
+    assert CommandQueue.accept(mut q, id1, 10u64)
+    assert CommandQueue.accept(mut q, id2, 12u64)
+    // Shell restored at sequence 10: the accepted update at 12 is gone.
+    assert CommandQueue.rewind(mut q, 10u64) == 1u64
+    assert CommandQueue.get(q, id1) is .Some(_)
+    assert CommandQueue.get(q, id2) is .None
+    assert CommandQueue.confirm(mut q, 10u64) == 1u64
+    assert CommandQueue.len(q) == 0u64
+}

@@ -1,0 +1,164 @@
+namespace orchestration_v2.projection_maintenance_tests
+
+// Ported from apps/server/src/orchestration-v2/ProjectionMaintenance.test.ts (in-memory
+// cases): deleted thread keeps only its tombstone; a deleted run-fork source stays until
+// its last live fork is deleted; the maintenance pass purges deleted threads, drops
+// content events and removes settled effects, and waits for unfinished outbox work.
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn ev(t: str, thread_id: str, now: str, payload: std.json.Value) -> std.json.Value {
+    obj([("type", s(t)), ("threadId", s(thread_id)), ("occurredAt", s(now)), ("payload", payload.clone())])
+}
+
+fn thread_payload(id: str, now: str) -> std.json.Value {
+    obj([
+        ("id", s(id)),
+        ("projectId", s("project")),
+        ("title", s("Maintenance")),
+        ("providerInstanceId", s("codex")),
+        ("modelSelection", obj([("instanceId", s("codex")), ("model", s("gpt-5"))])),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+        ("runtimeMode", s("full-access")),
+        ("interactionMode", s("default")),
+        ("branch", nul()),
+        ("worktreePath", s("/workspace")),
+        ("activeProviderThreadId", nul()),
+        ("lineage", obj([("parentThreadId", nul()), ("relationshipToParent", nul()), ("rootThreadId", s(id))])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+        ("archivedAt", nul()),
+        ("settledOverride", nul()),
+        ("settledAt", nul()),
+        ("lastVisitedAt", nul()),
+        ("deletedAt", nul()),
+        ("guestShare", obj([("messages", list([]))])),
+    ])
+}
+
+fn write_thread(mut events: orchestration_v2.event_store.MemoryEventStore, mut projections: orchestration_v2.projection_store.MemoryProjectionStore, payload: std.json.Value, now: str) -> () {
+    let thread_id = jstr(payload.clone(), "id")
+    let created = ev("thread.created", thread_id.clone(), now.clone(), payload)
+    let stored = events.append(Option.None, [created]) catch { _ => [] }
+    let _ = projections.apply_stored_events(stored) catch { _ => () }
+}
+
+fn delete_thread(mut events: orchestration_v2.event_store.MemoryEventStore, mut projections: orchestration_v2.projection_store.MemoryProjectionStore, payload: std.json.Value, now: str) -> () {
+    let thread_id = jstr(payload.clone(), "id")
+    let deleted_payload = orchestration_v2.support.set_key(payload, "deletedAt", s(now))
+    let deleted = ev("thread.deleted", thread_id.clone(), now.clone(), deleted_payload)
+    let stored = events.append(Option.None, [deleted]) catch { _ => [] }
+    let _ = projections.apply_stored_events(stored) catch { _ => () }
+}
+
+fn add_content(mut events: orchestration_v2.event_store.MemoryEventStore, mut projections: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str, now: str) -> () {
+    let stored = events.append(Option.None, [
+        ev("message.updated", thread_id.clone(), now.clone(), obj([
+            ("id", s("message:secret")), ("threadId", s(thread_id)), ("runId", s("run:secret")), ("nodeId", s("node:secret")),
+            ("role", s("assistant")), ("text", s("secret in thread")), ("attachments", list([])), ("streaming", orchestration_v2.support.bool_val(false)),
+            ("createdBy", s("agent")), ("creationSource", s("provider")), ("createdAt", s(now)), ("updatedAt", s(now)),
+        ])),
+        ev("run.created", thread_id.clone(), now.clone(), obj([
+            ("id", s("run:secret")), ("threadId", s(thread_id)), ("ordinal", n(1i64)), ("status", s("completed")), ("completedAt", s(now)),
+        ])),
+]) catch { _ => [] }
+    let _ = projections.apply_stored_events(stored) catch { _ => () }
+}
+
+test "a deleted thread keeps only its tombstone" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let events = orchestration_v2.event_store.MemoryEventStore.new()
+    let projections = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let deleted = thread_payload("thread:purge-deleted".clone(), now)
+    let live = thread_payload("thread:purge-live".clone(), now)
+    write_thread(mut events, mut projections, deleted.clone(), now)
+    write_thread(mut events, mut projections, live.clone(), now)
+    add_content(mut events, mut projections, "thread:purge-deleted".clone(), now)
+    add_content(mut events, mut projections, "thread:purge-live".clone(), now)
+    delete_thread(mut events, mut projections, deleted, now)
+    let purged = orchestration_v2.projection_maintenance.purge_deleted_thread(mut projections, "thread:purge-deleted".clone())
+    assert purged > 0u64
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-deleted".clone()) == 0u64
+    let projection = projections.get_thread_projection("thread:purge-deleted".clone()) catch { _ => nul() }
+    let thread = jget(projection.clone(), "thread")
+    assert jstr(thread.clone(), "title") == orchestration_v2.projection_maintenance.DELETED_THREAD_TITLE
+    assert !orchestration_v2.support.has_key(thread, "guestShare")
+    assert !orchestration_v2.support.is_null(jget(thread, "deletedAt"))
+    assert orchestration_v2.projection_maintenance.purge_deleted_thread(mut projections, "thread:purge-deleted".clone()) == 0u64
+    // Live threads keep their content.
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-live".clone()) > 0u64
+}
+
+test "a deleted run-fork source stays until its last live fork is deleted" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let events = orchestration_v2.event_store.MemoryEventStore.new()
+    let projections = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let source = thread_payload("thread:purge-source".clone(), now)
+    let fork = thread_payload("thread:purge-fork".clone(), now)
+    let fork = orchestration_v2.support.set_key(fork, "forkedFrom", obj([
+        ("type", s("run")), ("threadId", s("thread:purge-source")), ("runId", s("run:secret")),
+    ]))
+    write_thread(mut events, mut projections, source.clone(), now)
+    add_content(mut events, mut projections, "thread:purge-source".clone(), now)
+    write_thread(mut events, mut projections, fork.clone(), now)
+    delete_thread(mut events, mut projections, source, now)
+    assert orchestration_v2.projection_maintenance.purge_deleted_thread(mut projections, "thread:purge-source".clone()) == 0u64
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-source".clone()) > 0u64
+    delete_thread(mut events, mut projections, fork, now)
+    let _ = orchestration_v2.projection_maintenance.purge_deleted_thread(mut projections, "thread:purge-fork".clone())
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-source".clone()) == 0u64
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-fork".clone()) == 0u64
+}
+
+test "the maintenance pass purges deleted threads, prunes content events and settled effects" {
+    let now = "2027-01-01T00:00:00.000Z"
+    let events = orchestration_v2.event_store.MemoryEventStore.new()
+    let projections = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1_000_000i64)
+    let deleted = thread_payload("thread:purge-backfill".clone(), now)
+    write_thread(mut events, mut projections, deleted.clone(), now)
+    add_content(mut events, mut projections, "thread:purge-backfill".clone(), now)
+    delete_thread(mut events, mut projections, deleted, now)
+    outbox.enqueue([orchestration_v2.effect_outbox.pending_effect(
+        "effect:purge-backfill".clone(), "command:purge-backfill".clone(), "thread:purge-backfill".clone(),
+        obj([("type", s("terminal.cleanup"))]),
+    )])?
+    // An earlier effect still reads the thread, so the pass waits for it.
+    let blocked = orchestration_v2.projection_maintenance.prune_event_store(mut events, mut projections, mut outbox)
+    assert blocked.purged_row_count == 0u64
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-backfill".clone()) > 0u64
+    outbox.rows[0].status = "succeeded".clone()
+    let report = orchestration_v2.projection_maintenance.prune_event_store(mut events, mut projections, mut outbox)
+    assert report.purged_row_count > 0u64
+    assert report.deleted_event_count > 0u64
+    assert report.deleted_effect_count == 1u64
+    assert orchestration_v2.projection_maintenance.content_row_count(projections, "thread:purge-backfill".clone()) == 0u64
+    assert outbox.rows.len() == 0u64
+    let mut_types: Vec<str> = []
+    for i in 0..events.events.len() {
+        mut_types.push(orchestration_v2.event_store.stored_event_type(events.events[i].clone()))
+    }
+    assert mut_types.len() == 2u64
+    assert mut_types[0] == "thread.created"
+    assert mut_types[1] == "thread.deleted"
+    let again = orchestration_v2.projection_maintenance.prune_event_store(mut events, mut projections, mut outbox)
+    assert again.purged_row_count == 0u64
+    assert again.deleted_event_count == 0u64
+}

@@ -1,0 +1,232 @@
+/// RPC method bridge + wire codec tests (contracts.rpc_definitions over Effect RPC JSON frames).
+namespace client_runtime.rpc_codec
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "method bridge exposes 281 parity methods and rejects 4 telemetry-stripped methods" {
+    assert known_method_count() == 281u64
+    assert stripped_method_count() == 4u64
+    assert is_known_method("server.probe")
+    assert is_known_method("subscribeAuthAccess")
+    assert !is_known_method("demo.echo")
+    assert !is_known_method("not.a.method")
+    assert is_stripped_method("server.checkOtlpEndpoint")
+    assert is_stripped_method("server.setTelemetryTier")
+    assert is_stripped_method("server.reportClientError")
+    assert is_stripped_method("agentFeedback.answerRequest")
+    assert !is_stripped_method("server.probe")
+    let probe: MethodInfo = match method_info("server.probe") {
+        .Some(i) => i,
+        .None => { assert false; MethodInfo { tag: "", key: "", rpc: "", table: "", stream: false, payload_schema: "", success_schema: "", error_schema: "" } },
+    }
+    assert probe.key == "serverProbe"
+    assert probe.rpc == "WsServerProbeRpc"
+    assert probe.table == "wsMethods"
+    assert !probe.stream
+    assert probe.payload_schema == "rpc.WsServerProbeRpc.payload"
+    assert probe.success_schema == "rpc.WsServerProbeRpc.success"
+    let stream: MethodInfo = match method_info("subscribeAuthAccess") {
+        .Some(i) => i,
+        .None => { assert false; probe.clone() },
+    }
+    assert stream.stream
+    assert stream.success_schema == "auth.AuthAccessStreamEvent"
+    assert method_info("nope") is .None
+}
+
+test "encode_payload validates payloads through the schema and refuses unknown/stripped tags" {
+    match encode_payload("server.probe", jv("{}")) {
+        .Ok(v) => assert contracts.json_value.is_object(v),
+        .Err(e) => { assert false; let _ = e },
+    }
+    match encode_payload("server.listTextGeneratorModels", jv("{\"id\":\"openai\"}")) {
+        .Ok(v) => assert (contracts.json_value.get_str(v, "id") ?? "") == "openai",
+        .Err(e) => { assert false; let _ = e },
+    }
+    match encode_payload("server.listTextGeneratorModels", jv("{}")) {
+        .Err(err) => assert codec_error_tag(err) == "Decode",
+        .Ok(_) => assert false,
+    }
+    match encode_payload("server.probe", jv("{}").clone()) {
+        .Ok(_) => (),
+        .Err(e) => { assert false; let _ = e },
+    }
+    match encode_payload("not.a.method", jv("{}")) {
+        .Err(err) => assert codec_error_tag(err) == "UnknownMethod",
+        .Ok(_) => assert false,
+    }
+    match encode_payload("server.checkOtlpEndpoint", jv("{}")) {
+        .Err(err) => assert codec_error_tag(err) == "StrippedMethod",
+        .Ok(_) => assert false,
+    }
+}
+
+test "decode_success/decode_chunk/decode_error use the method schemas" {
+    match decode_success("server.probe", jv("{\"serverTime\":\"2026-04-10T00:00:00.000Z\"}")) {
+        .Ok(v) => assert (contracts.json_value.get_str(v, "serverTime") ?? "") == "2026-04-10T00:00:00.000Z",
+        .Err(e) => { assert false; let _ = e },
+    }
+    match decode_success("server.probe", jv("{\"serverTime\":42}")) {
+        .Err(err) => assert codec_error_tag(err) == "Decode",
+        .Ok(_) => assert false,
+    }
+    match decode_success("subscribeAuthAccess", jv("{\"version\":1,\"revision\":0,\"type\":\"snapshot\",\"payload\":{\"pairingLinks\":[],\"clientSessions\":[]}}")) {
+        .Ok(v) => assert (contracts.json_value.get_str(v, "type") ?? "") == "snapshot",
+        .Err(e) => { assert false; let _ = e },
+    }
+    match decode_chunk("subscribeAuthAccess", jv("{\"version\":1,\"revision\":2,\"type\":\"clientRemoved\",\"payload\":{\"sessionId\":\"s-1\"}}")) {
+        .Ok(v) => assert (contracts.json_value.as_i64(contracts.json_value.get(v, "revision") ?? std.json.Value.Null) ?? 0i64) == 2i64,
+        .Err(e) => { assert false; let _ = e },
+    }
+    match decode_chunk("subscribeAuthAccess", jv("{\"version\":1}")) {
+        .Err(err) => assert codec_error_tag(err) == "Decode",
+        .Ok(_) => assert false,
+    }
+    match decode_error("server.probe", jv("{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"2026-04-10T00:00:00.000Z\",\"requiredScope\":\"orchestration:read\"}")) {
+        .Ok(v) => assert (contracts.json_value.get_str(v, "_tag") ?? "") == "EnvironmentAuthorizationError",
+        .Err(e) => { assert false; let _ = e },
+    }
+    match decode_error("server.probe", jv("{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"x\"}")) {
+        .Err(err) => assert codec_error_tag(err) == "Decode",
+        .Ok(_) => assert false,
+    }
+    match decode_error("not.a.method", jv("{}")) {
+        .Err(err) => assert codec_error_tag(err) == "UnknownMethod",
+        .Ok(_) => assert false,
+    }
+    match decode_error("server.reportClientError", jv("{}")) {
+        .Err(err) => assert codec_error_tag(err) == "StrippedMethod",
+        .Ok(_) => assert false,
+    }
+    match decode_success("agentFeedback.answerRequest", jv("{}")) {
+        .Err(err) => assert codec_error_tag(err) == "StrippedMethod",
+        .Ok(_) => assert false,
+    }
+}
+
+test "client frames encode request ack interrupt ping eof" {
+    let req: str = encode_request(client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" }, "server.probe", jv("{}"), [("x-trace", "abc")], false, false)
+    assert req.contains("\"_tag\":\"Request\"")
+    assert req.contains("\"id\":\"r1\"")
+    assert req.contains("\"tag\":\"server.probe\"")
+    assert req.contains("\"payload\":{}")
+    assert req.contains("\"headers\":[[\"x-trace\",\"abc\"]]")
+    assert !req.contains("isNotification")
+    let req2: str = encode_request(client_runtime.rpc_codec.RpcRequestId.Num { value: 7i64 }, "demo.echo", jv("{\"message\":\"hi\"}"), [], true, true)
+    assert req2.contains("\"id\":7")
+    assert req2.contains("\"isNotification\":true")
+    assert req2.contains("\"discard\":true")
+    assert encode_ack(client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" }) == "{\"_tag\":\"Ack\",\"requestId\":\"r1\"}"
+    assert encode_acks(client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" }, 1u64) == encode_ack(client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" })
+    assert encode_acks(client_runtime.rpc_codec.RpcRequestId.Str { value: "r1" }, 3u64) == "[{\"_tag\":\"Ack\",\"requestId\":\"r1\"},{\"_tag\":\"Ack\",\"requestId\":\"r1\"},{\"_tag\":\"Ack\",\"requestId\":\"r1\"}]"
+    assert encode_interrupt(client_runtime.rpc_codec.RpcRequestId.Num { value: 9i64 }) == "{\"_tag\":\"Interrupt\",\"requestId\":9}"
+    assert encode_ping() == "{\"_tag\":\"Ping\"}"
+    assert encode_eof() == "{\"_tag\":\"Eof\"}"
+}
+
+test "parse_server_messages handles chunk exit defect pong and batches" {
+    let msgs: Vec<ServerMessage> = parse_server_messages("{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"a\":1},{\"a\":2}]}")
+    assert msgs.len() == 1u64
+    match msgs[0] {
+        .Chunk { request_id, values } => {
+            match request_id { .Str { value } => assert value == "r1", _ => assert false }
+            assert values.len() == 2u64
+        },
+        _ => assert false,
+    }
+    let batch: Vec<ServerMessage> = parse_server_messages("[{\"_tag\":\"Chunk\",\"requestId\":7,\"values\":[]},{\"_tag\":\"Exit\",\"requestId\":7,\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"t\"}}},{\"_tag\":\"Pong\"}]")
+    assert batch.len() == 3u64
+    match batch[0] {
+        .Chunk { request_id, values } => {
+            match request_id { .Num { value } => assert value == 7i64, _ => assert false }
+            assert values.len() == 0u64
+        },
+        _ => assert false,
+    }
+    match batch[1] {
+        .Exit { request_id, exit } => {
+            match request_id { .Num { value } => assert value == 7i64, _ => assert false }
+            match exit {
+                .Success { value } => assert (contracts.json_value.get_str(value, "serverTime") ?? "") == "t",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert batch[2] is ServerMessage.Pong
+}
+
+test "parse_server_messages maps failure causes and defects" {
+    let failed_msgs: Vec<ServerMessage> = parse_server_messages("{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"DemoFailure\",\"message\":\"boom\"}}]}}")
+    match failed_msgs[0] {
+        .Exit { exit, .. } => match exit {
+            .Failure { causes } => {
+                assert causes.len() == 1u64
+                match causes[0] {
+                    .Fail { error } => assert (contracts.json_value.get_str(error, "message") ?? "") == "boom",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let die: Vec<ServerMessage> = parse_server_messages("{\"_tag\":\"Exit\",\"requestId\":1,\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Die\",\"defect\":\"bad\"},{\"_tag\":\"Interrupt\"},{\"_tag\":\"Weird\"}]}}")
+    match die[0] {
+        .Exit { exit, .. } => match exit {
+            .Failure { causes } => {
+                assert causes.len() == 3u64
+                match causes[0] { .Die { defect } => assert defect == "bad", _ => assert false }
+                assert causes[1] is ExitCause.Interrupt
+                match causes[2] { .Unknown { tag, .. } => assert tag == "Weird", _ => assert false }
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    let defect: Vec<ServerMessage> = parse_server_messages("{\"_tag\":\"Defect\",\"defect\":\"transport broke\"}")
+    match defect[0] { .Defect { defect } => assert defect == "transport broke", _ => assert false }
+    let invalid: Vec<ServerMessage> = parse_server_messages("not json")
+    match invalid[0] { .Invalid { .. } => (), _ => assert false }
+    let unknown: Vec<ServerMessage> = parse_server_messages("{\"_tag\":\"What\"}")
+    match unknown[0] { .Invalid { defect } => assert defect.contains("What"), _ => assert false }
+    let bad_id: Vec<ServerMessage> = parse_server_messages("{\"_tag\":\"Chunk\",\"requestId\":1.5,\"values\":[]}")
+    match bad_id[0] { .Invalid { defect } => assert defect.contains("request id"), _ => assert false }
+    let no_tag: Vec<ServerMessage> = parse_server_messages("{}")
+    match no_tag[0] { .Invalid { defect } => assert defect.contains("_tag"), _ => assert false }
+    assert parse_request_id(jv("\"abc\"")) is .Some(client_runtime.rpc_codec.RpcRequestId.Str { value: "abc" })
+    assert parse_request_id(jv("42")) is .Some(client_runtime.rpc_codec.RpcRequestId.Num { value: 42i64 })
+    assert parse_request_id(jv("1.5")) is .None
+    assert parse_request_id(jv("{}")) is .None
+}
+
+test "rpc error mapping and retry classification" {
+    let errs: Vec<RpcError> = [
+        RpcError.UnknownMethod { tag: "x" },
+        RpcError.StrippedMethod { tag: "server.setTelemetryTier" },
+        RpcError.InvalidPayload { tag: "x", reason: "missing field" },
+        RpcError.InvalidResponse { tag: "x", reason: "bad" },
+        RpcError.Defect { defect: "boom" },
+        RpcError.Failure { tag: "x", error: jv("{\"message\":\"no\"}") },
+        RpcError.Cancelled { tag: "x" },
+        RpcError.Timeout { tag: "x", timeout_ms: 1_500u64 },
+        RpcError.TransportClosed { reason: "eof" },
+        RpcError.InvalidFrame { defect: "garbled" },
+        RpcError.Unavailable { reason: "offline" },
+    ]
+    let tags: Vec<str> = ["UnknownMethod", "StrippedMethod", "InvalidPayload", "InvalidResponse", "Defect", "Failure", "Cancelled", "Timeout", "TransportClosed", "InvalidFrame", "Unavailable"]
+    for i in 0..errs.len() {
+        assert rpc_error_tag(errs[i].clone()) == tags[i]
+        assert rpc_error_message(errs[i].clone()).len() > 0u64
+        let expect_retry: bool = i == 7u64 || i == 8u64 || i == 10u64
+        assert should_retry_rpc_error(errs[i].clone()) == expect_retry
+    }
+    assert rpc_error_message(RpcError.Timeout { tag: "server.probe", timeout_ms: 1_500u64 }).contains("1500ms")
+    assert rpc_error_message(RpcError.StrippedMethod { tag: "server.reportClientError" }).contains("server.reportClientError")
+    assert codec_error_tag(RpcCodecError.UnknownMethod { tag: "x" }) == "UnknownMethod"
+    assert codec_error_tag(RpcCodecError.InvalidJson) == "InvalidJson"
+    assert codec_error_message(RpcCodecError.Decode { schema: "s", reason: "missing field" }).contains("missing field")
+    assert codec_error_message(RpcCodecError.Encode { schema: "s", reason: "bad" }).contains("s")
+}

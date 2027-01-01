@@ -1,0 +1,180 @@
+/// Connection supervisor state machine tests (connection/supervisor.ts backoff, heartbeat).
+namespace client_runtime.connection
+
+test "backoff ladder ceilings and first-loss jitter" {
+    let cfg: SupervisorConfig = SupervisorConfig.default()
+    assert retry_delay_ms(cfg.clone(), 0u64, 0.0f64) == 1_000u64
+    assert retry_delay_ms(cfg.clone(), 0u64, 0.5f64) == 1_500u64
+    assert retry_delay_ms(cfg.clone(), 0u64, 0.999999f64) == 2_000u64
+    assert retry_delay_ms(cfg.clone(), 1u64, 0.0f64) == 2_000u64
+    assert retry_delay_ms(cfg.clone(), 1u64, 0.999999f64) == 4_000u64
+    assert retry_delay_ms(cfg.clone(), 2u64, 0.0f64) == 4_000u64
+    assert retry_delay_ms(cfg.clone(), 3u64, 0.0f64) == 8_000u64
+    assert retry_delay_ms(cfg.clone(), 20u64, 0.0f64) == 150_000u64
+    assert retry_delay_ms(cfg.clone(), 20u64, 0.999999f64) == 300_000u64
+    assert first_loss_delay_ms(0.0f64) == 125u64
+    assert first_loss_delay_ms(1.0f64) == 250u64
+    let mid: u64 = first_loss_delay_ms(0.5f64)
+    assert mid >= 187u64 && mid <= 188u64
+}
+
+test "connect success disconnect and retry_now transitions" {
+    let s: ConnectionSupervisor = ConnectionSupervisor.new(SupervisorConfig.default())
+    assert ConnectionSupervisor.phase(s) is Phase.Available
+    assert ConnectionSupervisor.generation(s) == 0u64
+    assert ConnectionSupervisor.connect(mut s, 1_000u64)
+    assert ConnectionSupervisor.phase(s) is Phase.Connecting
+    assert ConnectionSupervisor.generation(s) == 1u64
+    assert !ConnectionSupervisor.connect(mut s, 1_010u64)
+    assert ConnectionSupervisor.on_attempt_succeeded(mut s, 1_100u64)
+    assert ConnectionSupervisor.phase(s) is Phase.Connected
+    assert ConnectionSupervisor.failure_count(s) == 0u64
+    assert !ConnectionSupervisor.retry_now(mut s, 1_200u64)
+    assert ConnectionSupervisor.disconnect(mut s) is true
+    assert ConnectionSupervisor.phase(s) is Phase.Available
+    assert !ConnectionSupervisor.disconnect(mut s)
+    assert ConnectionSupervisor.retry_now(mut s, 2_000u64)
+    assert ConnectionSupervisor.phase(s) is Phase.Connecting
+    assert ConnectionSupervisor.generation(s) == 2u64
+    // Succeeding while no longer desired drops back to Available.
+    assert ConnectionSupervisor.disconnect(mut s)
+    assert !ConnectionSupervisor.on_attempt_succeeded(mut s, 2_100u64)
+    assert ConnectionSupervisor.phase(s) is Phase.Available
+}
+
+test "failed attempts climb the exponential ladder" {
+    let s: ConnectionSupervisor = ConnectionSupervisor.new(SupervisorConfig.default())
+    let _ = ConnectionSupervisor.connect(mut s, 0u64)
+    let p1: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 100u64, "dial-failed", false, 0.0f64)
+    assert p1.retry
+    assert p1.delay_ms == 1_000u64
+    assert p1.retry_at_ms == 1_100u64
+    assert p1.ladder_index == 0u64
+    assert ConnectionSupervisor.phase(s) is Phase.Backoff
+    assert ConnectionSupervisor.retry_at_ms(s) == Option.Some(1_100u64)
+    assert ConnectionSupervisor.failure_count(s) == 1u64
+    let early: TickResult = ConnectionSupervisor.tick(mut s, 1_099u64, 0.0f64)
+    assert !early.should_connect
+    let due: TickResult = ConnectionSupervisor.tick(mut s, 1_100u64, 0.0f64)
+    assert due.should_connect
+    assert due.generation == 2u64
+    assert ConnectionSupervisor.phase(s) is Phase.Connecting
+    let p2: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 1_200u64, "dial-failed", false, 0.0f64)
+    assert p2.delay_ms == 2_000u64
+    assert p2.ladder_index == 1u64
+    let _ = ConnectionSupervisor.tick(mut s, 3_200u64, 0.0f64)
+    let p3: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 3_300u64, "dial-failed", false, 0.0f64)
+    assert p3.delay_ms == 4_000u64
+    assert p3.ladder_index == 2u64
+    assert ConnectionSupervisor.backoff_failures(s) == 3u64
+    // Disconnect while backing off (no open socket) stops retries.
+    assert !ConnectionSupervisor.disconnect(mut s)
+    assert ConnectionSupervisor.phase(s) is Phase.Available
+    let stopped: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 3_400u64, "dial-failed", false, 0.0f64)
+    assert !stopped.retry
+    assert ConnectionSupervisor.phase(s) is Phase.Available
+}
+
+test "first session loss retries fast then climbs, and stable connections reset the ladder" {
+    let s: ConnectionSupervisor = ConnectionSupervisor.new(SupervisorConfig.default())
+    let _ = ConnectionSupervisor.connect(mut s, 0u64)
+    let _ = ConnectionSupervisor.on_attempt_succeeded(mut s, 100u64)
+    let lost: RetryPlan = ConnectionSupervisor.on_connection_lost(mut s, 5_000u64, "socket-closed", 0.0f64)
+    assert lost.retry
+    assert lost.delay_ms == 125u64
+    assert lost.retry_at_ms == 5_125u64
+    assert ConnectionSupervisor.phase(s) is Phase.Backoff
+    let _ = ConnectionSupervisor.tick(mut s, 5_125u64, 0.0f64)
+    assert ConnectionSupervisor.phase(s) is Phase.Connecting
+    // The reconnect attempt fails: the ladder index advanced with the first loss.
+    let p2: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 5_200u64, "dial-failed", false, 0.0f64)
+    assert p2.delay_ms == 2_000u64
+    assert p2.ladder_index == 1u64
+    assert p2.retry_at_ms == 7_200u64
+    // Second loss while already in backoff is ignored.
+    let dup: RetryPlan = ConnectionSupervisor.on_connection_lost(mut s, 5_300u64, "socket-closed", 0.0f64)
+    assert dup.delay_ms == 0u64
+    assert dup.retry
+    let _ = ConnectionSupervisor.tick(mut s, 7_200u64, 0.0f64)
+    let _ = ConnectionSupervisor.on_attempt_succeeded(mut s, 7_300u64)
+    // 29.999s connected: ladder not reset yet.
+    let _ = ConnectionSupervisor.tick(mut s, 7_300u64 + 29_999u64, 0.0f64)
+    assert ConnectionSupervisor.backoff_failures(s) == 2u64
+    // 30s connected: ladder resets.
+    let _ = ConnectionSupervisor.tick(mut s, 7_300u64 + 30_000u64, 0.0f64)
+    assert ConnectionSupervisor.backoff_failures(s) == 0u64
+    // Next loss is treated as a first loss again.
+    let again: RetryPlan = ConnectionSupervisor.on_connection_lost(mut s, 40_000u64, "socket-closed", 0.0f64)
+    assert again.delay_ms == 125u64
+}
+
+test "approval-pending failures use the fixed fast retry before falling back" {
+    let s: ConnectionSupervisor = ConnectionSupervisor.new(SupervisorConfig.default())
+    let _ = ConnectionSupervisor.connect(mut s, 0u64)
+    let first: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 100u64, "approval-pending", false, 0.0f64)
+    assert first.delay_ms == 4_000u64
+    assert first.ladder_index == 0u64
+    assert ConnectionSupervisor.backoff_failures(s) == 0u64
+    let _ = ConnectionSupervisor.tick(mut s, 4_100u64, 0.0f64)
+    for i in 0..149u64 {
+        let p: RetryPlan = ConnectionSupervisor.on_attempt_failed(mut s, 5_000u64 + i, "approval-pending", false, 0.0f64)
+        assert p.delay_ms == 4_000u64
+        let _ = ConnectionSupervisor.tick(mut s, 9_000u64 + i, 0.0f64)
+    }
+    assert s.approval_waits == 150u64
+    let _ = ConnectionSupervisor.on_attempt_failed(mut s, 20_000u64, "approval-pending", false, 0.0f64)
+    assert s.approval_waits == 151u64
+    assert ConnectionSupervisor.backoff_failures(s) == 1u64
+    assert ConnectionSupervisor.failure_count(s) == 151u64
+}
+
+test "heartbeat pings only when idle and times out without a pong" {
+    let cfg: SupervisorConfig = SupervisorConfig { base_delay_ms: 1_000u64, max_delay_ms: 300_000u64, reset_after_ms: 30_000u64, ping_interval_ms: 5_000u64, ping_timeout_ms: 15_000u64 }
+    let s: ConnectionSupervisor = ConnectionSupervisor.new(cfg)
+    let _ = ConnectionSupervisor.connect(mut s, 0u64)
+    let _ = ConnectionSupervisor.on_attempt_succeeded(mut s, 0u64)
+    let t1: TickResult = ConnectionSupervisor.tick(mut s, 4_999u64, 0.0f64)
+    assert !t1.send_ping && !t1.ping_timeout
+    let t2: TickResult = ConnectionSupervisor.tick(mut s, 5_000u64, 0.0f64)
+    assert t2.send_ping && !t2.ping_timeout
+    // A pong clears the ping and refreshes liveness.
+    ConnectionSupervisor.on_pong(mut s, 5_500u64)
+    let t3: TickResult = ConnectionSupervisor.tick(mut s, 10_499u64, 0.0f64)
+    assert !t3.send_ping && !t3.ping_timeout
+    let t4: TickResult = ConnectionSupervisor.tick(mut s, 10_500u64, 0.0f64)
+    assert t4.send_ping
+    // No pong: the ping times out 15s after it was sent.
+    let t5: TickResult = ConnectionSupervisor.tick(mut s, 25_499u64, 0.0f64)
+    assert !t5.ping_timeout
+    let t6: TickResult = ConnectionSupervisor.tick(mut s, 25_500u64, 0.0f64)
+    assert t6.ping_timeout
+    // Any inbound frame also refreshes liveness.
+    ConnectionSupervisor.on_frame_received(mut s, 30_000u64)
+    let t7: TickResult = ConnectionSupervisor.tick(mut s, 34_999u64, 0.0f64)
+    assert !t7.send_ping
+    // Heartbeat disabled when either interval is zero.
+    let off: ConnectionSupervisor = ConnectionSupervisor.new(SupervisorConfig { base_delay_ms: 1_000u64, max_delay_ms: 300_000u64, reset_after_ms: 30_000u64, ping_interval_ms: 0u64, ping_timeout_ms: 15_000u64 })
+    let _ = ConnectionSupervisor.connect(mut off, 0u64)
+    let _ = ConnectionSupervisor.on_attempt_succeeded(mut off, 0u64)
+    let t8: TickResult = ConnectionSupervisor.tick(mut off, 1_000_000u64, 0.0f64)
+    assert !t8.send_ping && !t8.ping_timeout
+}
+
+test "ack window parsing and websocket URL construction" {
+    assert clamp_ack_window(0u64) == 1u64
+    assert clamp_ack_window(1u64) == 1u64
+    assert clamp_ack_window(4u64) == 4u64
+    assert clamp_ack_window(5u64) == 4u64
+    assert parse_ack_window(Option.None) == 1u64
+    assert parse_ack_window(Option.Some("")) == 1u64
+    assert parse_ack_window(Option.Some("2")) == 2u64
+    assert parse_ack_window(Option.Some(" 3 ")) == 3u64
+    assert parse_ack_window(Option.Some("9")) == 4u64
+    assert parse_ack_window(Option.Some("0")) == 1u64
+    assert parse_ack_window(Option.Some("abc")) == 1u64
+    assert parse_ack_window(Option.Some("-1")) == 1u64
+    assert build_ws_url("ws://127.0.0.1:7878/ws", 4u64) == "ws://127.0.0.1:7878/ws?orchestrationProtocol=2&ackWindow=4"
+    assert build_ws_url("ws://127.0.0.1:7878/ws", 0u64) == "ws://127.0.0.1:7878/ws?orchestrationProtocol=2&ackWindow=1"
+    assert build_ws_url("wss://host/ws?token=abc", 2u64) == "wss://host/ws?token=abc&orchestrationProtocol=2&ackWindow=2"
+    assert build_ws_url("ws://h/ws", 99u64) == "ws://h/ws?orchestrationProtocol=2&ackWindow=4"
+}

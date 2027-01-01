@@ -1,0 +1,357 @@
+/// Sans-I/O Effect RPC client core: request id allocation, payload validation through the
+/// typed method bridge, request/response correlation, stream chunk ack window batching,
+/// timeouts and error mapping. The live transport feeds frames in and sends returned frames.
+namespace client_runtime.rpc_client
+
+pub struct PendingRequest {
+    pub id: u64,
+    pub wire_id: client_runtime.rpc_codec.RpcRequestId,
+    pub tag: str,
+    pub stream: bool,
+    pub typed: bool,
+    pub deadline_ms: u64,
+    pub timeout_ms: u64,
+    pub ack_window: u64,
+    pub unacked: u64,
+    pub chunks: u64,
+}
+
+pub struct RpcClientCore {
+    next_id: u64,
+    pending: Vec<PendingRequest>,
+    pub ack_window: u64,
+}
+
+pub struct BeginResult {
+    pub id: u64,
+    pub request_id: client_runtime.rpc_codec.RpcRequestId,
+    pub tag: str,
+    pub stream: bool,
+    pub frame: str,
+}
+
+pub enum RpcEvent {
+    Chunk { id: u64, tag: str, value: std.json.Value },
+    Success { id: u64, tag: str, value: std.json.Value },
+    Failed { id: u64, tag: str, error: client_runtime.rpc_codec.RpcError },
+    Defect { defect: str },
+    Pong,
+    Invalid { defect: str },
+    Timeout { id: u64, tag: str, timeout_ms: u64 },
+    Unexpected { request_id: client_runtime.rpc_codec.RpcRequestId },
+}
+
+pub struct HandleResult {
+    pub events: Vec<RpcEvent>,
+    pub send: Vec<str>,
+}
+
+pub fn RpcClientCore.new() -> RpcClientCore {
+    RpcClientCore { next_id: 1u64, pending: [], ack_window: 1u64 }
+}
+
+/// Builds a core that batches stream acks by `ack_window` (clamped to 1..=4, matching the ws
+/// server's `ackWindow` query parameter).
+pub fn RpcClientCore.with_ack_window(ack_window: u64) -> RpcClientCore {
+    let w: u64 = if ack_window < 1u64 { 1u64 } else if ack_window > 4u64 { 4u64 } else { ack_window }
+    RpcClientCore { next_id: 1u64, pending: [], ack_window: w }
+}
+
+pub fn wire_id_of(id: u64) -> client_runtime.rpc_codec.RpcRequestId {
+    client_runtime.rpc_codec.RpcRequestId.Str { value: "r${id}" }
+}
+
+pub fn RpcClientCore.pending_len(c: RpcClientCore) -> u64 {
+    c.pending.len()
+}
+
+pub fn RpcClientCore.is_pending(c: RpcClientCore, id: u64) -> bool {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id { return true }
+    }
+    false
+}
+
+pub fn RpcClientCore.pending_tag(c: RpcClientCore, id: u64) -> Option<str> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id { return Option.Some(c.pending[i].tag.clone()) }
+    }
+    Option.None
+}
+
+pub fn RpcClientCore.pending_ids(c: RpcClientCore) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..c.pending.len() { out.push(c.pending[i].id) }
+    out
+}
+
+pub fn RpcClientCore.chunks_received(c: RpcClientCore, id: u64) -> u64 {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id { return c.pending[i].chunks }
+    }
+    0u64
+}
+
+fn deadline_of(now_ms: u64, timeout_ms: u64) -> u64 {
+    if timeout_ms == 0u64 { return std.u64.MAX }
+    if now_ms > std.u64.MAX - timeout_ms { return std.u64.MAX }
+    now_ms + timeout_ms
+}
+
+fn push_pending(mut c: RpcClientCore, tag: str, stream: bool, typed: bool, now_ms: u64, timeout_ms: u64) -> (u64, client_runtime.rpc_codec.RpcRequestId) {
+    let id: u64 = c.next_id
+    c.next_id += 1u64
+    let wire_id: client_runtime.rpc_codec.RpcRequestId = wire_id_of(id)
+    c.pending.push(PendingRequest {
+        id,
+        wire_id: wire_id.dup(),
+        tag: tag.clone(),
+        stream,
+        typed,
+        deadline_ms: deadline_of(now_ms, timeout_ms),
+        timeout_ms,
+        ack_window: c.ack_window,
+        unacked: 0u64,
+        chunks: 0u64,
+    })
+    (id, wire_id)
+}
+
+/// Starts a typed request: the method must exist in `contracts.rpc_definitions` and the
+/// payload is validated/encoded through its payload schema. Stream methods are classified from
+/// the definition's `stream` flag.
+pub fn RpcClientCore.begin_typed(mut c: RpcClientCore, tag: str, payload: std.json.Value, now_ms: u64, timeout_ms: u64) -> Result<BeginResult, client_runtime.rpc_codec.RpcError> {
+    if client_runtime.rpc_codec.is_stripped_method(tag) {
+        return .Err(client_runtime.rpc_codec.RpcError.StrippedMethod { tag: tag.clone() })
+    }
+    let info: client_runtime.rpc_codec.MethodInfo = match client_runtime.rpc_codec.method_info(tag) {
+        .Some(i) => i,
+        .None => return .Err(client_runtime.rpc_codec.RpcError.UnknownMethod { tag: tag.clone() }),
+    }
+    let encoded: Result<std.json.Value, client_runtime.rpc_codec.RpcCodecError> = client_runtime.rpc_codec.encode_payload(tag, payload)
+    let wire_payload: std.json.Value = match encoded {
+        .Ok(v) => v,
+        .Err(err) => return .Err(client_runtime.rpc_codec.RpcError.InvalidPayload { tag: tag.clone(), reason: client_runtime.rpc_codec.codec_error_message(err) }),
+    }
+    let pair: (u64, client_runtime.rpc_codec.RpcRequestId) = push_pending(mut c, tag, info.stream, true, now_ms, timeout_ms)
+    let id: u64 = pair.0
+    let wire_id: client_runtime.rpc_codec.RpcRequestId = pair.1
+    let frame: str = client_runtime.rpc_codec.encode_request(wire_id.dup(), tag, wire_payload, [], false, false)
+    .Ok(BeginResult { id, request_id: wire_id, tag: tag.clone(), stream: info.stream, frame })
+}
+
+/// Starts an untyped request (demo/extension methods outside the parity table, or a raw call
+/// whose payload is already wire-encoded).
+pub fn RpcClientCore.begin_raw(mut c: RpcClientCore, tag: str, payload: std.json.Value, stream: bool, now_ms: u64, timeout_ms: u64) -> BeginResult {
+    let pair: (u64, client_runtime.rpc_codec.RpcRequestId) = push_pending(mut c, tag, stream, false, now_ms, timeout_ms)
+    let id: u64 = pair.0
+    let wire_id: client_runtime.rpc_codec.RpcRequestId = pair.1
+    let frame: str = client_runtime.rpc_codec.encode_request(wire_id.dup(), tag, payload, [], false, false)
+    BeginResult { id, request_id: wire_id, tag: tag.clone(), stream, frame }
+}
+
+priv fn index_of_pending(c: RpcClientCore, request_id: client_runtime.rpc_codec.RpcRequestId) -> Option<u64> {
+    for i in 0..c.pending.len() {
+        if client_runtime.rpc_codec.RpcRequestId.same(c.pending[i].wire_id.dup(), request_id.dup()) { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn remove_pending_at(mut c: RpcClientCore, idx: u64) -> PendingRequest {
+    let taken: Option<PendingRequest> = try { Option.Some(c.pending.remove(idx)?) } catch { std.NotFound { .. } => Option.None }
+    match taken {
+        .Some(p) => p,
+        .None => PendingRequest {
+            id: 0u64,
+            wire_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 },
+            tag: "",
+            stream: false,
+            typed: false,
+            deadline_ms: 0u64,
+            timeout_ms: 0u64,
+            ack_window: 1u64,
+            unacked: 0u64,
+            chunks: 0u64,
+        },
+    }
+}
+
+/// Feeds one server text frame into the core: correlates Chunk/Exit frames to pending requests,
+/// validates typed responses, batches stream acks and maps failures/defects to [[RpcEvent]]s.
+pub fn RpcClientCore.handle_frame(mut c: RpcClientCore, text: str, now_ms: u64) -> HandleResult {
+    let events: Vec<RpcEvent> = []
+    let send: Vec<str> = []
+    let messages: Vec<client_runtime.rpc_codec.ServerMessage> = client_runtime.rpc_codec.parse_server_messages(text)
+    for mi in 0..messages.len() {
+        match messages[mi].clone() {
+            .Chunk { request_id, values } => match index_of_pending(c, request_id.clone()) {
+                .None => events.push(RpcEvent.Unexpected { request_id: request_id.clone() }),
+                .Some(idx) => {
+                    let p: PendingRequest = c.pending[idx].clone()
+                    let decode_failed: Option<client_runtime.rpc_codec.RpcError> = Option.None
+                    for vi in 0..values.len() {
+                        let raw: std.json.Value = values[vi].clone()
+                        if p.typed {
+                            match client_runtime.rpc_codec.decode_chunk(p.tag.clone(), raw) {
+                                .Ok(decoded) => events.push(RpcEvent.Chunk { id: p.id, tag: p.tag.clone(), value: decoded }),
+                                .Err(err) => {
+                                    decode_failed = Option.Some(client_runtime.rpc_codec.RpcError.InvalidResponse { tag: p.tag.clone(), reason: client_runtime.rpc_codec.codec_error_message(err) })
+                                    break
+                                },
+                            }
+                        } else {
+                            events.push(RpcEvent.Chunk { id: p.id, tag: p.tag.clone(), value: raw })
+                        }
+                    }
+                    match decode_failed {
+                        .Some(err) => {
+                            let tag: str = p.tag.clone()
+                            let id: u64 = p.id
+                            let _ = remove_pending_at(mut c, idx)
+                            events.push(RpcEvent.Failed { id, tag, error: err })
+                        },
+                        .None => {
+                            p.chunks += 1u64
+                            p.unacked += 1u64
+                            if p.unacked >= p.ack_window {
+                                send.push(client_runtime.rpc_codec.encode_acks(p.wire_id.dup(), p.unacked))
+                                p.unacked = 0u64
+                            }
+                            c.pending[idx] = p
+                        },
+                    }
+                },
+            },
+            .Exit { request_id, exit } => match index_of_pending(c, request_id.clone()) {
+                .None => events.push(RpcEvent.Unexpected { request_id: request_id.clone() }),
+                .Some(idx) => {
+                    let p: PendingRequest = remove_pending_at(mut c, idx)
+                    match exit {
+                        .Success { value } => if p.stream {
+                            events.push(RpcEvent.Success { id: p.id, tag: p.tag.clone(), value })
+                        } else if p.typed {
+                            match client_runtime.rpc_codec.decode_success(p.tag.clone(), value) {
+                                .Ok(decoded) => events.push(RpcEvent.Success { id: p.id, tag: p.tag.clone(), value: decoded }),
+                                .Err(err) => events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.InvalidResponse { tag: p.tag.clone(), reason: client_runtime.rpc_codec.codec_error_message(err) } }),
+                            }
+                        } else {
+                            events.push(RpcEvent.Success { id: p.id, tag: p.tag.clone(), value })
+                        },
+                        .Failure { causes } => {
+                            let fail_error: Option<std.json.Value> = Option.None
+                            let die_defect: Option<str> = Option.None
+                            let interrupted: bool = false
+                            let unknown_raw: Option<std.json.Value> = Option.None
+                            for ci in 0..causes.len() {
+                                match causes[ci].clone() {
+                                    .Fail { error } => if fail_error is .None { fail_error = Option.Some(error) },
+                                    .Die { defect } => if die_defect is .None { die_defect = Option.Some(defect) },
+                                    .Interrupt => interrupted = true,
+                                    .Unknown { raw, .. } => if unknown_raw is .None { unknown_raw = Option.Some(raw) },
+                                }
+                            }
+                            match fail_error {
+                                .Some(raw_error) => {
+                                    let decoded_error: std.json.Value = if p.typed {
+                                        match client_runtime.rpc_codec.decode_error(p.tag.clone(), raw_error.clone()) {
+                                            .Ok(decoded) => decoded,
+                                            .Err(_) => raw_error.clone(),
+                                        }
+                                    } else {
+                                        raw_error.clone()
+                                    }
+                                    events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.Failure { tag: p.tag.clone(), error: decoded_error } })
+                                },
+                                .None => match die_defect {
+                                    .Some(defect) => events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.Defect { defect } }),
+                                    .None => {
+                                        if interrupted {
+                                            events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.Cancelled { tag: p.tag.clone() } })
+                                        } else {
+                                            match unknown_raw {
+                                                .Some(raw) => events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.Failure { tag: p.tag.clone(), error: raw } }),
+                                                .None => events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.Defect { defect: "RPC failure with no cause" } }),
+                                            }
+                                        }
+                                    },
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+            .Defect { defect } => {
+                events.push(RpcEvent.Defect { defect: defect.clone() })
+                let old: Vec<PendingRequest> = []
+                for i in 0..c.pending.len() { old.push(c.pending[i].clone()) }
+                c.pending = []
+                for i in 0..old.len() {
+                    let p: PendingRequest = old[i].clone()
+                    events.push(RpcEvent.Failed { id: p.id, tag: p.tag.clone(), error: client_runtime.rpc_codec.RpcError.Defect { defect: defect.clone() } })
+                }
+            },
+            .Pong => events.push(RpcEvent.Pong),
+            .Invalid { defect } => events.push(RpcEvent.Invalid { defect }),
+        }
+    }
+    HandleResult { events, send }
+}
+
+/// Fails requests whose deadline has passed and emits the Interrupt frames to cancel them
+/// server-side.
+pub fn RpcClientCore.expire_timeouts(mut c: RpcClientCore, now_ms: u64) -> HandleResult {
+    let events: Vec<RpcEvent> = []
+    let send: Vec<str> = []
+    let keep: Vec<PendingRequest> = []
+    for i in 0..c.pending.len() {
+        let p: PendingRequest = c.pending[i].clone()
+        if p.deadline_ms != std.u64.MAX && now_ms >= p.deadline_ms {
+            events.push(RpcEvent.Timeout { id: p.id, tag: p.tag.clone(), timeout_ms: p.timeout_ms })
+            send.push(client_runtime.rpc_codec.encode_interrupt(p.wire_id.dup()))
+        } else {
+            keep.push(p)
+        }
+    }
+    c.pending = move keep
+    HandleResult { events, send }
+}
+
+/// Cancels one pending request; returns the Interrupt frame to send.
+pub fn RpcClientCore.cancel(mut c: RpcClientCore, id: u64) -> Option<str> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id {
+            let p: PendingRequest = remove_pending_at(mut c, i)
+            return Option.Some(client_runtime.rpc_codec.encode_interrupt(p.wire_id))
+        }
+    }
+    Option.None
+}
+
+/// Cancels every pending request (session teardown/reconnect); returns Interrupt frames.
+pub fn RpcClientCore.cancel_all(mut c: RpcClientCore) -> Vec<str> {
+    let frames: Vec<str> = []
+    for i in 0..c.pending.len() {
+        frames.push(client_runtime.rpc_codec.encode_interrupt(c.pending[i].wire_id.dup()))
+    }
+    c.pending = []
+    frames
+}
+
+/// Clears pending requests without emitting frames (transport already closed).
+pub fn RpcClientCore.clear_pending(mut c: RpcClientCore) {
+    c.pending = []
+}
+
+/// True when a request is still awaiting any frame before its deadline.
+pub fn RpcClientCore.next_deadline_ms(c: RpcClientCore) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for i in 0..c.pending.len() {
+        let d: u64 = c.pending[i].deadline_ms
+        if d == std.u64.MAX { continue }
+        match best {
+            .Some(prev) => if d < prev { best = Option.Some(d) },
+            .None => best = Option.Some(d),
+        }
+    }
+    best
+}

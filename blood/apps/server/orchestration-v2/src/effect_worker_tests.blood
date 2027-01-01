@@ -1,0 +1,284 @@
+namespace orchestration_v2.effect_worker_tests
+
+// Ported from apps/server/src/orchestration-v2/EffectWorker.test.ts (worker loop cases):
+// claim/execute/settle, exponential retry backoff, terminal failure, non-retryable
+// provider-turn.interrupt classification, restart-continuation exclusion, cancellation
+// before the durable pre-execution check, process-bound settlement failure terminalization.
+
+pub struct ScriptedExecutor {
+    pub calls: Vec<str>,
+    pub will_retry_flags: Vec<bool>,
+    pub fail_types: Vec<str>,
+    pub fail_detail: str,
+}
+
+pub fn ScriptedExecutor.new(fail_types: Vec<str>, fail_detail: str) -> ScriptedExecutor {
+    ScriptedExecutor { calls: [], will_retry_flags: [], fail_types: fail_types.clone(), fail_detail: fail_detail.clone() }
+}
+
+impl orchestration_v2.effect_worker.EffectExecutor for ScriptedExecutor {
+    fn execute(mut this: Self, effect: std.json.Value, will_retry: bool) -> () fails { orchestration_v2.effect_worker.EffectExecutionError } {
+        let id = orchestration_v2.support.get_str(effect.clone(), "id") ?? ""
+        this.calls.push(id.clone())
+        this.will_retry_flags.push(will_retry)
+        let request = match orchestration_v2.support.get(effect, "request") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let t = orchestration_v2.support.get_str(request, "type") ?? ""
+        if orchestration_v2.support.contains_str(this.fail_types.clone(), t.clone()) {
+            fail orchestration_v2.effect_worker.execution_error(id.clone(), t.clone(), this.fail_detail.clone())
+        }
+    }
+}
+
+pub struct FailingSucceedOutbox {
+    pub inner: orchestration_v2.effect_outbox.MemoryEffectOutbox,
+    pub retry_calls: u64,
+    pub fail_calls: u64,
+}
+
+impl orchestration_v2.effect_outbox.EffectOutbox for FailingSucceedOutbox {
+    fn now_ms(this: Self) -> i64 { this.inner.now_ms() }
+    fn set_now_ms(mut this: Self, now_ms: i64) -> () { this.inner.set_now_ms(now_ms) }
+    fn enqueue(mut this: Self, effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () fails { orchestration_v2.effect_outbox.OutboxError } { this.inner.enqueue(effects)? }
+    fn get(this: Self, effect_id: str) -> Option<orchestration_v2.effect_outbox.EffectRecord> { this.inner.get(effect_id) }
+    fn has_unsettled_checkpoint_capture(this: Self, thread_id: str) -> bool { this.inner.has_unsettled_checkpoint_capture(thread_id) }
+    fn has_pending_restart_continuation(this: Self, thread_id: str) -> bool { this.inner.has_pending_restart_continuation(thread_id) }
+    fn list_unsettled_steer_effect_ids(this: Self, thread_id: str, message_id: Option<str>) -> Vec<str> { this.inner.list_unsettled_steer_effect_ids(thread_id, message_id) }
+    fn list_by_command_id(this: Self, command_id: str) -> Vec<orchestration_v2.effect_outbox.EffectRecord> { this.inner.list_by_command_id(command_id) }
+    fn first_steers(this: Self, thread_id: str, message_ids: Vec<str>) -> Vec<orchestration_v2.effect_outbox.EffectRecord> { this.inner.first_steers(thread_id, message_ids) }
+    fn cancel_unsettled(mut this: Self, thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str> { this.inner.cancel_unsettled(thread_id, thread_ids, effect_types, reason) }
+    fn signal_cancellations(mut this: Self, effect_ids: Vec<str>) -> () { this.inner.signal_cancellations(effect_ids) }
+    fn is_cancellation_signaled(this: Self, effect_id: str) -> bool { this.inner.is_cancellation_signaled(effect_id) }
+    fn clear_cancellation(mut this: Self, effect_id: str) -> () { this.inner.clear_cancellation(effect_id) }
+    fn is_settled(this: Self, effect_id: str) -> bool { this.inner.is_settled(effect_id) }
+    fn reconcile_after_process_loss(mut this: Self) -> (u64, u64) { this.inner.reconcile_after_process_loss() }
+    fn claim_next(mut this: Self, worker_id: str, lane: Option<orchestration_v2.effect_outbox.EffectLane>, exclude_restart_continuations: bool) -> Option<orchestration_v2.effect_outbox.EffectRecord> { this.inner.claim_next(worker_id, lane, exclude_restart_continuations) }
+    fn next_claimable_at(mut this: Self, lane: Option<orchestration_v2.effect_outbox.EffectLane>) -> Option<i64> { this.inner.next_claimable_at(lane) }
+    fn set_resend_waiting(mut this: Self, effect_id: str, worker_id: str, waiting: bool) -> bool { this.inner.set_resend_waiting(effect_id, worker_id, waiting) }
+    fn succeed(mut this: Self, effect_id: str, worker_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        fail orchestration_v2.effect_outbox.outbox_error("succeed".clone(), Option.Some(effect_id.clone()), "simulated success settlement failure".clone())
+    }
+    fn retry(mut this: Self, effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        this.retry_calls += 1u64
+        let updated = this.inner.retry(effect_id, worker_id, error, delay_ms)?
+        updated
+    }
+    fn fail(mut this: Self, effect_id: str, worker_id: str, error: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        this.fail_calls += 1u64
+        let updated = this.inner.fail(effect_id, worker_id, error)?
+        updated
+    }
+    fn prune_settled(mut this: Self) -> u64 fails { orchestration_v2.effect_outbox.OutboxError } { let n = this.inner.prune_settled()?; n }
+    fn notify_available(mut this: Self, lanes: Vec<orchestration_v2.effect_outbox.EffectLane>, count: u64) -> () { this.inner.notify_available(lanes, count) }
+    fn take_available(mut this: Self, lane: orchestration_v2.effect_outbox.EffectLane) -> bool { this.inner.take_available(lane) }
+}
+
+fn request_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    orchestration_v2.support.obj_with(pairs)
+}
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v) }
+
+fn cleanup(id: str, thread_id: str) -> orchestration_v2.effect_outbox.PendingEffect {
+    orchestration_v2.effect_outbox.pending_effect(
+        id.clone(), "command:${id}".clone(), thread_id.clone(),
+        request_obj([("type", s("terminal.cleanup"))]),
+    )
+}
+
+fn turn_start(id: str, thread_id: str) -> orchestration_v2.effect_outbox.PendingEffect {
+    orchestration_v2.effect_outbox.pending_effect(
+        id.clone(), "command:${id}".clone(), thread_id.clone(),
+        request_obj([("type", s("provider-turn.start")), ("runId", s("run:${id}"))]),
+    )
+}
+
+fn status_of(outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox, id: str) -> str {
+    match outbox.get(id) {
+        .Some(row) => row.status.clone(),
+        .None => "missing".clone(),
+    }
+}
+
+test "claims, executes and settles one effect" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([cleanup("effect:one", "thread:one")])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new([], "".clone())
+    let ran = orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "worker-1".clone(), 5u64, Option.None, false)?
+    assert ran
+    assert executor.calls.len() == 1u64
+    assert executor.calls[0] == "effect:one"
+    assert executor.will_retry_flags[0]
+    assert status_of(outbox, "effect:one".clone()) == "succeeded"
+    let again = orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "worker-1".clone(), 5u64, Option.None, false)?
+    assert !again
+    assert executor.calls.len() == 1u64
+}
+
+test "retries failures with exponential backoff and fails non-starting effects at the last attempt" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([cleanup("effect:cleanup", "thread:cleanup")])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new(["terminal.cleanup".clone()], "boom".clone())
+    let first = orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "w".clone(), 3u64, Option.None, false)?
+    assert first
+    match outbox.get("effect:cleanup".clone()) {
+        .Some(row) => {
+            assert row.status == "pending"
+            assert row.attempt_count == 1u64
+            assert row.available_at == 1100i64
+            assert (row.last_error ?? "") == "boom"
+        },
+        .None => assert false,
+    }
+    assert !(orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "w".clone(), 3u64, Option.None, false)?)
+    outbox.set_now_ms(1100i64)
+    assert orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "w".clone(), 3u64, Option.None, false)?
+    match outbox.get("effect:cleanup".clone()) {
+        .Some(row) => {
+            assert row.attempt_count == 2u64
+            assert row.available_at == 1300i64
+        },
+        .None => assert false,
+    }
+    outbox.set_now_ms(1300i64)
+    assert orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "w".clone(), 3u64, Option.None, false)?
+    match outbox.get("effect:cleanup".clone()) {
+        .Some(row) => {
+            assert row.status == "failed"
+            assert row.attempt_count == 3u64
+            assert (row.last_error ?? "") == "boom"
+        },
+        .None => assert false,
+    }
+    assert executor.calls.len() == 3u64
+    assert !executor.will_retry_flags[2]
+}
+
+test "a starting run keeps retrying past max attempts until its run state is missing" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([turn_start("effect:start", "thread:start")])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new(["provider-turn.start".clone()], "provider refused".clone())
+    let now_ms: i64 = 1000i64
+    let i: u64 = 0u64
+    while i < 4u64 {
+        outbox.set_now_ms(now_ms + 100_000i64 * i.to_i64())
+        let ran = orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "w".clone(), 2u64, Option.None, false)?
+        assert ran
+        i += 1u64
+    }
+    match outbox.get("effect:start".clone()) {
+        .Some(row) => {
+            assert row.status == "pending"
+            assert row.attempt_count == 4u64
+            assert row.available_at == 301_800i64
+        },
+        .None => assert false,
+    }
+    // Once the run state is missing, the exhausted start settles as failed.
+    let missing = orchestration_v2.effect_worker_tests.ScriptedExecutor.new(["provider-turn.start".clone()], "run state is missing".clone())
+    outbox.set_now_ms(2_000_000i64)
+    let ran = orchestration_v2.effect_worker.run_once(mut outbox, mut missing, "w".clone(), 2u64, Option.None, false)?
+    assert ran
+    assert status_of(outbox, "effect:start".clone()) == "failed"
+}
+
+test "non-retryable provider-turn.interrupt failure settles without retry" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([orchestration_v2.effect_outbox.pending_effect(
+        "effect:interrupt".clone(), "command:interrupt".clone(), "thread:interrupt".clone(),
+        request_obj([("type", s("provider-turn.interrupt"))]),
+    )])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new(["provider-turn.interrupt".clone()], "Turn is not active".clone())
+    let ran = orchestration_v2.effect_worker.run_once(mut outbox, mut executor, "w".clone(), 5u64, Option.None, false)?
+    assert ran
+    assert status_of(outbox, "effect:interrupt".clone()) == "succeeded"
+    assert executor.calls.len() == 1u64
+}
+
+test "run_recovery_once skips restart continuations" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    let continue_effect = orchestration_v2.effect_outbox.pending_effect(
+        "effect:continue".clone(), "command:continue".clone(), "thread:continue".clone(),
+        request_obj([("type", s("provider-runtime.continue")), ("sourceRunId", s("run:continue"))]),
+    )
+    outbox.enqueue([continue_effect, cleanup("effect:cleanup-recovery", "thread:cleanup-recovery")])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new([], "".clone())
+    let ran = orchestration_v2.effect_worker.run_recovery_once(mut outbox, mut executor, "w".clone(), 5u64, Option.None)?
+    assert ran
+    assert executor.calls.len() == 1u64
+    assert executor.calls[0] == "effect:cleanup-recovery"
+    assert status_of(outbox, "effect:continue".clone()) == "pending"
+    let next = orchestration_v2.effect_worker.run_recovery_once(mut outbox, mut executor, "w".clone(), 5u64, Option.None)?
+    assert !next
+}
+
+test "arms cancellation before the durable pre-execution check" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([cleanup("effect:cancel", "thread:cancel")])?
+    let claimed = outbox.claim_next("worker-cancel".clone(), Option.None, false)
+    let effect = match claimed {
+        .Some(e) => e,
+        .None => {
+            assert false
+            orchestration_v2.effect_outbox.EffectRecord {
+                id: "".clone(), command_id: "".clone(), thread_id: "".clone(), request: std.json.Value.Null,
+                status: "".clone(), attempt_count: 0u64, available_at: 0i64, lease_owner: Option.None,
+                created_at: 0i64, updated_at: 0i64, completed_at: Option.None, last_error: Option.None,
+                deleted_thread_cleanup: false, rowid: 0u64,
+            }
+        },
+    }
+    let cancelled = outbox.cancel_unsettled("thread:cancel".clone(), [], ["terminal.cleanup".clone()], "stopped".clone())
+    assert cancelled.len() == 1u64
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new([], "".clone())
+    let ran = orchestration_v2.effect_worker.run_claimed_once(mut outbox, mut executor, "worker-cancel".clone(), 5u64, effect)?
+    assert ran
+    assert executor.calls.len() == 0u64
+    assert status_of(outbox, "effect:cancel".clone()) == "cancelled"
+    assert !outbox.is_cancellation_signaled("effect:cancel".clone())
+}
+
+test "terminalizes a process-bound claim when success settlement fails" {
+    let wrapper = orchestration_v2.effect_worker_tests.FailingSucceedOutbox {
+        inner: orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64),
+        retry_calls: 0u64,
+        fail_calls: 0u64,
+    }
+    wrapper.inner.enqueue([turn_start("effect:settle-fail", "thread:settle-fail")])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new([], "".clone())
+    let outcome: Result<bool, orchestration_v2.effect_worker.EffectWorkerError> = try {
+        .Ok(orchestration_v2.effect_worker.run_once(mut wrapper, mut executor, "worker-settle".clone(), 5u64, Option.None, false)?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.operation == "complete",
+    }
+    assert executor.calls.len() == 1u64
+    assert wrapper.retry_calls == 0u64
+    match wrapper.inner.get("effect:settle-fail".clone()) {
+        .Some(row) => {
+            assert row.status == "failed"
+            let last_error = row.last_error ?? ""
+            assert last_error.contains("after execution started")
+            assert last_error.contains("simulated success settlement failure")
+        },
+        .None => assert false,
+    }
+}
+
+test "drain processes available effects until empty" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([
+        cleanup("effect:d1", "thread:d"),
+        cleanup("effect:d2", "thread:d"),
+        cleanup("effect:d3", "thread:d"),
+    ])?
+    let executor = orchestration_v2.effect_worker_tests.ScriptedExecutor.new([], "".clone())
+    let count = orchestration_v2.effect_worker.drain(mut outbox, mut executor, "worker-d".clone(), 5u64, 10u64)?
+    assert count == 3u64
+    assert executor.calls.len() == 3u64
+    assert status_of(outbox, "effect:d1".clone()) == "succeeded"
+    assert status_of(outbox, "effect:d3".clone()) == "succeeded"
+}
