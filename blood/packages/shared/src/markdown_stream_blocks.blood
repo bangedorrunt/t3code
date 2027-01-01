@@ -1,0 +1,1119 @@
+namespace shared.markdown_stream_blocks
+
+// Port of packages/shared/src/markdownStreamBlocks.ts (githubHeadingSlug, splitMarkdownBlocks,
+// splitMarkdownStreamBlocks). The stream checkpoint cache is an optimization; this port rescans
+// from the start and returns the same finished blocks, length and tail.
+
+pub struct StreamBlocks {
+    pub finished: Vec<str>,
+    pub finished_length: u64,
+    pub tail: str,
+}
+
+fn is_space_or_tab_b(b: u8) -> bool { b == 0x20u8 || b == 0x09u8 }
+fn is_digit_b(b: u8) -> bool { b >= '0' && b <= '9' }
+fn ascii_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+fn pcre_match(pattern: str, text: str) -> bool {
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn contains_bytes(s: str, needle: str) -> bool {
+    std.text.contains(s, needle)
+}
+
+fn is_blank_line(line: str) -> bool {
+    let i: u64 = 0u64
+    while i < line.len {
+        if !is_space_or_tab_b(line.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn starts_with_bom(s: str) -> bool {
+    s.len >= 3u64 && s.byte(0u64) == 0xefu8 && s.byte(1u64) == 0xbbu8 && s.byte(2u64) == 0xbfu8
+}
+
+fn starts_with_spaces_prefix(line: str, max_spaces: u64, rest: str) -> bool {
+    let i: u64 = 0u64
+    let spaces: u64 = 0u64
+    while i < line.len && line.byte(i) == ' ' && spaces <= max_spaces {
+        i = i + 1u64
+        spaces = spaces + 1u64
+        if spaces > max_spaces { return false }
+    }
+    if i + rest.len > line.len { return false }
+    for k in 0..rest.len {
+        if line.byte(i + k) != rest.byte(k) { return false }
+    }
+    true
+}
+
+fn document_wide_syntax(source: str) -> bool {
+    if contains_bytes(source.clone(), "[^") { return true }
+    for line in shared.text.split_str(source, "\n") {
+        let i: u64 = 0u64
+        let spaces: u64 = 0u64
+        while i < line.len && line.byte(i) == ' ' && spaces < 4u64 {
+            i = i + 1u64
+            spaces = spaces + 1u64
+        }
+        if spaces > 3u64 { continue }
+        if i + 3u64 <= line.len && line.byte(i) == ':' && line.byte(i + 1u64) == ':' && line.byte(i + 2u64) == ':' {
+            return true
+        }
+        if i + 2u64 <= line.len && line.byte(i) == '$' && line.byte(i + 1u64) == '$' { return true }
+        if i + 2u64 <= line.len && line.byte(i) == '\\' && line.byte(i + 1u64) == '[' { return true }
+    }
+    false
+}
+
+fn reference_definition_pattern(source: str) -> bool {
+    let line_start: u64 = 0u64
+    while line_start <= source.len {
+        let i: u64 = line_start
+        while i < source.len && is_space_or_tab_b(source.byte(i)) { i = i + 1u64 }
+        loop {
+            if i >= source.len { break }
+            let b: u8 = source.byte(i)
+            if b == '>' {
+                i = i + 1u64
+                while i < source.len && is_space_or_tab_b(source.byte(i)) { i = i + 1u64 }
+                continue
+            }
+            if (b == '-' || b == '*' || b == '+') && i + 1u64 < source.len && is_space_or_tab_b(source.byte(i + 1u64)) {
+                i = i + 2u64
+                while i < source.len && is_space_or_tab_b(source.byte(i)) { i = i + 1u64 }
+                continue
+            }
+            if is_digit_b(b) {
+                let ds: u64 = i
+                while i < source.len && is_digit_b(source.byte(i)) && i - ds < 10u64 { i = i + 1u64 }
+                let count: u64 = i - ds
+                if count >= 1u64 && count <= 9u64 && i < source.len && (source.byte(i) == '.' || source.byte(i) == ')')
+                    && i + 1u64 < source.len && is_space_or_tab_b(source.byte(i + 1u64))
+                {
+                    i = i + 2u64
+                    while i < source.len && is_space_or_tab_b(source.byte(i)) { i = i + 1u64 }
+                    continue
+                }
+                i = ds
+                break
+            }
+            break
+        }
+        if i < source.len && source.byte(i) == '[' {
+            let j: u64 = i + 1u64
+            let mut_count: u64 = 0u64
+            let mut_pos: u64 = j
+            while mut_pos < source.len {
+                let b: u8 = source.byte(mut_pos)
+                if b == '\\' {
+                    if mut_pos + 1u64 < source.len {
+                        mut_pos = mut_pos + 2u64
+                        mut_count = mut_count + 1u64
+                        continue
+                    }
+                    break
+                }
+                if b == '[' || b == ']' { break }
+                mut_pos = mut_pos + 1u64
+                mut_count = mut_count + 1u64
+            }
+            if mut_count >= 1u64 && mut_pos + 1u64 < source.len && source.byte(mut_pos) == ']' && source.byte(mut_pos + 1u64) == ':' {
+                return true
+            }
+        }
+        // next line start
+        let mut_nl: i64 = -1i64
+        let k: u64 = line_start
+        while k < source.len {
+            if source.byte(k) == '\n' { mut_nl = k.to_i64(); break }
+            k = k + 1u64
+        }
+        if mut_nl < 0i64 { break }
+        line_start = mut_nl.to_u64() + 1u64
+    }
+    false
+}
+
+struct FenceMatch {
+    match_len: u64,
+    group1: str,
+    group2: str,
+}
+
+fn fence_pattern(line: str) -> Option<FenceMatch> {
+    let i: u64 = 0u64
+    while i < line.len && is_space_or_tab_b(line.byte(i)) { i = i + 1u64 }
+    loop {
+        if i >= line.len { break }
+        let b: u8 = line.byte(i)
+        let save: u64 = i
+        if b == '-' || b == '*' || b == '+' {
+            if i + 1u64 < line.len && is_space_or_tab_b(line.byte(i + 1u64)) {
+                i = i + 1u64
+                while i < line.len && is_space_or_tab_b(line.byte(i)) { i = i + 1u64 }
+                continue
+            }
+            break
+        }
+        if is_digit_b(b) {
+            let ds: u64 = i
+            while i < line.len && is_digit_b(line.byte(i)) && i - ds < 10u64 { i = i + 1u64 }
+            let count: u64 = i - ds
+            if count >= 1u64 && count <= 9u64 && i < line.len && (line.byte(i) == '.' || line.byte(i) == ')')
+                && i + 1u64 < line.len && is_space_or_tab_b(line.byte(i + 1u64))
+            {
+                i = i + 1u64
+                while i < line.len && is_space_or_tab_b(line.byte(i)) { i = i + 1u64 }
+                continue
+            }
+            i = save
+            break
+        }
+        break
+    }
+    let group1: str = line[0u64..i].clone()
+    if i >= line.len { return .None }
+    let b: u8 = line.byte(i)
+    if b == '`' {
+        let run_start: u64 = i
+        while i < line.len && line.byte(i) == '`' { i = i + 1u64 }
+        let run_len: u64 = i - run_start
+        if run_len < 3u64 { return .None }
+        let mut_pos: u64 = i
+        while mut_pos < line.len {
+            if line.byte(mut_pos) == '`' { return .None }
+            mut_pos = mut_pos + 1u64
+        }
+        let opener: str = line[run_start..run_start + run_len].clone()
+        return .Some(FenceMatch { match_len: run_start + run_len, group1: group1, group2: opener })
+    }
+    if b == '~' {
+        let run_start: u64 = i
+        while i < line.len && line.byte(i) == '~' { i = i + 1u64 }
+        let run_len: u64 = i - run_start
+        if run_len < 3u64 { return .None }
+        let opener: str = line[run_start..run_start + run_len].clone()
+        return .Some(FenceMatch { match_len: run_start + run_len, group1: group1, group2: opener })
+    }
+    .None
+}
+
+fn is_html_block_pattern(text: str) -> bool {
+    for line in shared.text.split_str(text, "\n") {
+        let i: u64 = 0u64
+        let spaces: u64 = 0u64
+        while i < line.len && line.byte(i) == ' ' && spaces < 4u64 {
+            i = i + 1u64
+            spaces = spaces + 1u64
+        }
+        if spaces > 3u64 || i >= line.len || line.byte(i) != '<' { continue }
+        if i + 1u64 >= line.len { continue }
+        let b: u8 = line.byte(i + 1u64)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '!' || b == '?' || b == '/' {
+            return true
+        }
+    }
+    false
+}
+
+fn is_word_or_tag_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit_b(b) || b == '_' || b == ':' || b == '-'
+}
+
+fn tag_name_at(s: str, start: u64, lower_name: str) -> bool {
+    if start + lower_name.len > s.len { return false }
+    for k in 0..lower_name.len {
+        if ascii_lower(s.byte(start + k)) != lower_name.byte(k) { return false }
+    }
+    true
+}
+
+fn is_unclosed_html_name(name: str) -> bool {
+    let names: Vec<str> = [
+        "address", "applet", "article", "aside", "blockquote", "button", "caption", "center",
+        "dd", "dl", "dt", "details", "dialog", "dir", "div", "fieldset", "figcaption", "figure",
+        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li",
+        "listing", "main", "marquee", "menu", "nav", "object", "ol", "p", "plaintext", "pre",
+        "search", "section", "summary", "td", "th", "table", "template", "ul", "xmp",
+    ]
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+fn unclosed_html_pattern(text: str) -> bool {
+    let names: Vec<str> = [
+        "address", "applet", "article", "aside", "blockquote", "button", "caption", "center",
+        "dd", "dl", "dt", "details", "dialog", "dir", "div", "fieldset", "figcaption", "figure",
+        "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup", "hr", "li",
+        "listing", "main", "marquee", "menu", "nav", "object", "ol", "p", "plaintext", "pre",
+        "search", "section", "summary", "td", "th", "table", "template", "ul", "xmp",
+    ]
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == '<' {
+            for n in names.clone() {
+                if tag_name_at(text.clone(), i + 1u64, n.clone()) {
+                    let after: u64 = i + 1u64 + n.len
+                    if after >= text.len || !is_word_or_tag_char(text.byte(after)) { return true }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn list_item_pattern(line: str) -> bool {
+    let i: u64 = 0u64
+    let spaces: u64 = 0u64
+    while i < line.len && line.byte(i) == ' ' && spaces < 4u64 {
+        i = i + 1u64
+        spaces = spaces + 1u64
+    }
+    if spaces > 3u64 || i >= line.len { return false }
+    let b: u8 = line.byte(i)
+    if b == '-' || b == '*' || b == '+' {
+        i = i + 1u64
+    } else if is_digit_b(b) {
+        let ds: u64 = i
+        while i < line.len && is_digit_b(line.byte(i)) && i - ds < 10u64 { i = i + 1u64 }
+        let count: u64 = i - ds
+        if count < 1u64 || count > 9u64 || i >= line.len || (line.byte(i) != '.' && line.byte(i) != ')') {
+            return false
+        }
+        i = i + 1u64
+    } else {
+        return false
+    }
+    i >= line.len || is_space_or_tab_b(line.byte(i))
+}
+
+fn continues_block(line: str) -> bool {
+    if line.len > 0u64 && is_space_or_tab_b(line.byte(0u64)) { return true }
+    list_item_pattern(line)
+}
+
+fn starts_with_box_run(s: str, at: u64) -> Option<u64> {
+    // Returns byte end after 3+ U+2500 chars.
+    let mut_pos: u64 = at
+    let count: u64 = 0u64
+    while mut_pos + 3u64 <= s.len && s.byte(mut_pos) == 0xe2u8 && s.byte(mut_pos + 1u64) == 0x94u8 && s.byte(mut_pos + 2u64) == 0x80u8 {
+        mut_pos = mut_pos + 3u64
+        count = count + 1u64
+    }
+    if count >= 3u64 { .Some(mut_pos) } else { .None }
+}
+
+fn insight_open_pattern(line: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < line.len && i < 3u64 && line.byte(i) == ' ' { i = i + 1u64 }
+    if i < line.len && line.byte(i) == ' ' { return .None }
+    let group1: str = line[0u64..i].clone()
+    let tick: bool = i < line.len && line.byte(i) == '`'
+    if tick { i = i + 1u64 }
+    // "★ Insight" = U+2605 + space + Insight
+    if i + 11u64 > line.len { return .None }
+    if line.byte(i) != 0xe2u8 || line.byte(i + 1u64) != 0x98u8 || line.byte(i + 2u64) != 0x85u8 { return .None }
+    if line.byte(i + 3u64) != ' ' { return .None }
+    let word: str = "Insight"
+    for k in 0..7u64 {
+        if line.byte(i + 4u64 + k) != word.byte(k) { return .None }
+    }
+    i = i + 11u64
+    let spaces_start: u64 = i
+    while i < line.len && is_space_or_tab_b(line.byte(i)) { i = i + 1u64 }
+    if i == spaces_start { return .None }
+    match starts_with_box_run(line.clone(), i) {
+        .None => return .None,
+        .Some(after_box) => i = after_box,
+    }
+    if tick {
+        if i >= line.len || line.byte(i) != '`' { return .None }
+        i = i + 1u64
+    }
+    while i < line.len && is_space_or_tab_b(line.byte(i)) { i = i + 1u64 }
+    if i != line.len { return .None }
+    .Some(group1)
+}
+
+fn insight_close_pattern(line: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < line.len && i < 3u64 && line.byte(i) == ' ' { i = i + 1u64 }
+    if i < line.len && line.byte(i) == ' ' { return .None }
+    let group1: str = line[0u64..i].clone()
+    let tick: bool = i < line.len && line.byte(i) == '`'
+    if tick { i = i + 1u64 }
+    match starts_with_box_run(line.clone(), i) {
+        .None => return .None,
+        .Some(after_box) => i = after_box,
+    }
+    if tick {
+        if i >= line.len || line.byte(i) != '`' { return .None }
+        i = i + 1u64
+    }
+    while i < line.len && is_space_or_tab_b(line.byte(i)) { i = i + 1u64 }
+    if i != line.len { return .None }
+    .Some(group1)
+}
+
+fn line_byte(line: str, i: u64) -> Option<u8> {
+    if i < line.len { .Some(line.byte(i)) } else { .None }
+}
+
+fn atx_heading_text(line: str) -> Option<str> {
+    // Reject \r, U+2028, U+2029.
+    let i: u64 = 0u64
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if b == '\r' { return .None }
+        if b == 0xe2u8 && i + 3u64 <= line.len && line.byte(i + 1u64) == 0x80u8
+            && (line.byte(i + 2u64) == 0xa8u8 || line.byte(i + 2u64) == 0xa9u8)
+        {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let start: u64 = 0u64
+    let mut_start: u64 = 0u64
+    loop {
+        let mut_index: u64 = mut_start
+        while mut_index < line.len && is_space_or_tab_b(line.byte(mut_index)) { mut_index = mut_index + 1u64 }
+        let mut_marker_end: u64 = mut_index
+        let c: Option<u8> = line_byte(line.clone(), mut_index)
+        if c == .Some('>') {
+            mut_marker_end = mut_index + 1u64
+        } else if c == .Some('-') || c == .Some('*') || c == .Some('+') {
+            mut_marker_end = mut_index + 1u64
+        } else {
+            let ds: u64 = mut_marker_end
+            while mut_marker_end - mut_index < 10u64 && mut_marker_end < line.len && is_digit_b(line.byte(mut_marker_end)) {
+                mut_marker_end = mut_marker_end + 1u64
+            }
+            let digits: u64 = mut_marker_end - ds
+            let delimited: bool = mut_marker_end < line.len && (line.byte(mut_marker_end) == '.' || line.byte(mut_marker_end) == ')')
+            mut_marker_end = if digits >= 1u64 && digits <= 9u64 && delimited { mut_marker_end + 1u64 } else { mut_index }
+        }
+        let after_space: bool = mut_marker_end < line.len && is_space_or_tab_b(line.byte(mut_marker_end))
+        if mut_marker_end == mut_index || (c != .Some('>') && !after_space) {
+            mut_start = mut_index
+            break
+        }
+        mut_start = mut_marker_end
+    }
+    let mut_hashes_end: u64 = mut_start
+    while mut_hashes_end < line.len && line.byte(mut_hashes_end) == '#' { mut_hashes_end = mut_hashes_end + 1u64 }
+    let level: u64 = mut_hashes_end - mut_start
+    if level < 1u64 || level > 6u64 || mut_hashes_end >= line.len || !is_space_or_tab_b(line.byte(mut_hashes_end)) {
+        return .None
+    }
+    let mut_text_start: u64 = mut_hashes_end
+    while mut_text_start < line.len && is_space_or_tab_b(line.byte(mut_text_start)) { mut_text_start = mut_text_start + 1u64 }
+    let mut_text_end: u64 = line.len
+    while mut_text_end > mut_text_start && is_space_or_tab_b(line.byte(mut_text_end - 1u64)) { mut_text_end = mut_text_end - 1u64 }
+    let mut_closing_start: u64 = mut_text_end
+    while mut_closing_start > mut_text_start && line.byte(mut_closing_start - 1u64) == '#' { mut_closing_start = mut_closing_start - 1u64 }
+    if mut_closing_start < mut_text_end && mut_closing_start > mut_text_start && is_space_or_tab_b(line.byte(mut_closing_start - 1u64)) {
+        mut_text_end = mut_closing_start - 1u64
+        while mut_text_end > mut_text_start && is_space_or_tab_b(line.byte(mut_text_end - 1u64)) { mut_text_end = mut_text_end - 1u64 }
+    }
+    if mut_text_start < mut_text_end {
+        .Some(line[mut_text_start..mut_text_end].clone())
+    } else {
+        .None
+    }
+}
+
+fn container_prefix_only(prefix: str) -> bool {
+    let mut_i: u64 = 0u64
+    loop {
+        let save: u64 = mut_i
+        while mut_i < prefix.len && is_space_or_tab_b(prefix.byte(mut_i)) { mut_i = mut_i + 1u64 }
+        if mut_i < prefix.len && prefix.byte(mut_i) == '>' {
+            mut_i = mut_i + 1u64
+            continue
+        }
+        if mut_i < prefix.len && (prefix.byte(mut_i) == '-' || prefix.byte(mut_i) == '*' || prefix.byte(mut_i) == '+')
+            && mut_i + 1u64 < prefix.len && is_space_or_tab_b(prefix.byte(mut_i + 1u64))
+        {
+            mut_i = mut_i + 1u64
+            continue
+        }
+        if mut_i < prefix.len && is_digit_b(prefix.byte(mut_i)) {
+            let ds: u64 = mut_i
+            while mut_i < prefix.len && is_digit_b(prefix.byte(mut_i)) && mut_i - ds < 10u64 { mut_i = mut_i + 1u64 }
+            let count: u64 = mut_i - ds
+            if count >= 1u64 && count <= 9u64 && mut_i < prefix.len && (prefix.byte(mut_i) == '.' || prefix.byte(mut_i) == ')')
+                && mut_i + 1u64 < prefix.len && is_space_or_tab_b(prefix.byte(mut_i + 1u64))
+            {
+                mut_i = mut_i + 1u64
+                continue
+            }
+        }
+        mut_i = save
+        break
+    }
+    while mut_i < prefix.len && is_space_or_tab_b(prefix.byte(mut_i)) { mut_i = mut_i + 1u64 }
+    mut_i == prefix.len
+}
+
+fn setext_underline_pattern(line: str) -> bool {
+    let end: u64 = line.len
+    let mut_end: u64 = end
+    while mut_end > 0u64 && is_space_or_tab_b(line.byte(mut_end - 1u64)) { mut_end = mut_end - 1u64 }
+    if mut_end == 0u64 { return false }
+    let ch: u8 = line.byte(mut_end - 1u64)
+    if ch != '=' && ch != '-' { return false }
+    let mut_start: u64 = mut_end - 1u64
+    while mut_start > 0u64 && line.byte(mut_start - 1u64) == ch { mut_start = mut_start - 1u64 }
+    container_prefix_only(line[0u64..mut_start].clone())
+}
+
+struct StripResult {
+    kept: str,
+    spans: Vec<str>,
+}
+
+fn map_get(m: Vec<(u64, u64)>, key: u64) -> Option<u64> {
+    for pair in m {
+        if pair.0 == key { return .Some(pair.1) }
+    }
+    .None
+}
+
+fn map_set(mut m: Vec<(u64, u64)>, key: u64, value: u64) {
+    for i in 0..m.len() {
+        if m[i].0 == key {
+            m[i].1 = value
+            return
+        }
+    }
+    m.push((key, value))
+}
+
+fn strip_code_spans(line: str) -> StripResult {
+    let runs: Vec<(u64, u64)> = []
+    let i: u64 = 0u64
+    while i < line.len {
+        if line.byte(i) == '`' {
+            let start: u64 = i
+            while i < line.len && line.byte(i) == '`' { i = i + 1u64 }
+            runs.push((start, i - start))
+        } else {
+            i = i + 1u64
+        }
+    }
+    let mut_run_ends: Vec<(u64, u64)> = []
+    let mut_span_ends: Vec<(u64, u64)> = []
+    let mut_r: i64 = runs.len().to_i64() - 1i64
+    while mut_r >= 0i64 {
+        let idx: u64 = runs[mut_r.to_u64()].0
+        let ticks_len: u64 = runs[mut_r.to_u64()].1
+        let mut_slashes: u64 = 0u64
+        while idx > mut_slashes && line.byte(idx - mut_slashes - 1u64) == '\\' {
+            mut_slashes = mut_slashes + 1u64
+        }
+        let open: u64 = idx + (mut_slashes % 2u64)
+        let key: u64 = idx + ticks_len - open
+        match map_get(mut_run_ends.clone(), key) {
+            .Some(span_end) => map_set(mut mut_span_ends, open, span_end),
+            .None => (),
+        }
+        map_set(mut mut_run_ends, ticks_len, idx + ticks_len)
+        mut_r = mut_r - 1i64
+    }
+    let kept: str = ""
+    let spans: Vec<str> = []
+    let mut_from: u64 = 0u64
+    let mut_s: i64 = mut_span_ends.len().to_i64() - 1i64
+    while mut_s >= 0i64 {
+        let open: u64 = mut_span_ends[mut_s.to_u64()].0
+        let span_end: u64 = mut_span_ends[mut_s.to_u64()].1
+        if open < mut_from {
+            mut_s = mut_s - 1i64
+            continue
+        }
+        std.text.push(mut kept, line[mut_from..open].clone())
+        spans.push(line[open..span_end].clone())
+        mut_from = span_end
+        mut_s = mut_s - 1i64
+    }
+    std.text.push(mut kept, line[mut_from..line.len].clone())
+    StripResult { kept: kept, spans: spans }
+}
+
+fn outside_code(value: str) -> str {
+    let parts: Vec<str> = [value.clone()]
+    for part in shared.text.split_str(value, "\n") {
+        parts.push(part.clone())
+    }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { std.text.push(mut out, "\n") }
+        let stripped: StripResult = strip_code_spans(parts[i].clone())
+        std.text.push(mut out, stripped.kept)
+    }
+    out
+}
+
+fn remove_quote_markers(value: str) -> str {
+    let out: str = ""
+    let line_start: u64 = 0u64
+    while line_start <= value.len {
+        let mut_i: u64 = line_start
+        loop {
+            let save: u64 = mut_i
+            while mut_i < value.len && is_space_or_tab_b(value.byte(mut_i)) { mut_i = mut_i + 1u64 }
+            if mut_i < value.len && value.byte(mut_i) == '>' {
+                mut_i = mut_i + 1u64
+                continue
+            }
+            mut_i = save
+            break
+        }
+        // Find end of line.
+        let mut_scan: u64 = line_start
+        while mut_scan < value.len && value.byte(mut_scan) != '\n' { mut_scan = mut_scan + 1u64 }
+        std.text.push(mut out, value[mut_i..mut_scan].clone())
+        if mut_scan >= value.len { break }
+        std.text.push(mut out, "\n")
+        line_start = mut_scan + 1u64
+    }
+    out
+}
+
+fn html_id_pattern(text: str) -> bool {
+    pcre_match(r##"(?i)<[a-z][a-z0-9-]*[\t\n\f\r /](?:"[^"]*"|'[^']*'|[^<>"'])*(?<=[\t\n\f\r "'/])id[\t\n\f\r ]*="##, text)
+}
+
+fn html_id_attr(text: str) -> bool {
+    pcre_match(r##"(?i)(?:^|[\t\f\r "'/>])id[\t\n\f\r ]*="##, text)
+}
+
+fn html_id_line_end(text: str) -> bool {
+    pcre_match(r##"(?i)(?:^|[\t\f\r "'/>])id[\t\f\r ]*\z"##, text)
+}
+
+fn html_equals_line_start(text: str) -> bool {
+    pcre_match(r#"\A(?:[ \t]*>)*[\t\f\r ]*="#, text)
+}
+
+fn bare_anchor_pattern(text: str) -> bool {
+    pcre_match(r#"(?i)<a[\s>]*\/?>"#, text)
+}
+
+fn has_closing_anchor(text: str) -> bool {
+    let i: u64 = 0u64
+    while i + 3u64 <= text.len {
+        if text.byte(i) == '<' && text.byte(i + 1u64) == '/' && ascii_lower(text.byte(i + 2u64)) == 'a' {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn has_anchor_open_with_space_or_slash(text: str) -> bool {
+    let i: u64 = 0u64
+    while i + 2u64 < text.len {
+        if text.byte(i) == '<' && ascii_lower(text.byte(i + 1u64)) == 'a' {
+            let b: u8 = text.byte(i + 2u64)
+            if b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0c' {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn has_tag_letter_after_lt(text: str) -> bool {
+    let i: u64 = 0u64
+    while i + 1u64 < text.len {
+        if text.byte(i) == '<' {
+            let b: u8 = text.byte(i + 1u64)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn anchor_name_boundary(b: Option<u8>) -> bool {
+    match b {
+        .None => true,
+        .Some(c) => !is_word_or_tag_char(c),
+    }
+}
+
+fn matches_anchor_at(text: str, i: u64, allow_slash: bool) -> bool {
+    // Pattern </?a(?![\w:-]) or <a(?![\w:-])
+    if i >= text.len || text.byte(i) != '<' { return false }
+    let mut_j: u64 = i + 1u64
+    if allow_slash && mut_j < text.len && text.byte(mut_j) == '/' { mut_j = mut_j + 1u64 }
+    if mut_j >= text.len || ascii_lower(text.byte(mut_j)) != 'a' { return false }
+    anchor_name_boundary(line_byte(text.clone(), mut_j + 1u64))
+}
+
+fn has_anchor_pattern(text: str, allow_slash: bool) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        if matches_anchor_at(text.clone(), i, allow_slash) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn closes_across_blocks(prose: str, earlier_anchor: Option<str>) -> (bool, Option<str>) {
+    let is_bare: bool = bare_anchor_pattern(prose.clone())
+    let has_close: bool = has_closing_anchor(prose.clone())
+    let earlier_is_bare: bool = match earlier_anchor.clone() { .Some(a) => a == "bare", .None => false }
+    let earlier_some: bool = match earlier_anchor.clone() { .Some(_) => true, .None => false }
+    if has_close && (earlier_is_bare || (earlier_some && is_bare)) {
+        return (true, earlier_anchor.clone())
+    }
+    let mut_anchor: Option<str> = earlier_anchor.clone()
+    if is_bare {
+        mut_anchor = .Some("bare".clone())
+    } else if has_anchor_open_with_space_or_slash(prose.clone()) {
+        match mut_anchor {
+            .Some(_) => (),
+            .None => mut_anchor = .Some("attributed".clone()),
+        }
+    }
+    (false, mut_anchor.clone())
+}
+
+pub fn github_heading_slug(text: str) -> str {
+    let trimmed: str = shared.text.js_trim(text)
+    let lowered: str = shared.text.js_lowercase(trimmed)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < lowered.len {
+        let cp: u32 = shared.text.scalar_at(lowered, i)
+        let kept: bool = if cp < 0x80u32 {
+            (cp >= 0x61u32 && cp <= 0x7au32) || (cp >= 0x30u32 && cp <= 0x39u32)
+                || cp == 0x5fu32 || cp == 0x20u32 || cp == 0x2du32
+        } else {
+            pcre_match(r#"^[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control} -]$"#, shared.text.scalar_str(cp))
+        }
+        if kept {
+            if cp == 0x20u32 { std.text.push(mut out, "-") } else { std.text.push_scalar(mut out, cp) }
+        }
+        i = i + shared.text.scalar_len_at(lowered, i)
+    }
+    out
+}
+
+fn heading_has_whole_chars(prose: str) -> bool {
+    let i: u64 = 0u64
+    while i < prose.len {
+        let cp: u32 = shared.text.scalar_at(prose, i)
+        if cp == 0x5fu32 || cp == 0x7eu32 || cp == 0x5bu32 || cp == 0x5du32 || cp == 0x3cu32
+            || cp == 0x26u32 || cp == 0x5cu32 || cp == 0x21u32 || cp == 0x24u32
+        {
+            return true
+        }
+        if cp == 0x3au32 {
+            let next_start: u64 = i + 1u64
+            if next_start < prose.len {
+                let next_cp: u32 = shared.text.scalar_at(prose, next_start)
+                if !shared.text.is_js_whitespace(next_cp) { return true }
+            }
+        }
+        i = i + shared.text.scalar_len_at(prose, i)
+    }
+    false
+}
+
+fn span_has_padded_code(span: str) -> bool {
+    if span.len == 0u64 { return false }
+    // ^`+\s
+    let mut_i: u64 = 0u64
+    while mut_i < span.len && span.byte(mut_i) == '`' { mut_i = mut_i + 1u64 }
+    if mut_i > 0u64 && mut_i < span.len {
+        let cp: u32 = shared.text.scalar_at(span, mut_i)
+        if shared.text.is_js_whitespace(cp) { return true }
+    }
+    // \s`+$
+    let mut_end: u64 = span.len
+    let ticks_start: u64 = {
+        let mut_k: u64 = mut_end
+        while mut_k > 0u64 && span.byte(mut_k - 1u64) == '`' { mut_k = mut_k - 1u64 }
+        mut_k
+    }
+    if ticks_start < mut_end && ticks_start > 0u64 {
+        let prev: u64 = shared.text.prev_scalar_start(span, ticks_start)
+        let cp: u32 = shared.text.scalar_at(span, prev)
+        if shared.text.is_js_whitespace(cp) { return true }
+    }
+    false
+}
+
+fn needs_whole_heading(heading_text: Option<str>, heading_keys: Option<Vec<str>>) -> (bool, Option<Vec<str>>) {
+    match heading_text {
+        .None => (false, heading_keys.clone()),
+        .Some(text) => {
+            let stripped: StripResult = strip_code_spans(text.clone())
+            let mut_has_padded: bool = false
+            for span in stripped.spans.clone() {
+                if span_has_padded_code(span) { mut_has_padded = true }
+            }
+            if mut_has_padded || heading_has_whole_chars(stripped.kept.clone()) {
+                return (true, heading_keys.clone())
+            }
+            let slug: str = github_heading_slug(text.clone())
+            if slug.len == 0u64 { return (false, heading_keys.clone()) }
+            let key: str = slug.replace("\u{03c2}", "\u{03c3}")
+            match heading_keys.clone() {
+                .Some(keys) => {
+                    for k in keys.clone() {
+                        if k == key { return (true, .Some(keys.clone())) }
+                    }
+                    let mut_updated: Vec<str> = keys.clone()
+                    mut_updated.push(key.clone())
+                    (false, .Some(mut_updated))
+                },
+                .None => {
+                    let mut_updated: Vec<str> = [key]
+                    (false, .Some(mut_updated))
+                },
+            }
+        },
+    }
+}
+
+fn heading_needs_whole_document(line: str, may_underline: bool, heading_keys: Option<Vec<str>>) -> (bool, Option<Vec<str>>) {
+    if may_underline && setext_underline_pattern(line.clone()) {
+        return (true, heading_keys.clone())
+    }
+    needs_whole_heading(atx_heading_text(line), heading_keys.clone())
+}
+
+fn has_html_id_value(value: str) -> bool {
+    let outside: str = outside_code(value)
+    let cleaned: str = remove_quote_markers(outside)
+    html_id_pattern(cleaned)
+}
+
+fn opens_empty_item(line: str, previous_line: str, line_start: u64, source: str, may_have_html: bool) -> bool {
+    if line_start + line.len != source.len { return false }
+    if may_have_html { return false }
+    if line.len == 0u64 || line.byte(0u64) != '-' { return false }
+    let i: u64 = 1u64
+    while i < line.len {
+        if !is_space_or_tab_b(line.byte(i)) { return false }
+        i = i + 1u64
+    }
+    if previous_line.len == 0u64 || previous_line.byte(0u64) != '-' { return false }
+    previous_line.len == 1u64 || is_space_or_tab_b(previous_line.byte(1u64))
+}
+
+fn slice_clamped(s: str, start: u64, end: u64) -> str {
+    let a: u64 = if start > s.len { s.len } else { start }
+    let b: u64 = if end > s.len { s.len } else { end }
+    if a >= b { "".clone() } else { s[a..b].clone() }
+}
+
+fn scan_markdown_blocks(text: str) -> Option<StreamBlocks> {
+    let source: str = text.clone()
+    if starts_with_bom(source.clone()) { return .None }
+    if contains_bytes(source.clone(), "\r") { return .None }
+    if document_wide_syntax(source.clone()) { return .None }
+    if reference_definition_pattern(source.clone()) { return .None }
+
+    let finished_blocks: Option<Vec<str>> = .None
+    let mut_block_start: u64 = 0u64
+    let mut_line_start: u64 = 0u64
+    let has_fences: bool = contains_bytes(source.clone(), "```") || contains_bytes(source.clone(), "~~~")
+    let mut_fence: Option<str> = .None
+    let mut_fence_indent: u64 = 0u64
+    let mut_list: Option<str> = .None
+    let mut_after_blank: bool = false
+    let mut_insight_indent: Option<str> = .None
+    let mut_heading_keys: Option<Vec<str>> = .None
+    let mut_checkpoint_start: u64 = 0u64
+    let mut_may_have_html: bool = false
+    let mut_may_have_html_id: bool = false
+    let mut_earlier_anchor: Option<str> = .None
+    let mut_after_content_line: bool = false
+    let mut_paragraph_start: u64 = 0u64
+    let mut_paragraph_has_html: bool = false
+    let mut_paragraph_has_tag: bool = false
+    let mut_paragraph_has_anchor: bool = false
+    let mut_paragraph_has_id: bool = false
+    let mut_paragraph_ends_with_id: bool = false
+    let mut_in_code: bool = false
+    let mut_previous_line: str = "".clone()
+
+    let lines: Vec<str> = shared.text.split_str(source.clone(), "\n")
+    for line in lines {
+        let fence_visible: bool = match mut_fence.clone() {
+            .None => true,
+            .Some(f) => std.text.contains(line.clone(), f),
+        }
+        let fence_check: bool = has_fences && fence_visible
+        let fence_match: Option<FenceMatch> = if fence_check { fence_pattern(line.clone()) } else { .None }
+        let opener: Option<str> = match fence_match {
+            .Some(m) => {
+                // /^ {0,3}$/ on group1
+                let g1: str = m.group1.clone()
+                let mut_ok: bool = true
+                let mut_k: u64 = 0u64
+                while mut_k < g1.len {
+                    if g1.byte(mut_k) != ' ' || mut_k >= 3u64 { mut_ok = false; break }
+                    mut_k = mut_k + 1u64
+                }
+                if mut_ok { .Some(m.group2.clone()) } else { .None }
+            },
+            .None => .None,
+        }
+        let is_fenced_code: bool = match mut_fence { .Some(_) => match mut_insight_indent { .None => true, .Some(_) => false }, .None => false }
+        let may_underline: bool = mut_after_content_line
+        mut_after_content_line = false
+        let insight_is_closed: bool = match mut_insight_indent.clone() {
+            .Some(ind) => match insight_close_pattern(line.clone()) { .Some(g1) => g1 == ind, .None => false },
+            .None => false,
+        }
+        if mut_fence is .Some(_) {
+            let mut_closer: bool = false
+            match fence_match {
+                .Some(m) => {
+                    let f: str = match mut_fence.clone() { .Some(x) => x, .None => "".clone() }
+                    let rest: str = line[m.match_len..line.len].clone()
+                    mut_closer = std.text.starts_with(m.group2.clone(), f)
+                        && is_blank_line(m.group1.clone())
+                        && is_blank_line(rest)
+                },
+                .None => (),
+            }
+            let outdent1: bool = mut_fence_indent > 0u64 && {
+                let end: u64 = if mut_fence_indent > line.len { line.len } else { mut_fence_indent }
+                let part: str = line[0u64..end].clone()
+                let mut_ok: bool = false
+                let mut_k: u64 = 0u64
+                while mut_k < part.len && part.byte(mut_k) == ' ' { mut_k = mut_k + 1u64 }
+                if mut_k < part.len && !is_space_or_tab_b(part.byte(mut_k)) { mut_ok = true }
+                mut_ok
+            }
+            let outdent2: bool = mut_fence_indent >= 2u64 && match mut_list.clone() {
+                .Some(l) => {
+                    if l == "fence" { true }
+                    else if l == "item" && mut_closer && opener is .None { true }
+                    else { false }
+                },
+                .None => false,
+            }
+            if outdent1 || outdent2 {
+                let rest: str = slice_clamped(source.clone(), mut_line_start, source.len)
+                if is_html_block_pattern(rest.clone()) || unclosed_html_pattern(rest.clone()) {
+                    return .None
+                }
+                let close_res = closes_across_blocks(rest.clone(), mut_earlier_anchor.clone())
+                mut_earlier_anchor = close_res.1
+                if close_res.0 { return .None }
+                if std.text.contains(rest.clone(), "<") { mut_may_have_html = true }
+                let cleaned: str = remove_quote_markers(rest.clone())
+                if html_id_pattern(cleaned) { mut_may_have_html_id = true }
+                for rest_line in shared.text.split_str(rest, "\n") {
+                    let res = heading_needs_whole_document(rest_line, true, mut_heading_keys.clone())
+                    mut_heading_keys = res.1
+                    if res.0 { return .None }
+                }
+                break
+            }
+            if opener is .Some(_) && mut_closer { mut_fence = .None }
+        } else if insight_is_closed {
+            // handled below
+            mut_insight_indent = .None
+            mut_after_blank = false
+        } else if is_blank_line(line.clone()) {
+            mut_after_blank = true
+        } else {
+            if mut_after_blank && mut_insight_indent is .None && mut_line_start > mut_block_start
+                && !continues_block(line.clone()) && !starts_with_bom(line.clone())
+            {
+                match finished_blocks {
+                    .None => finished_blocks = .Some([]),
+                    .Some(_) => (),
+                }
+                let prev_block: str = slice_clamped(source.clone(), mut_block_start, mut_line_start)
+                match finished_blocks {
+                    .Some(blocks) => {
+                        let mut_blocks: Vec<str> = blocks.clone()
+                        mut_blocks.push(prev_block)
+                        finished_blocks = .Some(mut_blocks)
+                    },
+                    .None => (),
+                }
+                mut_block_start = mut_line_start
+                mut_checkpoint_start = mut_line_start
+            }
+            let opens_empty: bool = opens_empty_item(line.clone(), mut_previous_line.clone(), mut_line_start, source.clone(), mut_may_have_html)
+            let res = heading_needs_whole_document(line.clone(), may_underline && !opens_empty, mut_heading_keys.clone())
+            mut_heading_keys = res.1
+            if res.0 { return .None }
+            if unclosed_html_pattern(line.clone()) {
+                let stripped: StripResult = strip_code_spans(line.clone())
+                if unclosed_html_pattern(stripped.kept) { return .None }
+                mut_paragraph_has_html = true
+            }
+            if has_fences || mut_list is .Some(_) || list_item_pattern(line.clone()) {
+                let mut_trim: bool = false
+                match mut_list.clone() {
+                    .Some(_) => {
+                        let part: str = line[0u64..(if line.len > 1u64 { 1u64 } else { line.len })].clone()
+                        let mut_ok: bool = false
+                        if part.len == 1u64 {
+                            let b: u8 = part.byte(0u64)
+                            if b == ' ' { if line.len > 1u64 && !is_space_or_tab_b(line.byte(1u64)) { mut_ok = true } }
+                            else if !is_space_or_tab_b(b) { mut_ok = true }
+                        } else {
+                            if line.len > 0u64 && !is_space_or_tab_b(line.byte(0u64)) { mut_ok = true }
+                        }
+                        if mut_ok { mut_trim = true }
+                    },
+                    .None => (),
+                }
+                // /^ ?[^ \t]/.test(line)
+                let mut_ok: bool = if line.len == 0u64 { false }
+                    else if line.byte(0u64) == ' ' { line.len > 1u64 && !is_space_or_tab_b(line.byte(1u64)) }
+                    else { !is_space_or_tab_b(line.byte(0u64)) }
+                if mut_list is .Some(_) && mut_ok {
+                    mut_list = if mut_after_blank { .None } else { .Some("item".clone()) }
+                }
+                if mut_list is .None && list_item_pattern(line.clone()) { mut_list = .Some("item".clone()) }
+                if mut_list is .Some(_) && fence_match is .Some(_) && opener is .None { mut_list = .Some("fence".clone()) }
+                if mut_trim { }
+            }
+            mut_after_content_line = opener is .None
+            mut_after_blank = false
+            let insight_opener: Option<str> = insight_open_pattern(line.clone())
+            if mut_insight_indent is .None {
+                mut_insight_indent = insight_opener
+            } else if insight_opener is .Some(_) {
+                let ind: str = match mut_insight_indent.clone() { .Some(x) => x, .None => "".clone() }
+                let new_ind: str = match insight_opener { .Some(x) => x, .None => "".clone() }
+                if new_ind != ind { return .None }
+            }
+            mut_fence = opener.clone()
+            if opener is .Some(_) {
+                let op: str = match opener { .Some(x) => x, .None => "".clone() }
+                // line.indexOf(opener): find first occurrence bytes.
+                let mut_idx: i64 = -1i64
+                if op.len > 0u64 {
+                    let mut_k: u64 = 0u64
+                    while mut_k + op.len <= line.len {
+                        let mut_same: bool = true
+                        for q in 0..op.len {
+                            if line.byte(mut_k + q) != op.byte(q) { mut_same = false; break }
+                        }
+                        if mut_same { mut_idx = mut_k.to_i64(); break }
+                        mut_k = mut_k + 1u64
+                    }
+                }
+                mut_fence_indent = if mut_idx >= 0i64 { mut_idx.to_u64() } else { 0u64 }
+            }
+        }
+        let starts_code: bool = mut_after_content_line && mut_list is .None && mut_insight_indent is .None
+        let was_in_code: bool = mut_in_code
+        let indent_code: bool = {
+            if line.len >= 4u64 && line.byte(0u64) == ' ' && line.byte(1u64) == ' ' && line.byte(2u64) == ' ' && line.byte(3u64) == ' ' {
+                true
+            } else {
+                let mut_sp: u64 = 0u64
+                while mut_sp < line.len && mut_sp < 3u64 && line.byte(mut_sp) == ' ' { mut_sp = mut_sp + 1u64 }
+                mut_sp < line.len && line.byte(mut_sp) == '\t'
+            }
+        }
+        mut_in_code = starts_code && (was_in_code || !may_underline) && indent_code
+        if !is_fenced_code && std.text.contains(line.clone(), "<") {
+            if is_html_block_pattern(line.clone()) { return .None }
+            mut_may_have_html = true
+            if !mut_in_code && has_tag_letter_after_lt(line.clone()) { mut_paragraph_has_tag = true }
+            if !mut_in_code {
+                let anchor_ok: bool = if mut_earlier_anchor is .Some(_) {
+                    has_anchor_pattern(line.clone(), true)
+                } else {
+                    has_anchor_pattern(line.clone(), false)
+                }
+                if anchor_ok { mut_paragraph_has_anchor = true }
+            }
+        }
+        if !mut_in_code && mut_paragraph_has_tag {
+            let id_attr: bool = html_id_attr(line.clone())
+                || (mut_paragraph_ends_with_id && html_equals_line_start(line.clone()))
+            if id_attr { mut_paragraph_has_id = true }
+            mut_paragraph_ends_with_id = html_id_line_end(line.clone())
+        }
+        if !mut_after_content_line || mut_in_code {
+            let para_slice: str = slice_clamped(source.clone(), mut_paragraph_start, mut_line_start)
+            if mut_paragraph_has_html {
+                let stripped: StripResult = strip_code_spans(para_slice.clone())
+                if unclosed_html_pattern(stripped.kept) { return .None }
+            }
+            if mut_paragraph_has_anchor {
+                let res = closes_across_blocks(outside_code(para_slice.clone()), mut_earlier_anchor.clone())
+                mut_earlier_anchor = res.1
+                if res.0 { return .None }
+            }
+            if mut_paragraph_has_id && has_html_id_value(para_slice.clone()) {
+                mut_may_have_html_id = true
+            }
+            mut_paragraph_has_html = false
+            mut_paragraph_has_tag = false
+            mut_paragraph_has_id = false
+            mut_paragraph_ends_with_id = false
+            mut_paragraph_has_anchor = false
+            mut_paragraph_start = mut_line_start + line.len + 1u64
+        }
+        mut_line_start = mut_line_start + line.len + 1u64
+        mut_previous_line = line.clone()
+    }
+
+    let tail_slice: str = slice_clamped(source.clone(), mut_paragraph_start, source.len)
+    if mut_paragraph_has_anchor {
+        let res = closes_across_blocks(outside_code(tail_slice.clone()), mut_earlier_anchor.clone())
+        mut_earlier_anchor = res.1
+        if res.0 { return .None }
+    }
+    if mut_paragraph_has_id && has_html_id_value(tail_slice) {
+        mut_may_have_html_id = true
+    }
+    if mut_may_have_html_id {
+        let has_keys: bool = match mut_heading_keys.clone() { .Some(keys) => keys.len() > 0u64, .None => false }
+        if has_keys { return .None }
+    }
+    let tail: str = if mut_block_start == 0u64 {
+        source.clone()
+    } else {
+        source[mut_block_start..source.len].clone()
+    }
+    if mut_checkpoint_start > 0u64 && finished_blocks is .Some(_) {
+        let blocks: Vec<str> = match finished_blocks { .Some(b) => b, .None => [] }
+        return .Some(StreamBlocks { finished: blocks, finished_length: mut_checkpoint_start, tail: tail })
+    }
+    .Some(StreamBlocks { finished: [], finished_length: 0u64, tail: source.clone() })
+}
+
+pub fn split_markdown_stream_blocks(text: str) -> Option<StreamBlocks> {
+    scan_markdown_blocks(text)
+}
+
+pub fn split_markdown_blocks(text: str) -> Option<Vec<str>> {
+    match split_markdown_stream_blocks(text) {
+        .None => .None,
+        .Some(split) => {
+            let out: Vec<str> = []
+            for b in split.finished.clone() { out.push(b.clone()) }
+            out.push(split.tail)
+            .Some(out)
+        },
+    }
+}

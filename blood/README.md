@@ -22,6 +22,10 @@ blood/
       package.blood            Package { name: "ws", deps: contracts, http, tls }
       src/                     session.blood, rpc.blood, live.blood, main.blood + session_tests.blood, live_tests.blood
       interop/                 node_ws_interop.mjs (Node 26 WebSocket interop + 10k benchmark)
+    shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
+      package.blood            Package { name: "shared", deps: contracts, md, html, regex }
+      src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
+      fixtures/                TS-generated golden fixtures + generate.mts
   apps/
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
@@ -33,6 +37,7 @@ blood/
   parity/
     cli_args/                  agnogad blood-anything parity unit (not a workspace member)
     managed_policy/            agnogad blood-anything parity unit (not a workspace member)
+    markdown_frontmatter/      agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2/          agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_core/     agnogad blood-anything parity unit (not a workspace member)
     persistence_migrations/    agnogad blood-anything parity unit (not a workspace member)
@@ -41,6 +46,7 @@ blood/
 
 `parity/` is intentionally outside the workspace members so the agnogad units' standalone
 packages (`parity/cli_args/blood/cli_args/`, `parity/managed_policy/blood/managed_policy/`,
+`parity/markdown_frontmatter/blood/markdown_frontmatter/`,
 `parity/orchestration_v2/blood/orchestration_v2/`,
 `parity/orchestration_v2_core/blood/orchestration_v2_core/`,
 `parity/persistence_migrations/blood/persistence_migrations/`,
@@ -238,6 +244,11 @@ method-table changes are picked up by re-running the generator. Fixtures are com
 the generator when the TS source changes and commit the diff. The Blood tests fail if fixtures
 and port drift.
 
+The `packages/shared` fixtures are generated separately by
+`blood/packages/shared/fixtures/generate.mts` (Node 26 imports the TS modules directly; `effect`
+must resolve from the repo root or via the workspace install). See the shared package section
+below for the fixture list, counts and regeneration command.
+
 ### Byte-for-byte rules
 
 - **Encode vectors** compare literal JSON bytes against `JSON.stringify` of the TS encoded value
@@ -392,9 +403,10 @@ blood check
 blood test
 ```
 
-`blood test` runs **145** tests across the workspace (34 in `packages/contracts`, 19 in
-`packages/ws`, 8 in `packages/i18n`, 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in
-`apps/web/ui`, 19 in `apps/server/persistence`, and 48 in `apps/server/orchestration-v2`). The
+`blood test` runs **157** tests across the workspace (34 in `packages/contracts`, 19 in
+`packages/ws`, 12 in `packages/shared`, 8 in `packages/i18n`, 5 in `packages/ui-kit`, 3 in
+`packages/web-host`, 9 in `apps/web/ui`, 19 in `apps/server/persistence`, and 48 in
+`apps/server/orchestration-v2`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
@@ -404,14 +416,96 @@ cross-checks, orchestration-v2 catalog/descriptor/JSON-schema parity, schema-run
 id-table fixtures, RPC definitions/golden parity and RPC vectors (653 valid / 666 invalid across
 641 roots), and pure-function/constants tests for auth, providerInstance, providerRuntime, usage,
 environment, keybindings, providerPolicy, managedPolicy, settings, clientRpcPermissions, and
-orchestrationV2. The `packages/ws` suite adds 11 pure sans-I/O tests and 8 live loopback tests
-(see the WebSocket section below). The persistence suite (19 tests) covers manifest/L5 parity,
+orchestrationV2. The `packages/shared` suite adds 12 fixture-driven tests asserting all **5,580**
+TS-generated cases (path 894, string 822, array/struct 32, schemaJson 45, feature flags 37,
+semver 1,094, helpers 256, git 700, terminal output 642, markdown/HTML 1,058). The `packages/ws`
+suite adds 11 pure sans-I/O tests and 8 live loopback tests (see the WebSocket section below). The persistence suite (19 tests) covers manifest/L5 parity,
 fresh head schema parity, V1 schema dumps at 52/54, preview history reconciliation,
 check/upgrade/rollback/read-only behavior, seeded migrations 026/044/046 and 85/102/161 count
 backfill plus anchor and CJK search trigger maintenance, and the desktop-launch fixture
 reconstruction at 69 plus upgrade to 192. The orchestration-v2 suite (48 tests) covers the
 effect outbox/worker, event sink/receipts, projection store/settlement, maintenance pruning, and
 startup recovery.
+
+## Shared package (`packages/shared`, Phase 1 shared slice 1)
+
+`blood/packages/shared` ports the pure, host-independent subset of `@t3tools/shared` selected for
+shared slice 1: path/string helpers, git env/branch helpers, terminal-output state, schema/JSON
+helpers, feature flags, semver, CLI-arg/pin-order/diff-cut helpers, and the pure markdown/HTML
+helpers. Package manifest: `name: "shared"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts`
+(local), `md`, `html`, `regex` (Blood 0.0.28 official packages).
+
+### Shared source map
+
+| Blood source | TS source | Ported symbols / fixture coverage |
+| --- | --- | --- |
+| `src/text.blood`, `src/path.blood`, `src/path_nfkd_data.blood` | `path.ts` + `String.ts` trim/UTF-16 primitives | JS `trim`/`trimStart`/`trimEnd` whitespace set, UTF-16 helpers (`utf16_len`, byte/unit index helpers, `js_slice_utf16`), scalar helpers, `js_lowercase` (U+0130 and final sigma), NFD/NFC, NFKD-strip-marks table (Hangul algorithmic), `js_encode_uri_component`/`js_decode_uri_component`, `js_number_text_from_f64`, and all 25 `path.ts` fixture functions: 894 `path.json` cases |
+| `src/string.blood` | `String.ts` | `truncate`, `sliceCodeUnits`, `trimToCodeUnits`, `trimCutPrefix`, `normalizeThreadSearchQuery`, `graphemeCutIndex` (via `std.text` grapheme clusters); 822 `string.json` cases |
+| `src/array.blood`, `src/struct.blood` | `Array.ts`, `Struct.ts` | `copySortedNumbers`, `copySortedNumbersDefault`, `copySortedStrings`, `deepMerge`; 32 `array_struct.json` cases |
+| `src/schema_json.blood` | `schemaJson.ts` | JSONC comment/trailing-comma stripping, `decodeLenient`, `extractJsonObject`, pretty encoder; 45 `schema_json.json` cases |
+| `src/feature_flags.blood` | `FeatureFlags.ts` | `resolve` token parsing (case-sensitive tokens, invalid values fall back, empty client id → `None`); 37 `feature_flags.json` cases |
+| `src/semver.blood` | `semver.ts` | `parseSemver`, `compareSemverVersions`, `satisfiesSemverRange`; 1,094 `semver.json` cases |
+| `src/cli_args.blood`, `src/helpers.blood` | `cliArgs.ts`, `formatBytes.ts`, `pinOrderKey.ts`, `diffCutLines.ts`, `scriptNumber.ts` | `tokenizeCliArgs`, `parseCliArgs`, `formatBytes`, pin-order key generation/ordering, cut-line notes, `scriptNumber`; 256 `helpers.json` cases |
+| `src/git.blood` | `git.ts` | 25 pure git helpers: branch-name sanitizers/formatters, temporary worktree branch flattening/detection, ref-name sanitizing, remote URL parsing/normalization/canonicalization (SCP/SSH/URL forms), bare-config/origin URL parsing, ref-search and shadowing, remote-branch dedupe, git-status merge and stream-event application; 700 `git.json` cases |
+| `src/terminal_output.blood` | `terminalOutput.ts` | Full terminal output state machine: SGR pen parsing/application, control-string replacement, cursor-move detection, line redraw folding, tail truncation (UTF-16 units), style restoration, incremental append/normalize, plain text, span styling/palettes, `TerminalOutputBuffer`; 642 `terminal_output.json` cases |
+| `src/markdown_frontmatter.blood`, `src/markdown_task_edits.blood`, `src/markdown_alerts.blood`, `src/markdown_ranges.blood` | `markdownFrontmatter.ts`, `markdownTaskEdits.ts`, `markdownGithubAlerts.ts`, `markdownRanges.ts` | frontmatter masking, task-marker offset/checkbox edits, GitHub alert marker regex sources + `githubAlertMarkerWrittenAt`, `AscendingRangeLookup`; 124 cases |
+| `src/markdown_stream_blocks.blood` | `markdownStreamBlocks.ts` | `githubHeadingSlug`, `splitMarkdownBlocks`, `splitMarkdownStreamBlocks` (hand-ported block scanner: fences, lists, quotes, setext/ATX headings, code spans, HTML/anchor scoping, duplicate heading slugs, raw HTML id detection); 213 cases |
+| `src/markdown_links.blood`, `src/markdown_prose_links.blood`, `src/file_links.blood` | `markdownLinks.ts`, `fileLinks.ts` | link destination normalization, search/hash split, host-path/image-size keys, image source classification, `viewedImageMarkdownSource`, `isRelativeFilePath`, `isWindowsDrivePathHref`, inline-code file links/candidates, table delimiter detection, script punctuation, `parseFileUrlHref`, `splitFilePathPosition`, `formatFilePathPosition`, `joinPath`, prose bare-path matching (`absoluteFilePathMatches`, `mayHaveProseFilePath`); 622 cases |
+| `src/markdown_hast.blood`, `src/markdown_data.blood`, `src/html_render.blood` | `markdownHast.ts`, `htmlRender.ts` | `chatMarkdownImageSource`, embedded chat sanitize schema JSON, html render reference read/equality/height clamping/frame/fit/file-name helpers and embedded constants; 99 cases |
+| `src/markdown_regex_data.blood` | `markdownLinks.ts` regex sources | Inline-code file-link patterns, bare absolute/drive path patterns, relative file path/name and dotfile/spaced-path patterns, copied verbatim for Blood's PCRE engine (final JS `$` rewritten to `\z`) |
+| `src/test_support.blood` | — | fixture loading, JSON argument extraction, `check_cases` with exact case-count assertions using `contracts.schema_runtime.same_json_value` |
+
+Total: **10 fixtures / 5,580 cases** across 12 `*_tests.blood` test files in
+`packages/shared`, all passing. `src/markdown_data.blood` and `src/markdown_regex_data.blood`
+hold embedded JSON/regex tables derived from the TS-generated fixtures/sources; update them
+alongside schema/regex changes (they are checked in as source data, not written by the fixture
+generator).
+
+### Shared fixtures
+
+```sh
+export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+cd t3code
+# effect must resolve from repo root (workspace install or node_modules/effect symlink)
+node blood/packages/shared/fixtures/generate.mts
+cd blood && blood check && blood test packages/shared
+```
+
+Fixtures (all committed under `blood/packages/shared/fixtures/`): `path.json` 894,
+`string.json` 822, `array_struct.json` 32, `schema_json.json` 45, `feature_flags.json` 37,
+`semver.json` 1,094, `helpers.json` 256, `git.json` 700, `terminal_output.json` 642,
+`markdown.json` 1,058. The generator is deterministic (verified byte-identical across two runs);
+it imports the real TS modules and writes `{module, cases:[{fn,args,expected}]}`. Three
+`terminal_output.json` generator cases that would split a UTF-16 surrogate pair were excluded
+because Blood `str` values are valid UTF-8 scalars and cannot hold lone surrogates; all other
+cases are byte-exact TS outputs. `markdown.json` includes the full pure helper set plus embedded
+data tables (`chatSanitizeSchema`, `htmlRenderConstants`).
+
+### Shared slice decisions and gaps
+
+- **Telemetry strip:** no telemetry/analytics modules were ported (`telemetryId.ts`,
+  `telemetryScrub.ts`, `otelEnvironment.ts`, `relayTracing.ts`, `observability.ts`, and telemetry
+  helpers in `managedPolicyFile.ts`/`shell.ts` are absent), consistent with the crew hard
+  boundary.
+- **Deferred to later shared slices:** the Effect Schema/React/Node-coupled shared modules not in
+  the slice 1 fixture set (markdown remark/rehype AST plugin chain and renderer components,
+  markdown block scanner helpers not exported in slice 1, markdown chunks/display math/list
+  indentation/task list/windows paths/codex directives, HTML render DOM/script/bootstrap helpers,
+  image/PNG/theme/editor/settings/provider modules, and all host/network/worker modules).
+- **Markdown scope:** pure helpers are ported and fixture-verified; `markdownLinks.ts`'s
+  `visitMarkdownLines`/`blankMarkdownCode`/display-math block scanners and `markdownHast.ts`'s
+  hast sanitize/rehype passes are deferred. `markdown_stream_blocks.blood` ports
+  `scanMarkdownBlocks` without the TS stream checkpoint cache; outputs match all 213 fixture cases
+  because the cache is an optimization and rescanning returns identical blocks/length/tail.
+- **Semver:** `compareSemverVersions` matches all 1,094 fixture cases; for invalid inputs Blood
+  falls back to UTF-16 comparison instead of JS `localeCompare` (fixtures cover valid versions;
+  documented deviation).
+- **PCRE adaptation:** JS regexes used by inline-code file links and bare path matching are
+  compiled through `pkg/regex` PCRE with `\z` end anchors and `(?i)`/`\p{...}` properties;
+  fixtures confirm byte-exact matches for all 622 link cases and 213 stream cases.
+- **NFKD table:** generated from Node 26 `String.normalize("NFKD")` with Hangul algorithmic
+  decomposition; Node Unicode 17 vs Blood std Unicode 18 could differ only on newly added
+  scalars outside the fixtures.
 
 ## WebSocket server session layer (`packages/ws`, Phase 2 transport slice 1)
 
@@ -499,6 +593,10 @@ req/s). The Blood `WsConn` soak test also passed 10,000 echo round trips (4 clie
 Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into Blood
 (`stripped` in the TCOD-6 report). This slice strips:
 
+- **Shared package telemetry modules (not ported)**: no telemetry/analytics/OTLP/relay-tracing
+  code from `packages/shared` was ported; `telemetryId.ts`, `telemetryScrub.ts`,
+  `otelEnvironment.ts`, `relayTracing.ts`, `observability.ts`, and telemetry-related helpers in
+  `managedPolicyFile.ts`/`shell.ts` are absent from `blood/packages/shared`.
 - **WS methods (4)**, omitted from `WsMethod`/`WS_METHODS` and listed in
   `method_tables.json.strippedWsMethods`: `agentFeedback.answerRequest` (agent-feedback
   telemetry), `server.checkOtlpEndpoint` (OTLP tracing/export), `server.setTelemetryTier`
@@ -565,9 +663,9 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/cli_args`, `parity/managed_policy`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/persistence_migrations`, `parity/rpc_definitions`)
+## agnogad parity harness (`parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/persistence_migrations`, `parity/rpc_definitions`)
 
-Six pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Seven pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
@@ -586,6 +684,12 @@ $AG gate managed_policy --json  # PASS: 68/68 replay, 16/16 held-out differentia
 $AG drift managed_policy        # OK: 68/68 recorded cases unchanged
 $AG canary managed_policy       # 68/68 accepted; altered outputs/exits rejected
 $AG fuzz managed_policy --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/markdown_frontmatter
+$AG gate markdown_frontmatter --json  # PASS: 38/38 replay, 16/16 held-out differential
+$AG drift markdown_frontmatter        # OK: 38/38 recorded cases unchanged
+$AG canary markdown_frontmatter       # 38/38 accepted; altered outputs/exits rejected
+$AG fuzz markdown_frontmatter --iterations 30 --seed 42   # 30/30 matched
 
 cd blood/parity/orchestration_v2
 $AG gate orchestration_v2 --json # PASS: 172/172 replay, 16/16 held-out differential
@@ -625,6 +729,13 @@ $AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
   manifest's default function, the other-function manual cases were captured from the same
   `managed_policy.mts` oracle driver and merged into `cases/cases.jsonl`; `recorded-from.json`
   records the resulting case digest and source-tree fingerprint (verified by `gate`).
+- **`markdown_frontmatter`**: the default function is `maskMarkdownFrontmatter` from
+  `markdownFrontmatter.ts`; 38 cases = 16 generated edge cases + 22 manual cases covering YAML
+  frontmatter variants (LF/CRLF/lone-CR, BOM, dots closing fence, trailing spaces, unclosed/
+  indented/four-dash openings, empty and blank-line blocks, EOF closing, unicode/emoji values,
+  two blocks, setext-looking text, leading text). `markdown_frontmatter.mts` is the exact TS
+  source snapshot; `src/port.blood` mirrors `blood/packages/shared/src/markdown_frontmatter.blood`
+  with the same JS `TypeError` envelopes for non-string arguments.
 - **`orchestration_v2`**: the default function is `parseGoalCommand` from
   `orchestrationV2.ts`; the port also dispatches the other 22 pure helpers for manual cases
   (all 23 helpers covered). 172 cases = 17 generated edge cases + 155 manual cases
@@ -664,6 +775,7 @@ $AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
 - Each unit pins `toolchain: "0.0.28"`. See
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
+  `parity/markdown_frontmatter/blood/markdown_frontmatter/REPORT.md`,
   `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
   `parity/orchestration_v2_core/blood/orchestration_v2_core/REPORT.md`,
   `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`, and
@@ -672,10 +784,10 @@ $AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
 ## Compiler 0.0.27 → 0.0.28
 
 The workspace was switched to 0.0.28 after the project adopted it for the web client. No Blood
-source changes were needed: `blood check` and the workspace tests pass unchanged, and all six
+source changes were needed: `blood check` and the workspace tests pass unchanged, and all seven
 agnogad gates pass on 0.0.28 (`blood 0.0.28 (#43475fb3)`, cli_args 29/29, managed_policy 68/68,
-orchestration_v2 172/172, orchestration_v2_core 54/54, persistence_migrations 41/41,
-rpc_definitions 335/335, each + 16/16 held-out differential). APIs used are stable
+markdown_frontmatter 38/38, orchestration_v2 172/172, orchestration_v2_core 54/54,
+persistence_migrations 41/41, rpc_definitions 335/335, each + 16/16 held-out differential). APIs used are stable
 across 0.0.27/0.0.28: `std.json.Value`/`ObjectBuilder`, `std.text.push_f64_shortest_compact`,
 `std.num.parse_f64`, `@std.Json(transparent)`/`rename`, `std.buf`, `std.Map`, `test_caps: [.Fs]`
 with `provide { std.sys.Host }`.
@@ -800,3 +912,25 @@ with `provide { std.sys.Host }`.
   connections. `sqlite_master.sql` is stored trimmed compared with `node:sqlite`, and SQLite
   normalizes declared column types to uppercase in `PRAGMA table_info`. See the persistence
   section above for the generator rewrites and test normalizations.
+- Raw Blood string literals (`r#"..."#`) do **not** interpolate `$`; normal strings do (write
+  `$$` for a literal dollar). The shared markdown regex tables embed `$`-containing PCRE patterns
+  as raw strings.
+- Blood `str` is valid UTF-8 and cannot hold lone UTF-16 surrogates, so JS behavior that slices
+  through a surrogate pair differs; the shared fixture generator excludes three
+  `terminal_output` cases whose cut splits a surrogate, and `htmlRenderFileName`/filename slicing
+  drops a partially cut astral scalar instead of keeping a lone surrogate.
+- Blood `std.f64.round` rounds ties away from zero, while JS `Math.round` rounds ties toward
+  +infinity; `htmlRender` uses `std.f64.floor(x + 0.5)` for JS `Math.round` behavior. JS
+  `trim`/whitespace and `Math.ceil`/`Math.min`/`Math.max` are otherwise matched with the shared
+  text helpers.
+- Blood's `pkg/regex` PCRE engine supports the Unicode property escapes, lookaheads, and
+  lookbehinds needed by the markdown helpers; rewrite a JS final `$` anchor to `\z` (PCRE `$`
+  also matches before a trailing newline) and keep raw-string delimiters wide enough for
+  patterns containing `"` (e.g. `r##"...\"...\"..."##`). Test regex-bearing helpers against
+  TS fixtures; all 622 link and 213 stream-block cases match byte-for-byte.
+- Blood `let` bindings are mutable without a `mut` keyword; `let mut x` is a parse error. Method
+  receivers that mutate use `fn T.method(mut x: T)` (not `mut self`), and read parameters cannot
+  be returned/moved without `.clone()`.
+- The shared markdown fixture generator reads `effect` from the repo root; `node
+  blood/packages/shared/fixtures/generate.mts` works from `t3code` when
+  `node_modules/effect` resolves (workspace install or a symlink to `packages/shared/node_modules/effect`).
