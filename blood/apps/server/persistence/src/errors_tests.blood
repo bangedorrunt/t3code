@@ -1,0 +1,64 @@
+namespace persistence.errors_tests
+
+test "names a real SQLite condition without copying query data" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE error_test (private_column TEXT PRIMARY KEY)")?
+        let payload = "sql-private-sentinel"
+        let _ = db.exec_params("INSERT INTO error_test VALUES (?)", [bsqlite.OwnedVal.text(payload)])?
+        let cause: Option<bsqlite.Error> = match (try db.exec_params("INSERT INTO error_test VALUES (?)", [bsqlite.OwnedVal.text(payload)])) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(e),
+        }
+        let err = match cause {
+            .Some(e) => persistence.errors.to_persistence_sql_error(
+                "OrchestrationCommandReceiptRepository.upsert:query",
+                e,
+                db.last_constraint_kind(),
+            ),
+            .None => assert false,
+        }
+        assert err.detail == .Some("SQLITE(1555) constraint failed")
+        let message = persistence.errors.sql_message(err)
+        assert message == "SQL error in OrchestrationCommandReceiptRepository.upsert:query: SQLITE(1555) constraint failed"
+        assert !std.text.contains(message.clone(), payload)
+        assert !std.text.contains(message.clone(), "private_column")
+    }
+}
+
+test "maps schema errors without copying rejected payloads into diagnostics" {
+    let rejected = "runtime-payload-secret-sentinel"
+    let value = contracts.json_value.Obj.to_value({
+        let o = contracts.json_value.Obj.new()
+        contracts.json_value.Obj.set(mut o, "providerSessionId", std.json.Value.Bool { value: true })
+        contracts.json_value.Obj.set(mut o, "detachedAt", contracts.json_value.str_value(rejected.clone()))
+        o
+    })
+    let cause: Option<contracts.schema_runtime.CodecError> = match (try contracts.schema_runtime.decode_named("orchestrationV2.OrchestrationV2ProviderSessionDetachedJson", value)) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+    let err = match cause {
+        .Some(e) => persistence.errors.decode_error_from_codec(
+            "ProviderSessionRuntimeRepository.list:decodeRows",
+            e,
+            .None,
+        ),
+        .None => assert false,
+    }
+    assert err.operation == "ProviderSessionRuntimeRepository.list:decodeRows"
+    assert std.text.contains(err.issue.clone(), "InvalidType")
+    let message = persistence.errors.decode_message(err)
+    assert message == "Decode error in ProviderSessionRuntimeRepository.list:decodeRows: InvalidType"
+    assert !std.text.contains(err.issue.clone(), rejected)
+    assert !std.text.contains(message.clone(), rejected)
+}
+
+test "constraint kind codes match node sqlite" {
+    assert persistence.errors.sqlite_condition(.Constraint, .Some(.PrimaryKey)) == .Some("SQLITE(1555) constraint failed")
+    assert persistence.errors.sqlite_condition(.Constraint, .Some(.Unique)) == .Some("SQLITE(2067) constraint failed")
+    assert persistence.errors.sqlite_condition(.Constraint, .Some(.NotNull)) == .Some("SQLITE(1299) constraint failed")
+    assert persistence.errors.sqlite_condition(.Busy, .None) == .Some("SQLITE(5) database is locked")
+    assert persistence.errors.sqlite_condition(.InvalidHeader, .None) == .Some("SQLITE(26) file is not a database")
+}

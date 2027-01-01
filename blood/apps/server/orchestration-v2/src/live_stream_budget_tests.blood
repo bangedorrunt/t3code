@@ -1,0 +1,131 @@
+namespace orchestration_v2.live_stream_budget_tests
+
+// Ported from apps/server/src/orchestration-v2/LiveStreamBudget.test.ts. The Effect
+// fiber/PubSub replay tests are reduced to the pure budget state machine and JSON sizing;
+// `replayAndBufferProjectedLiveEvents` is deferred with the effect runtime slice.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn is_err(result: Result<u64, str>) -> bool {
+    match result {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+fn err_message(result: Result<u64, str>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+fn ok_id(result: Result<u64, str>) -> u64 {
+    match result {
+        .Ok(id) => id,
+        .Err(_) => 0u64,
+    }
+}
+
+test "closes the source without releasing a batch still waiting for an ACK" {
+    let budget = orchestration_v2.live_stream_budget.LiveStreamBudget.new(3u64, orchestration_v2.live_stream_budget.LIVE_STREAM_MAX_SERIALIZED_BYTES)
+    let first = ok_id(budget.retain(parse("{\"text\":\"first\"}")))
+    let second = ok_id(budget.retain(parse("{\"text\":\"second\"}")))
+    let third = ok_id(budget.retain(parse("{\"text\":\"third\"}")))
+    assert first == 1u64 && second == 2u64 && third == 3u64
+    // The pull delivers the first item; the whole batch stays retained until ACK.
+    budget.deliver_batch([first])
+    assert budget.usage().0 == 3u64
+    let overflow = budget.retain(parse("{\"text\":\"fourth\"}"))
+    assert is_err(overflow)
+    assert err_message(overflow) == orchestration_v2.live_stream_budget.LIVE_STREAM_BUFFER_FULL_MESSAGE
+    // Closing the source releases everything except the in-flight batch.
+    budget.release_undelivered()
+    assert budget.usage().0 == 1u64
+    // Leaving scope closes the budget and releases the remaining item.
+    budget.close()
+    assert budget.closed
+    assert budget.usage() == (0u64, 0i64)
+}
+
+test "reports the overflow when closing the source interrupts a waiting pull" {
+    let budget = orchestration_v2.live_stream_budget.LiveStreamBudget.new(1u64, orchestration_v2.live_stream_budget.LIVE_STREAM_MAX_SERIALIZED_BYTES)
+    let first = ok_id(budget.retain(parse("{\"text\":\"first\"}")))
+    budget.deliver_batch([first])
+    assert budget.usage().0 == 1u64
+    let second = budget.retain(parse("{\"text\":\"second\"}"))
+    assert is_err(second)
+    assert err_message(second) == orchestration_v2.live_stream_budget.LIVE_STREAM_BUFFER_FULL_MESSAGE
+    let third = budget.retain(parse("{\"text\":\"third\"}"))
+    assert is_err(third)
+    assert err_message(third) == orchestration_v2.live_stream_budget.LIVE_STREAM_BUFFER_FULL_MESSAGE
+    budget.close()
+    assert budget.usage() == (0u64, 0i64)
+}
+
+test "replace releases the previous batch before sizing the next one" {
+    let budget = orchestration_v2.live_stream_budget.LiveStreamBudget.new(2u64, 1_000i64)
+    let a = ok_id(budget.retain(parse("{\"text\":\"aaaaaaaaaa\"}")))
+    let b = ok_id(budget.retain(parse("{\"text\":\"bbbbbbbbbb\"}")))
+    assert budget.usage().0 == 2u64
+    // At the item limit, replacing the batch with a same-size batch succeeds.
+    let replaced = budget.replace([a, b], [parse("{\"text\":\"cccccccccc\"}"), parse("{\"text\":\"dddddddddd\"}")])
+    match replaced {
+        .Ok(ids) => {
+            assert ids.len() == 2u64
+            assert budget.usage().0 == 2u64
+        },
+        .Err(_) => assert false,
+    }
+    // A replace that grows past the byte budget fails and leaves the retained set untouched.
+    let before = budget.usage()
+    let big = ""
+    for i in 0..1_000u64 {
+        big = "${big}x"
+    }
+    let oversized = budget.replace([], [parse("{\"text\":\"${big}\"}")])
+    match oversized {
+        .Ok(_) => assert false,
+        .Err(message) => assert message == orchestration_v2.live_stream_budget.LIVE_STREAM_BUFFER_FULL_MESSAGE,
+    }
+    assert budget.usage() == before
+    budget.close()
+    assert budget.usage() == (0u64, 0i64)
+}
+
+test "matches JSON for escaped and deeply nested values" {
+    let line = "line\n"
+    let output = ""
+    for i in 0..1_000u64 {
+        output = "${output}${line}"
+    }
+    output = "${output}\u{1b}[0m\"quoted\"\\"
+    let escaped = parse("{\"output\":\"${output}\",\"key\\n\":\"é漢😀\"}")
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(escaped.clone()) == std.json.encode(escaped).len().to_i64()
+    let list = parse("{\"list\":[1,-2.5,null,null]}")
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(list.clone()) == std.json.encode(list).len().to_i64()
+    let nested_json = "{\"leaf\":\"\\u{1b}[31m\"}"
+    for i in 0..40u64 {
+        nested_json = "{\"child\":${nested_json}}"
+    }
+    let nested = parse(nested_json)
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(nested.clone()) == std.json.encode(nested).len().to_i64()
+    let shared = "{\"type\":\"turn-item.updated\",\"payload\":{\"id\":\"item-1\",\"text\":\"${output}\"}}"
+    let event = parse(shared)
+    let first = parse("{\"kind\":\"event\",\"sequence\":1,\"event\":${shared}}")
+    let second = parse("{\"kind\":\"event\",\"sequence\":100,\"event\":${shared}}")
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(first.clone()) == std.json.encode(first).len().to_i64()
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(second.clone()) == std.json.encode(second).len().to_i64()
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(event.clone()) == std.json.encode(event).len().to_i64()
+}
+
+test "sizes JSON strings like JSON.stringify" {
+    let raw = "a\"b\\c\n\u{0}é漢😀"
+    let encoded = std.json.encode(orchestration_v2.support.str_val(raw.clone()))
+    assert orchestration_v2.live_stream_budget.json_string_bytes(raw) == encoded.len().to_i64()
+    assert orchestration_v2.live_stream_budget.json_string_bytes("plain") == 7i64
+    let num = parse("{\"a\":1,\"b\":123456789,\"c\":-2.5,\"d\":true,\"e\":null}")
+    assert orchestration_v2.live_stream_budget.estimate_serialized_bytes(num.clone()) == std.json.encode(num).len().to_i64()
+}

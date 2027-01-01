@@ -1,0 +1,594 @@
+namespace provider_core.provider_adapter
+
+// Port of packages/provider-core/src/server/ProviderAdapter.ts: runtime policy types,
+// adapter event/input shapes, error taxonomy, and the adapter service seam.
+
+@derive(std.Show)
+pub struct WorkspaceFolder {
+    pub name: str,
+    pub path: str,
+    pub is_git_repository: bool,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterRuntimeWorkspace {
+    pub folders: Vec<WorkspaceFolder>,
+    pub extra_roots: Vec<str>,
+}
+
+@derive(std.Show)
+pub struct RedactedString {
+    pub value: str,
+    pub label: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterRuntimePolicy {
+    pub runtime_mode: str,
+    pub interaction_mode: str,
+    pub cwd: Option<str> = Option.None,
+    pub approval_policy: Option<std.json.Value> = Option.None,
+    pub sandbox_policy: Option<std.json.Value> = Option.None,
+    pub max_runtime_mode: Option<str> = Option.None,
+    pub workspace: Option<ProviderAdapterRuntimeWorkspace> = Option.None,
+    pub environment: Vec<(str, RedactedString)> = [],
+}
+
+/// The policy's workspace variables as plain values, for a process's environment.
+pub fn runtime_policy_environment(policy: Option<ProviderAdapterRuntimePolicy>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match policy {
+        .Some(p) => {
+            for i in 0..p.environment.len() {
+                out.push((p.environment[i].0.clone(), p.environment[i].1.value.clone()))
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn secret_digest(value: RedactedString) -> str {
+    provider_core.support.sha256_hex(value.value.clone())
+}
+
+fn env_sort(entries: Vec<(str, RedactedString)>) -> Vec<(str, RedactedString)> {
+    let out: Vec<(str, RedactedString)> = entries.clone()
+    // Insertion sort by JS code-unit order (localeCompare is approximated for env names).
+    let i: u64 = 1u64
+    while i < out.len() {
+        let current: (str, RedactedString) = (out[i].0.clone(), out[i].1.clone())
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && out[j.to_u64()].0 > current.0 {
+            out[j.to_u64() + 1u64] = (out[j.to_u64()].0.clone(), out[j.to_u64()].1.clone())
+            j = j - 1i64
+        }
+        out[j.to_u64() + 1u64] = current
+        i = i + 1u64
+    }
+    out
+}
+
+/// Tells processes started with different workspace variables apart, without holding a secret.
+pub fn runtime_policy_environment_key(policy: Option<ProviderAdapterRuntimePolicy>) -> str {
+    let entries: Vec<(str, RedactedString)> = match policy {
+        .Some(p) => env_sort(p.environment.clone()),
+        .None => [],
+    }
+    let out: str = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, "[")
+        std.text.push(mut out, std.json.encode(provider_core.support.str_val(entries[i].0.clone())))
+        std.text.push(mut out, ",")
+        std.text.push(mut out, std.json.encode(provider_core.support.str_val(secret_digest(entries[i].1.clone()))))
+        std.text.push(mut out, "]")
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+/// Whose variables these are, by `Redacted` label: unchanged when an account's token is renewed.
+pub fn runtime_policy_environment_account_key(policy: Option<ProviderAdapterRuntimePolicy>) -> str {
+    let entries: Vec<(str, RedactedString)> = match policy {
+        .Some(p) => env_sort(p.environment.clone()),
+        .None => [],
+    }
+    let out: str = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, "[")
+        std.text.push(mut out, std.json.encode(provider_core.support.str_val(entries[i].0.clone())))
+        std.text.push(mut out, ",")
+        let label: str = match entries[i].1.label.clone() {
+            .Some(l) => l,
+            .None => secret_digest(entries[i].1.clone()),
+        }
+        std.text.push(mut out, std.json.encode(provider_core.support.str_val(label)))
+        std.text.push(mut out, "]")
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterTurnMessage {
+    pub message_id: str,
+    pub text: str,
+    pub attachments: Vec<std.json.Value> = [],
+    pub created_by: str,
+    pub creation_source: str,
+    pub delegated_completion: Option<std.json.Value> = Option.None,
+    pub scheduled_task_id: Option<str> = Option.None,
+    pub sender_thread_id: Option<str> = Option.None,
+    pub carried_steer_message_ids: Vec<str> = [],
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ProviderAdapterSessionStatus {
+    Starting,
+    Ready,
+    Running,
+    Waiting,
+    Stopped,
+    Error,
+}
+
+pub fn ProviderAdapterSessionStatus.wire(status: ProviderAdapterSessionStatus) -> str {
+    match status {
+        .Starting => "starting".clone(),
+        .Ready => "ready".clone(),
+        .Running => "running".clone(),
+        .Waiting => "waiting".clone(),
+        .Stopped => "stopped".clone(),
+        .Error => "error".clone(),
+    }
+}
+
+/// Provider adapter events (tagged by `event_type`), mirroring the TS union variants.
+@derive(std.Show)
+pub struct ProviderAdapterEvent {
+    pub event_type: str,
+    pub driver: str,
+    pub payload: std.json.Value,
+}
+
+pub fn ProviderAdapterEvent.wire(e: ProviderAdapterEvent) -> std.json.Value {
+    match provider_core.support.get(e.payload.clone(), "type") {
+        .Some(_) => {
+            let with_driver: std.json.Value = provider_core.support.set_key(
+                e.payload.clone(),
+                "driver",
+                provider_core.support.str_val(e.driver.clone()),
+            )
+            with_driver
+        },
+        .None => provider_core.support.set_key(
+            provider_core.support.set_key(
+                e.payload.clone(),
+                "type",
+                provider_core.support.str_val(e.event_type.clone()),
+            ),
+            "driver",
+            provider_core.support.str_val(e.driver.clone()),
+        ),
+    }
+}
+
+/// Error taxonomy. `tag` is the TS tagged-error `_tag`.
+@derive(std.Show)
+pub struct ProviderAdapterError {
+    pub tag: str,
+    pub message: str,
+    pub detail: str = "",
+    pub cause: Option<std.json.Value> = Option.None,
+}
+
+pub fn error_capabilities(driver: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterCapabilitiesError".clone(),
+        message: "Failed to read ${driver} provider capabilities.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_open_session(driver: str, provider_session_id: str, requires_sign_in: bool, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterOpenSessionError".clone(),
+        message: "Failed to open ${driver} provider session ${provider_session_id}.".clone(),
+        detail: if requires_sign_in { "requires_sign_in".clone() } else { "".clone() },
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_close_session(driver: str, provider_session_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterCloseSessionError".clone(),
+        message: "Failed to close ${driver} provider session ${provider_session_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_resume_thread(driver: str, provider_session_id: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterResumeThreadError".clone(),
+        message: "Failed to resume ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: provider_session_id.clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_thread_in_use(driver: str, provider_thread_id: str, detail: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterThreadInUseError".clone(),
+        message: detail.clone(),
+        detail: detail.clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_resume_unsupported(driver: str, provider_thread_id: str) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderResumeUnsupportedError".clone(),
+        message: "This provider cannot resume without a new message. Send a message to continue.".clone(),
+        detail: "".clone(),
+        cause: .None,
+    }
+}
+
+pub fn error_compaction_unsupported(driver: str, provider_thread_id: str) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderCompactionUnsupportedError".clone(),
+        message: "This provider session cannot compact its conversation.".clone(),
+        detail: "".clone(),
+        cause: .None,
+    }
+}
+
+pub fn error_ensure_thread(driver: str, provider_session_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterEnsureThreadError".clone(),
+        message: "Failed to ensure ${driver} provider thread in session ${provider_session_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_read_thread_snapshot(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterReadThreadSnapshotError".clone(),
+        message: "Failed to read ${driver} provider thread snapshot ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_rollback_thread(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterRollbackThreadError".clone(),
+        message: "Failed to roll back ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_fork_thread(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterForkThreadError".clone(),
+        message: "Failed to fork ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_turn_start(driver: str, thread_id: str, provider_thread_id: str, run_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterTurnStartError".clone(),
+        message: "Failed to start ${driver} provider turn for thread ${thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_steer_unsupported(driver: str, provider_thread_id: str) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterSteerRunUnsupportedError".clone(),
+        message: "This provider cannot steer a running turn.".clone(),
+        detail: "".clone(),
+        cause: .None,
+    }
+}
+
+pub fn error_steer_declined(driver: str, provider_thread_id: str, reason: str) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterSteerDeclinedError".clone(),
+        message: "The provider declined the steer: ${reason}".clone(),
+        detail: reason.clone(),
+        cause: .None,
+    }
+}
+
+pub fn error_steer_run(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterSteerRunError".clone(),
+        message: "Failed to steer ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_interrupt(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterInterruptError".clone(),
+        message: "Failed to interrupt ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_interrupt_timeout(driver: str, provider_thread_id: str) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterInterruptTimeoutError".clone(),
+        message: "Timed out interrupting ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: .None,
+    }
+}
+
+pub fn error_runtime_request_response(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterRuntimeRequestResponseError".clone(),
+        message: "Failed to answer a runtime request for ${driver} provider thread ${provider_thread_id}.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_event_stream(driver: str, provider_thread_id: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterEventStreamError".clone(),
+        message: "The ${driver} provider event stream closed unexpectedly.".clone(),
+        detail: "".clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_protocol(driver: str, provider_thread_id: str, reason: str, detail: str, cause: Option<std.json.Value>) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterProtocolError".clone(),
+        message: "The ${driver} provider sent an invalid protocol message: ${detail}".clone(),
+        detail: reason.clone(),
+        cause: cause.clone(),
+    }
+}
+
+pub fn error_session_stopped(driver: str, provider_session_id: str) -> ProviderAdapterError {
+    ProviderAdapterError {
+        tag: "ProviderAdapterSessionStoppedError".clone(),
+        message: "The ${driver} provider session ${provider_session_id} has stopped.".clone(),
+        detail: "".clone(),
+        cause: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input / output shapes
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct ProviderAdapterOpenSessionInput {
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: ProviderAdapterRuntimePolicy,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterEnsureThreadInput {
+    pub provider_session_id: str,
+    pub thread_id: str,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: ProviderAdapterRuntimePolicy,
+    pub cwd: Option<str> = Option.None,
+    pub title: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterTurnInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub message: ProviderAdapterTurnMessage,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: ProviderAdapterRuntimePolicy,
+    pub app_thread: std.json.Value,
+    pub inline_context_length: u64 = 0u64,
+    pub resume: bool = false,
+    pub restart_continuation_of_run_id: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterResumeTurnInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub message: ProviderAdapterTurnMessage,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: ProviderAdapterRuntimePolicy,
+    pub app_thread: std.json.Value,
+    pub inline_context_length: u64 = 0u64,
+}
+
+pub fn resume_turn_input(input: ProviderAdapterResumeTurnInput) -> ProviderAdapterTurnInput {
+    ProviderAdapterTurnInput {
+        thread_id: input.thread_id.clone(),
+        run_id: input.run_id.clone(),
+        provider_session_id: input.provider_session_id.clone(),
+        provider_thread_id: input.provider_thread_id.clone(),
+        message: input.message.clone(),
+        model_selection: input.model_selection.clone(),
+        runtime_policy: input.runtime_policy.clone(),
+        app_thread: input.app_thread.clone(),
+        inline_context_length: input.inline_context_length,
+        resume: true,
+        restart_continuation_of_run_id: .None,
+    }
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterSteerInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_thread_id: str,
+    pub message: ProviderAdapterTurnMessage,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterInterruptInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_thread_id: str,
+    pub keep_child_turns: bool = false,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterRuntimeRequestResponseInput {
+    pub thread_id: str,
+    pub provider_thread_id: str,
+    pub request_id: str,
+    pub response: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterThreadSnapshot {
+    pub provider_thread: std.json.Value,
+    pub items: Vec<std.json.Value> = [],
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterReadThreadSnapshotInput {
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterRollbackThreadInput {
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub target: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterForkThreadInput {
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub target: Option<std.json.Value> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterPreparedCompaction {
+    pub provider_thread_id: str,
+    pub summary: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterEventSubscription {
+    pub provider_thread_id: str,
+    pub stream_id: str,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterHistoricalContext {
+    pub messages: Vec<std.json.Value> = [],
+    pub context: str = "",
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterMcpTool {
+    pub name: str,
+    pub description: str = "",
+    pub input_schema: std.json.Value = std.json.Value.Null,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterMcpCallToolResult {
+    pub content: Vec<std.json.Value> = [],
+    pub is_error: bool = false,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterMcpSignIn {
+    pub server: str,
+    pub url: str,
+}
+
+@derive(std.Show)
+pub struct ProviderAdapterSubagentOutcome {
+    pub status: str,
+    pub summary: Option<str> = Option.None,
+}
+
+/// Per-session runtime handle returned by `openSession`/`ensureThread`.
+@derive(std.Show)
+pub struct ProviderAdapterSessionRuntime {
+    pub provider_session_id: str = "",
+    pub provider_thread_id: str = "",
+    pub native_thread_id: Option<str> = Option.None,
+    pub events: Vec<ProviderAdapterEvent> = [],
+}
+
+/// The provider adapter service seam (Effect service in TS).
+pub trait ProviderAdapter {
+    fn instance_id(this: Self) -> str
+    fn driver(this: Self) -> str
+    fn checks_version_at_handshake(this: Self) -> bool
+    fn requires_installation_while_running(this: Self) -> bool
+    fn get_capabilities(this: Self) -> Result<std.json.Value, ProviderAdapterError>
+    fn plan_selection_transition(
+        this: Self,
+        input: provider_core.selection_transition.ProviderSelectionTransitionInput,
+    ) -> Result<provider_core.selection_transition.ProviderSelectionTransitionPlan, ProviderAdapterError>
+    fn needs_own_turn(this: Self, input: ProviderAdapterTurnInput) -> bool
+    fn read_steers(this: Self, input: ProviderAdapterSteerInput) -> Vec<str>
+    fn open_session(this: Self, input: ProviderAdapterOpenSessionInput) -> Result<ProviderAdapterSessionRuntime, ProviderAdapterError>
+    fn preload(this: Self) -> ()
+}
+
+/// Minimal adapter used by tests and as a default placeholder.
+@derive(std.Show)
+pub struct StubProviderAdapter {
+    pub instance_id: str,
+    pub driver: str,
+    pub capabilities: std.json.Value = std.json.Value.Null,
+}
+
+impl ProviderAdapter for StubProviderAdapter {
+    fn instance_id(this: Self) -> str { this.instance_id.clone() }
+    fn driver(this: Self) -> str { this.driver.clone() }
+    fn checks_version_at_handshake(this: Self) -> bool { false }
+    fn requires_installation_while_running(this: Self) -> bool { false }
+    fn get_capabilities(this: Self) -> Result<std.json.Value, ProviderAdapterError> {
+        .Ok(this.capabilities.clone())
+    }
+    fn plan_selection_transition(
+        this: Self,
+        input: provider_core.selection_transition.ProviderSelectionTransitionInput,
+    ) -> Result<provider_core.selection_transition.ProviderSelectionTransitionPlan, ProviderAdapterError> {
+        .Ok(provider_core.selection_transition.turn_scoped_selection_transition())
+    }
+    fn needs_own_turn(this: Self, input: ProviderAdapterTurnInput) -> bool { false }
+    fn read_steers(this: Self, input: ProviderAdapterSteerInput) -> Vec<str> { [] }
+    fn open_session(this: Self, input: ProviderAdapterOpenSessionInput) -> Result<ProviderAdapterSessionRuntime, ProviderAdapterError> {
+        .Ok(ProviderAdapterSessionRuntime {
+            provider_session_id: input.provider_session_id.clone(),
+            provider_thread_id: "".clone(),
+            native_thread_id: .None,
+            events: [],
+        })
+    }
+    fn preload(this: Self) -> () { () }
+}

@@ -294,3 +294,214 @@ pub fn max_time(values: Vec<Option<i64>>) -> Option<i64> {
     }
     best
 }
+
+/// UTF-16 code unit length, matching JavaScript string `.length`.
+pub fn utf16_len(text: str) -> u64 {
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let n = contracts.utf8.scalar_len(text.clone(), i)
+        let cp = contracts.utf8.scalar_at(text.clone(), i)
+        units += if cp > 65535u32 { 2u64 } else { 1u64 }
+        i += n
+    }
+    units
+}
+
+fn is_grapheme_extend(cp: u32) -> bool {
+    if cp == 0x200du32 || cp == 0x200cu32 { return true }
+    if cp >= 0xfe00u32 && cp <= 0xfe0fu32 { return true }
+    if cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32 { return true }
+    if cp >= 0xe0020u32 && cp <= 0xe007fu32 { return true }
+    if cp >= 0x0300u32 && cp <= 0x036fu32 { return true }
+    if cp >= 0x1ab0u32 && cp <= 0x1affu32 { return true }
+    if cp >= 0x1dc0u32 && cp <= 0x1dffu32 { return true }
+    if cp >= 0x20d0u32 && cp <= 0x20ffu32 { return true }
+    if cp >= 0xfe20u32 && cp <= 0xfe2fu32 { return true }
+    if cp >= 0x0900u32 && cp <= 0x0903u32 { return true }
+    if cp >= 0x093au32 && cp <= 0x094fu32 { return true }
+    if cp >= 0x0e31u32 && cp <= 0x0e3au32 { return true }
+    if cp >= 0x0e47u32 && cp <= 0x0e4eu32 { return true }
+    false
+}
+
+/// JavaScript `graphemePrefix(text, limit)` over UTF-16 units. Keeps combining marks, ZWJ
+/// sequences and emoji modifiers with their base character; a first cluster larger than the
+/// limit is dropped whole.
+pub fn grapheme_prefix(text: str, limit: u64) -> str {
+    if limit == 0u64 { return "".clone() }
+    if utf16_len(text.clone()) <= limit { return text.clone() }
+    let out: str = ""
+    let units: u64 = 0u64
+    let i: u64 = 0u64
+    let join_next = false
+    while i < text.len() {
+        let n = contracts.utf8.scalar_len(text.clone(), i)
+        let cp = contracts.utf8.scalar_at(text.clone(), i)
+        let size = if cp > 65535u32 { 2u64 } else { 1u64 }
+        let extend = is_grapheme_extend(cp) || join_next
+        if units + size > limit && !extend { break }
+        std.text.push(mut out, text[i..(i + n)].clone())
+        units += size
+        join_next = cp == 0x200du32
+        i += n
+    }
+    out
+}
+
+/// Collapse runs of JS whitespace to single spaces and trim; `undefined`/empty becomes `None`.
+pub fn compact_label(value: Option<str>, max_length: u64) -> Option<str> {
+    let raw = match value {
+        .Some(v) => v.clone(),
+        .None => return .None,
+    }
+    let collapsed: str = ""
+    let pending_space = false
+    let i: u64 = 0u64
+    let started = false
+    while i < raw.len() {
+        let n = contracts.utf8.scalar_len(raw.clone(), i)
+        let cp = contracts.utf8.scalar_at(raw.clone(), i)
+        if contracts.base_schemas.is_js_whitespace(cp) {
+            if started { pending_space = true }
+        } else {
+            if pending_space {
+                std.text.push(mut collapsed, " ".clone())
+                pending_space = false
+            }
+            std.text.push(mut collapsed, raw[i..(i + n)].clone())
+            started = true
+        }
+        i += n
+    }
+    if collapsed.len() == 0u64 { return .None }
+    if utf16_len(collapsed.clone()) <= max_length { return .Some(collapsed) }
+    let prefix = grapheme_prefix(collapsed, max_length - 1u64)
+    .Some("${prefix}…")
+}
+
+/// A bounded label that keeps its id suffix whole whenever it fits.
+pub fn label_with_id(name: Option<str>, fallback: str, suffix: str) -> str {
+    let suffix_len = utf16_len(suffix.clone())
+    let max_len = 160u64
+    if suffix_len + 2u64 > max_len {
+        let full = "${fallback}${suffix}"
+        match compact_label(.Some(full), max_len) {
+            .Some(v) => return v,
+            .None => return fallback.clone(),
+        }
+    }
+    let budget = max_len - suffix_len
+    let chosen = match compact_label(name.clone(), budget) {
+        .Some(v) => v,
+        .None => match compact_label(.Some(fallback.clone()), budget) {
+            .Some(v) => v,
+            .None => fallback.clone(),
+        },
+    }
+    "${chosen}${suffix}"
+}
+
+fn run_end_ms(candidate: std.json.Value) -> i64 {
+    let completed = get(candidate.clone(), "completedAt")
+    match completed {
+        .Some(v) => match parse_time_ms(v) {
+            .Some(ms) => ms,
+            .None => 9_223_372_036_854_775_807i64,
+        },
+        .None => 9_223_372_036_854_775_807i64,
+    }
+}
+
+/// `runRanAfter` from packages/shared/src/orchestrationV2ThreadError.ts.
+pub fn run_ran_after(run: std.json.Value, other: std.json.Value) -> bool {
+    let a = run_end_ms(run.clone())
+    let b = run_end_ms(other.clone())
+    if a == b {
+        (get_i64(run, "ordinal") ?? 0i64) > (get_i64(other, "ordinal") ?? 0i64)
+    } else {
+        a > b
+    }
+}
+
+/// `latestExecutedRun` from packages/shared/src/orchestrationV2ThreadError.ts.
+pub fn latest_executed_run(runs: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let latest: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let status = get_str(run.clone(), "status") ?? ""
+        if status == "queued" { continue }
+        if status == "cancelled" {
+            let started = get(run.clone(), "startedAt")
+            let never_started = match started {
+                .Some(v) => is_null(v),
+                .None => true,
+            }
+            if never_started { continue }
+        }
+        match latest.clone() {
+            .None => latest = .Some(run.clone()),
+            .Some(current) => if run_ran_after(run.clone(), current) { latest = .Some(run.clone()) },
+        }
+    }
+    latest
+}
+
+/// `latestRootProviderFailure` from packages/shared/src/orchestrationV2ThreadError.ts.
+pub fn latest_root_provider_failure(run: Option<std.json.Value>, turn_items: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let source = match run {
+        .Some(r) => r.clone(),
+        .None => return .None,
+    }
+    if (get_str(source.clone(), "status") ?? "") != "failed" { return .None }
+    let run_id = get_str(source.clone(), "id") ?? ""
+    let root_node_id = get(source.clone(), "rootNodeId")
+    let latest: Option<std.json.Value> = .None
+    let latest_updated: i64 = 0i64
+    let latest_ordinal: i64 = 0i64
+    let latest_id: str = ""
+    let has_latest = false
+    for i in 0..turn_items.len() {
+        let item = turn_items[i].clone()
+        if (get_str(item.clone(), "type") ?? "") != "error" { continue }
+        if (get_str(item.clone(), "status") ?? "") != "failed" { continue }
+        if (get_str(item.clone(), "runId") ?? "") != run_id { continue }
+        let node_matches = match root_node_id.clone() {
+            .Some(node) => match get(item.clone(), "nodeId") {
+                .Some(item_node) => json_equal(item_node, node),
+                .None => false,
+            },
+            .None => is_null(get(item.clone(), "nodeId") ?? std.json.Value.Null),
+        }
+        if !node_matches { continue }
+        let updated = parse_time_field(item.clone(), "updatedAt") ?? 0i64
+        let ordinal = get_i64(item.clone(), "ordinal") ?? 0i64
+        let id = get_str(item.clone(), "id") ?? ""
+        if !has_latest || updated > latest_updated || (updated == latest_updated && (ordinal > latest_ordinal || (ordinal == latest_ordinal && id > latest_id))) {
+            latest = .Some(item.clone())
+            latest_updated = updated
+            latest_ordinal = ordinal
+            latest_id = id.clone()
+            has_latest = true
+        }
+    }
+    match latest {
+        .Some(item) => get(item, "failure"),
+        .None => .None,
+    }
+}
+
+/// `subagentHoldsCompletion` from packages/provider-core/src/server/subagentProjection.ts.
+pub fn subagent_holds_completion(task: std.json.Value) -> bool {
+    let status = get_str(task.clone(), "status") ?? ""
+    if contracts.orchestration_v2_pure.is_orchestration_v2_work_active(status.clone()) { return true }
+    if status == "idle" { return false }
+    let delivery = get(task, "completionDelivery")
+    match delivery {
+        .Some(d) => {
+            let state = get_str(d, "state") ?? ""
+            state == "pending" || state == "claimed"
+        },
+        .None => false,
+    }
+}

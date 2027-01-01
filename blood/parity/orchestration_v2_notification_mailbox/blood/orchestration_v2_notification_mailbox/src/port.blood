@@ -1,0 +1,795 @@
+// Blood port for the agnogad unit orchestration_v2_notification_mailbox.
+// Function port: delegatedCompletionText (apps/server/src/orchestration-v2/NotificationMailbox.ts).
+// Self-contained (no workspace deps), mirroring the other parity units. The port reproduces
+// JS `JSON.stringify` over the protocol's decoded values (including type-preserving markers)
+// and the `TypeError` messages V8 raises for null/undefined/BigInt inputs.
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"delegatedCompletionText","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace orchestration_v2_notification_mailbox
+
+// --- JSON helpers ---
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn get_str(v: std.json.Value, key: str) -> Option<str> {
+    match obj_get(v, key) {
+        .Some(item) => match item {
+            .Str { value } => .Some(value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => keys.len() == 1u64 && keys[0] == "$$undefined",
+        _ => false,
+    }
+}
+
+priv fn is_driver_marker(key: str) -> bool {
+    key == "$$undefined" || key == "$$num" || key == "$$bigint" || key == "$$utf16" || key == "$$map" || key == "$$set" || key == "$$date" || key == "$$regexp" || key == "$$bytes" || key == "$$buffer" || key == "$$typed" || key == "$$object"
+}
+
+priv fn marker_key(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && is_driver_marker(keys[0].clone()) {
+                .Some(keys[0].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// --- JS number formatting (same as contracts.canonical_digest.js_number_text) ---
+
+priv fn js_number_text(text: str) -> str {
+    let x: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return "null".clone() }
+    let bits: u64 = x.to_bits()
+    if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { return "null".clone() }
+    if x == 0.0 { return "0".clone() }
+    let neg: bool = x < 0.0
+    let absx: f64 = if neg { 0.0 - x } else { x }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, absx)
+
+    let mant: str = ""
+    let exp_part: str = ""
+    let seen_e: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 0x65u8 {
+            seen_e = true
+        } else if !seen_e {
+            std.text.push(mut mant, raw[i..i + 1u64].clone())
+        } else {
+            std.text.push(mut exp_part, raw[i..i + 1u64].clone())
+        }
+    }
+
+    let digits: str = ""
+    let dot_pos: i64 = -1i64
+    for i in 0..mant.len() {
+        let b: u8 = mant.byte(i)
+        if b == 0x2eu8 {
+            dot_pos = i.to_i64()
+        } else {
+            std.text.push(mut digits, mant[i..i + 1u64].clone())
+        }
+    }
+    let int_digits: i64 = if dot_pos < 0i64 { digits.len().to_i64() } else { dot_pos }
+    let exp_val: i64 = if exp_part.len() == 0u64 {
+        0i64
+    } else {
+        try { std.num.parse_i64(exp_part)? } catch { _ => 0i64 }
+    }
+    let point: i64 = int_digits + exp_val
+
+    let out: str = ""
+    if neg { std.text.push(mut out, "-") }
+    if point >= -5i64 && point <= 21i64 {
+        if point <= 0i64 {
+            std.text.push(mut out, "0.")
+            for _ in 0..(0i64 - point).to_u64() { std.text.push(mut out, "0") }
+            std.text.push(mut out, digits)
+        } else if point >= digits.len().to_i64() {
+            std.text.push(mut out, digits)
+            for _ in 0..(point - digits.len().to_i64()).to_u64() { std.text.push(mut out, "0") }
+        } else {
+            let at: u64 = point.to_u64()
+            std.text.push(mut out, digits[0..at].clone())
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[at..].clone())
+        }
+    } else {
+        std.text.push(mut out, digits[0..1u64].clone())
+        if digits.len() > 1u64 {
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[1..].clone())
+        }
+        let e: i64 = point - 1i64
+        if e >= 0i64 {
+            std.text.push(mut out, "e+")
+            std.text.push(mut out, "${e}")
+        } else {
+            std.text.push(mut out, "e-")
+            std.text.push(mut out, "${0i64 - e}")
+        }
+    }
+    out
+}
+
+// --- JS string quoting (UTF-16 aware, including lone surrogates from $utf16 markers) ---
+
+priv fn push_hex4(mut out: str, n: u32) {
+    let digits = "0123456789abcdef"
+    for sh in [12u32, 8u32, 4u32, 0u32] {
+        let nib: u64 = ((n >> sh) & 0xfu32).to_u64()
+        std.text.push(mut out, digits[nib..nib + 1u64].clone())
+    }
+}
+
+priv fn push_utf8(mut out: str, cp: u32) {
+    std.text.push_scalar(mut out, cp)
+}
+
+priv fn push_quoted_unit(mut out: str, cp: u32) {
+    if cp == 0x22u32 {
+        std.text.push(mut out, "\\\"")
+    } else if cp == 0x5cu32 {
+        std.text.push(mut out, "\\\\")
+    } else if cp == 0x08u32 {
+        std.text.push(mut out, "\\b")
+    } else if cp == 0x09u32 {
+        std.text.push(mut out, "\\t")
+    } else if cp == 0x0au32 {
+        std.text.push(mut out, "\\n")
+    } else if cp == 0x0cu32 {
+        std.text.push(mut out, "\\f")
+    } else if cp == 0x0du32 {
+        std.text.push(mut out, "\\r")
+    } else if cp < 0x20u32 {
+        std.text.push(mut out, "\\u00")
+        let hi: u32 = (cp >> 4u32) & 0xfu32
+        let lo: u32 = cp & 0xfu32
+        let digits = "0123456789abcdef"
+        std.text.push(mut out, digits[hi.to_u64()..hi.to_u64() + 1u64].clone())
+        std.text.push(mut out, digits[lo.to_u64()..lo.to_u64() + 1u64].clone())
+    } else {
+        push_utf8(mut out, cp)
+    }
+}
+
+priv fn utf8_scalar_len(s: str, i: u64) -> u64 {
+    let b: u8 = s.byte(i)
+    if b < 0x80u8 { 1u64 }
+    else if b < 0xe0u8 { 2u64 }
+    else if b < 0xf0u8 { 3u64 }
+    else { 4u64 }
+}
+
+priv fn utf8_scalar_at(s: str, i: u64) -> u32 {
+    let b: u8 = s.byte(i)
+    if b < 0x80u8 { return b.to_u32() }
+    if b < 0xe0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        return (((b & 0x1fu8).to_u32()) << 6u32) | ((b1 & 0x3fu8).to_u32())
+    }
+    if b < 0xf0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        return (((b & 0x0fu8).to_u32()) << 12u32) | (((b1 & 0x3fu8).to_u32()) << 6u32) | ((b2 & 0x3fu8).to_u32())
+    }
+    let b1: u8 = s.byte(i + 1u64)
+    let b2: u8 = s.byte(i + 2u64)
+    let b3: u8 = s.byte(i + 3u64)
+    (((b & 0x07u8).to_u32()) << 18u32) | (((b1 & 0x3fu8).to_u32()) << 12u32) | (((b2 & 0x3fu8).to_u32()) << 6u32) | ((b3 & 0x3fu8).to_u32())
+}
+
+priv fn js_quote_str(s: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let len: u64 = utf8_scalar_len(s, i)
+        let cp: u32 = utf8_scalar_at(s, i)
+        push_quoted_unit(mut out, cp)
+        i = i + len
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+priv fn js_quote_utf16(units: Vec<u32>) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    while i < units.len() {
+        let u: u32 = units[i]
+        if u >= 0xd800u32 && u <= 0xdbffu32 && i + 1u64 < units.len() {
+            let next: u32 = units[i + 1u64]
+            if next >= 0xdc00u32 && next <= 0xdfffu32 {
+                let cp: u32 = 0x10000u32 + ((u - 0xd800u32) << 10u32) + (next - 0xdc00u32)
+                push_utf8(mut out, cp)
+                i = i + 2u64
+                continue
+            }
+        }
+        if u >= 0xd800u32 && u <= 0xdfffu32 {
+            std.text.push(mut out, "\\u")
+            push_hex4(mut out, u)
+        } else {
+            push_quoted_unit(mut out, u)
+        }
+        i = i + 1u64
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+// --- JS JSON.stringify over decoded protocol values ---
+
+priv fn json_stringify(value: std.json.Value) -> Result<str, str> {
+    match value {
+        .Null => .Ok("null".clone()),
+        .Bool { value: b } => if b { .Ok("true".clone()) } else { .Ok("false".clone()) },
+        .Number { value: n } => .Ok(js_number_text(n.text)),
+        .Str { value: s } => .Ok(js_quote_str(s)),
+        .List { items } => {
+            let out: str = "["
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                if is_undefined_marker(items[i].clone()) {
+                    std.text.push(mut out, "null")
+                } else {
+                    match json_stringify(items[i].clone()) {
+                        .Ok(text) => std.text.push(mut out, text),
+                        .Err(message) => return .Err(message),
+                    }
+                }
+            }
+            std.text.push(mut out, "]")
+            .Ok(out)
+        },
+        .Object { .. } => {
+            match marker_key(value.clone()) {
+                .Some(kind) => json_stringify_marker(value.clone(), kind),
+                .None => json_stringify_plain(value.clone()),
+            }
+        },
+    }
+}
+
+priv fn array_index(key: str) -> Option<u64> {
+    if key.len() == 0u64 { return .None }
+    if key.len() > 1u64 && key.byte(0u64) == 48u8 { return .None }
+    let value: u64 = 0u64
+    for i in 0..key.len() {
+        let b: u8 = key.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        if value >= 4_294_967_295u64 { return .None }
+    }
+    .Some(value)
+}
+
+/// Own-property enumeration order of JS objects: array-index keys first in ascending numeric
+/// order, then the remaining string keys in insertion order.
+priv fn json_stringify_plain(value: std.json.Value) -> Result<str, str> {
+    match value {
+        .Object { keys, values } => {
+            let numeric: Vec<(u64, str, std.json.Value)> = []
+            let other: Vec<(str, std.json.Value)> = []
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if is_undefined_marker(values[i].clone()) { continue }
+                match array_index(keys[i].clone()) {
+                    .Some(index) => numeric.push((index, keys[i].clone(), values[i].clone())),
+                    .None => other.push((keys[i].clone(), values[i].clone())),
+                }
+            }
+            numeric.sort_by { a, b => {
+                if a.0 < b.0 { return .Less }
+                if a.0 > b.0 { return .Greater }
+                .Equal
+            } }
+            let out: str = "{"
+            let first: bool = true
+            for entry in numeric.clone() {
+                if !first { std.text.push(mut out, ",") }
+                first = false
+                std.text.push(mut out, js_quote_str(entry.1.clone()))
+                std.text.push(mut out, ":")
+                match json_stringify(entry.2.clone()) {
+                    .Ok(text) => std.text.push(mut out, text),
+                    .Err(message) => return .Err(message),
+                }
+            }
+            for entry in other.clone() {
+                if !first { std.text.push(mut out, ",") }
+                first = false
+                std.text.push(mut out, js_quote_str(entry.0.clone()))
+                std.text.push(mut out, ":")
+                match json_stringify(entry.1.clone()) {
+                    .Ok(text) => std.text.push(mut out, text),
+                    .Err(message) => return .Err(message),
+                }
+            }
+            std.text.push(mut out, "}")
+            .Ok(out)
+        },
+        _ => .Ok("{}".clone()),
+    }
+}
+
+priv fn json_stringify_unwrapped(inner: std.json.Value) -> Result<str, str> {
+    match inner {
+        .Object { .. } => json_stringify_plain(inner.clone()),
+        .List { items } => {
+            let out: str = "{"
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, js_quote_str("${i}"))
+                std.text.push(mut out, ":")
+                match json_stringify(items[i].clone()) {
+                    .Ok(text) => std.text.push(mut out, text),
+                    .Err(message) => return .Err(message),
+                }
+            }
+            std.text.push(mut out, "}")
+            .Ok(out)
+        },
+        .Str { value: s } => {
+            let out: str = "{"
+            let i: u64 = 0u64
+            let idx: u64 = 0u64
+            while i < s.len() {
+                let len: u64 = utf8_scalar_len(s, i)
+                let cp: u32 = utf8_scalar_at(s, i)
+                if idx > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, js_quote_str("${idx}"))
+                std.text.push(mut out, ":")
+                std.text.push(mut out, js_quote_str(s[i..i + len].clone()))
+                idx = idx + 1u64
+                i = i + len
+            }
+            std.text.push(mut out, "}")
+            .Ok(out)
+        },
+        _ => .Ok("{}".clone()),
+    }
+}
+
+priv fn list_of_u32(v: std.json.Value) -> Vec<u32> {
+    let out: Vec<u32> = []
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items[i].clone() {
+                    .Number { value: n } => {
+                        let x: f64 = try { std.num.parse_f64(n.text)? } catch { std.Malformed { .. } => 0.0 }
+                        out.push(x.to_u32())
+                    },
+                    _ => out.push(0u32),
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn number_text_of(v: std.json.Value) -> str {
+    match v {
+        .Number { value: n } => js_number_text(n.text),
+        .Bool { value: b } => if b { "1".clone() } else { "0".clone() },
+        .Str { value: s } => {
+            let x: f64 = try { std.num.parse_f64(s.clone())? } catch { _ => return "null".clone() }
+            let bits: u64 = x.to_bits()
+            if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { return "null".clone() }
+            js_number_text("${x}")
+        },
+        .Object { .. } => match marker_key(v.clone()) {
+            .Some(kind) => if kind == "$$num" {
+                match get_str(v.clone(), "$$num") {
+                    .Some(text) => if text == "NaN" || text == "Infinity" || text == "-Infinity" { "null".clone() } else if text == "-0" { "0".clone() } else { js_number_text(text) },
+                    .None => "null".clone(),
+                }
+            } else {
+                "null".clone()
+            },
+            .None => "null".clone(),
+        },
+        _ => "0".clone(),
+    }
+}
+
+priv fn byte_of(v: std.json.Value) -> u64 {
+    match v {
+        .Number { value: n } => {
+            let x: f64 = try { std.num.parse_f64(n.text)? } catch { std.Malformed { .. } => 0.0 }
+            if x.is_nan() || x.is_infinite() { return 0u64 }
+            let t: i64 = x.trunc().to_i64()
+            let m: i64 = t % 256i64
+            if m < 0i64 { (m + 256i64).to_u64() } else { m.to_u64() }
+        },
+        .Bool { value: b } => if b { 1u64 } else { 0u64 },
+        .Str { value: s } => {
+            let x: f64 = try { std.num.parse_f64(s.clone())? } catch { _ => return 0u64 }
+            if x.is_nan() || x.is_infinite() { return 0u64 }
+            let t: i64 = x.trunc().to_i64()
+            let m: i64 = t % 256i64
+            if m < 0i64 { (m + 256i64).to_u64() } else { m.to_u64() }
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn stringify_number_keys(items: Vec<u64>) -> str {
+    let out: str = "{"
+    for i in 0..items.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, js_quote_str("${i}"))
+        std.text.push(mut out, ":")
+        std.text.push(mut out, "${items[i]}")
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+priv fn stringify_typed_keys(v: std.json.Value) -> Result<str, str> {
+    let out: str = "{"
+    match obj_get(v, "values") {
+        .Some(list) => match list {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if i > 0u64 { std.text.push(mut out, ",") }
+                    std.text.push(mut out, js_quote_str("${i}"))
+                    std.text.push(mut out, ":")
+                    std.text.push(mut out, number_text_of(items[i].clone()))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    std.text.push(mut out, "}")
+    .Ok(out)
+}
+
+priv fn json_stringify_marker(value: std.json.Value, kind: str) -> Result<str, str> {
+    if kind == "$$object" {
+        let inner: std.json.Value = obj_get(value.clone(), "$$object") ?? std.json.Value.Null
+        return json_stringify_unwrapped(inner)
+    }
+    if kind == "$$undefined" {
+        return .Ok("null".clone())
+    }
+    if kind == "$$num" {
+        let text: str = get_str(value.clone(), "$$num") ?? ""
+        if text == "NaN" || text == "Infinity" || text == "-Infinity" { return .Ok("null".clone()) }
+        if text == "-0" { return .Ok("0".clone()) }
+        return .Ok(js_number_text(text))
+    }
+    if kind == "$$bigint" {
+        return .Err("Do not know how to serialize a BigInt".clone())
+    }
+    if kind == "$$utf16" {
+        let units: Vec<u32> = list_of_u32(obj_get(value.clone(), "$$utf16") ?? std.json.Value.Null)
+        return .Ok(js_quote_utf16(units))
+    }
+    if kind == "$$map" || kind == "$$set" || kind == "$$regexp" {
+        return .Ok("{}".clone())
+    }
+    if kind == "$$date" {
+        let text: str = get_str(value.clone(), "$$date") ?? "Invalid"
+        if text == "Invalid" { return .Ok("null".clone()) }
+        if text.len() >= 20u64 && (text.byte(4u64) == 45u8) && (text.byte(7u64) == 45u8) && text.byte(10u64) == 84u8 {
+            return .Ok(js_quote_str(text))
+        }
+        return .Ok("null".clone())
+    }
+    if kind == "$$bytes" {
+        let inner: std.json.Value = obj_get(value.clone(), "$$bytes") ?? std.json.Value.Null
+        let bytes: Vec<u64> = []
+        match inner {
+            .Str { value: s } => {
+                let i: u64 = 0u64
+                while i < s.len() {
+                    let len: u64 = utf8_scalar_len(s, i)
+                    let cp: u32 = utf8_scalar_at(s, i)
+                    if cp >= 48u32 && cp <= 57u32 {
+                        bytes.push((cp - 48u32).to_u64())
+                    } else {
+                        bytes.push(0u64)
+                    }
+                    i = i + len
+                }
+            },
+            .List { items } => {
+                for i in 0..items.len() { bytes.push(byte_of(items[i].clone())) }
+            },
+            _ => {},
+        }
+        return .Ok(stringify_number_keys(bytes))
+    }
+    if kind == "$$buffer" {
+        let inner: std.json.Value = obj_get(value.clone(), "$$buffer") ?? std.json.Value.Null
+        let bytes: Vec<u64> = []
+        match inner {
+            .List { items } => {
+                for i in 0..items.len() { bytes.push(byte_of(items[i].clone())) }
+            },
+            .Str { value: s } => {
+                let i: u64 = 0u64
+                while i < s.len() {
+                    let len: u64 = utf8_scalar_len(s, i)
+                    let cp: u32 = utf8_scalar_at(s, i)
+                    let tmp: str = ""
+                    push_utf8(mut tmp, cp)
+                    for j in 0..tmp.len() { bytes.push(tmp.byte(j).to_u64()) }
+                    i = i + len
+                }
+            },
+            _ => {},
+        }
+        let out: str = "{\"type\":\"Buffer\",\"data\":["
+        for i in 0..bytes.len() {
+            if i > 0u64 { std.text.push(mut out, ",") }
+            std.text.push(mut out, "${bytes[i]}")
+        }
+        std.text.push(mut out, "]}")
+        return .Ok(out)
+    }
+    if kind == "$$typed" {
+        let inner: std.json.Value = obj_get(value.clone(), "$$typed") ?? std.json.Value.Null
+        return stringify_typed_keys(inner)
+    }
+    .Ok("{}".clone())
+}
+
+// --- delegatedCompletionText port ---
+
+priv fn length_is_one(v: std.json.Value) -> bool {
+    match v {
+        .Number { value: n } => {
+            let x: f64 = try { std.num.parse_f64(n.text)? } catch { std.Malformed { .. } => return false }
+            x == 1.0
+        },
+        .Object { .. } => match marker_key(v.clone()) {
+            .Some(kind) => if kind == "$$num" {
+                match get_str(v.clone(), "$$num") {
+                    .Some(text) => {
+                        if text == "NaN" || text == "Infinity" || text == "-Infinity" || text == "-0" { false }
+                        else {
+                            let x: f64 = try { std.num.parse_f64(text)? } catch { _ => return false }
+                            x == 1.0
+                        }
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            },
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn single_task_text(task_id: Option<std.json.Value>) -> Result<str, str> {
+    let body: str = match task_id {
+        .None => "{}".clone(),
+        .Some(v) => {
+            if is_undefined_marker(v.clone()) {
+                "{}".clone()
+            } else {
+                match json_stringify(v) {
+                    .Ok(text) => "{\"taskId\":${text}}",
+                    .Err(message) => return .Err(message),
+                }
+            }
+        },
+    }
+    .Ok("Delegated task finished. Read the result with task_status ${body}")
+}
+
+priv fn utf16_length(s: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let len: u64 = utf8_scalar_len(s, i)
+        let cp: u32 = utf8_scalar_at(s, i)
+        if cp > 0xffffu32 { count = count + 2u64 } else { count = count + 1u64 }
+        i = i + len
+    }
+    count
+}
+
+/// Port of NotificationMailbox.delegatedCompletionText.
+pub fn delegated_completion_text(arg0: std.json.Value) -> Result<str, str> {
+    match arg0.clone() {
+        .Null => return .Err("Cannot read properties of null (reading 'length')".clone()),
+        .List { items } => {
+            if items.len() == 1u64 {
+                return single_task_text(.Some(items[0].clone()))
+            }
+            match json_stringify(arg0.clone()) {
+                .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                .Err(message) => return .Err(message),
+            }
+        },
+        .Str { value: s } => {
+            if utf16_length(s.clone()) == 1u64 {
+                return single_task_text(.Some(arg0.clone()))
+            }
+            match json_stringify(arg0.clone()) {
+                .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                .Err(message) => return .Err(message),
+            }
+        },
+        .Object { keys, values } => {
+            match marker_key(arg0.clone()) {
+                .Some(kind) => {
+                    if kind == "$$undefined" {
+                        return .Err("Cannot read properties of undefined (reading 'length')".clone())
+                    }
+                    if kind == "$$utf16" {
+                        let units: Vec<u32> = list_of_u32(obj_get(arg0.clone(), "$$utf16") ?? std.json.Value.Null)
+                        if units.len() == 1u64 {
+                            return single_task_text(.Some(arg0.clone()))
+                        }
+                    }
+                    if kind == "$$object" {
+                        let inner: std.json.Value = obj_get(arg0.clone(), "$$object") ?? std.json.Value.Null
+                        match inner {
+                            .Object { keys: inner_keys, values: inner_values } => {
+                                let n: u64 = std.num.min<u64>(inner_keys.len(), inner_values.len())
+                                for i in 0..n {
+                                    if inner_keys[i] == "length" && length_is_one(inner_values[i].clone()) {
+                                        let task: Option<std.json.Value> = .None
+                                        for j in 0..n {
+                                            if inner_keys[j] == "0" {
+                                                task = .Some(inner_values[j].clone())
+                                            }
+                                        }
+                                        return single_task_text(task)
+                                    }
+                                }
+                                match json_stringify_unwrapped(inner) {
+                                    .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                                    .Err(message) => return .Err(message),
+                                }
+                            },
+                            _ => {
+                                match json_stringify(arg0.clone()) {
+                                    .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                                    .Err(message) => return .Err(message),
+                                }
+                            },
+                        }
+                    }
+                    match json_stringify(arg0.clone()) {
+                        .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                        .Err(message) => return .Err(message),
+                    }
+                },
+                .None => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        if keys[i] == "length" && length_is_one(values[i].clone()) {
+                            let task: Option<std.json.Value> = .None
+                            for j in 0..n {
+                                if keys[j] == "0" {
+                                    task = .Some(values[j].clone())
+                                }
+                            }
+                            return single_task_text(task)
+                        }
+                    }
+                    match json_stringify(arg0.clone()) {
+                        .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                        .Err(message) => return .Err(message),
+                    }
+                },
+            }
+        },
+        _ => {
+            match json_stringify(arg0.clone()) {
+                .Ok(body) => return .Ok("Delegated tasks finished. Call task_status once per taskId in ${body}"),
+                .Err(message) => return .Err(message),
+            }
+        },
+    }
+}
+
+priv fn undefined_marker() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("$$undefined", std.json.Value.Bool { value: true })
+    obj.finish()
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let fn_name: str = match get_str(request.clone(), "fn") {
+        .Some(name) => if name.len() > 0u64 { name } else { "delegatedCompletionText".clone() },
+        .None => "delegatedCompletionText".clone(),
+    }
+    if fn_name != "delegatedCompletionText" {
+        return response_err("TypeError", "function '${fn_name}' not found")
+    }
+    let arg0: std.json.Value = match obj_get(request.clone(), "args") {
+        .Some(args) => match args {
+            .Null => std.json.object().finish(),
+            .List { items } => if items.len() > 0u64 { items[0].clone() } else { undefined_marker() },
+            _ => return response_err("BadRequest", "args must be an array"),
+        },
+        .None => undefined_marker(),
+    }
+    match delegated_completion_text(arg0) {
+        .Ok(text) => response_ok(str_value(text)),
+        .Err(message) => response_err("TypeError", message),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "response envelope" {
+    let request = std.json.Value.parse("{\"fn\":\"delegatedCompletionText\",\"args\":[[\"task:child\"]]}")?
+    let response = handle(request)
+    let ok = try { response.get("ok")?.as_bool() ?? false } catch { _ => false }
+    assert ok
+}

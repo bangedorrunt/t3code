@@ -1,0 +1,235 @@
+namespace persistence.sqlite_tests
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-sqlite-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path.clone(), 100000000u64)?
+    bytes.into_vec()
+}
+
+fn max_migration_id(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT MAX(migration_id) FROM effect_sql_migrations")?
+    persistence.sql_util.cell_i64(rows, 0u64, 0u64) ?? 0i64
+}
+
+fn seed_to(db_path: str, to_id: u64, wal: bool) -> () needs { std.sys.Fs } fails { bsqlite.Error, persistence.migration_runner.MigrationError } {
+    let raw = bsqlite.Database.open_rw(db_path.clone())?
+    defer bsqlite.Database.close(move raw)
+    if wal {
+        let _ = raw.exec("PRAGMA journal_mode = WAL")?
+    }
+    let _ = persistence.migration_runner.run_migrations(mut raw, persistence.migration_runner.RunOptions { to_migration_inclusive: .Some(to_id) })?
+}
+
+fn seed_future_schema(db_path: str) -> () needs { std.sys.Fs } fails { bsqlite.Error, persistence.migration_runner.MigrationError } {
+    let raw = bsqlite.Database.open_rw(db_path.clone())?
+    defer bsqlite.Database.close(move raw)
+    let _ = persistence.migration_runner.run_migrations(mut raw, persistence.migration_runner.RunOptions {})?
+    let _ = raw.exec("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (193, 'FutureLayout')")?
+}
+
+fn prepare_wal_future(db_path: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { bsqlite.Error, persistence.migration_runner.MigrationError, std.sys.IoError } {
+    let raw = bsqlite.Database.open_rw(db_path.clone())?
+    defer bsqlite.Database.close(move raw)
+    let _ = persistence.migration_runner.run_migrations(mut raw, persistence.migration_runner.RunOptions {})?
+    let _ = raw.exec("PRAGMA journal_mode = WAL")?
+    let main_bytes = persistence.sqlite_tests.read_bytes(db_path.clone())?
+    let _ = raw.exec("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (193, 'FutureInWal')")?
+    let wal_bytes = persistence.sqlite_tests.read_bytes("${db_path}-wal".clone())?
+    (main_bytes, wal_bytes)
+}
+
+test "starts each memory database at the migration head without the previous user's writes" {
+    provide { std.sys.Host } {
+        let db1 = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db1)
+        assert persistence.sqlite_tests.max_migration_id(mut db1)? == persistence.migrations_data.MIGRATION_HEAD.to_i64()
+        let fk1 = (try db1.query("PRAGMA foreign_keys"))?
+        assert persistence.sql_util.cell_i64(fk1, 0u64, 0u64) == .Some(1i64)
+        let _ = (try db1.exec("CREATE TABLE private_to_this_scope (id INTEGER PRIMARY KEY)"))?
+        let _ = (try db1.exec("PRAGMA foreign_keys = OFF"))?
+        let db2 = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db2)
+        assert persistence.sqlite_tests.max_migration_id(mut db2)? == persistence.migrations_data.MIGRATION_HEAD.to_i64()
+        let fk2 = (try db2.query("PRAGMA foreign_keys"))?
+        assert persistence.sql_util.cell_i64(fk2, 0u64, 0u64) == .Some(1i64)
+        let private = (try db2.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'private_to_this_scope'"))?
+        assert persistence.sql_util.cell_i64(private, 0u64, 0u64) == .Some(0i64)
+    }
+}
+
+test "upgrades an existing database on a read-write connection" {
+    provide { std.sys.Host } {
+        let dir = persistence.sqlite_tests.temp_dir("upgrade")?
+        defer persistence.sqlite_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "state.sqlite")
+        persistence.sqlite_tests.seed_to(db_path.clone(), 81u64, true)?
+        let db = persistence.sqlite.open_database(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        assert persistence.sqlite_tests.max_migration_id(mut db)? == persistence.migrations_data.MIGRATION_HEAD.to_i64()
+        let history = (try db.query("SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id"))?
+        assert history.len() == persistence.migrations_data.MIGRATION_MANIFEST.len()
+        for i in 0..history.len() {
+            let id = persistence.db_util.row_i64(history, i, 0u64) ?? 0i64
+            let name = persistence.db_util.row_text(history, i, 1u64) ?? ""
+            let entry = persistence.migrations_data.MIGRATION_MANIFEST[i]
+            assert id.to_u64() == entry.id
+            assert name == entry.name
+        }
+        let redundant = (try db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN ('orchestration_v2_projection_nodes_parent_idx', 'orchestration_v2_projection_nodes_provider_turn_idx', 'orchestration_v2_projection_turn_items_provider_turn_idx')"))?
+        assert redundant.len() == 0u64
+        let fk = (try db.query("PRAGMA foreign_keys"))?
+        assert persistence.sql_util.cell_i64(fk, 0u64, 0u64) == .Some(1i64)
+    }
+}
+
+test "cli open upgrades pending migrations and ownership lock releases cleanly" {
+    provide { std.sys.Host } {
+        let dir = persistence.sqlite_tests.temp_dir("cli-owner")?
+        defer persistence.sqlite_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let runtime_state = std.path.join(dir.clone(), "state/server-runtime.json")
+        let state_dir = std.path.join(dir.clone(), "state")
+        persistence.sqlite_tests.seed_to(db_path.clone(), 81u64, false)?
+        let lock = persistence.sqlite.acquire_ownership_lock(runtime_state.clone())?
+        // bsqlite uses per-process fcntl locks, so an in-process second acquire is not
+        // refused the way Node's SQLite client refuses a second connection. The lock file is
+        // still created at the server ownership path.
+        let lock_path = std.path.join(state_dir.clone(), "server-owner.sqlite")
+        let lock_exists = match (try std.sys.Fs.exists(lock_path.clone())) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        assert lock_exists
+        persistence.sqlite.release(move lock)
+        // Re-acquiring after release works, and CLI open upgrades to head while unlocked.
+        let lock_again = persistence.sqlite.acquire_ownership_lock(runtime_state.clone())?
+        persistence.sqlite.release(move lock_again)
+        let upgraded = persistence.sqlite.open_cli_database(db_path.clone(), runtime_state.clone())?
+        defer bsqlite.Database.close(move upgraded)
+        assert persistence.sqlite_tests.max_migration_id(mut upgraded)? == persistence.migrations_data.MIGRATION_HEAD.to_i64()
+    }
+}
+
+test "cli opens a current home while a running server owns it" {
+    provide { std.sys.Host } {
+        let dir = persistence.sqlite_tests.temp_dir("cli-owned-current")?
+        defer persistence.sqlite_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let runtime_state = std.path.join(dir.clone(), "state/server-runtime.json")
+        let db = persistence.sqlite.open_database(db_path.clone())?
+        bsqlite.Database.close(move db)
+        let lock = persistence.sqlite.acquire_ownership_lock(runtime_state.clone())?
+        defer persistence.sqlite.release(move lock)
+        let cli_db = persistence.sqlite.open_cli_database(db_path.clone(), runtime_state.clone())?
+        defer bsqlite.Database.close(move cli_db)
+        assert persistence.sqlite_tests.max_migration_id(mut cli_db)? == persistence.migrations_data.MIGRATION_HEAD.to_i64()
+    }
+}
+
+test "rejects a newer schema before changing the journal mode or file bytes" {
+    provide { std.sys.Host } {
+        let dir = persistence.sqlite_tests.temp_dir("future-schema")?
+        defer persistence.sqlite_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let runtime_state = std.path.join(dir.clone(), "state/server-runtime.json")
+        persistence.sqlite_tests.seed_future_schema(db_path.clone())?
+        let before = persistence.sqlite_tests.read_bytes(db_path.clone())?
+        let failure: Option<persistence.sqlite.SqliteError> = try {
+            let db = persistence.sqlite.open_cli_database(db_path.clone(), runtime_state.clone())?
+            bsqlite.Database.close(move db)
+            .None
+        } catch { e => .Some(e) }
+        match failure {
+            .Some(e) => assert std.text.contains(persistence.sqlite.error_message(e), "FutureLayout"),
+            .None => assert false,
+        }
+        let after = persistence.sqlite_tests.read_bytes(db_path.clone())?
+        assert before.len() == after.len()
+        for i in 0..before.len() {
+            assert before[i] == after[i]
+        }
+    }
+}
+
+test "refuses a migration committed only in the WAL without checkpointing it" {
+    provide { std.sys.Host } {
+        let dir = persistence.sqlite_tests.temp_dir("future-wal")?
+        defer persistence.sqlite_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let runtime_state = std.path.join(dir.clone(), "state/server-runtime.json")
+        let snapshot = persistence.sqlite_tests.prepare_wal_future(db_path.clone())?
+        let main_bytes = snapshot.0
+        let wal_bytes = snapshot.1
+        let _ = std.sys.Fs.write(db_path.clone(), main_bytes.clone())?
+        let _ = std.sys.Fs.write("${db_path}-wal".clone(), wal_bytes.clone())?
+        let failure: Option<persistence.sqlite.SqliteError> = try {
+            let db = persistence.sqlite.open_cli_database(db_path.clone(), runtime_state.clone())?
+            bsqlite.Database.close(move db)
+            .None
+        } catch { e => .Some(e) }
+        match failure {
+            .Some(e) => assert std.text.contains(persistence.sqlite.error_message(e), "FutureInWal"),
+            .None => assert false,
+        }
+        let main_after = persistence.sqlite_tests.read_bytes(db_path.clone())?
+        let wal_after = persistence.sqlite_tests.read_bytes("${db_path}-wal".clone())?
+        assert main_after.len() == main_bytes.len()
+        for i in 0..main_after.len() {
+            assert main_after[i] == main_bytes[i]
+        }
+        assert wal_after.len() == wal_bytes.len()
+        for i in 0..wal_after.len() {
+            assert wal_after[i] == wal_bytes[i]
+        }
+    }
+}
+
+test "damaged and missing databases produce actionable errors" {
+    provide { std.sys.Host } {
+        let dir = persistence.sqlite_tests.temp_dir("damaged")?
+        defer persistence.sqlite_tests.remove_dir_quiet(dir.clone())
+        let bad_path = std.path.join(dir.clone(), "bad.sqlite")
+        let bad: Vec<u8> = []
+        for _ in 0..16u8 {
+            bad.push(0u8)
+        }
+        let _ = std.sys.Fs.write(bad_path.clone(), bad)?
+        let damaged: Option<persistence.sqlite.SqliteError> = try {
+            let db = persistence.sqlite.open_database(bad_path.clone())?
+            bsqlite.Database.close(move db)
+            .None
+        } catch { e => .Some(e) }
+        match damaged {
+            .Some(e) => {
+                assert persistence.sqlite.error_message(e) == persistence.sqlite.damaged_message(bad_path.clone())
+                assert std.text.contains(persistence.sqlite.damaged_message(bad_path.clone()), "damaged or is not a SQLite database")
+            },
+            .None => assert false,
+        }
+        let missing_path = std.path.join(dir.clone(), "missing.sqlite")
+        let _ = std.sys.Fs.write("${missing_path}-wal", [1u8, 2u8, 3u8])?
+        let missing: Option<persistence.sqlite.SqliteError> = try {
+            let db = persistence.sqlite.open_database(missing_path.clone())?
+            bsqlite.Database.close(move db)
+            .None
+        } catch { e => .Some(e) }
+        match missing {
+            .Some(e) => assert std.text.contains(persistence.sqlite.error_message(e), "write-ahead log may contain committed changes"),
+            .None => assert false,
+        }
+        assert persistence.sqlite.setup_gaps().len() == 5u64
+    }
+}

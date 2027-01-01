@@ -1,0 +1,209 @@
+namespace persistence.database_storage
+
+/// Matches DatabaseStorage.ts reclaim pacing constants.
+pub const RECLAIM_PAGES_PER_PASS: u64 = 1024
+pub const BACKLOG_CACHE_KIB: u64 = 16 * 1024
+pub const RECLAIM_MIN_BATCH_SIZE: u64 = 4
+pub const RECLAIM_MAX_BATCH_SIZE: u64 = 64
+pub const RECLAIM_BATCH_TARGET_MS: f64 = 4.0
+pub const RECLAIM_PASS_BUDGET_NANOS: u64 = 1_000_000_000
+pub const RECLAIM_MAX_INTERVAL_MINUTES: i64 = 4
+pub const RECLAIM_REST_FACTOR: f64 = 3.0
+pub const COMPACTION_INTERVAL_MS: i64 = 6 * 60 * 60 * 1000
+pub const MIN_BYTES_TO_PRUNE_STEPS: u64 = 1024 * 1024 * 1024
+pub const DATABASE_COMPACTION_RECOMMENDED_BYTES: u64 = 1024 * 1024 * 1024
+
+pub struct DatabaseStorageStatus {
+    database_bytes: u64,
+    reclaimable_bytes: u64,
+    incremental_vacuum_enabled: bool,
+    compact_command: str,
+    can_reclaim: Option<bool>,
+    can_reclaim_incremental: Option<bool>,
+    reclaim_failure: Option<str>,
+}
+
+@derive(std.Show)
+pub struct ReclaimError {
+    reason: str,
+}
+
+pub fn error_message(e: ReclaimError) -> str {
+    e.reason.clone()
+}
+
+pub struct ReclaimOutcome {
+    freed_pages: u64,
+    stopped_at_limit: bool,
+    used_vacuum: bool,
+}
+
+pub fn format_gib(bytes: f64) -> str {
+    "${std.text.fmt_f64_fixed(bytes / 1073741824.0, 1u64)} GiB"
+}
+
+pub fn is_backlog(free_pages: u64, page_size: u64) -> bool {
+    free_pages * page_size >= DATABASE_COMPACTION_RECOMMENDED_BYTES
+}
+
+pub fn reclaim_limit_pages(free_pages: u64, backlog: bool) -> u64 {
+    if backlog {
+        free_pages
+    } else if free_pages < RECLAIM_PAGES_PER_PASS {
+        free_pages
+    } else {
+        RECLAIM_PAGES_PER_PASS
+    }
+}
+
+pub fn next_reclaim_interval_minutes(interval_minutes: i64, reached_limit: bool) -> i64 {
+    if reached_limit {
+        let doubled: i64 = interval_minutes * 2i64
+        if doubled > RECLAIM_MAX_INTERVAL_MINUTES {
+            RECLAIM_MAX_INTERVAL_MINUTES
+        } else {
+            doubled
+        }
+    } else {
+        1i64
+    }
+}
+
+/// Grow a batch only while it holds the writer briefly; shrink when a batch runs past target.
+pub fn next_batch_size(batch_size: u64, held_ms: f64, backlog: bool) -> u64 {
+    if !backlog && held_ms < RECLAIM_BATCH_TARGET_MS / 2.0 {
+        let doubled: u64 = batch_size * 2u64
+        if doubled > RECLAIM_MAX_BATCH_SIZE {
+            RECLAIM_MAX_BATCH_SIZE
+        } else {
+            doubled
+        }
+    } else if held_ms > RECLAIM_BATCH_TARGET_MS {
+        let halved: u64 = batch_size / 2u64
+        if halved < RECLAIM_MIN_BATCH_SIZE {
+            RECLAIM_MIN_BATCH_SIZE
+        } else {
+            halved
+        }
+    } else {
+        batch_size
+    }
+}
+
+pub fn reclaim_rest_ms(held_ms: f64) -> f64 {
+    let rested: f64 = held_ms * RECLAIM_REST_FACTOR
+    if rested < 2.0 {
+        2.0
+    } else {
+        rested
+    }
+}
+
+pub fn wal_over_limit(wal_bytes: u64) -> bool {
+    wal_bytes > persistence.sqlite.WAL_SIZE_LIMIT_BYTES
+}
+
+fn put_bool(mut o: contracts.json_value.Obj, key: str, value: bool) {
+    contracts.json_value.Obj.set(mut o, key.clone(), std.json.Value.Bool { value: value })
+}
+
+fn put_u64(mut o: contracts.json_value.Obj, key: str, value: u64) {
+    contracts.json_value.Obj.set(mut o, key.clone(), std.json.Value.Number { value: std.json.Number { text: "${value}" } })
+}
+
+pub fn status_to_json(status: DatabaseStorageStatus) -> std.json.Value {
+    let o = contracts.json_value.Obj.new()
+    persistence.database_storage.put_u64(mut o, "databaseBytes".clone(), status.database_bytes)
+    persistence.database_storage.put_u64(mut o, "reclaimableBytes".clone(), status.reclaimable_bytes)
+    persistence.database_storage.put_bool(mut o, "incrementalVacuumEnabled".clone(), status.incremental_vacuum_enabled)
+    contracts.json_value.Obj.set(mut o, "compactCommand".clone(), contracts.json_value.str_value(status.compact_command.clone()))
+    match status.can_reclaim {
+        .Some(value) => persistence.database_storage.put_bool(mut o, "canReclaim".clone(), value),
+        .None => (),
+    }
+    match status.can_reclaim_incremental {
+        .Some(value) => persistence.database_storage.put_bool(mut o, "canReclaimIncremental".clone(), value),
+        .None => (),
+    }
+    match status.reclaim_failure {
+        .Some(value) => contracts.json_value.Obj.set(mut o, "reclaimFailure".clone(), contracts.json_value.str_value(value)),
+        .None => (),
+    }
+    contracts.json_value.Obj.to_value(o)
+}
+
+/// Refusal rules from DatabaseStorage.requestReclaim before touching the filesystem.
+pub fn request_reclaim_refusal(
+    restart_available: bool,
+    pending_available: bool,
+    opened_file: bool,
+    auto_vacuum: i64,
+    reclaimable_bytes: u64,
+    recommended_bytes: u64,
+    compact_command: str,
+) -> Option<ReclaimError> {
+    if !restart_available || !pending_available || !opened_file {
+        return .Some(ReclaimError { reason: "Stop T3 Code on this machine, then run: ${compact_command}" })
+    }
+    if auto_vacuum != 0i64 && reclaimable_bytes < recommended_bytes {
+        return .Some(ReclaimError { reason: "Less than 1 GiB is left to reclaim. This database shrinks on its own.".clone() })
+    }
+    .None
+}
+
+pub fn reclaim_space_reason(needed_bytes: u64, free_bytes: u64) -> str {
+    "Reclaiming needs ${format_gib(needed_bytes.to_f64())} of free disk space on this machine. ${format_gib(free_bytes.to_f64())} is free."
+}
+
+/// Mirrors requestReclaim's mapError: disk-space errors become the reclaim reason, everything
+/// else asks the user to retry.
+pub fn map_maintenance_error(e: persistence.database_maintenance.MaintenanceError) -> ReclaimError {
+    match e {
+        .DiskSpaceCheck { .. } => ReclaimError { reason: persistence.database_maintenance.error_message(e) },
+        .InsufficientSpace { needed_bytes, free_bytes, .. } => {
+            if needed_bytes < 0i64 || free_bytes < 0i64 {
+                ReclaimError { reason: "Could not prepare the repair. Try again.".clone() }
+            } else {
+                ReclaimError { reason: persistence.database_storage.reclaim_space_reason(needed_bytes.to_u64(), free_bytes.to_u64()) }
+            }
+        },
+        _ => ReclaimError { reason: "Could not prepare the repair. Try again.".clone() },
+    }
+}
+
+fn freelist_count(mut db: bsqlite.Database) -> Result<u64, ReclaimError> needs { std.sys.Fs } {
+    let rows = match (try db.query("PRAGMA freelist_count")) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(ReclaimError { reason: "Could not read freelist_count: ${e}" }),
+    }
+    match persistence.sql_util.cell_i64(rows, 0u64, 0u64) {
+        .Some(value) => if value < 0i64 { .Ok(0u64) } else { .Ok(value.to_u64()) },
+        .None => .Err(ReclaimError { reason: "Missing freelist_count".clone() }),
+    }
+}
+
+/// Online reclaim for incremental auto_vacuum databases. bsqlite 0.0.28 refuses
+/// `PRAGMA incremental_vacuum`, so an enabled database falls back to a single VACUUM that
+/// returns all free pages at once. A non-incremental database is a no-op, as in TS.
+pub fn reclaim_online(mut db: bsqlite.Database, auto_vacuum: i64) -> Result<ReclaimOutcome, ReclaimError> needs { std.sys.Fs } {
+    if auto_vacuum != 2i64 {
+        return .Ok(ReclaimOutcome { freed_pages: 0u64, stopped_at_limit: false, used_vacuum: false })
+    }
+    let before = match persistence.database_storage.freelist_count(mut db) {
+        .Ok(value) => value,
+        .Err(detail) => return .Err(detail),
+    }
+    if before == 0u64 {
+        return .Ok(ReclaimOutcome { freed_pages: 0u64, stopped_at_limit: false, used_vacuum: false })
+    }
+    match (try db.exec("VACUUM")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(ReclaimError { reason: "VACUUM failed: ${e}" }),
+    }
+    let after = match persistence.database_storage.freelist_count(mut db) {
+        .Ok(value) => value,
+        .Err(detail) => return .Err(detail),
+    }
+    let freed: u64 = if before > after { before - after } else { 0u64 }
+    .Ok(ReclaimOutcome { freed_pages: freed, stopped_at_limit: false, used_vacuum: true })
+}

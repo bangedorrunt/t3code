@@ -1,0 +1,165 @@
+namespace persistence.initialize_v2_database
+
+@derive(std.Show)
+pub enum InitError {
+    Import { source_path: str, destination_path: str, cause: str }
+    Migration { error: persistence.migration_runner.MigrationError }
+}
+
+pub fn error_message(e: InitError) -> str {
+    match e {
+        .Import { source_path, destination_path, .. } => "Could not copy the V1 database at ${source_path} to ${destination_path}. The V1 database has not been migrated.",
+        .Migration { error } => persistence.migration_runner.error_message(error),
+    }
+}
+
+fn is_alnum(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+/// True for `.v2-import-<6 alnum>` legacy copies; PID-tagged copies from other live processes
+/// are left alone because Blood 0.0.28 exposes no process-liveness probe here.
+fn is_legacy_copy(name: str) -> bool {
+    let prefix = ".v2-import-"
+    if name.len != prefix.len + 6u64 {
+        return false
+    }
+    if !std.text.starts_with(name.clone(), prefix.clone()) {
+        return false
+    }
+    for i in prefix.len..name.len {
+        if !persistence.initialize_v2_database.is_alnum(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn remove_abandoned_copies(directory: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(directory.clone())) {
+        .Ok(entries) => {
+            for entry in entries {
+                if persistence.initialize_v2_database.is_legacy_copy(entry.name.clone()) {
+                    let path = std.path.join(directory.clone(), entry.name.clone())
+                    match (try std.sys.Fs.remove_tree(path)) {
+                        .Ok(_) => (),
+                        .Err(_) => (),
+                    }
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+fn snapshot_copy(mut src: bsqlite.Database, mut dst: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let master = src.query("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid")?
+    let tables: Vec<str> = []
+    let later: Vec<str> = []
+    for i in 0..master.len() {
+        let kind = persistence.sql_util.cell_text(master, i, 0u64) ?? ""
+        let name = persistence.sql_util.cell_text(master, i, 1u64) ?? ""
+        let sql = persistence.sql_util.cell_text(master, i, 2u64) ?? ""
+        if std.text.starts_with(name.clone(), "sqlite_") {
+            continue
+        }
+        if kind == "table" {
+            let _ = dst.exec(sql.clone())?
+            tables.push(name.clone())
+        } else if kind == "index" || kind == "trigger" || kind == "view" {
+            later.push(sql.clone())
+        }
+    }
+    for name in tables {
+        let _ = persistence.test_support.copy_table_rows(mut dst, mut src, name.clone())?
+    }
+    for sql in later {
+        let _ = dst.exec(sql.clone())?
+    }
+    if master.len() == 0u64 {
+        let _ = dst.exec("CREATE TABLE __t3_snapshot_placeholder (id INTEGER PRIMARY KEY)")?
+        let _ = dst.exec("DROP TABLE __t3_snapshot_placeholder")?
+    }
+    let _ = dst.exec("VACUUM")?
+}
+
+fn snapshot_database(source_path: str, snapshot_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let src = match (try bsqlite.Database.open(source_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("${e}"),
+    }
+    defer bsqlite.Database.close(move src)
+    let dst = match (try bsqlite.Database.open_rw(snapshot_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => return .Err("${e}"),
+    }
+    defer bsqlite.Database.close(move dst)
+    match (try persistence.initialize_v2_database.snapshot_copy(mut src, mut dst)) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("${e}"),
+    }
+}
+
+/// Port of initializeV2Database: snapshots a legacy `state.sqlite` beside a missing
+/// `statev2.sqlite`, checks the snapshot, then publishes it by hard link. Existing V2 state is
+/// never replaced. bsqlite cannot write `auto_vacuum = INCREMENTAL`; the snapshot is a logical
+/// copy compacted with VACUUM (auto_vacuum stays 0).
+pub fn initialize_v2_database(destination_path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { persistence.initialize_v2_database.InitError } {
+    let directory: str = match (try std.path.parent(destination_path.clone())) {
+        .Ok(p) => if p.len == 0u64 { ".".clone() } else { p },
+        .Err(_) => ".".clone(),
+    }
+    persistence.initialize_v2_database.remove_abandoned_copies(directory.clone())
+    let destination_exists: bool = match (try std.sys.Fs.exists(destination_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => fail InitError.Import { source_path: std.path.join(directory.clone(), "state.sqlite"), destination_path: destination_path.clone(), cause: "${e}" },
+    }
+    if destination_exists {
+        return ()
+    }
+    let source_path = std.path.join(directory.clone(), "state.sqlite")
+    let source_exists: bool = match (try std.sys.Fs.exists(source_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => fail InitError.Import { source_path: source_path.clone(), destination_path: destination_path.clone(), cause: "${e}" },
+    }
+    if !source_exists {
+        return ()
+    }
+    match persistence.database_migration_head.missing_database_error(destination_path.clone()) {
+        .Some(error) => fail InitError.Migration { error },
+        .None => (),
+    }
+    let suffix = match (try persistence.db_util.random_hex(3u64)) {
+        .Ok(v) => v,
+        .Err(e) => fail InitError.Import { source_path: source_path.clone(), destination_path: destination_path.clone(), cause: "${e}" },
+    }
+    let temp_dir = std.path.join(directory.clone(), ".v2-import-${suffix}")
+    match (try std.sys.Fs.make_dir_all(temp_dir.clone())) {
+        .Ok(_) => (),
+        .Err(e) => fail InitError.Import { source_path: source_path.clone(), destination_path: destination_path.clone(), cause: "${e}" },
+    }
+    defer match (try std.sys.Fs.remove_tree(temp_dir.clone())) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let snapshot_path = std.path.join(temp_dir.clone(), "snapshot.sqlite")
+    match persistence.initialize_v2_database.snapshot_database(source_path.clone(), snapshot_path.clone()) {
+        .Ok(_) => (),
+        .Err(cause) => fail InitError.Import { source_path: source_path.clone(), destination_path: destination_path.clone(), cause },
+    }
+    match (try persistence.sqlite.check_database_file(snapshot_path.clone())) {
+        .Ok(_) => (),
+        .Err(.Migration { error }) => fail InitError.Migration { error },
+        .Err(other) => fail InitError.Import { source_path: source_path.clone(), destination_path: destination_path.clone(), cause: persistence.sqlite.error_message(other) },
+    }
+    let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(snapshot_path.clone()), std.path.OsPath.from_str(destination_path.clone()))
+    match linked {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e.kind is .Exists {
+                return ()
+            }
+            fail InitError.Import { source_path: source_path.clone(), destination_path: destination_path.clone(), cause: "${e}" }
+        },
+    }
+}

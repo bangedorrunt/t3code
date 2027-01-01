@@ -1,0 +1,312 @@
+namespace orchestration_v2.shell_stream
+
+// Port of the pure classification, coalescing and resume-planning subset of
+// apps/server/src/orchestration-v2/ShellStream.ts used by ShellChangeLog and the shell resume
+// path. The live stream/effect wiring is deferred; `plan_shell_resume` takes a
+// ShellResumeStore seam mirroring the EventStore methods it reads.
+
+pub const SHELL_EVENT_BATCH_SIZE: u64 = 512u64
+pub const SHELL_RESUME_MAX_GAP: i64 = 1_000i64
+pub const SHELL_REPLAY_PAYLOAD_BUDGET_BYTES: i64 = 8_388_608i64
+pub const SHELL_RESUME_MAX_CHANGED_ROWS: u64 = 50u64
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn is_project_event(stored: std.json.Value) -> bool {
+    orchestration_v2.support.has_key(stored, "aggregateKind")
+}
+
+fn is_thread_event(stored: std.json.Value) -> bool {
+    !orchestration_v2.support.has_key(stored, "aggregateKind") && orchestration_v2.support.has_key(stored, "event")
+}
+
+/// A mutable set of subagent thread ids used to filter transcript updates, matching the
+/// `Set<string>` the TS shell path passes through replay and the live tail.
+pub struct ShellThreadFilter {
+    pub ids: Vec<str>,
+}
+
+pub fn ShellThreadFilter.new(ids: Vec<str>) -> ShellThreadFilter {
+    ShellThreadFilter { ids: ids.clone() }
+}
+
+pub fn ShellThreadFilter.contains(this: ShellThreadFilter, thread_id: str) -> bool {
+    this.ids.contains(thread_id)
+}
+
+pub fn ShellThreadFilter.add(mut this: ShellThreadFilter, thread_id: str) {
+    if !this.ids.contains(thread_id.clone()) {
+        this.ids.push(thread_id.clone())
+    }
+}
+
+/// Events that cannot change any field of OrchestrationV2ThreadShell.
+pub fn is_non_shell_thread_event(event: std.json.Value) -> bool {
+    let event_type = jstr(event.clone(), "type")
+    let payload = jget(event.clone(), "payload")
+    if event_type == "message.updated" {
+        return jstr(payload, "role") != "user"
+    }
+    if event_type == "node.updated" {
+        let run_id = orchestration_v2.support.get(payload.clone(), "runId")
+        let run_is_null = match run_id {
+            .Some(v) => orchestration_v2.support.is_null(v),
+            .None => false,
+        }
+        return jstr(payload, "kind") != "root_turn" || !run_is_null
+    }
+    if event_type == "provider-turn.updated" { return true }
+    if event_type == "plan.updated" {
+        return jstr(payload, "kind") != "proposed_plan"
+    }
+    false
+}
+
+/// Transcript updates a subagent's shell row skips.
+pub fn is_subagent_transcript_event(event: std.json.Value) -> bool {
+    if is_non_shell_thread_event(event.clone()) { return true }
+    let event_type = jstr(event.clone(), "type")
+    if event_type == "turn-item.updated" {
+        let payload = jget(event, "payload")
+        let item_type = jstr(payload, "type")
+        return !(item_type == "secret_request" || item_type == "link_request" || item_type == "user_message")
+    }
+    if event_type == "message.updated" { return true }
+    false
+}
+
+/// Focused subagents and streaming transcript deltas skip full shell rebuilds.
+pub fn should_publish_shell_application_event(stored: std.json.Value, mut filter: ShellThreadFilter) -> bool {
+    if is_project_event(stored.clone()) { return true }
+    let event = jget(stored.clone(), "event")
+    let event_type = jstr(event.clone(), "type")
+    let thread_id = jstr(event.clone(), "threadId")
+    if event_type == "thread.created" {
+        let lineage = jget(event.clone(), "payload")
+        let lineage = jget(lineage, "lineage")
+        if jstr(lineage, "relationshipToParent") == "subagent" {
+            filter.add(thread_id.clone())
+        }
+        return true
+    }
+    if event_type == "thread.deleted" {
+        return true
+    }
+    if is_non_shell_thread_event(event.clone()) { return false }
+    !(filter.contains(thread_id) && is_subagent_transcript_event(event))
+}
+
+fn is_acknowledged_event(event_type: str) -> bool {
+    event_type == "thread.settled"
+        || event_type == "thread.unsettled"
+        || event_type == "thread.snoozed"
+        || event_type == "thread.unsnoozed"
+        || event_type == "thread.auto-settle-set"
+        || event_type == "thread.pinned"
+        || event_type == "thread.unpinned"
+        || event_type == "thread.pin-reordered"
+        || event_type == "thread.active-reordered"
+        || event_type == "thread.model-selection-updated"
+        || event_type == "thread.provider-switched"
+}
+
+/// Shell updates refetch an aggregate; drop transcript bodies before retaining an event.
+pub fn to_shell_application_event(stored: std.json.Value) -> std.json.Value {
+    if is_project_event(stored.clone()) {
+        let o = std.json.object()
+        o.push("aggregateKind", strv(jstr(stored.clone(), "aggregateKind")))
+        o.push("aggregateId", strv(jstr(stored.clone(), "aggregateId")))
+        o.push("type", strv(jstr(stored.clone(), "type")))
+        o.push("sequence", orchestration_v2.support.int_val(orchestration_v2.support.get_i64(stored, "sequence") ?? 0i64))
+        return o.finish()
+    }
+    let event = jget(stored.clone(), "event")
+    let event_type = jstr(event.clone(), "type")
+    let thread = std.json.object()
+    thread.push("threadId", strv(jstr(event, "threadId")))
+    let o = std.json.object()
+    o.push("sequence", orchestration_v2.support.int_val(orchestration_v2.support.get_i64(stored, "sequence") ?? 0i64))
+    o.push("event", thread.finish())
+    if is_acknowledged_event(event_type) {
+        o.push("acknowledgesCommand", std.json.Value.parse("true") ?? std.json.Value.Null)
+    }
+    o.finish()
+}
+
+fn sequence_of(value: std.json.Value) -> i64 {
+    orchestration_v2.support.get_i64(value, "sequence") ?? 0i64
+}
+
+fn by_sequence(left: std.json.Value, right: std.json.Value) -> std.Ordering {
+    let a = sequence_of(left)
+    let b = sequence_of(right)
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+pub fn coalesce_shell_application_events(events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let keys: Vec<str> = []
+    let latest: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let stored = events[i].clone()
+        let key = if is_project_event(stored.clone()) {
+            "project:${jstr(stored.clone(), "aggregateId")}"
+        } else {
+            "thread:${jstr(jget(stored.clone(), "event"), "threadId")}"
+        }
+        let found: Option<u64> = .None
+        for j in 0..keys.len() {
+            if keys[j] == key {
+                found = .Some(j)
+                break
+            }
+        }
+        let next = match found {
+            .Some(index) => {
+                let previous = latest[index].clone()
+                if orchestration_v2.support.get_bool(previous, "acknowledgesCommand") ?? false {
+                    set(stored, "acknowledgesCommand", std.json.Value.parse("true") ?? std.json.Value.Null)
+                } else {
+                    stored
+                }
+            },
+            .None => stored,
+        }
+        match found {
+            .Some(index) => latest[index] = next,
+            .None => {
+                keys.push(key)
+                latest.push(next)
+            },
+        }
+    }
+    let out = latest
+    out.sort_by { a, b => by_sequence(a, b) }
+    out
+}
+
+pub struct ReplayStats {
+    pub event_count: i64,
+    pub raw_payload_bytes: i64,
+}
+
+/// The EventStore methods `planShellResume` reads; persistence plugs in behind this trait.
+pub trait ShellResumeStore {
+    fn holds_cursor(this: Self, sequence: u64, event_log_id: Option<str>) -> bool
+    fn pruned_through_sequence(this: Self) -> i64
+    fn get_replay_stats(this: Self, after_sequence: i64, through_sequence: i64) -> ReplayStats
+    fn shell_changes_after(this: Self, after_sequence: i64) -> Option<std.json.Value>
+}
+
+fn snapshot_plan() -> std.json.Value {
+    orchestration_v2.support.obj_with([("kind", strv("snapshot"))])
+}
+
+fn events_plan(through_sequence: i64) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("kind", strv("events")),
+        ("throughSequence", orchestration_v2.support.int_val(through_sequence)),
+    ])
+}
+
+fn changes_plan(changes: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", strv("changes"))
+    let through = orchestration_v2.support.get_i64(changes.clone(), "throughSequence") ?? 0i64
+    o.push("throughSequence", orchestration_v2.support.int_val(through))
+    o.push("changes", orchestration_v2.support.list_val(orchestration_v2.support.get_list(changes, "changes")))
+    o.finish()
+}
+
+fn sendable_shell_changes<T: ShellResumeStore>(
+    store: T,
+    after_sequence: i64,
+    active_subagent_ids: Vec<str>,
+) -> Option<std.json.Value> {
+    let found = match store.shell_changes_after(after_sequence) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let changes = orchestration_v2.support.get_list(found.clone(), "changes")
+    if changes.len() <= SHELL_RESUME_MAX_CHANGED_ROWS { return .Some(found) }
+    let transcript_only: Vec<str> = []
+    for i in 0..changes.len() {
+        let change = changes[i].clone()
+        if is_project_event(change.clone()) { continue }
+        let subagent_seq = orchestration_v2.support.get_i64(change.clone(), "subagentSequence") ?? 0i64
+        if subagent_seq > after_sequence { continue }
+        transcript_only.push(jstr(change, "threadId"))
+    }
+    let sent_rows = changes.len() - transcript_only.len()
+    if sent_rows > SHELL_RESUME_MAX_CHANGED_ROWS { return .None }
+    let other_rows: u64 = 0u64
+    for i in 0..transcript_only.len() {
+        if !active_subagent_ids.contains(transcript_only[i].clone()) {
+            other_rows += 1u64
+        }
+    }
+    if sent_rows + other_rows > SHELL_RESUME_MAX_CHANGED_ROWS { return .None }
+    .Some(found)
+}
+
+/// Plans a shell resume from a cursor: replay events, read changed rows, or take a snapshot.
+pub fn plan_shell_resume<T: ShellResumeStore>(
+    store: T,
+    after_sequence: i64,
+    head_sequence: i64,
+    active_subagent_ids: Vec<str>,
+    event_log_id: Option<str>,
+) -> std.json.Value {
+    let after_u = if after_sequence < 0i64 { 0u64 } else { after_sequence.to_u64() }
+    if !store.holds_cursor(after_u, event_log_id.clone()) {
+        return snapshot_plan()
+    }
+    if after_sequence == head_sequence {
+        return events_plan(head_sequence)
+    }
+    let replay_gap = head_sequence - after_sequence
+    if replay_gap < 0i64 { return snapshot_plan() }
+    if replay_gap <= SHELL_EVENT_BATCH_SIZE.to_i64() {
+        match sendable_shell_changes(store, after_sequence, active_subagent_ids.clone()) {
+            .Some(changes) => {
+                let through = orchestration_v2.support.get_i64(changes.clone(), "throughSequence") ?? 0i64
+                if through == head_sequence {
+                    return changes_plan(changes)
+                }
+            },
+            .None => (),
+        }
+    }
+    if replay_gap <= SHELL_RESUME_MAX_GAP && after_sequence >= store.pruned_through_sequence() {
+        let stats = store.get_replay_stats(after_sequence, head_sequence)
+        if stats.raw_payload_bytes <= SHELL_REPLAY_PAYLOAD_BUDGET_BYTES {
+            return events_plan(head_sequence)
+        }
+    }
+    match sendable_shell_changes(store, after_sequence, active_subagent_ids) {
+        .Some(changes) => {
+            let through = orchestration_v2.support.get_i64(changes.clone(), "throughSequence") ?? 0i64
+            if through < head_sequence { return snapshot_plan() }
+            changes_plan(changes)
+        },
+        .None => snapshot_plan(),
+    }
+}

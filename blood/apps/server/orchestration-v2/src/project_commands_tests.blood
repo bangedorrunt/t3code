@@ -1,0 +1,146 @@
+namespace orchestration_v2.project_commands_tests
+
+// Ported from apps/server/src/orchestration-v2/ProjectCommands.test.ts.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn row(overrides_json: str) -> std.json.Value {
+    let base = "{\"projectId\":\"project-scripts\",\"title\":\"Scripts\",\"workspaceRoot\":\"/tmp/scripts\",\"defaultModelSelection\":null,\"defaultThreadEnvMode\":null,\"hasCustomTitle\":false,\"autoPull\":false,\"faviconPath\":null,\"projectIcon\":null,\"scripts\":[],\"trackedFolders\":[],\"pinnedAt\":null,\"archivedAt\":null,\"createdAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"deletedAt\":null}"
+    let parsed = parse(base)
+    if overrides_json == "" { return parsed }
+    let overrides = orchestration_v2.support.as_list(parse(overrides_json))
+    let out = parsed
+    for i in 0..overrides.len() {
+        let entry = orchestration_v2.support.as_list(overrides[i].clone())
+        let key = orchestration_v2.support.as_str(entry[0].clone()) ?? ""
+        out = orchestration_v2.support.set_key(out, key, entry[1].clone())
+    }
+    out
+}
+
+fn plan(command: std.json.Value, project: Option<std.json.Value>, owner: Option<std.json.Value>) -> Result<std.json.Value, orchestration_v2.project_commands.ProjectCommandRejection> {
+    orchestration_v2.project_commands.plan_project_command(command, project, owner, "event:planned", 1_767_225_600_000i64)
+}
+
+fn payload_of(result: Result<std.json.Value, orchestration_v2.project_commands.ProjectCommandRejection>) -> std.json.Value {
+    match result {
+        .Ok(event) => orchestration_v2.support.get(event.clone(), "payload") ?? std.json.Value.Null,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+fn failure_of(result: Result<std.json.Value, orchestration_v2.project_commands.ProjectCommandRejection>) -> orchestration_v2.project_commands.ProjectCommandRejection {
+    match result {
+        .Ok(_) => orchestration_v2.project_commands.ProjectCommandRejection {
+            tag: "no-failure".clone(), command_type: "".clone(), detail: "".clone(), project_id: "".clone(), workspace_root: "".clone(), conflicting_project_id: "".clone(), message: "".clone(),
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+fn ok_payload(result: Result<std.json.Value, orchestration_v2.project_commands.ProjectCommandRejection>) -> bool {
+    match result {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "keeps the first pin and archive time, and clears both on undo" {
+    let update = parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-organize\",\"projectId\":\"project-scripts\",\"pinned\":true,\"archived\":true}")
+    let created = payload_of(plan(update.clone(), .Some(row("")), .None))
+    assert orchestration_v2.support.get_str(created.clone(), "pinnedAt") == .Some("2026-01-01T00:00:00.000Z")
+    assert orchestration_v2.support.get_str(created, "archivedAt") == .Some("2026-01-01T00:00:00.000Z")
+
+    let organized = row("[[\"pinnedAt\",\"2025-12-01T00:00:00.000Z\"],[\"archivedAt\",\"2025-12-01T00:00:00.000Z\"]]")
+    let kept = payload_of(plan(update.clone(), .Some(organized.clone()), .None))
+    assert orchestration_v2.support.get_str(kept.clone(), "pinnedAt") == .Some("2025-12-01T00:00:00.000Z")
+    assert orchestration_v2.support.get_str(kept, "archivedAt") == .Some("2025-12-01T00:00:00.000Z")
+
+    let undo = parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-organize\",\"projectId\":\"project-scripts\",\"pinned\":false,\"archived\":false}")
+    let cleared = payload_of(plan(undo, .Some(organized.clone()), .None))
+    assert orchestration_v2.support.is_null(orchestration_v2.support.get(cleared.clone(), "pinnedAt") ?? std.json.Value.Null)
+    assert orchestration_v2.support.is_null(orchestration_v2.support.get(cleared, "archivedAt") ?? std.json.Value.Null)
+
+    let untouched = parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-organize\",\"projectId\":\"project-scripts\"}")
+    let payload = payload_of(plan(untouched, .Some(organized), .None))
+    assert orchestration_v2.support.get(payload.clone(), "pinnedAt").is_none()
+    assert orchestration_v2.support.get(payload, "archivedAt").is_none()
+}
+
+test "rejects a workspace root held by another active project" {
+    let owner = row("[[\"projectId\",\"project-existing\"],[\"workspaceRoot\",\"/tmp/project\"]]")
+    let create = failure_of(plan(parse("{\"type\":\"project.create\",\"commandId\":\"cmd-duplicate-root\",\"projectId\":\"project-duplicate-root\",\"title\":\"Duplicate\",\"workspaceRoot\":\"/tmp/project\"}"), .None, .Some(owner.clone())))
+    assert create.tag == "ProjectWorkspaceConflictError"
+    assert create.message == "Active project 'project-existing' already exists for workspace root '/tmp/project'."
+    let moved = failure_of(plan(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-move-root\",\"projectId\":\"project-scripts\",\"workspaceRoot\":\"/tmp/project\"}"), .Some(row("")), .Some(owner.clone())))
+    assert moved.tag == "ProjectWorkspaceConflictError"
+    // Re-saving the same project's own root is not a conflict.
+    let same = plan(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-same-root\",\"projectId\":\"project-existing\",\"workspaceRoot\":\"/tmp/project\"}"), .Some(owner.clone()), .Some(owner))
+    assert ok_payload(same)
+}
+
+test "requires the project to exist, and to be absent on create" {
+    let create = parse("{\"type\":\"project.create\",\"commandId\":\"cmd-create-twice\",\"projectId\":\"project-scripts\",\"title\":\"Twice\",\"workspaceRoot\":\"/tmp/twice\"}")
+    assert failure_of(plan(create.clone(), .Some(row("")), .None)).message.contains("cannot be created twice")
+    let deleted = row("[[\"deletedAt\",\"2026-01-01T00:00:00.000Z\"]]")
+    assert failure_of(plan(create.clone(), .Some(deleted.clone()), .None)).message.contains("cannot be created twice")
+
+    let update = parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-missing\",\"projectId\":\"project-scripts\"}")
+    let remove = parse("{\"type\":\"project.delete\",\"commandId\":\"cmd-missing\",\"projectId\":\"project-scripts\"}")
+    assert failure_of(plan(update.clone(), .None, .None)).tag == "ProjectCommandMissingProjectError"
+    assert failure_of(plan(update, .Some(deleted.clone()), .None)).tag == "ProjectCommandMissingProjectError"
+    assert failure_of(plan(remove.clone(), .None, .None)).tag == "ProjectCommandMissingProjectError"
+    assert failure_of(plan(remove, .Some(deleted), .None)).tag == "ProjectCommandMissingProjectError"
+}
+
+fn save_roles(scripts_json: str) -> bool {
+    let scripts = parse(scripts_json)
+    let create = orchestration_v2.support.set_key(parse("{\"type\":\"project.create\",\"commandId\":\"cmd-roles\",\"projectId\":\"project-scripts\",\"title\":\"Roles\",\"workspaceRoot\":\"/tmp/scripts\"}"), "scripts", scripts.clone())
+    let update = orchestration_v2.support.set_key(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-roles\",\"projectId\":\"project-scripts\"}"), "scripts", scripts)
+    ok_payload(plan(create, .None, .None)) && ok_payload(plan(update, .Some(row("")), .None))
+}
+
+test "refuses a second setup or settle action" {
+    let setup = "[{\"id\":\"install\",\"name\":\"install\",\"command\":\"install\",\"icon\":\"play\",\"runOnWorktreeCreate\":true},{\"id\":\"skills\",\"name\":\"skills\",\"command\":\"skills\",\"icon\":\"play\",\"runOnWorktreeCreate\":true}]"
+    let settle = "[{\"id\":\"clean\",\"name\":\"clean\",\"command\":\"clean\",\"icon\":\"play\",\"runOnWorktreeCreate\":false,\"runOnSettle\":true},{\"id\":\"prune\",\"name\":\"prune\",\"command\":\"prune\",\"icon\":\"play\",\"runOnWorktreeCreate\":false,\"runOnSettle\":true}]"
+    let mixed = "[{\"id\":\"install\",\"name\":\"install\",\"command\":\"install\",\"icon\":\"play\",\"runOnWorktreeCreate\":true},{\"id\":\"clean\",\"name\":\"clean\",\"command\":\"clean\",\"icon\":\"play\",\"runOnWorktreeCreate\":false,\"runOnSettle\":true}]"
+    assert !save_roles(setup)
+    assert !save_roles(settle)
+    assert save_roles(mixed)
+
+    let create = orchestration_v2.support.set_key(parse("{\"type\":\"project.create\",\"commandId\":\"cmd-roles\",\"projectId\":\"project-scripts\",\"title\":\"Roles\",\"workspaceRoot\":\"/tmp/scripts\"}"), "scripts", parse(setup))
+    let failure = failure_of(plan(create, .None, .None))
+    assert failure.message.contains("only one action that runs on worktree creation")
+    let update = orchestration_v2.support.set_key(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-roles\",\"projectId\":\"project-scripts\"}"), "scripts", parse(settle))
+    let settle_failure = failure_of(plan(update, .Some(row("")), .None))
+    assert settle_failure.message.contains("only one action that runs on settle")
+}
+
+test "validates script ids, monograms, and delete payloads" {
+    let bad_create = orchestration_v2.support.set_key(parse("{\"type\":\"project.create\",\"commandId\":\"cmd-bad\",\"projectId\":\"project-scripts\",\"title\":\"Bad\",\"workspaceRoot\":\"/tmp/bad\"}"), "scripts", parse("[{\"id\":\"Bad_ID\",\"name\":\"x\",\"command\":\"x\",\"icon\":\"play\",\"runOnWorktreeCreate\":false}]"))
+    let bad = failure_of(plan(bad_create, .None, .None))
+    assert bad.tag == "ProjectCommandInvariantError"
+    assert bad.message.contains("Script IDs must be 1-24 lowercase letters, digits or hyphens, starting with a letter or digit (got 6 characters).")
+    // Persisted invalid ids may be edited or removed.
+    let existing = row("[[\"scripts\",[{\"id\":\"Bad_ID\",\"name\":\"x\",\"command\":\"x\",\"icon\":\"play\",\"runOnWorktreeCreate\":false}]]]")
+    let update = orchestration_v2.support.set_key(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-keep\",\"projectId\":\"project-scripts\"}"), "scripts", parse("[{\"id\":\"Bad_ID\",\"name\":\"x\",\"command\":\"x\",\"icon\":\"play\",\"runOnWorktreeCreate\":false}]"))
+    assert ok_payload(plan(update, .Some(existing), .None))
+
+    let monogram_ok = orchestration_v2.support.set_key(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-icon\",\"projectId\":\"project-scripts\"}"), "projectIcon", parse("{\"kind\":\"monogram\",\"text\":\"AB\",\"color\":\"blue\"}"))
+    assert ok_payload(plan(monogram_ok, .Some(row("")), .None))
+    let monogram_bad = orchestration_v2.support.set_key(parse("{\"type\":\"project.meta.update\",\"commandId\":\"cmd-icon\",\"projectId\":\"project-scripts\"}"), "projectIcon", parse("{\"kind\":\"monogram\",\"text\":\"ABC\",\"color\":\"blue\"}"))
+    assert failure_of(plan(monogram_bad, .Some(row("")), .None)).message.contains("at most two characters")
+
+    let deleted = plan(parse("{\"type\":\"project.delete\",\"commandId\":\"cmd-delete\",\"projectId\":\"project-scripts\"}"), .Some(row("")), .None)
+    match deleted {
+        .Ok(event) => {
+            assert orchestration_v2.support.get_str(event.clone(), "type") == .Some("project.deleted")
+            assert orchestration_v2.support.get_str(event.clone(), "aggregateKind") == .Some("project")
+            let payload = orchestration_v2.support.get(event, "payload") ?? std.json.Value.Null
+            assert orchestration_v2.support.get_str(payload, "deletedAt") == .Some("2026-01-01T00:00:00.000Z")
+        },
+        .Err(_) => assert false,
+    }
+}

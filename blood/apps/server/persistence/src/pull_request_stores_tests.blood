@@ -1,0 +1,144 @@
+namespace persistence.pull_request_stores_tests
+
+fn base_scope() -> persistence.pull_request_files_viewed.Scope {
+    persistence.pull_request_files_viewed.Scope {
+        provider: "github".clone(),
+        host: "github.com".clone(),
+        repository: "acme/app".clone(),
+        number: 42i64,
+        viewer: "alice".clone(),
+    }
+}
+
+test "files viewed set, update, unview, ordering, and scope isolation" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let s = base_scope()
+        persistence.pull_request_files_viewed.set(mut db, persistence.pull_request_files_viewed.SetInput {
+            provider: "github".clone(),
+            host: "github.com".clone(),
+            repository: "acme/app".clone(),
+            number: 42i64,
+            viewer: "alice".clone(),
+            files: [
+                persistence.pull_request_files_viewed.FileInput { path: "b.ts".clone(), revision: .Some("rev-1".clone()), viewed: true },
+                persistence.pull_request_files_viewed.FileInput { path: "a.ts".clone(), revision: .None, viewed: true },
+            ],
+            viewed_at: "2026-06-20T00:00:00.000Z".clone(),
+        })?
+        let page = persistence.pull_request_files_viewed.list(mut db, s.clone())?
+        assert !page.truncated
+        assert page.files.len() == 2
+        assert page.files[0].path == "a.ts"
+        assert page.files[0].revision is .None
+        assert page.files[1].path == "b.ts"
+        assert page.files[1].revision == .Some("rev-1")
+        persistence.pull_request_files_viewed.set(mut db, persistence.pull_request_files_viewed.SetInput {
+            provider: "github".clone(),
+            host: "github.com".clone(),
+            repository: "acme/app".clone(),
+            number: 42i64,
+            viewer: "alice".clone(),
+            files: [
+                persistence.pull_request_files_viewed.FileInput { path: "b.ts".clone(), revision: .Some("rev-2".clone()), viewed: true },
+                persistence.pull_request_files_viewed.FileInput { path: "a.ts".clone(), revision: .None, viewed: false },
+            ],
+            viewed_at: "2026-06-21T00:00:00.000Z".clone(),
+        })?
+        let updated = persistence.pull_request_files_viewed.list(mut db, s.clone())?
+        assert updated.files.len() == 1
+        assert updated.files[0].path == "b.ts"
+        assert updated.files[0].revision == .Some("rev-2")
+        let other_viewer = persistence.pull_request_files_viewed.Scope {
+            provider: "github".clone(),
+            host: "github.com".clone(),
+            repository: "acme/app".clone(),
+            number: 42i64,
+            viewer: "bob".clone(),
+        }
+        assert persistence.pull_request_files_viewed.list(mut db, other_viewer)?.files.len() == 0
+        let other_provider = persistence.pull_request_files_viewed.Scope {
+            provider: "gitlab".clone(),
+            host: "github.com".clone(),
+            repository: "acme/app".clone(),
+            number: 42i64,
+            viewer: "alice".clone(),
+        }
+        assert persistence.pull_request_files_viewed.list(mut db, other_provider)?.files.len() == 0
+    }
+}
+
+test "files viewed truncates at 500 rows" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let files: Vec<persistence.pull_request_files_viewed.FileInput> = []
+        for i in 0..501i64 {
+            let name = "f-${i}.ts"
+            files.push(persistence.pull_request_files_viewed.FileInput { path: name, revision: .None, viewed: true })
+        }
+        persistence.pull_request_files_viewed.set(mut db, persistence.pull_request_files_viewed.SetInput {
+            provider: "github".clone(),
+            host: "github.com".clone(),
+            repository: "acme/app".clone(),
+            number: 42i64,
+            viewer: "alice".clone(),
+            files,
+            viewed_at: "2026-06-20T00:00:00.000Z".clone(),
+        })?
+        let page = persistence.pull_request_files_viewed.list(mut db, base_scope())?
+        assert page.truncated
+        assert page.files.len() == 500
+        assert page.files[0].path == "f-0.ts"
+        let saw_last = false
+        for f in page.files {
+            if f.path == "f-99.ts" { saw_last = true }
+        }
+        assert !saw_last
+    }
+}
+
+test "review guides put, overwrite, get, and missing" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let key = persistence.pull_request_review_guides.Key { host: "github.com".clone(), repository: "acme/app".clone(), number: 42i64 }
+        assert persistence.pull_request_review_guides.get(mut db, key.clone())? is .None
+        let guide = contracts.json_value.Obj.new()
+        contracts.json_value.Obj.set(mut guide, "headSha", contracts.json_value.str_value("abc123".clone()))
+        contracts.json_value.Obj.set(mut guide, "generatedAt", contracts.json_value.str_value("2026-06-20T00:00:00.000Z".clone()))
+        contracts.json_value.Obj.set(mut guide, "modelSelection", contracts.json_value.Obj.to_value(contracts.json_value.Obj.new()))
+        contracts.json_value.Obj.set(mut guide, "stops", contracts.json_value.list_from([]))
+        let value = contracts.json_value.Obj.to_value(guide)
+        persistence.pull_request_review_guides.put(mut db, key.clone(), value.clone())?
+        let loaded = persistence.pull_request_review_guides.get(mut db, key.clone())?
+        match loaded {
+            .Some(v) => {
+                assert persistence.db_util.json_get_str(v, "headSha") == .Some("abc123")
+                assert persistence.db_util.json_get_str(v, "generatedAt") == .Some("2026-06-20T00:00:00.000Z")
+            },
+            .None => assert false,
+        }
+        let replacement = contracts.json_value.Obj.new()
+        contracts.json_value.Obj.set(mut replacement, "headSha", contracts.json_value.str_value("def456".clone()))
+        contracts.json_value.Obj.set(mut replacement, "generatedAt", contracts.json_value.str_value("2026-06-21T00:00:00.000Z".clone()))
+        contracts.json_value.Obj.set(mut replacement, "modelSelection", contracts.json_value.Obj.to_value(contracts.json_value.Obj.new()))
+        contracts.json_value.Obj.set(mut replacement, "stops", contracts.json_value.list_from([]))
+        persistence.pull_request_review_guides.put(mut db, key.clone(), contracts.json_value.Obj.to_value(replacement))?
+        match persistence.pull_request_review_guides.get(mut db, key.clone())? {
+            .Some(v) => assert persistence.db_util.json_get_str(v, "headSha") == .Some("def456"),
+            .None => assert false,
+        }
+        let other = persistence.pull_request_review_guides.Key { host: "github.com".clone(), repository: "acme/other".clone(), number: 42i64 }
+        assert persistence.pull_request_review_guides.get(mut db, other)? is .None
+        // Invalid guides are rejected before touching the table.
+        let bad = contracts.json_value.Obj.new()
+        contracts.json_value.Obj.set(mut bad, "headSha", contracts.json_value.str_value("".clone()))
+        let rejected = try {
+            persistence.pull_request_review_guides.put(mut db, key.clone(), contracts.json_value.Obj.to_value(bad))?
+            false
+        } catch { e => true }
+        assert rejected
+    }
+}

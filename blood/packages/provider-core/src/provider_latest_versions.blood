@@ -1,0 +1,211 @@
+namespace provider_core.provider_latest_versions
+
+// Port of packages/provider-core/src/server/ProviderLatestVersions.ts as a synchronous cache
+// state machine. The Effect service forks lookups and shares in-flight results; here callers
+// begin a lookup, settle it, and waiters observe the shared entry.
+
+pub const FOUND_TTL_MS: i64 = 3600000i64
+pub const MISSING_TTL_MS: i64 = 60000i64
+
+pub struct LatestVersionEntry {
+    pub key: str,
+    pub version: Option<str> = Option.None,
+    pub expires_at: i64 = 0i64,
+    pub in_flight: bool = false,
+}
+
+pub struct ProviderLatestVersions {
+    pub entries: Vec<LatestVersionEntry> = [],
+    pub last_known: Vec<(str, str)> = [],
+}
+
+pub enum BeginResult {
+    Hit { version: Option<str> },
+    Wait,
+    Lookup,
+}
+
+pub struct BeginOutcome {
+    pub result: BeginResult,
+    pub cache: ProviderLatestVersions,
+}
+
+pub struct LookupOptions {
+    pub fresh: bool = false,
+    pub fallback_to_stale: bool = false,
+}
+
+pub enum LookupOutcome {
+    Success { version: Option<str> },
+    Failed,
+}
+
+pub struct CachedOutcome {
+    pub version: Option<str>,
+    pub cache: ProviderLatestVersions,
+}
+
+pub fn new() -> ProviderLatestVersions {
+    ProviderLatestVersions { entries: [], last_known: [] }
+}
+
+pub fn seed(seed_entries: Vec<(str, Option<str>)>) -> ProviderLatestVersions {
+    let cache: ProviderLatestVersions = new()
+    for i in 0..seed_entries.len() {
+        let key: str = seed_entries[i].0.clone()
+        let version: Option<str> = seed_entries[i].1.clone()
+        cache.entries.push(LatestVersionEntry {
+            key: key.clone(),
+            version: version.clone(),
+            expires_at: 9223372036854775807i64,
+            in_flight: false,
+        })
+        match version {
+            .Some(v) => cache.last_known.push((key.clone(), v.clone())),
+            .None => (),
+        }
+    }
+    cache
+}
+
+fn find_entry(cache: ProviderLatestVersions, key: str) -> Option<u64> {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn begin(cache: ProviderLatestVersions, key: str, now: i64, fresh: bool) -> BeginOutcome {
+    let next: ProviderLatestVersions = ProviderLatestVersions {
+        entries: cache.entries.clone(),
+        last_known: cache.last_known.clone(),
+    }
+    match find_entry(cache.clone(), key.clone()) {
+        .Some(i) => {
+            let existing: LatestVersionEntry = cache.entries[i].clone()
+            if !fresh && (existing.expires_at > now || existing.in_flight) {
+                if existing.in_flight {
+                    return BeginOutcome { result: .Wait, cache: next }
+                }
+                return BeginOutcome { result: .Hit { version: existing.version.clone() }, cache: next }
+            }
+            next.entries[i] = LatestVersionEntry { key: key.clone(), version: .None, expires_at: 0i64, in_flight: true }
+        },
+        .None => {
+            next.entries.push(LatestVersionEntry { key: key.clone(), version: .None, expires_at: 0i64, in_flight: true })
+        },
+    }
+    BeginOutcome { result: .Lookup, cache: next }
+}
+
+pub fn settle(cache: ProviderLatestVersions, key: str, success: bool, version: Option<str>, now: i64) -> ProviderLatestVersions {
+    let next: ProviderLatestVersions = ProviderLatestVersions {
+        entries: cache.entries.clone(),
+        last_known: cache.last_known.clone(),
+    }
+    let index: u64 = match find_entry(cache.clone(), key.clone()) {
+        .None => return next,
+        .Some(i) => i,
+    }
+    if !cache.entries[index].in_flight {
+        return next
+    }
+    if !success {
+        let kept: Vec<LatestVersionEntry> = []
+        for i in 0..next.entries.len() {
+            if i != index { kept.push(next.entries[i].clone()) }
+        }
+        return ProviderLatestVersions { entries: kept, last_known: next.last_known.clone() }
+    }
+    let ttl: i64 = match version {
+        .Some(_) => FOUND_TTL_MS,
+        .None => MISSING_TTL_MS,
+    }
+    next.entries[index] = LatestVersionEntry {
+        key: key.clone(),
+        version: version.clone(),
+        expires_at: now + ttl,
+        in_flight: false,
+    }
+    match version {
+        .Some(v) => {
+            let updated: Vec<(str, str)> = []
+            let replaced: bool = false
+            for i in 0..next.last_known.len() {
+                if next.last_known[i].0 == key {
+                    updated.push((key.clone(), v.clone()))
+                    replaced = true
+                } else {
+                    updated.push(next.last_known[i].clone())
+                }
+            }
+            if !replaced { updated.push((key.clone(), v.clone())) }
+            ProviderLatestVersions { entries: next.entries.clone(), last_known: updated }
+        },
+        .None => next,
+    }
+}
+
+pub fn last_known(cache: ProviderLatestVersions, key: str) -> Option<str> {
+    for i in 0..cache.last_known.len() {
+        if cache.last_known[i].0 == key { return .Some(cache.last_known[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn invalidate(cache: ProviderLatestVersions, key: str) -> ProviderLatestVersions {
+    let entries: Vec<LatestVersionEntry> = []
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key != key { entries.push(cache.entries[i].clone()) }
+    }
+    ProviderLatestVersions { entries: entries, last_known: cache.last_known.clone() }
+}
+
+pub fn invalidate_all(cache: ProviderLatestVersions) -> ProviderLatestVersions {
+    ProviderLatestVersions { entries: [], last_known: cache.last_known.clone() }
+}
+
+/// Resolves a lookup outcome; the caller settles an in-flight entry after a `.Wait` or `.Lookup`.
+pub fn cached(
+    cache: ProviderLatestVersions,
+    key: str,
+    lookup: LookupOutcome,
+    now: i64,
+    options: LookupOptions,
+) -> CachedOutcome {
+    let outcome: BeginOutcome = begin(cache, key.clone(), now, options.fresh)
+    let current: ProviderLatestVersions = outcome.cache
+    let resolved: Option<str> = .None
+    match outcome.result {
+        .Hit { version } => resolved = version.clone(),
+        .Wait => {
+            match find_entry(current.clone(), key.clone()) {
+                .Some(i) => resolved = current.entries[i].version.clone(),
+                .None => resolved = .None,
+            }
+        },
+        .Lookup => {
+            match lookup {
+                .Success { version } => {
+                    current = settle(current, key.clone(), true, version.clone(), now)
+                    resolved = version.clone()
+                },
+                .Failed => {
+                    current = settle(current, key.clone(), false, .None, now)
+                    resolved = .None
+                },
+            }
+        },
+    }
+    let final_version: Option<str> = match resolved.clone() {
+        .Some(v) => .Some(v.clone()),
+        .None => {
+            if options.fallback_to_stale {
+                last_known(current.clone(), key.clone())
+            } else {
+                .None
+            }
+        },
+    }
+    CachedOutcome { version: final_version, cache: current }
+}

@@ -1,0 +1,367 @@
+namespace orchestration_v2.project_commands
+
+// Port of apps/server/src/orchestration-v2/ProjectCommands.ts: pure project command planning.
+// Commands, project rows, events and rejections are JSON values; the project lock and event
+// commit live in the caller.
+
+pub const MAX_SCRIPT_ID_LENGTH: u64 = 24u64
+
+pub struct ProjectCommandRejection {
+    pub tag: str,
+    pub command_type: str,
+    pub detail: str,
+    pub project_id: str,
+    pub workspace_root: str,
+    pub conflicting_project_id: str,
+    pub message: str,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null_or_missing(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => true,
+    }
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn invariant(command_type: str, detail: str) -> ProjectCommandRejection {
+    ProjectCommandRejection {
+        tag: "ProjectCommandInvariantError".clone(),
+        command_type: command_type.clone(),
+        detail: detail.clone(),
+        project_id: "".clone(),
+        workspace_root: "".clone(),
+        conflicting_project_id: "".clone(),
+        message: "Project command invariant failed (${command_type}): ${detail}",
+    }
+}
+
+fn missing_project(command_type: str, project_id: str) -> ProjectCommandRejection {
+    ProjectCommandRejection {
+        tag: "ProjectCommandMissingProjectError".clone(),
+        command_type: command_type.clone(),
+        detail: "".clone(),
+        project_id: project_id.clone(),
+        workspace_root: "".clone(),
+        conflicting_project_id: "".clone(),
+        message: "Project '${project_id}' does not exist for command '${command_type}'.",
+    }
+}
+
+fn workspace_conflict(workspace_root: str, conflicting_project_id: str) -> ProjectCommandRejection {
+    ProjectCommandRejection {
+        tag: "ProjectWorkspaceConflictError".clone(),
+        command_type: "".clone(),
+        detail: "".clone(),
+        project_id: "".clone(),
+        workspace_root: workspace_root.clone(),
+        conflicting_project_id: conflicting_project_id.clone(),
+        message: "Active project '${conflicting_project_id}' already exists for workspace root '${workspace_root}'.",
+    }
+}
+
+/// `SCRIPT_RUN_COMMAND_PATTERN`: `script.<id>.run` where `<id>` is 1-24 lowercase letters,
+/// digits or hyphens, starting with a letter or digit.
+pub fn is_script_run_command(command: str) -> bool {
+    if !std.text.starts_with(command.clone(), "script.") { return false }
+    if !std.text.ends_with(command.clone(), ".run") { return false }
+    let len = command.len()
+    if len < 11u64 { return false }
+    let id = command[7u64..(len - 4u64)].clone()
+    let id_len = id.len()
+    if id_len == 0u64 || id_len > MAX_SCRIPT_ID_LENGTH { return false }
+    let i: u64 = 0u64
+    while i < id_len {
+        let b = id.byte(i)
+        let lower = b >= 97u8 && b <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        let hyphen = b == 45u8
+        if i == 0u64 {
+            if !(lower || digit) { return false }
+        } else if !(lower || digit || hyphen) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn is_monogram_extend(cp: u32) -> bool {
+    if cp == 0x200du32 { return true }
+    if cp >= 0xfe00u32 && cp <= 0xfe0fu32 { return true }
+    if cp >= 0x1f3fbu32 && cp <= 0x1f3ffu32 { return true }
+    if cp >= 0x0300u32 && cp <= 0x036fu32 { return true }
+    if cp >= 0x1ab0u32 && cp <= 0x1affu32 { return true }
+    if cp >= 0x1dc0u32 && cp <= 0x1dffu32 { return true }
+    if cp >= 0x20d0u32 && cp <= 0x20ffu32 { return true }
+    if cp >= 0xfe20u32 && cp <= 0xfe2fu32 { return true }
+    false
+}
+
+/// Grapheme count used for the two-character monogram limit. Approximation of the
+/// projectMonogram rules: combining marks, ZWJ sequences and emoji modifiers stay with
+/// their base; regional indicator pairs count once.
+pub fn count_project_monogram_graphemes(text: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let join_next = false
+    let last_ri = false
+    while i < text.len() {
+        let n = contracts.utf8.scalar_len(text.clone(), i)
+        let cp = contracts.utf8.scalar_at(text.clone(), i)
+        let is_ri = cp >= 0x1f1e6u32 && cp <= 0x1f1ffu32
+        let extend = is_monogram_extend(cp) || join_next || (is_ri && last_ri)
+        if !extend {
+            count += 1u64
+        }
+        join_next = cp == 0x200du32
+        last_ri = is_ri && !extend
+        i += n
+    }
+    count
+}
+
+fn has_pending(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => !orchestration_v2.support.is_null(x),
+        .None => false,
+    }
+}
+
+fn invalid_scripts(
+    command_type: str,
+    scripts: Vec<std.json.Value>,
+    existing_ids: Vec<str>,
+) -> Option<ProjectCommandRejection> {
+    let setup_count: u64 = 0u64
+    let settle_count: u64 = 0u64
+    for i in 0..scripts.len() {
+        let script = scripts[i].clone()
+        let id = jstr(script.clone(), "id")
+        if !existing_ids.contains(id.clone()) && !is_script_run_command("script.${id}.run") {
+            let length = orchestration_v2.support.utf16_len(id)
+            return .Some(invariant(command_type.clone(), "Script IDs must be 1-24 lowercase letters, digits or hyphens, starting with a letter or digit (got ${length} characters)."))
+        }
+        if orchestration_v2.support.get_bool(script.clone(), "runOnWorktreeCreate") ?? false {
+            setup_count += 1u64
+        }
+        if orchestration_v2.support.get_bool(script.clone(), "runOnSettle") ?? false {
+            settle_count += 1u64
+        }
+    }
+    if setup_count > 1u64 {
+        return .Some(invariant(command_type.clone(), "A project can have only one action that runs on worktree creation.".clone()))
+    }
+    if settle_count > 1u64 {
+        return .Some(invariant(command_type, "A project can have only one action that runs on settle.".clone()))
+    }
+    .None
+}
+
+fn event_base(command: std.json.Value, event_id: str, occurred_at: str) -> contracts.json_value.Obj {
+    let command_id = jstr(command.clone(), "commandId")
+    let o = contracts.json_value.Obj.new()
+    o.append("eventId", strv(event_id))
+    o.append("aggregateKind", strv("project"))
+    o.append("aggregateId", strv(jstr(command.clone(), "projectId")))
+    o.append("occurredAt", strv(occurred_at))
+    o.append("commandId", strv(command_id.clone()))
+    o.append("causationEventId", std.json.Value.Null)
+    o.append("correlationId", strv(command_id))
+    o.append("metadata", orchestration_v2.support.empty_obj())
+    o
+}
+
+/// Read state and commit the planned event under the project lock.
+pub fn plan_project_command(
+    command: std.json.Value,
+    project: Option<std.json.Value>,
+    workspace_owner: Option<std.json.Value>,
+    event_id: str,
+    now_ms: i64,
+) -> Result<std.json.Value, ProjectCommandRejection> {
+    let command_type = jstr(command.clone(), "type")
+    let project_id = jstr(command.clone(), "projectId")
+    let occurred_at = orchestration_v2.support.format_iso(now_ms)
+
+    let active_project: Option<std.json.Value> = .None
+    match project.clone() {
+        .Some(row) => if is_null_or_missing(row.clone(), "deletedAt") { active_project = .Some(row) },
+        .None => (),
+    }
+
+    let conflict: Option<ProjectCommandRejection> = .None
+    match workspace_owner.clone() {
+        .None => (),
+        .Some(owner) => if jstr(owner.clone(), "projectId") != project_id {
+            conflict = .Some(workspace_conflict(jstr(command.clone(), "workspaceRoot"), jstr(owner, "projectId")))
+        },
+    }
+
+    if command_type == "project.create" {
+        if project.clone().is_some() {
+            return .Err(invariant(command_type.clone(), "Project '${project_id}' already exists and cannot be created twice.".clone()))
+        }
+        let scripts = orchestration_v2.support.get_list(command.clone(), "scripts")
+        let no_existing: Vec<str> = []
+        let script_error = invalid_scripts(command_type.clone(), scripts.clone(), no_existing)
+        match script_error {
+            .Some(e) => return .Err(e),
+            .None => (),
+        }
+        match conflict {
+            .Some(e) => return .Err(e),
+            .None => (),
+        }
+        let payload = std.json.object()
+        payload.push("projectId", strv(project_id.clone()))
+        payload.push("title", strv(jstr(command.clone(), "title")))
+        payload.push("workspaceRoot", strv(jstr(command.clone(), "workspaceRoot")))
+        match orchestration_v2.support.get(command.clone(), "defaultModelSelection") {
+            .Some(v) => payload.push("defaultModelSelection", v),
+            .None => payload.push("defaultModelSelection", std.json.Value.Null),
+        }
+        payload.push("faviconPath", std.json.Value.Null)
+        payload.push("projectIcon", std.json.Value.Null)
+        payload.push("scripts", orchestration_v2.support.list_val(scripts))
+        let tracked = orchestration_v2.support.get_list(command.clone(), "trackedFolders")
+        if has_pending(command.clone(), "trackedFolders") && tracked.len() > 0u64 {
+            payload.push("trackedFolders", orchestration_v2.support.list_val(tracked))
+        }
+        payload.push("createdAt", strv(occurred_at.clone()))
+        payload.push("updatedAt", strv(occurred_at))
+        let event = event_base(command, event_id, occurred_at)
+        event.append("type", strv("project.created"))
+        event.append("payload", payload.finish())
+        return .Ok(event.to_value())
+    }
+
+    if command_type == "project.meta.update" {
+        let active = match active_project {
+            .Some(p) => p,
+            .None => return .Err(missing_project(command_type.clone(), project_id)),
+        }
+        let icon = orchestration_v2.support.get(command.clone(), "projectIcon")
+        match icon.clone() {
+            .Some(v) => {
+                if jstr(v.clone(), "kind") == "monogram" {
+                    let count = count_project_monogram_graphemes(jstr(v, "text"))
+                    if count > 2u64 {
+                        return .Err(invariant(command_type.clone(), "Project monograms must contain at most two characters.".clone()))
+                    }
+                }
+            },
+            .None => (),
+        }
+        if has_pending(command.clone(), "scripts") {
+            let existing: Vec<str> = []
+            let rows = orchestration_v2.support.get_list(active.clone(), "scripts")
+            for i in 0..rows.len() {
+                existing.push(jstr(rows[i].clone(), "id"))
+            }
+            let script_error = invalid_scripts(command_type.clone(), orchestration_v2.support.get_list(command.clone(), "scripts"), existing)
+            match script_error {
+                .Some(e) => return .Err(e),
+                .None => (),
+            }
+        }
+        if has_pending(command.clone(), "workspaceRoot") {
+            match conflict {
+                .Some(e) => return .Err(e),
+                .None => (),
+            }
+        }
+        let payload = std.json.object()
+        payload.push("projectId", strv(project_id.clone()))
+        if has_pending(command.clone(), "title") {
+            payload.push("title", strv(jstr(command.clone(), "title")))
+        }
+        if has_pending(command.clone(), "workspaceRoot") {
+            payload.push("workspaceRoot", strv(jstr(command.clone(), "workspaceRoot")))
+        }
+        if has_pending(command.clone(), "defaultModelSelection") {
+            payload.push("defaultModelSelection", jget(command.clone(), "defaultModelSelection"))
+        }
+        if has_pending(command.clone(), "defaultThreadEnvMode") {
+            payload.push("defaultThreadEnvMode", jget(command.clone(), "defaultThreadEnvMode"))
+        }
+        if has_pending(command.clone(), "autoPull") {
+            payload.push("autoPull", jget(command.clone(), "autoPull"))
+        }
+        if has_pending(command.clone(), "faviconPath") {
+            payload.push("faviconPath", jget(command.clone(), "faviconPath"))
+        }
+        if has_pending(command.clone(), "projectIcon") {
+            payload.push("projectIcon", jget(command.clone(), "projectIcon"))
+        }
+        if has_pending(command.clone(), "scripts") {
+            payload.push("scripts", orchestration_v2.support.list_val(orchestration_v2.support.get_list(command.clone(), "scripts")))
+        }
+        if has_pending(command.clone(), "trackedFolders") {
+            payload.push("trackedFolders", orchestration_v2.support.list_val(orchestration_v2.support.get_list(command.clone(), "trackedFolders")))
+        }
+        if has_pending(command.clone(), "pinned") {
+            let pinned = orchestration_v2.support.get_bool(command.clone(), "pinned") ?? false
+            if pinned {
+                match orchestration_v2.support.get(active.clone(), "pinnedAt") {
+                    .Some(existing) => if !orchestration_v2.support.is_null(existing.clone()) {
+                        payload.push("pinnedAt", existing)
+                    } else {
+                        payload.push("pinnedAt", strv(occurred_at.clone()))
+                    },
+                    .None => payload.push("pinnedAt", strv(occurred_at.clone())),
+                }
+            } else {
+                payload.push("pinnedAt", std.json.Value.Null)
+            }
+        }
+        if has_pending(command.clone(), "archived") {
+            let archived = orchestration_v2.support.get_bool(command.clone(), "archived") ?? false
+            if archived {
+                match orchestration_v2.support.get(active.clone(), "archivedAt") {
+                    .Some(existing) => if !orchestration_v2.support.is_null(existing.clone()) {
+                        payload.push("archivedAt", existing)
+                    } else {
+                        payload.push("archivedAt", strv(occurred_at.clone()))
+                    },
+                    .None => payload.push("archivedAt", strv(occurred_at.clone())),
+                }
+            } else {
+                payload.push("archivedAt", std.json.Value.Null)
+            }
+        }
+        payload.push("updatedAt", strv(occurred_at.clone()))
+        let event = event_base(command, event_id, occurred_at)
+        event.append("type", strv("project.meta-updated"))
+        event.append("payload", payload.finish())
+        return .Ok(event.to_value())
+    }
+
+    // project.delete
+    match active_project {
+        .Some(_) => {
+            let payload = std.json.object()
+            payload.push("projectId", strv(project_id))
+            payload.push("deletedAt", strv(occurred_at.clone()))
+            let event = event_base(command, event_id, occurred_at)
+            event.append("type", strv("project.deleted"))
+            event.append("payload", payload.finish())
+            .Ok(event.to_value())
+        },
+        .None => .Err(missing_project(command_type, project_id)),
+    }
+}

@@ -1,0 +1,267 @@
+namespace orchestration_v2.thread_fork_service
+
+// Port of apps/server/src/orchestration-v2/ThreadForkService.ts: plans a fork's target thread
+// and context transfer from the source projection.
+
+pub struct ThreadForkPlanError {
+    pub source_thread_id: str,
+    pub target_thread_id: str,
+    pub cause: Option<str>,
+    pub message: str,
+}
+
+pub struct ThreadForkPlan {
+    pub target_thread: std.json.Value,
+    pub transfer: std.json.Value,
+}
+
+pub struct ThreadForkInput {
+    pub source_thread: std.json.Value,
+    pub source_run: Option<std.json.Value>,
+    pub source_provider_thread: Option<std.json.Value>,
+    pub source_token_usage: Option<std.json.Value>,
+    pub canonical_source_point: std.json.Value,
+    pub transfer_id: str,
+    pub target_thread_id: str,
+    pub title: Option<str>,
+    pub side_chat: bool,
+    pub group: Option<std.json.Value>,
+    pub created_by: str,
+    pub creation_source: str,
+    pub created_at: str,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null_or_missing(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => true,
+    }
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn remove(v: std.json.Value, key: str) -> std.json.Value {
+    orchestration_v2.support.remove_key(v, key)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+/// waiting means provider-finished with checkpoint capture pending.
+pub fn is_forkable_source_run_status(status: str) -> bool {
+    status == "completed" || status == "waiting" || status == "failed" || status == "interrupted" || status == "cancelled"
+}
+
+pub fn forkable_source_run_status_error(run: std.json.Value) -> str {
+    "Fork source run ${jstr(run.clone(), "id")} is ${jstr(run, "status")}; in-progress and rolled-back runs cannot be forked."
+}
+
+fn is_strong_native_thread(provider_thread: Option<std.json.Value>) -> bool {
+    match provider_thread {
+        .Some(thread) => {
+            match orchestration_v2.support.get(thread, "nativeThreadRef") {
+                .Some(reference) => {
+                    let strong = jstr(reference.clone(), "strength") == "strong"
+                    strong && !orchestration_v2.support.is_null(reference)
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+fn fork_error(input: ThreadForkInput, cause: str) -> ThreadForkPlanError {
+    ThreadForkPlanError {
+        source_thread_id: jstr(input.source_thread.clone(), "id"),
+        target_thread_id: input.target_thread_id.clone(),
+        cause: .Some(cause.clone()),
+        message: cause.clone(),
+    }
+}
+
+/// Plans a fork: target thread row and pending context transfer.
+pub fn plan(input: ThreadForkInput) -> Result<ThreadForkPlan, ThreadForkPlanError> {
+    let source_thread = input.source_thread.clone()
+    let source_lineage = jget(source_thread.clone(), "lineage")
+    let source_id = jstr(source_thread.clone(), "id")
+
+    // A task a linked environment delegated here is a subagent of a remote thread.
+    if input.side_chat {
+        let lineage_side_chat = orchestration_v2.support.get_bool(source_lineage.clone(), "sideChat") ?? false
+        let lineage_subagent = jstr(source_lineage.clone(), "relationshipToParent") == "subagent"
+        let delegated = !is_null_or_missing(source_thread.clone(), "delegatedFrom")
+        if lineage_side_chat || lineage_subagent || delegated {
+            let cause = if lineage_side_chat {
+                "A side chat cannot start another side chat.".clone()
+            } else {
+                "A subagent cannot start a side chat.".clone()
+            }
+            return .Err(fork_error(input, cause))
+        }
+    }
+    match input.source_run.clone() {
+        .Some(run) => {
+            if !is_forkable_source_run_status(jstr(run.clone(), "status")) {
+                return .Err(fork_error(input, forkable_source_run_status_error(run)))
+            }
+        },
+        .None => (),
+    }
+
+    // Inherit the source's fields except those that belong to the source's own lifecycle.
+    let target = source_thread.clone()
+    let target = remove(target, "delegatedFrom")
+    let target = remove(target, "launchedFrom")
+    let target = remove(target, "workflowRun")
+    let target = remove(target, "handoff")
+    let target = remove(target, "movedFrom")
+    let target = remove(target, "settleOnMerge")
+    let target = remove(target, "movedSubagentBranches")
+    let target = remove(target, "rollbackRequestId")
+    let target = remove(target, "group")
+
+    match input.group.clone() {
+        .Some(group) => target = set(target, "group", group),
+        .None => target = remove(target, "group"),
+    }
+
+    // PR context follows the conversation; watches and review ownership stay with the source.
+    match orchestration_v2.support.get(source_thread.clone(), "pullRequests") {
+        .Some(list) => {
+            if !orchestration_v2.support.is_null(list.clone()) {
+                let links = orchestration_v2.support.as_list(list)
+                let mapped: Vec<std.json.Value> = []
+                for i in 0..links.len() {
+                    let link = remove(links[i].clone(), "watch")
+                    let link = remove(link, "endedWatch")
+                    let link = remove(link, "reviewTarget")
+                    mapped.push(link)
+                }
+                target = set(target, "pullRequests", orchestration_v2.support.list_val(mapped))
+            }
+        },
+        .None => (),
+    }
+
+    target = set(target, "createdBy", strv(input.created_by.clone()))
+    target = set(target, "creationSource", strv(input.creation_source.clone()))
+    target = set(target, "id", strv(input.target_thread_id.clone()))
+    let title = match input.title.clone() {
+        .Some(t) => t.clone(),
+        .None => "${jstr(source_thread.clone(), "title")} fork",
+    }
+    target = set(target, "title", strv(title.clone()))
+    target = set(target, "titleRegeneration", std.json.Value.Null)
+    target = set(target, "lastTitleRegeneration", std.json.Value.Null)
+    let title_renamed = input.created_by == "agent" && input.title.is_some()
+    target = set(target, "titleRenamed", std.json.Value.parse(if title_renamed { "true" } else { "false" }) ?? std.json.Value.Null)
+    target = set(target, "activeProviderThreadId", std.json.Value.Null)
+
+    let context_thread_id = if input.side_chat {
+        std.json.Value.Null
+    } else {
+        contracts.orchestration_v2_pure.side_chat_context_thread_id(source_lineage.clone())
+    }
+    let lineage = std.json.object()
+    lineage.push("parentThreadId", strv(source_id.clone()))
+    lineage.push("relationshipToParent", strv("fork"))
+    lineage.push("rootThreadId", strv(jstr(source_lineage.clone(), "rootThreadId")))
+    if !orchestration_v2.support.is_null(context_thread_id.clone()) {
+        lineage.push("sideChatContextThreadId", context_thread_id.clone())
+    }
+    if input.side_chat {
+        lineage.push("sideChat", std.json.Value.parse("true") ?? std.json.Value.Null)
+    }
+    target = set(target, "lineage", lineage.finish())
+
+    match input.source_run.clone() {
+        .Some(run) => {
+            let forked = std.json.object()
+            forked.push("type", strv("run"))
+            forked.push("threadId", strv(source_id.clone()))
+            forked.push("runId", strv(jstr(run, "id")))
+            target = set(target, "forkedFrom", forked.finish())
+        },
+        .None => target = set(target, "forkedFrom", std.json.Value.Null),
+    }
+    target = set(target, "createdAt", strv(input.created_at.clone()))
+    target = set(target, "updatedAt", strv(input.created_at.clone()))
+    target = set(target, "archivedAt", std.json.Value.Null)
+    target = set(target, "settledOverride", std.json.Value.Null)
+    target = set(target, "settledAt", std.json.Value.Null)
+    target = set(target, "unsettledAt", std.json.Value.Null)
+    target = set(target, "snoozedUntil", std.json.Value.Null)
+    target = set(target, "snoozedAt", std.json.Value.Null)
+    target = set(target, "lastSnoozeWakeAt", std.json.Value.Null)
+    target = set(target, "limitRecovery", std.json.Value.Null)
+    target = set(target, "rollbackFailure", std.json.Value.Null)
+    target = set(target, "rollbackUnrestored", std.json.Value.Null)
+    target = set(target, "pinnedAt", std.json.Value.Null)
+    target = set(target, "pinOrderKey", std.json.Value.Null)
+    target = set(target, "activeOrderKey", std.json.Value.Null)
+    target = set(target, "activeOrderAt", std.json.Value.Null)
+    target = set(target, "autoSettleDisabledAt", std.json.Value.Null)
+    // A guest link belongs to the thread it was made for.
+    target = set(target, "guestShare", std.json.Value.Null)
+    target = set(target, "lastResultAt", std.json.Value.Null)
+    target = set(target, "lastVisitedAt", std.json.Value.Null)
+    // A fork is a new thread; it does not inherit how often the source was opened.
+    target = set(target, "opens", std.json.Value.Null)
+    target = set(target, "deletedAt", std.json.Value.Null)
+
+    let strong = is_strong_native_thread(input.source_provider_thread.clone())
+    let source_run_status = match input.source_run.clone() {
+        .Some(run) => jstr(run, "status"),
+        .None => "".clone(),
+    }
+    let source_provider_instance = match input.source_run.clone() {
+        .Some(run) => jstr(run, "providerInstanceId"),
+        .None => jstr(source_thread, "providerInstanceId"),
+    }
+
+    let transfer = std.json.object()
+    transfer.push("id", strv(input.transfer_id.clone()))
+    transfer.push("type", strv("fork"))
+    transfer.push("sourceThreadId", strv(source_id.clone()))
+    transfer.push("targetThreadId", strv(input.target_thread_id.clone()))
+    transfer.push("sourcePoint", input.canonical_source_point.clone())
+    transfer.push("basePoint", std.json.Value.Null)
+    transfer.push("sourceProviderInstanceId", strv(source_provider_instance))
+    let token_usage_allowed = (source_run_status == "completed" || source_run_status == "waiting") && strong
+    if token_usage_allowed {
+        match input.source_token_usage.clone() {
+            .Some(usage) => transfer.push("sourceTokenUsage", usage),
+            .None => (),
+        }
+    }
+    transfer.push("targetProviderInstanceId", std.json.Value.Null)
+    transfer.push("targetRunId", std.json.Value.Null)
+    transfer.push("status", strv("pending"))
+    transfer.push("resolution", std.json.Value.Null)
+    transfer.push("createdBy", strv(input.created_by.clone()))
+    if strong {
+        transfer.push("error", std.json.Value.Null)
+    } else {
+        transfer.push("error", strv("Source provider thread does not expose a strong native thread ref."))
+    }
+    transfer.push("createdAt", strv(input.created_at.clone()))
+    transfer.push("updatedAt", strv(input.created_at.clone()))
+    transfer.push("consumedAt", std.json.Value.Null)
+
+    .Ok(ThreadForkPlan { target_thread: target, transfer: transfer.finish() })
+}

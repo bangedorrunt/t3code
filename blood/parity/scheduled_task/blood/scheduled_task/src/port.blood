@@ -1,0 +1,577 @@
+// Blood port for the agnogad unit scheduled_task.
+// Function port: scheduledTaskThreadMode and the other pure helpers and
+// constants in packages/contracts/src/scheduledTask.ts
+// (language: typescript, source: scheduled_task.mts).
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"scheduledTaskThreadMode","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace scheduled_task
+
+pub const MIN_SCHEDULED_TASK_INTERVAL_MS: i64 = 60000i64;
+pub const MAX_WEBHOOK_DELIVERY_AGE_MINUTES: i64 = 1440i64;
+pub const MAX_WEBHOOK_FILTERS: i64 = 16i64;
+
+struct Obj {
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+}
+
+fn Obj.new() -> Obj {
+    Obj { keys: [], values: [] }
+}
+
+fn Obj.set(mut o: Obj, key: str, value: std.json.Value) {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = value.clone()
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(value.clone())
+}
+
+fn Obj.to_value(move o: Obj) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in move o.keys { ks.push(move k) }
+    for v in move o.values { vs.push(move v) }
+    std.json.Value.Object { keys: ks, values: vs }
+}
+
+fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn undefined_value() -> std.json.Value {
+    let o: Obj = Obj.new()
+    o.set(r#"$undefined"#, bool_value(true))
+    o.to_value()
+}
+
+fn num_marker(text: str) -> std.json.Value {
+    let o: Obj = Obj.new()
+    o.set(r#"$num"#, str_value(text))
+    o.to_value()
+}
+
+fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => keys.len() == 1u64 && values.len() == 1u64 && keys[0] == r#"$undefined"#,
+        _ => false,
+    }
+}
+
+fn unwrap_object(v: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 && keys[0] == r#"$object"# {
+                match values[0] {
+                    .Object { .. } => values[0].clone(),
+                    _ => v.clone(),
+                }
+            } else {
+                v
+            }
+        },
+        _ => v,
+    }
+}
+
+fn property_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match unwrap_object(v) {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn is_true(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+fn is_null(v: std.json.Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+fn arg_at(args: Vec<std.json.Value>, index: u64) -> std.json.Value {
+    if index >= args.len() { return undefined_value() }
+    args[index].clone()
+}
+
+enum JsOutcome {
+    Value { value: std.json.Value },
+    Error { message: str },
+}
+
+pub fn scheduled_task_thread_mode_value(task: std.json.Value) -> JsOutcome {
+    match task.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'threadMode')".clone() },
+        _ => (),
+    }
+    if is_undefined_marker(task.clone()) {
+        return .Error { message: "Cannot read properties of undefined (reading 'threadMode')".clone() }
+    }
+    match property_get(task.clone(), "threadMode") {
+        .Some(v) => {
+            if !is_null(v.clone()) && !is_undefined_marker(v.clone()) {
+                return .Value { value: v }
+            }
+        },
+        .None => (),
+    }
+    match property_get(task.clone(), "threadId") {
+        .Some(v) => {
+            if is_null(v) {
+                return .Value { value: str_value("new_thread") }
+            }
+        },
+        .None => (),
+    }
+    .Value { value: str_value("continue") }
+}
+
+pub fn scheduled_task_effective_send_mode_value(task: std.json.Value) -> JsOutcome {
+    match scheduled_task_thread_mode_value(task.clone()) {
+        .Error { message } => .Error { message },
+        .Value { value } => {
+            let is_continue: bool = match as_str(value) {
+                .Some(s) => s == "continue",
+                .None => false,
+            }
+            if is_continue {
+                match property_get(task, "sendMode") {
+                    .Some(v) => .Value { value: v },
+                    .None => .Value { value: undefined_value() },
+                }
+            } else {
+                .Value { value: str_value("queue") }
+            }
+        },
+    }
+}
+
+pub fn reported_scheduled_run_status_value(task: std.json.Value) -> JsOutcome {
+    match task.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'lastRunStatus')".clone() },
+        _ => (),
+    }
+    if is_undefined_marker(task.clone()) {
+        return .Error { message: "Cannot read properties of undefined (reading 'lastRunStatus')".clone() }
+    }
+    let status: std.json.Value = match property_get(task.clone(), "lastRunStatus") {
+        .Some(v) => v,
+        .None => undefined_value(),
+    }
+    let is_succeeded: bool = match as_str(status.clone()) {
+        .Some(s) => s == "succeeded",
+        .None => false,
+    }
+    if !is_succeeded {
+        return .Value { value: status }
+    }
+    let queued: bool = match property_get(task.clone(), "lastRunQueued") {
+        .Some(v) => is_true(v),
+        .None => false,
+    }
+    if queued {
+        return .Value { value: str_value("queued") }
+    }
+    let in_progress: bool = match property_get(task, "lastRunInProgress") {
+        .Some(v) => is_true(v),
+        .None => false,
+    }
+    if in_progress {
+        return .Value { value: str_value("running") }
+    }
+    .Value { value: str_value("succeeded") }
+}
+
+fn scalar_len(s: str, i: u64) -> u64 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { 1u64 }
+    else if b0 < 0xe0u8 { 2u64 }
+    else if b0 < 0xf0u8 { 3u64 }
+    else { 4u64 }
+}
+
+fn scalar_at(s: str, i: u64) -> u32 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return b0.to_u32() }
+    if b0 < 0xe0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        return ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+    }
+    if b0 < 0xf0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        return ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b1 & 0x3fu8).to_u32() << 6u32)
+            | (b2 & 0x3fu8).to_u32()
+    }
+    let b1: u8 = s.byte(i + 1u64)
+    let b2: u8 = s.byte(i + 2u64)
+    let b3: u8 = s.byte(i + 3u64)
+    ((b0 & 0x07u8).to_u32() << 18u32)
+        | ((b1 & 0x3fu8).to_u32() << 12u32)
+        | ((b2 & 0x3fu8).to_u32() << 6u32)
+        | (b3 & 0x3fu8).to_u32()
+}
+
+fn prev_scalar_start(s: str, end: u64) -> u64 {
+    loop (i: u64 = end - 1u64) {
+        if i == 0u64 || (s.byte(i) & 0xc0u8) != 0x80u8 { break i }
+        continue(i - 1u64)
+    }
+}
+
+fn is_js_whitespace(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32
+        || cp == 0x20u32 || cp == 0xa0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200au32)
+        || cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32
+        || cp == 0x205fu32 || cp == 0x3000u32 || cp == 0xfeffu32
+}
+
+fn js_trim(s: str) -> str {
+    let start: u64 = loop (i: u64 = 0u64) {
+        if i >= s.len() { break s.len() }
+        let cp: u32 = scalar_at(s, i)
+        if is_js_whitespace(cp) { continue(i + scalar_len(s, i)) } else { break i }
+    }
+    let end: u64 = loop (e: u64 = s.len()) {
+        if e <= start { break start }
+        let st: u64 = prev_scalar_start(s, e)
+        let cp: u32 = scalar_at(s, st)
+        if is_js_whitespace(cp) { continue(st) } else { break e }
+    }
+    if start == 0u64 && end == s.len() { s.clone() } else { s[start..end].clone() }
+}
+
+fn valid_webhook_expression(expr: str) -> bool {
+    let t: str = js_trim(expr)
+    if t == "request" { return true }
+    let prefix_len: u64 = 0u64
+    if std.text.starts_with(t.clone(), "body") { prefix_len = 4u64 }
+    else if std.text.starts_with(t.clone(), "headers") { prefix_len = 7u64 }
+    else if std.text.starts_with(t.clone(), "query") { prefix_len = 5u64 }
+    else { return false }
+    let pos: u64 = prefix_len
+    while pos < t.len {
+        if t.byte(pos) != 0x2eu8 { return false }
+        pos = pos + 1u64
+        while pos < t.len {
+            let cp: u32 = scalar_at(t.clone(), pos)
+            if !is_js_whitespace(cp) { break }
+            pos = pos + scalar_len(t.clone(), pos)
+        }
+        if pos >= t.len { return false }
+        let cp: u32 = scalar_at(t.clone(), pos)
+        if cp == 0x2eu32 { return false }
+        if is_js_whitespace(cp) { return false }
+        pos = pos + scalar_len(t.clone(), pos)
+        while pos < t.len && t.byte(pos) != 0x2eu8 {
+            pos = pos + scalar_len(t.clone(), pos)
+        }
+    }
+    true
+}
+
+fn is_webhook_dedupe_template_str(template: str) -> bool {
+    let exprs: Vec<str> = []
+    let remainder: str = ""
+    let i: u64 = 0u64
+    let last: u64 = 0u64
+    while i < template.len {
+        let matched: bool = false
+        if i + 1u64 < template.len && template.byte(i) == 0x7bu8 && template.byte(i + 1u64) == 0x7bu8 {
+            let j: u64 = i + 2u64
+            let stopped: bool = false
+            while j < template.len {
+                let b: u8 = template.byte(j)
+                if b == 0x7bu8 || b == 0x7du8 { stopped = true; break }
+                j = j + 1u64
+            }
+            if stopped && j + 1u64 < template.len && template.byte(j) == 0x7du8 && template.byte(j + 1u64) == 0x7du8 {
+                std.text.push(mut remainder, template[last..i].clone())
+                exprs.push(template[i + 2u64..j].clone())
+                i = j + 2u64
+                last = i
+                matched = true
+            }
+        }
+        if !matched { i = i + 1u64 }
+    }
+    std.text.push(mut remainder, template[last..template.len].clone())
+    if exprs.len() == 0u64 { return false }
+    if std.text.contains(remainder.clone(), "{{") || std.text.contains(remainder, "}}") { return false }
+    for expr in exprs {
+        if !valid_webhook_expression(expr) { return false }
+    }
+    true
+}
+
+pub fn is_webhook_dedupe_template_value(template: std.json.Value) -> JsOutcome {
+    match template.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'matchAll')".clone() },
+        _ => (),
+    }
+    if is_undefined_marker(template.clone()) {
+        return .Error { message: "Cannot read properties of undefined (reading 'matchAll')".clone() }
+    }
+    match as_str(template) {
+        .Some(s) => .Value { value: bool_value(is_webhook_dedupe_template_str(s)) },
+        .None => .Error {
+            message: "template.matchAll is not a function or its return value is not iterable".clone(),
+        },
+    }
+}
+
+fn f64_exp(x: f64) -> u64 {
+    (x.to_bits() >> 52u64) & 0x7ffu64
+}
+
+fn f64_mantissa(x: f64) -> u64 {
+    x.to_bits() & 0xfffffffffffffu64
+}
+
+fn f64_is_nan(x: f64) -> bool {
+    f64_exp(x) == 0x7ffu64 && f64_mantissa(x) != 0u64
+}
+
+fn f64_is_inf(x: f64) -> bool {
+    f64_exp(x) == 0x7ffu64 && f64_mantissa(x) == 0u64
+}
+
+fn f64_nan() -> f64 {
+    try { std.num.parse_f64("NaN".clone())? } catch { _ => 0.0 }
+}
+
+fn f64_inf(neg: bool) -> f64 {
+    let raw: f64 = try { std.num.parse_f64("inf".clone())? } catch { _ => 1.0 }
+    if neg { 0.0 - raw } else { raw }
+}
+
+fn js_string_to_number(s: str) -> f64 {
+    let t: str = js_trim(s)
+    if t.len == 0u64 { return 0.0 }
+    if t == "Infinity" || t == "+Infinity" { return f64_inf(false) }
+    if t == "-Infinity" { return f64_inf(true) }
+    try { std.num.parse_f64(t)? } catch { _ => f64_nan() }
+}
+
+fn join_to_string(v: std.json.Value) -> str {
+    match v.clone() {
+        .Null => "".clone(),
+        .Bool { value: b } => if b { "true".clone() } else { "false".clone() },
+        .Number { value: n } => contracts_number_text(n.text),
+        .Str { value: s } => s.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                std.text.push(mut out, join_to_string(items[i].clone()))
+            }
+            out
+        },
+        .Object { keys, values } => {
+            if is_undefined_marker(v.clone()) {
+                "".clone()
+            } else if keys.len() == 1u64 && keys[0] == r#"$num"# {
+                match as_str(values[0].clone()) {
+                    .Some(s) => s.clone(),
+                    .None => "NaN".clone(),
+                }
+            } else {
+                "[object Object]".clone()
+            }
+        },
+    }
+}
+
+fn contracts_number_text(text: str) -> str {
+    let x: f64 = try { std.num.parse_f64(text)? } catch { _ => return "NaN".clone() }
+    if f64_is_nan(x) { return "NaN".clone() }
+    if f64_is_inf(x) {
+        if x < 0.0 { return "-Infinity".clone() }
+        return "Infinity".clone()
+    }
+    if x == 0.0 { return "0".clone() }
+    if x == x.to_i64().to_f64() && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+        let out: str = ""
+        std.text.push_u64(mut out, x.to_i64().to_u64())
+        return out
+    }
+    let out: str = ""
+    std.text.push_f64_shortest_compact(mut out, x)
+    out
+}
+
+fn js_to_number(v: std.json.Value) -> f64 {
+    match v.clone() {
+        .Null => 0.0,
+        .Bool { value: b } => if b { 1.0 } else { 0.0 },
+        .Number { value: n } => try { std.num.parse_f64(n.text)? } catch { _ => f64_nan() },
+        .Str { value: s } => js_string_to_number(s),
+        .List { .. } => js_string_to_number(join_to_string(v)),
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 && keys[0] == r#"$num"# {
+                match as_str(values[0].clone()) {
+                    .Some(s) => {
+                        if s == "NaN" { f64_nan() }
+                        else if s == "Infinity" { f64_inf(false) }
+                        else if s == "-Infinity" { f64_inf(true) }
+                        else if s == "-0" { 0.0 - 0.0 }
+                        else { f64_nan() }
+                    },
+                    .None => f64_nan(),
+                }
+            } else {
+                f64_nan()
+            }
+        },
+    }
+}
+
+fn number_value(x: f64) -> std.json.Value {
+    if f64_is_nan(x) { return num_marker("NaN") }
+    if f64_is_inf(x) {
+        if x < 0.0 { return num_marker("-Infinity") }
+        return num_marker("Infinity")
+    }
+    if x == 0.0 { return std.json.Value.from_i64(0i64) }
+    if x == x.to_i64().to_f64() && x >= -9007199254740991.0 && x <= 9007199254740991.0 {
+        return std.json.Value.from_i64(x.to_i64())
+    }
+    std.json.Value.from_f64(x)
+}
+
+pub fn scheduled_task_effective_interval_ms_value(every: std.json.Value) -> JsOutcome {
+    let x: f64 = js_to_number(every)
+    let result: f64 = if f64_is_nan(x) { x } else if x > 60000.0 { x } else { 60000.0 }
+    .Value { value: number_value(result) }
+}
+
+pub fn port_scheduled_task_thread_mode(args: Vec<std.json.Value>) -> std.json.Value {
+    match scheduled_task_thread_mode_value(arg_at(args, 0u64)) {
+        .Value { value } => response_ok(value),
+        .Error { message } => response_err("TypeError", message),
+    }
+}
+
+fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+fn args_list(request: std.json.Value) -> Vec<std.json.Value> {
+    match property_get(request.clone(), "args") {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() { out.push(items[i].clone()) }
+                out
+            },
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let fn_name: str = match property_get(request.clone(), "fn") {
+        .Some(v) => match as_str(v) {
+            .Some(s) => s,
+            .None => "scheduledTaskThreadMode".clone(),
+        },
+        .None => "scheduledTaskThreadMode".clone(),
+    }
+    let args: Vec<std.json.Value> = args_list(request)
+    if fn_name == "scheduledTaskThreadMode" {
+        return port_scheduled_task_thread_mode(args)
+    }
+    if fn_name == "scheduledTaskEffectiveSendMode" {
+        match scheduled_task_effective_send_mode_value(arg_at(args, 0u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    if fn_name == "reportedScheduledRunStatus" {
+        match reported_scheduled_run_status_value(arg_at(args, 0u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    if fn_name == "isWebhookDedupeTemplate" {
+        match is_webhook_dedupe_template_value(arg_at(args, 0u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    if fn_name == "scheduledTaskEffectiveIntervalMs" {
+        match scheduled_task_effective_interval_ms_value(arg_at(args, 0u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    response_err("TypeError", "function '$fn_name' not found")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "response envelope" {
+    let request = std.json.Value.parse("{\"fn\":\"scheduledTaskThreadMode\",\"args\":[{\"threadId\":null}]}")?
+    let response = handle(request)
+    let ok = try { response.get("ok")? } catch { _ => std.json.Value.Null }
+    assert ok.as_bool().is_some()
+}

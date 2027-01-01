@@ -1,0 +1,109 @@
+namespace persistence.database_migration_head_tests
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-persist-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "missing database errors follow symlink and WAL rules" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("missing")?
+        defer remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        assert persistence.database_migration_head.missing_database_error(db_path.clone()) is .None
+        let _ = std.sys.Fs.write("${db_path}-wal", [1u8, 2u8, 3u8])?
+        match persistence.database_migration_head.missing_database_error(db_path.clone()) {
+            .Some(err) => match err {
+                .Startup { message } => assert std.text.contains(message.clone(), "missing. Its write-ahead log may contain committed changes"),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let target = std.path.join(dir.clone(), "real.sqlite")
+        let _ = std.sys.Fs.write(target.clone(), [1u8])?
+        let link = std.path.join(dir.clone(), "linked.sqlite")
+        std.sys.Fs.symlink(target.clone(), link.clone())?
+        match persistence.database_migration_head.missing_database_error(link.clone()) {
+            .Some(err) => match err {
+                .Startup { message } => assert std.text.contains(message.clone(), "points to a missing file"),
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "recorded migrations read history, fall back from statev2 to state, and mark unreadable" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("recorded")?
+        defer remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        match persistence.database_migration_head.recorded_migrations(db_path.clone()) {
+            .Rows { rows } => assert rows.len() == 0,
+            _ => assert false,
+        }
+        // V1 file is used when statev2 is absent and no WAL blocks the first start.
+        let legacy_path = std.path.join(dir.clone(), "state.sqlite")
+        let legacy = bsqlite.Database.open_rw(legacy_path.clone())?
+        defer bsqlite.Database.close(move legacy)
+        let _ = legacy.exec("CREATE TABLE \"effect_sql_migrations\" (migration_id integer PRIMARY KEY NOT NULL, created_at datetime NOT NULL DEFAULT current_timestamp, name VARCHAR(255) NOT NULL)")?
+        let _ = legacy.exec("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (52, 'ProjectionThreadsAutoSettleDisabledAt')")?
+        match persistence.database_migration_head.recorded_migrations(db_path.clone()) {
+            .Rows { rows } => {
+                assert rows.len() == 1
+                assert rows[0].id == 52
+                assert rows[0].name == "ProjectionThreadsAutoSettleDisabledAt"
+            },
+            _ => assert false,
+        }
+        assert persistence.database_migration_head.database_migration_head(db_path.clone()) == .Some(192)
+        // A newer recorded migration raises the reported head above this build's head.
+        let db = bsqlite.Database.open_rw(legacy_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (193, 'FutureLayout')")?
+        assert persistence.database_migration_head.database_migration_head(db_path.clone()) == .Some(193)
+
+        let bad_path = std.path.join(dir.clone(), "bad.sqlite")
+        let bad_bytes: Vec<u8> = []
+        for _ in 0..16 { bad_bytes.push(0u8) }
+        let _ = std.sys.Fs.write(bad_path.clone(), bad_bytes)?
+        match persistence.database_migration_head.recorded_migrations(bad_path.clone()) {
+            .Unreadable => (),
+            _ => assert false,
+        }
+        assert persistence.database_migration_head.database_migration_head(bad_path.clone()) is .None
+        assert persistence.database_migration_head.database_live_bytes(bad_path.clone()) is .None
+    }
+}
+
+test "database live bytes exclude freelist pages" {
+    provide { std.sys.Host } {
+        let dir = temp_dir("livebytes")?
+        defer remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "live.sqlite")
+        let db = bsqlite.Database.open_rw(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE kept (id INTEGER PRIMARY KEY, body TEXT)")?
+        let _ = db.exec("INSERT INTO kept VALUES (1, 'x')")?
+        let _ = db.exec("CREATE TABLE dropped (id INTEGER PRIMARY KEY, body TEXT)")?
+        let _ = db.exec("INSERT INTO dropped VALUES (1, '${"y".repeat(8192)}')")?
+        let _ = db.exec("DROP TABLE dropped")?
+        let pages_rows = db.query("PRAGMA page_count")?
+        let free_rows = db.query("PRAGMA freelist_count")?
+        let size_rows = db.query("PRAGMA page_size")?
+        let pages = persistence.sql_util.cell_i64(pages_rows, 0, 0) ?? 0
+        let free = persistence.sql_util.cell_i64(free_rows, 0, 0) ?? 0
+        let size = persistence.sql_util.cell_i64(size_rows, 0, 0) ?? 0
+        let live = persistence.database_migration_head.database_live_bytes(db_path.clone())
+        assert live == .Some(((pages - free) * size).to_u64())
+    }
+}

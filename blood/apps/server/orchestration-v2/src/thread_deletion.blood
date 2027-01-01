@@ -1,0 +1,424 @@
+namespace orchestration_v2.thread_deletion
+
+// Port of apps/server/src/orchestration-v2/ThreadDeletion.ts: plans a thread.delete command's
+// domain events and cleanup effects from the thread projection. Event ids come from a
+// caller-owned allocator mirroring IdAllocatorV2.allocate.event.
+
+pub struct ThreadDeletionIdAllocator {
+    pub next: u64,
+}
+
+pub fn ThreadDeletionIdAllocator.new() -> ThreadDeletionIdAllocator {
+    ThreadDeletionIdAllocator { next: 1u64 }
+}
+
+pub fn ThreadDeletionIdAllocator.allocate_event(mut this: ThreadDeletionIdAllocator, thread_id: str, command_id: str) -> str {
+    let id = "event:${command_id}:${this.next}"
+    this.next += 1u64
+    id
+}
+
+pub struct ThreadDeletionPlan {
+    pub events: Vec<std.json.Value>,
+    pub effects: Vec<orchestration_v2.effect_outbox.PendingEffect>,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null_or_missing(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => true,
+    }
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+struct DeletionBuilder {
+    events: Vec<std.json.Value>,
+    effects: Vec<orchestration_v2.effect_outbox.PendingEffect>,
+    current: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    now_iso: str,
+    next_id: u64,
+}
+
+fn emit(mut b: DeletionBuilder, event: std.json.Value) {
+    let id = "event:${b.command_id}:${b.next_id}"
+    b.next_id += 1u64
+    let with_id = set(event, "id", strv(id))
+    b.events.push(with_id.clone())
+    let event_type = jstr(with_id.clone(), "type")
+    if event_type == "run.updated" {
+        let payload = jget(with_id.clone(), "payload")
+        let runs = orchestration_v2.support.get_list(b.current.clone(), "runs")
+        b.current = set(b.current.clone(), "runs", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(runs, payload)))
+    }
+    if event_type == "subagent.updated" {
+        let payload = jget(with_id, "payload")
+        let subagents = orchestration_v2.support.get_list(b.current.clone(), "subagents")
+        b.current = set(b.current.clone(), "subagents", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(subagents, payload)))
+    }
+}
+
+fn push_effect(mut b: DeletionBuilder, suffix: str, request: std.json.Value) {
+    b.effects.push(orchestration_v2.effect_outbox.pending_effect("effect:${b.command_id}:${suffix}", b.command_id.clone(), b.thread_id.clone(), request))
+}
+
+fn request_with_type(kind: str) -> std.json.Value {
+    orchestration_v2.support.obj_with([("type", strv(kind))])
+}
+
+/// Plans a thread.delete command: cancel active work, dispose delegated completion cohorts,
+/// detach provider sessions, and queue resource cleanup effects.
+pub fn plan_thread_deletion(
+    mut allocator: ThreadDeletionIdAllocator,
+    command: std.json.Value,
+    projection: std.json.Value,
+    attachment_ids: Vec<str>,
+    now_ms: i64,
+) -> ThreadDeletionPlan {
+    let command_id = jstr(command.clone(), "commandId")
+    let thread_id = jstr(command.clone(), "threadId")
+    let now_iso = orchestration_v2.support.format_iso(now_ms)
+    let thread = jget(projection.clone(), "thread")
+    let b = DeletionBuilder {
+        events: [],
+        effects: [],
+        current: projection.clone(),
+        command_id: command_id.clone(),
+        thread_id: thread_id.clone(),
+        now_iso: now_iso.clone(),
+        next_id: allocator.next,
+    }
+
+    let deleted_at = if is_null_or_missing(thread.clone(), "deletedAt") {
+        now_iso.clone()
+    } else {
+        jstr(thread.clone(), "deletedAt")
+    }
+    let deleted_payload = set(thread.clone(), "deletedAt", strv(deleted_at))
+    let deleted_payload = set(deleted_payload, "titleRegeneration", std.json.Value.Null)
+    let deleted_payload = set(deleted_payload, "updatedAt", strv(now_iso.clone()))
+    let deleted_event = std.json.object()
+    deleted_event.push("type", strv("thread.deleted"))
+    deleted_event.push("threadId", strv(thread_id.clone()))
+    deleted_event.push("providerInstanceId", strv(jstr(thread, "providerInstanceId")))
+    deleted_event.push("occurredAt", strv(now_iso.clone()))
+    deleted_event.push("payload", deleted_payload)
+    emit(mut b, deleted_event.finish())
+
+    // Active runs are cancelled and their pending attempts, nodes and provider turns end with them.
+    let active_statuses: Vec<str> = []
+    active_statuses.push("preparing".clone())
+    active_statuses.push("queued".clone())
+    active_statuses.push("starting".clone())
+    active_statuses.push("running".clone())
+    active_statuses.push("waiting".clone())
+    let active_runs: Vec<std.json.Value> = []
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if active_statuses.contains(jstr(run.clone(), "status")) {
+            active_runs.push(run)
+        }
+    }
+    for i in 0..active_runs.len() {
+        let run = active_runs[i].clone()
+        let payload = set(run.clone(), "status", strv("cancelled"))
+        let payload = set(payload, "queuePosition", std.json.Value.Null)
+        let payload = set(payload, "completedAt", strv(now_iso.clone()))
+        let event = std.json.object()
+        event.push("type", strv("run.updated"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("runId", strv(jstr(run.clone(), "id")))
+        event.push("providerInstanceId", strv(jstr(run, "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+    }
+
+    let attempts = orchestration_v2.support.get_list(projection.clone(), "attempts")
+    for i in 0..attempts.len() {
+        let attempt = attempts[i].clone()
+        let run_id = jstr(attempt.clone(), "runId")
+        let active_run: Option<std.json.Value> = .None
+        for j in 0..active_runs.len() {
+            if jstr(active_runs[j].clone(), "id") == run_id {
+                active_run = .Some(active_runs[j].clone())
+                break
+            }
+        }
+        let run = match active_run {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let status = jstr(attempt.clone(), "status")
+        if status != "pending" && status != "running" { continue }
+        let payload = set(attempt.clone(), "status", strv("cancelled"))
+        let payload = set(payload, "completedAt", strv(now_iso.clone()))
+        let event = std.json.object()
+        event.push("type", strv("run-attempt.updated"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("runId", strv(run_id.clone()))
+        event.push("nodeId", jget(attempt.clone(), "rootNodeId"))
+        event.push("providerInstanceId", strv(jstr(run, "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+    }
+
+    let nodes = orchestration_v2.support.get_list(projection.clone(), "nodes")
+    for i in 0..nodes.len() {
+        let node = nodes[i].clone()
+        if is_null_or_missing(node.clone(), "runId") { continue }
+        let run_id = jstr(node.clone(), "runId")
+        let active_run: Option<std.json.Value> = .None
+        for j in 0..active_runs.len() {
+            if jstr(active_runs[j].clone(), "id") == run_id {
+                active_run = .Some(active_runs[j].clone())
+                break
+            }
+        }
+        let run = match active_run {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let status = jstr(node.clone(), "status")
+        if status != "pending" && status != "running" && status != "waiting" { continue }
+        let payload = set(node.clone(), "status", strv("cancelled"))
+        let payload = set(payload, "completedAt", strv(now_iso.clone()))
+        let event = std.json.object()
+        event.push("type", strv("node.updated"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("runId", strv(jstr(run.clone(), "id")))
+        event.push("nodeId", strv(jstr(node.clone(), "id")))
+        event.push("providerInstanceId", strv(jstr(run, "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+    }
+
+    let provider_turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        if is_null_or_missing(turn.clone(), "runAttemptId") { continue }
+        let attempt_id = jstr(turn.clone(), "runAttemptId")
+        let run_for_attempt: Option<std.json.Value> = .None
+        for a in 0..attempts.len() {
+            let attempt = attempts[a].clone()
+            if jstr(attempt.clone(), "id") != attempt_id { continue }
+            let run_id = jstr(attempt.clone(), "runId")
+            for j in 0..active_runs.len() {
+                if jstr(active_runs[j].clone(), "id") == run_id {
+                    run_for_attempt = .Some(active_runs[j].clone())
+                    break
+                }
+            }
+        }
+        let run = match run_for_attempt {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let status = jstr(turn.clone(), "status")
+        if status != "pending" && status != "running" { continue }
+        let payload = set(turn.clone(), "status", strv("cancelled"))
+        let payload = set(payload, "completedAt", strv(now_iso.clone()))
+        let event = std.json.object()
+        event.push("type", strv("provider-turn.updated"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("runId", strv(jstr(run.clone(), "id")))
+        event.push("nodeId", jget(turn.clone(), "nodeId"))
+        event.push("providerInstanceId", strv(jstr(run, "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+    }
+
+    let provider_threads = orchestration_v2.support.get_list(projection.clone(), "providerThreads")
+    for i in 0..provider_threads.len() {
+        let provider_thread = provider_threads[i].clone()
+        if jstr(provider_thread.clone(), "appThreadId") != thread_id { continue }
+        if jstr(provider_thread.clone(), "status") != "active" { continue }
+        let payload = set(provider_thread.clone(), "status", strv("idle"))
+        let payload = set(payload, "updatedAt", strv(now_iso.clone()))
+        let event = std.json.object()
+        event.push("type", strv("provider-thread.updated"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("driver", strv(jstr(provider_thread.clone(), "driver")))
+        event.push("providerInstanceId", strv(jstr(provider_thread, "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+    }
+
+    let runtime_requests = orchestration_v2.support.get_list(projection.clone(), "runtimeRequests")
+    for i in 0..runtime_requests.len() {
+        let request = runtime_requests[i].clone()
+        if jstr(request.clone(), "status") != "pending" { continue }
+        let payload = set(request.clone(), "status", strv("cancelled"))
+        let capability = std.json.object()
+        capability.push("type", strv("not_resumable"))
+        capability.push("reason", strv("The thread was deleted."))
+        let payload = set(payload, "responseCapability", capability.finish())
+        let payload = set(payload, "resolvedAt", strv(now_iso.clone()))
+        let event = std.json.object()
+        event.push("type", strv("runtime-request.updated"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("nodeId", jget(request, "nodeId"))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+    }
+
+    // Delegated completion cohorts are disposed so cancelling their runs cannot revive them.
+    let cohort_run_ids: Vec<str> = []
+    let current_runs = orchestration_v2.support.get_list(b.current.clone(), "runs")
+    for i in 0..current_runs.len() {
+        let run = current_runs[i].clone()
+        if !is_null_or_missing(run.clone(), "delegatedCompletion") {
+            let id = jstr(run, "id")
+            if !cohort_run_ids.contains(id.clone()) { cohort_run_ids.push(id) }
+        }
+    }
+    let current_subagents = orchestration_v2.support.get_list(b.current.clone(), "subagents")
+    for i in 0..current_subagents.len() {
+        let task = current_subagents[i].clone()
+        if jstr(task.clone(), "origin") == "app_owned" && !is_null_or_missing(task.clone(), "runId") {
+            let id = jstr(task, "runId")
+            if !cohort_run_ids.contains(id.clone()) { cohort_run_ids.push(id) }
+        }
+    }
+    for i in 0..cohort_run_ids.len() {
+        let parent_run_id = cohort_run_ids[i].clone()
+        let runs_now = orchestration_v2.support.get_list(b.current.clone(), "runs")
+        let parent_run: Option<std.json.Value> = .None
+        for j in 0..runs_now.len() {
+            if jstr(runs_now[j].clone(), "id") == parent_run_id {
+                parent_run = .Some(runs_now[j].clone())
+                break
+            }
+        }
+        let parent = match parent_run {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let cohort = jget(parent.clone(), "delegatedCompletion")
+        let next_generation = match orchestration_v2.support.get(cohort.clone(), "nextGeneration") {
+            .Some(v) => match contracts.json_value.as_i64(v) {
+                .Some(n) => n,
+                .None => 1i64,
+            },
+            .None => 1i64,
+        }
+        let disposition = std.json.object()
+        disposition.push("disposition", strv("disposed"))
+        disposition.push("nextGeneration", orchestration_v2.support.int_val(next_generation))
+        disposition.push("delivery", std.json.Value.Null)
+        let payload = set(parent.clone(), "delegatedCompletion", disposition.finish())
+        let event = std.json.object()
+        event.push("type", strv("run.updated"))
+        event.push("threadId", strv(jstr(parent.clone(), "threadId")))
+        event.push("runId", strv(jstr(parent.clone(), "id")))
+        if !is_null_or_missing(parent.clone(), "rootNodeId") {
+            event.push("nodeId", jget(parent.clone(), "rootNodeId"))
+        }
+        event.push("providerInstanceId", strv(jstr(parent.clone(), "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload)
+        emit(mut b, event.finish())
+
+        let subagents_now = orchestration_v2.support.get_list(b.current.clone(), "subagents")
+        for j in 0..subagents_now.len() {
+            let task = subagents_now[j].clone()
+            if jstr(task.clone(), "origin") != "app_owned" { continue }
+            if is_null_or_missing(task.clone(), "runId") { continue }
+            if jstr(task.clone(), "runId") != parent_run_id { continue }
+            let delivery = jget(task.clone(), "completionDelivery")
+            let state = jstr(delivery, "state")
+            if state == "acknowledged" || state == "delivered" || state == "disposed" { continue }
+            let disposed = std.json.object()
+            disposed.push("state", strv("disposed"))
+            disposed.push("observedByRunId", std.json.Value.Null)
+            let payload = set(task.clone(), "completionDelivery", disposed.finish())
+            let payload = set(payload, "updatedAt", strv(now_iso.clone()))
+            let event = std.json.object()
+            event.push("type", strv("subagent.updated"))
+            event.push("threadId", strv(jstr(parent.clone(), "threadId")))
+            if !is_null_or_missing(task.clone(), "runId") {
+                event.push("runId", jget(task.clone(), "runId"))
+            }
+            event.push("nodeId", strv(jstr(task.clone(), "id")))
+            event.push("driver", strv(jstr(task.clone(), "driver")))
+            event.push("providerInstanceId", strv(jstr(task.clone(), "providerInstanceId")))
+            event.push("occurredAt", strv(now_iso.clone()))
+            event.push("payload", payload)
+            emit(mut b, event.finish())
+        }
+    }
+
+    let provider_sessions = orchestration_v2.support.get_list(projection.clone(), "providerSessions")
+    for i in 0..provider_sessions.len() {
+        let session = provider_sessions[i].clone()
+        // An errored session can still own a reusable live runtime.
+        if jstr(session.clone(), "status") == "stopped" { continue }
+        let payload = std.json.object()
+        payload.push("providerSessionId", strv(jstr(session.clone(), "id")))
+        payload.push("detachedAt", strv(now_iso.clone()))
+        payload.push("reason", strv("Thread deleted."))
+        let event = std.json.object()
+        event.push("type", strv("provider-session.detached"))
+        event.push("threadId", strv(thread_id.clone()))
+        event.push("driver", strv(jstr(session.clone(), "driver")))
+        event.push("providerInstanceId", strv(jstr(session.clone(), "providerInstanceId")))
+        event.push("occurredAt", strv(now_iso.clone()))
+        event.push("payload", payload.finish())
+        emit(mut b, event.finish())
+        let request = std.json.object()
+        request.push("type", strv("provider-session.detach"))
+        request.push("providerSessionId", strv(jstr(session.clone(), "id")))
+        request.push("detail", strv("Thread deleted."))
+        request.push("revokeMcpCredential", std.json.Value.parse("true") ?? std.json.Value.Null)
+        push_effect(mut b, "provider-session.detach:${jstr(session, "id")}", request.finish())
+    }
+    push_effect(mut b, "scheduled-tasks.cleanup".clone(), request_with_type("scheduled-tasks.cleanup"))
+    push_effect(mut b, "terminal.cleanup".clone(), request_with_type("terminal.cleanup"))
+    push_effect(mut b, "preview.cleanup".clone(), request_with_type("preview.cleanup"))
+    let unique_attachments: Vec<str> = []
+    for i in 0..attachment_ids.len() {
+        if !unique_attachments.contains(attachment_ids[i].clone()) {
+            unique_attachments.push(attachment_ids[i].clone())
+        }
+    }
+    if unique_attachments.len() > 0u64 {
+        let items: Vec<std.json.Value> = []
+        for i in 0..unique_attachments.len() {
+            items.push(strv(unique_attachments[i].clone()))
+        }
+        let request = orchestration_v2.support.obj_with([
+            ("type", strv("attachment.cleanup")),
+            ("attachmentIds", orchestration_v2.support.list_val(items)),
+        ])
+        push_effect(mut b, "attachment.cleanup".clone(), request)
+    }
+    push_effect(mut b, "thread-content.purge".clone(), request_with_type("thread-content.purge"))
+
+    allocator.next = b.next_id
+    ThreadDeletionPlan { events: b.events, effects: b.effects }
+}
