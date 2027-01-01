@@ -1,0 +1,772 @@
+namespace orchestration_v2.subagent_projection
+
+// Port of packages/provider-core/src/server/subagentProjection.ts: subagent child threads,
+// conversation artifacts, delegated result selection, monitor-update filtering and
+// delegated-task progress. Pure JSON in/out; Effect.fn event emitters
+// (`endOrphanedNativeSubagent`, `endRunlessRootTurns`) stay deferred with the provider layer.
+
+pub const PROVIDER_STOP_REASON_SIGNAL: str = "provider-stop-reason"
+
+pub fn subagent_result_turn_item_types() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("assistant_message".clone())
+    out.push("error".clone())
+    out.push("system_notice".clone())
+    out.push("run_interrupt_result".clone())
+    out
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.get_bool(v, key) ?? false
+}
+
+fn is_explicit_null(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => false,
+    }
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn nullv() -> std.json.Value {
+    std.json.Value.Null
+}
+
+fn boolv(b: bool) -> std.json.Value {
+    orchestration_v2.support.bool_val(b)
+}
+
+fn js_trimmed(s: str) -> str {
+    contracts.base_schemas.js_trim(s)
+}
+
+fn js_nonblank(s: str) -> bool {
+    js_trimmed(s.clone()).len() > 0u64
+}
+
+/// `subagentTitleDetail`: title or prompt, cut to 72 UTF-16 units at a grapheme boundary.
+pub fn subagent_title_detail(prompt: str, title: Option<str>) -> str {
+    let title_text = match title.clone() {
+        .Some(t) => js_trimmed(t),
+        .None => "".clone(),
+    }
+    let detail = if title_text.len() > 0u64 { title_text } else { js_trimmed(prompt) }
+    if orchestration_v2.support.utf16_len(detail.clone()) <= 72u64 { return detail }
+    "${orchestration_v2.support.grapheme_prefix(detail, 69u64)}..."
+}
+
+pub fn subagent_thread_title(
+    parent_title: str,
+    title: Option<str>,
+    prompt: str,
+    ordinal: i64,
+) -> str {
+    let detail = subagent_title_detail(prompt, title)
+    if detail.len() > 0u64 { return detail }
+    "${parent_title} subagent ${ordinal}"
+}
+
+/// `makeSubagentChildThread`: inherits the parent's fields except its delegation, move, handoff,
+/// group and history origin, and starts a fresh child thread record.
+pub fn make_subagent_child_thread(
+    parent_thread: std.json.Value,
+    child_thread_id: str,
+    parent_node_id: str,
+    active_provider_thread_id: Option<str>,
+    provider_instance_id: str,
+    model_selection: std.json.Value,
+    title: str,
+    now_iso: str,
+    created_by: str,
+    creation_source: str,
+) -> std.json.Value {
+    let out = parent_thread.clone()
+    out = orchestration_v2.support.remove_key(out, "delegatedFrom")
+    out = orchestration_v2.support.remove_key(out, "launchedFrom")
+    out = orchestration_v2.support.remove_key(out, "handoff")
+    out = orchestration_v2.support.remove_key(out, "movedFrom")
+    out = orchestration_v2.support.remove_key(out, "group")
+    out = orchestration_v2.support.remove_key(out, "historyOrigin")
+    out = set(out, "createdBy", strv(created_by))
+    out = set(out, "creationSource", strv(creation_source))
+    out = set(out, "id", strv(child_thread_id))
+    out = set(out, "title", strv(title))
+    out = set(out, "titleRegeneration", nullv())
+    out = set(out, "titleRenamed", boolv(false))
+    out = set(out, "linkedPullRequest", nullv())
+    out = set(out, "pullRequests", orchestration_v2.support.list_val([]))
+    out = set(out, "issues", orchestration_v2.support.list_val([]))
+    out = set(out, "providerInstanceId", strv(provider_instance_id))
+    out = set(out, "modelSelection", model_selection)
+    out = set(
+        out,
+        "activeProviderThreadId",
+        match active_provider_thread_id {
+            .Some(value) => strv(value),
+            .None => nullv(),
+        },
+    )
+    let parent_lineage = jget(parent_thread.clone(), "lineage")
+    let lineage = orchestration_v2.support.obj_with([
+        ("parentThreadId", strv(jstr(parent_thread.clone(), "id"))),
+        ("relationshipToParent", strv("subagent")),
+        ("rootThreadId", jget(parent_lineage, "rootThreadId")),
+    ])
+    out = set(out, "lineage", lineage)
+    let forked_from = orchestration_v2.support.obj_with([
+        ("type", strv("node")),
+        ("nodeId", strv(parent_node_id)),
+    ])
+    out = set(out, "forkedFrom", forked_from)
+    out = set(out, "createdAt", strv(now_iso.clone()))
+    out = set(out, "updatedAt", strv(now_iso.clone()))
+    out = set(out, "archivedAt", nullv())
+    out = set(out, "settledOverride", nullv())
+    out = set(out, "settledAt", nullv())
+    out = set(out, "snoozedUntil", nullv())
+    out = set(out, "snoozedAt", nullv())
+    out = set(out, "pinnedAt", nullv())
+    out = set(out, "pinOrderKey", nullv())
+    out = set(out, "autoSettleDisabledAt", nullv())
+    out = set(out, "guestShare", nullv())
+    out = set(out, "lastResultAt", nullv())
+    out = set(out, "lastVisitedAt", nullv())
+    set(out, "deletedAt", nullv())
+}
+
+pub struct SubagentConversationArtifacts {
+    pub message: std.json.Value,
+    pub turn_item: std.json.Value,
+}
+
+/// `makeSubagentConversationArtifacts`: the run-less message and matching turn item for a
+/// subagent transcript entry.
+pub fn make_subagent_conversation_artifacts(
+    message_id: str,
+    sender_thread_id: Option<str>,
+    turn_item_id: str,
+    thread_id: str,
+    root_node_id: str,
+    provider_thread_id: Option<str>,
+    provider_turn_id: Option<str>,
+    native_item_ref: std.json.Value,
+    role: str,
+    text: str,
+    workflow_script: Option<bool>,
+    ordinal: i64,
+    now_iso: str,
+) -> SubagentConversationArtifacts {
+    let is_user = role == "user"
+    let message = orchestration_v2.support.obj_with([
+        ("createdBy", strv("agent")),
+        ("creationSource", strv("provider")),
+        ("id", strv(message_id.clone())),
+        ("threadId", strv(thread_id.clone())),
+        ("runId", nullv()),
+        ("nodeId", strv(root_node_id.clone())),
+        ("role", strv(role.clone())),
+    ])
+    let message = if is_user {
+        match sender_thread_id.clone() {
+            .Some(value) => set(message, "senderThreadId", strv(value)),
+            .None => message,
+        }
+    } else {
+        message
+    }
+    let message = if is_user {
+        match workflow_script.clone() {
+            .Some(value) => set(message, "workflowScript", boolv(value)),
+            .None => message,
+        }
+    } else {
+        message
+    }
+    let message = set(message, "text", strv(text.clone()))
+    let message = set(message, "attachments", orchestration_v2.support.list_val([]))
+    let message = set(message, "streaming", boolv(false))
+    let message = set(message, "createdAt", strv(now_iso.clone()))
+    let message = set(message, "updatedAt", strv(now_iso.clone()))
+
+    let base = orchestration_v2.support.obj_with([
+        ("id", strv(turn_item_id)),
+        ("threadId", strv(thread_id)),
+        ("runId", nullv()),
+        ("nodeId", strv(root_node_id)),
+        (
+            "providerThreadId",
+            match provider_thread_id {
+                .Some(value) => strv(value),
+                .None => nullv(),
+            },
+        ),
+        (
+            "providerTurnId",
+            match provider_turn_id {
+                .Some(value) => strv(value),
+                .None => nullv(),
+            },
+        ),
+        ("nativeItemRef", native_item_ref.clone()),
+        ("parentItemId", nullv()),
+        ("ordinal", orchestration_v2.support.int_val(ordinal)),
+        ("status", strv("completed")),
+        ("title", nullv()),
+        ("startedAt", strv(now_iso.clone())),
+        ("completedAt", strv(now_iso.clone())),
+        ("updatedAt", strv(now_iso)),
+        ("messageId", strv(message_id)),
+        ("text", strv(text)),
+    ])
+    let turn_item = if is_user {
+        let item = set(base, "createdBy", strv("agent"))
+        let item = set(item, "creationSource", strv("provider"))
+        let item = set(item, "type", strv("user_message"))
+        let item = match sender_thread_id {
+            .Some(value) => set(item, "senderThreadId", strv(value)),
+            .None => item,
+        }
+        let item = match workflow_script {
+            .Some(value) => set(item, "workflowScript", boolv(value)),
+            .None => item,
+        }
+        let item = set(item, "inputIntent", strv("turn_start"))
+        set(item, "attachments", orchestration_v2.support.list_val([]))
+    } else {
+        let item = set(base, "type", strv("assistant_message"))
+        set(item, "streaming", boolv(false))
+    }
+    SubagentConversationArtifacts { message: message, turn_item: turn_item }
+}
+
+fn reports_requested_model(requested_model: str, executed_model: str) -> bool {
+    if executed_model == requested_model { return true }
+    let prefix = "${requested_model}-"
+    if !executed_model.starts_with(prefix.clone()) { return false }
+    let suffix = executed_model[prefix.len()..executed_model.len()].clone()
+    suffix == "minimal"
+        || suffix == "low"
+        || suffix == "medium"
+        || suffix == "high"
+        || suffix == "xhigh"
+        || suffix == "max"
+}
+
+/// `withExecutedModelNote`: leads with a note when the provider reported running another model.
+pub fn with_executed_model_note(
+    result: str,
+    requested_model: str,
+    executed_model: Option<str>,
+) -> str {
+    match executed_model {
+        .None => result,
+        .Some(executed) => {
+            if reports_requested_model(requested_model.clone(), executed.clone()) {
+                result
+            } else {
+                "Requested model ${requested_model}; the provider reported running ${executed}.\n\n${result}"
+            }
+        },
+    }
+}
+
+/// `joinId("turn-item", "run", runId, "signal", signal)` from IdAllocatorV2 derive.
+pub fn run_signal_turn_item_id(run_id: str, signal: str) -> str {
+    "turn-item:run:${orchestration_v2.notification_mailbox.encode_uri_component(run_id)}:signal:${orchestration_v2.notification_mailbox.encode_uri_component(signal)}"
+}
+
+pub fn subagent_stop_notice(
+    projection: std.json.Value,
+    run: std.json.Value,
+) -> Option<std.json.Value> {
+    let run_id = jstr(run.clone(), "id")
+    let stop_id = run_signal_turn_item_id(run_id.clone(), "provider-stop-reason".clone())
+    let interrupt_id = run_signal_turn_item_id(run_id.clone(), "interrupt-result".clone())
+    let permission_denied = jbool(run.clone(), "permissionDenied")
+    let items = orchestration_v2.support.get_list(projection, "turnItems")
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let id = jstr(item.clone(), "id")
+        let matched_id = id == stop_id || id == interrupt_id
+        let matched_denied = permission_denied
+            && jstr(item.clone(), "runId") == run_id
+            && jstr(item.clone(), "type") == "system_notice"
+            && jstr(item.clone(), "level") == "warning"
+        if !matched_id && !matched_denied { continue }
+        if jstr(item.clone(), "status") == "cancelled" { continue }
+        let kind = jstr(item.clone(), "type")
+        if kind == "system_notice" || kind == "run_interrupt_result" {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+fn with_stop_notice(
+    projection: std.json.Value,
+    run: std.json.Value,
+    text: str,
+) -> str {
+    match subagent_stop_notice(projection, run) {
+        .None => text,
+        .Some(notice) => "${text}\n\n${jstr(notice, "message")}",
+    }
+}
+
+/// `monitorUpdateRunIds`: queued and completed monitor-update runs, which are never a task's work.
+pub fn monitor_update_run_ids(
+    messages: Vec<std.json.Value>,
+    runs: Vec<std.json.Value>,
+) -> Vec<str> {
+    let update_ids: Vec<str> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        let notification = jget(message.clone(), "notification")
+        if !orchestration_v2.support.is_object(notification.clone()) { continue }
+        let source = jget(notification.clone(), "source")
+        if jstr(source, "kind") != "monitor" { continue }
+        if jstr(notification.clone(), "outcome") != "updated" { continue }
+        match orchestration_v2.support.get_str(message, "runId") {
+            .Some(id) => {
+                if !update_ids.contains(id.clone()) { update_ids.push(id) }
+            },
+            .None => (),
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let status = jstr(run.clone(), "status")
+        if status != "completed" && status != "queued" { continue }
+        let id = jstr(run.clone(), "id")
+        if update_ids.contains(id.clone()) && !out.contains(id.clone()) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// `delegatedTaskReportRuns`: the same task's completed runs before `run`, latest first.
+pub fn delegated_task_report_runs(
+    projection: std.json.Value,
+    run: std.json.Value,
+) -> Vec<std.json.Value> {
+    if jstr(run.clone(), "status") != "completed" { return [] }
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let messages = orchestration_v2.support.get_list(projection, "messages")
+    let monitor_runs = monitor_update_run_ids(messages, runs.clone())
+    let run_id = jstr(run.clone(), "id")
+    let task_id = orchestration_v2.support.get_str(run.clone(), "delegatedTaskId")
+    let earlier: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if jstr(candidate.clone(), "id") == run_id { continue }
+        if is_explicit_null(candidate.clone(), "startedAt") { continue }
+        if jstr(candidate.clone(), "status") == "rolled_back" { continue }
+        if monitor_runs.contains(jstr(candidate.clone(), "id")) { continue }
+        if !orchestration_v2.support.run_ran_after(run.clone(), candidate.clone()) { continue }
+        earlier.push(candidate)
+    }
+    earlier.sort_by { a, b => {
+        if orchestration_v2.support.run_ran_after(a.clone(), b.clone()) { .Less }
+        else if orchestration_v2.support.run_ran_after(b, a) { .Greater }
+        else { .Equal }
+    } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..earlier.len() {
+        let candidate = earlier[i].clone()
+        if jstr(candidate.clone(), "status") != "completed" {
+            return out
+        }
+        let candidate_task = orchestration_v2.support.get_str(candidate.clone(), "delegatedTaskId")
+        if candidate_task != task_id {
+            return out
+        }
+        out.push(candidate)
+    }
+    out
+}
+
+pub struct SubagentResult {
+    pub text: str,
+    pub message_id: Option<str>,
+    pub turn_item_id: Option<str>,
+}
+
+fn trim_nonempty(text: str) -> bool {
+    js_trimmed(text).len() > 0u64
+}
+
+fn latest_assistant_turn_item(
+    turn_items: Vec<std.json.Value>,
+    run_id: str,
+) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    let best_ordinal: i64 = 0i64
+    for i in 0..turn_items.len() {
+        let item = turn_items[i].clone()
+        if jstr(item.clone(), "runId") != run_id { continue }
+        if jstr(item.clone(), "type") != "assistant_message" { continue }
+        if !trim_nonempty(jstr(item.clone(), "text")) { continue }
+        let ordinal = orchestration_v2.support.get_i64(item.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => {
+                best = .Some(item.clone())
+                best_ordinal = ordinal
+            },
+            .Some(_) => if ordinal > best_ordinal {
+                best = .Some(item.clone())
+                best_ordinal = ordinal
+            },
+        }
+    }
+    best
+}
+
+fn latest_error_turn_item(
+    turn_items: Vec<std.json.Value>,
+    run_id: str,
+) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    let best_ordinal: i64 = 0i64
+    for i in 0..turn_items.len() {
+        let item = turn_items[i].clone()
+        if jstr(item.clone(), "runId") != run_id { continue }
+        if jstr(item.clone(), "type") != "error" { continue }
+        let ordinal = orchestration_v2.support.get_i64(item.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => {
+                best = .Some(item.clone())
+                best_ordinal = ordinal
+            },
+            .Some(_) => if ordinal > best_ordinal {
+                best = .Some(item.clone())
+                best_ordinal = ordinal
+            },
+        }
+    }
+    best
+}
+
+fn time_of(item: std.json.Value, key: str) -> i64 {
+    orchestration_v2.support.parse_time_field(item, key) ?? 0i64
+}
+
+fn result_of_run(
+    projection: std.json.Value,
+    run: std.json.Value,
+) -> SubagentResult {
+    let run_id = jstr(run.clone(), "id")
+    let turn_items = orchestration_v2.support.get_list(projection.clone(), "turnItems")
+    let messages_all = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let turn_item = latest_assistant_turn_item(turn_items.clone(), run_id.clone())
+    let turn_item_message_id: Option<str> = match turn_item.clone() {
+        .Some(item) => orchestration_v2.support.get_str(item, "messageId"),
+        .None => .None,
+    }
+    let messages: Vec<std.json.Value> = []
+    for i in 0..messages_all.len() {
+        let message = messages_all[i].clone()
+        if jstr(message.clone(), "runId") != run_id { continue }
+        if jstr(message.clone(), "role") != "assistant" { continue }
+        if !trim_nonempty(jstr(message.clone(), "text")) { continue }
+        messages.push(message)
+    }
+    let message: Option<std.json.Value> = .None
+    match turn_item_message_id.clone() {
+        .Some(message_id) => {
+            for i in 0..messages.len() {
+                if jstr(messages[i].clone(), "id") == message_id {
+                    message = .Some(messages[i].clone())
+                    break
+                }
+            }
+        },
+        .None => (),
+    }
+    match message.clone() {
+        .Some(_) => (),
+        .None => {
+            if messages.len() > 0u64 {
+                let sorted = messages.clone()
+                sorted.sort_by { left, right => {
+                    let lu = time_of(left.clone(), "updatedAt")
+                    let ru = time_of(right.clone(), "updatedAt")
+                    if ru != lu {
+                        if ru > lu { .Less } else { .Greater }
+                    } else {
+                        let lc = time_of(left, "createdAt")
+                        let rc = time_of(right, "createdAt")
+                        if rc != lc {
+                            if rc > lc { .Less } else { .Greater }
+                        } else {
+                            .Equal
+                        }
+                    }
+                } }
+                message = .Some(sorted[0].clone())
+            }
+        },
+    }
+    let failure: Option<std.json.Value> = if jstr(run.clone(), "status") == "failed" {
+        latest_error_turn_item(turn_items.clone(), run_id.clone())
+    } else {
+        .None
+    }
+    let report_before_failure: Option<str> = match failure.clone() {
+        .Some(failure_item) => match turn_item.clone() {
+            .Some(item) => {
+                let item_ordinal = orchestration_v2.support.get_i64(item.clone(), "ordinal") ?? 0i64
+                let failure_ordinal = orchestration_v2.support.get_i64(failure_item, "ordinal") ?? 0i64
+                if item_ordinal < failure_ordinal {
+                    match message.clone() {
+                        .Some(m) => orchestration_v2.support.get_str(m, "text"),
+                        .None => orchestration_v2.support.get_str(item, "text"),
+                    }
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let report: Option<str> = match message.clone() {
+        .Some(m) => orchestration_v2.support.get_str(m, "text"),
+        .None => match turn_item.clone() {
+            .Some(item) => orchestration_v2.support.get_str(item, "text"),
+            .None => .None,
+        },
+    }
+    let failure_text: Option<str> = match failure.clone() {
+        .Some(failure_item) => {
+            let failure_body = jget(failure_item.clone(), "failure")
+            let failure_message = jstr(failure_body, "message")
+            match report_before_failure.clone() {
+                .Some(before) => .Some("${failure_message}\n\nLast assistant message before the run failed:\n\n${before}"),
+                .None => .Some(failure_message),
+            }
+        },
+        .None => .None,
+    }
+    let default_text = if jstr(run.clone(), "status") == "completed" {
+        "Child task completed without an assistant result.".clone()
+    } else {
+        "Child task ended with status ${jstr(run.clone(), "status")}."
+    }
+    let fallback_text = match report.clone() {
+        .Some(value) => value,
+        .None => default_text,
+    }
+    let text = match failure_text {
+        .Some(value) => value,
+        .None => with_stop_notice(projection.clone(), run.clone(), fallback_text),
+    }
+    let provider_turns = jget(projection.clone(), "providerTurns")
+    let attempt_value = jget(run.clone(), "activeAttemptId")
+    let provider_turn = contracts.orchestration_v2_pure.latest_provider_turn_for_attempt(provider_turns, attempt_value)
+    let executed_model: Option<str> = match orchestration_v2.support.get_str(provider_turn, "model") {
+        .Some(value) => .Some(value),
+        .None => .None,
+    }
+    let text = match executed_model {
+        .Some(model) => {
+            let model_selection = jget(run.clone(), "modelSelection")
+            with_executed_model_note(text, jstr(model_selection, "model"), .Some(model))
+        },
+        .None => text,
+    }
+    let message_id: Option<str> = match failure.clone() {
+        .Some(_) => .None,
+        .None => match message {
+            .Some(m) => match orchestration_v2.support.get_str(m, "id") {
+                .Some(id) => .Some(id),
+                .None => match turn_item.clone() {
+                    .Some(item) => orchestration_v2.support.get_str(item, "messageId"),
+                    .None => .None,
+                },
+            },
+            .None => match turn_item.clone() {
+                .Some(item) => orchestration_v2.support.get_str(item, "messageId"),
+                .None => .None,
+            },
+        },
+    }
+    let turn_item_id: Option<str> = match failure {
+        .Some(failure_item) => orchestration_v2.support.get_str(failure_item, "id"),
+        .None => match turn_item {
+            .Some(item) => orchestration_v2.support.get_str(item, "id"),
+            .None => .None,
+        },
+    }
+    SubagentResult { text: text, message_id: message_id, turn_item_id: turn_item_id }
+}
+
+/// `subagentResultForRun`: the run's report, or the same task's earlier report when a completed
+/// run ended without saying anything.
+pub fn subagent_result_for_run(
+    projection: std.json.Value,
+    run: std.json.Value,
+) -> SubagentResult {
+    let result = result_of_run(projection.clone(), run.clone())
+    if jstr(run.clone(), "status") != "completed"
+        || result.message_id.is_some()
+        || result.turn_item_id.is_some()
+        || subagent_stop_notice(projection.clone(), run.clone()).is_some()
+    {
+        return result
+    }
+    let scope = orchestration_v2.support.obj_with([
+        ("runs", jget(projection.clone(), "runs")),
+        ("messages", jget(projection.clone(), "messages")),
+    ])
+    let earlier_runs = delegated_task_report_runs(scope, run)
+    for i in 0..earlier_runs.len() {
+        let report = result_of_run(projection.clone(), earlier_runs[i].clone())
+        if report.message_id.is_some() || report.turn_item_id.is_some() {
+            return report
+        }
+    }
+    result
+}
+
+pub fn subagent_holds_completion(task: std.json.Value) -> bool {
+    orchestration_v2.support.subagent_holds_completion(task)
+}
+
+pub struct DelegatedTaskProgress {
+    pub state: str,
+    pub result_run: Option<std.json.Value>,
+    pub only_awaits_user_run: bool,
+}
+
+fn is_terminal_status(status: str) -> bool {
+    status == "completed"
+        || status == "failed"
+        || status == "cancelled"
+        || status == "interrupted"
+        || status == "rolled_back"
+}
+
+/// `delegatedTaskProgress`: whether a delegated task is working, waiting on children or has a
+/// result, and which run carries that result.
+pub fn delegated_task_progress(
+    projection: std.json.Value,
+    unsettled: bool,
+    limited_run_ids: Vec<str>,
+) -> DelegatedTaskProgress {
+    let all_runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let monitor_scope: Vec<std.json.Value> = []
+    for i in 0..all_runs.len() {
+        let run = all_runs[i].clone()
+        if unsettled && jstr(run.clone(), "status") != "queued" { continue }
+        monitor_scope.push(run)
+    }
+    let monitor_runs = monitor_update_run_ids(messages.clone(), monitor_scope)
+    let work_runs: Vec<std.json.Value> = []
+    for i in 0..all_runs.len() {
+        let run = all_runs[i].clone()
+        if monitor_runs.contains(jstr(run.clone(), "id")) { continue }
+        if jstr(run.clone(), "status") == "rolled_back" { continue }
+        work_runs.push(run)
+    }
+    let active = false
+    for i in 0..work_runs.len() {
+        let run = work_runs[i].clone()
+        let status = jstr(run.clone(), "status")
+        let held = status == "queued" && jbool(run.clone(), "queueHeld")
+        if !is_terminal_status(status) && !held && !limited_run_ids.contains(jstr(run.clone(), "id")) {
+            active = true
+            break
+        }
+    }
+    let user_run_ids: Vec<str> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "createdBy") != "user" { continue }
+        if orchestration_v2.support.has_key(message.clone(), "notification") { continue }
+        match orchestration_v2.support.get_str(message, "runId") {
+            .Some(id) => if !user_run_ids.contains(id.clone()) { user_run_ids.push(id) },
+            .None => (),
+        }
+    }
+    let awaits_user_run = false
+    for i in 0..work_runs.len() {
+        let run = work_runs[i].clone()
+        let held = jstr(run.clone(), "status") == "queued" && jbool(run.clone(), "queueHeld")
+        if held && user_run_ids.contains(jstr(run.clone(), "id")) {
+            awaits_user_run = true
+            break
+        }
+    }
+    let children = false
+    let subagents = orchestration_v2.support.get_list(projection.clone(), "subagents")
+    for i in 0..subagents.len() {
+        if subagent_holds_completion(subagents[i].clone()) {
+            children = true
+            break
+        }
+    }
+    if !children {
+        let provider_threads = orchestration_v2.support.get_list(projection.clone(), "providerThreads")
+        for i in 0..provider_threads.len() {
+            let thread = provider_threads[i].clone()
+            let tasks = orchestration_v2.support.get_list(thread, "pendingBackgroundTasks")
+            if orchestration_v2.projection.background_work_holds_completion(tasks) {
+                children = true
+                break
+            }
+        }
+    }
+    let terminal_runs: Vec<std.json.Value> = []
+    for i in 0..work_runs.len() {
+        let run = work_runs[i].clone()
+        if !is_terminal_status(jstr(run.clone(), "status")) { continue }
+        let started_not_null = !is_explicit_null(run.clone(), "startedAt")
+        let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        if started_not_null || ordinal == 1i64 {
+            terminal_runs.push(run)
+        }
+    }
+    terminal_runs.sort_by { a, b => {
+        if orchestration_v2.support.run_ran_after(a.clone(), b.clone()) { .Less }
+        else if orchestration_v2.support.run_ran_after(b, a) { .Greater }
+        else { .Equal }
+    } }
+    let result_run: Option<std.json.Value> = if terminal_runs.len() > 0u64 {
+        .Some(terminal_runs[0].clone())
+    } else {
+        .None
+    }
+    let state = if active || awaits_user_run || result_run.is_none() {
+        "working".clone()
+    } else if children {
+        "waiting_for_children".clone()
+    } else {
+        "result_available".clone()
+    }
+    DelegatedTaskProgress {
+        state: state,
+        result_run: result_run.clone(),
+        only_awaits_user_run: awaits_user_run && !active && result_run.is_some(),
+    }
+}

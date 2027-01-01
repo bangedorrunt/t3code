@@ -1,0 +1,107 @@
+namespace orchestration_v2.thread_management_service_tests
+
+// Ported from apps/server/src/orchestration-v2/ThreadManagementService.test.ts pure cases:
+// creation provenance stamping, run status classification, wait-run window, background-work
+// wake classification and own-lost-work filtering. Service/Orchestrator integration stays deferred.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+test "stamps authoritative provenance on commands that create threads or messages" {
+    let command = parse("{\"type\":\"thread.create\",\"createdBy\":\"agent\",\"creationSource\":\"mcp\",\"commandId\":\"command:thread-management:create\",\"threadId\":\"thread:thread-management:create\",\"projectId\":\"project:thread-management\",\"title\":\"Thread management\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-5.4\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":null,\"reviewPullRequest\":{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":42,\"url\":\"https://github.com/acme/app/pull/42\"},\"linkOrigin\":{\"sessionId\":\"forged\",\"label\":\"Somewhere else\"},\"delegatedFrom\":{\"environmentId\":\"environment:elsewhere\",\"threadId\":\"thread:elsewhere\",\"title\":\"Somewhere else\"},\"initialMessage\":{\"messageId\":\"message:thread-management:forged\",\"text\":\"Forged\",\"attachments\":[]},\"workflowRun\":{\"environmentId\":\"environment:elsewhere\",\"runId\":\"run-1\",\"workflow\":\"fix\",\"step\":\"write\"}}")
+    let stamped = orchestration_v2.thread_management_service.with_creation_provenance(command, "user".clone(), "web".clone())
+    assert orchestration_v2.support.get_str(stamped.clone(), "createdBy") == .Some("user")
+    assert orchestration_v2.support.get_str(stamped.clone(), "creationSource") == .Some("web")
+    assert !orchestration_v2.support.has_key(stamped.clone(), "reviewPullRequest")
+    assert !orchestration_v2.support.has_key(stamped.clone(), "linkOrigin")
+    assert !orchestration_v2.support.has_key(stamped.clone(), "delegatedFrom")
+    assert !orchestration_v2.support.has_key(stamped.clone(), "initialMessage")
+    assert !orchestration_v2.support.has_key(stamped.clone(), "workflowRun")
+    assert orchestration_v2.support.get_str(stamped.clone(), "title") == .Some("Thread management")
+    assert orchestration_v2.support.get_str(stamped.clone(), "threadId") == .Some("thread:thread-management:create")
+
+    let dispatch = parse("{\"type\":\"message.dispatch\",\"commandId\":\"command:1\",\"threadId\":\"thread:1\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"text\":\"hi\"}")
+    let stamped_dispatch = orchestration_v2.thread_management_service.with_creation_provenance(dispatch, "user".clone(), "web".clone())
+    assert orchestration_v2.support.get_str(stamped_dispatch.clone(), "createdBy") == .Some("user")
+    assert orchestration_v2.support.get_str(stamped_dispatch.clone(), "creationSource") == .Some("web")
+    assert orchestration_v2.support.get_str(stamped_dispatch, "text") == .Some("hi")
+    for kind in ["runtime-request.respond".clone(), "thread.fork".clone(), "thread.merge_back".clone(), "delegated_task.request".clone()] {
+        let other = parse("{\"type\":\"${kind}\",\"createdBy\":\"agent\",\"creationSource\":\"provider\"}")
+        let stamped_other = orchestration_v2.thread_management_service.with_creation_provenance(other, "user".clone(), "web".clone())
+        assert orchestration_v2.support.get_str(stamped_other.clone(), "createdBy") == .Some("user")
+        assert orchestration_v2.support.get_str(stamped_other, "creationSource") == .Some("web")
+    }
+    let untouched = parse("{\"type\":\"thread.rename\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"title\":\"New\"}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.thread_management_service.with_creation_provenance(untouched.clone(), "user".clone(), "web".clone()), untouched)
+}
+
+test "classifies active and terminal runs and finds the latest active or steerable run" {
+    for status in ["preparing".clone(), "starting".clone(), "running".clone(), "waiting".clone()] {
+        assert orchestration_v2.thread_management_service.is_active_run(parse("{\"status\":\"${status}\"}"))
+    }
+    for status in ["queued".clone(), "completed".clone(), "failed".clone(), "cancelled".clone(), "interrupted".clone(), "rolled_back".clone()] {
+        assert !orchestration_v2.thread_management_service.is_active_run(parse("{\"status\":\"${status}\"}"))
+    }
+    for status in ["completed".clone(), "failed".clone(), "cancelled".clone(), "interrupted".clone(), "rolled_back".clone()] {
+        assert orchestration_v2.thread_management_service.is_terminal_run_status(status)
+    }
+    assert !orchestration_v2.thread_management_service.is_terminal_run_status("queued".clone())
+    assert !orchestration_v2.thread_management_service.is_terminal_run_status("running".clone())
+    let projection = parse("{\"runs\":[{\"id\":\"run:1\",\"ordinal\":1,\"status\":\"completed\"},{\"id\":\"run:2\",\"ordinal\":2,\"status\":\"running\",\"activeAttemptId\":\"attempt:2\"},{\"id\":\"run:3\",\"ordinal\":3,\"status\":\"preparing\",\"activeAttemptId\":\"attempt:3\"}],\"providerTurns\":[{\"runAttemptId\":\"attempt:2\",\"status\":\"running\"},{\"runAttemptId\":\"attempt:3\",\"status\":\"pending\"}]}")
+    match orchestration_v2.thread_management_service.latest_active_run(projection.clone()) {
+        .Some(run) => assert orchestration_v2.support.get_str(run, "id") == .Some("run:3"),
+        .None => assert false,
+    }
+    match orchestration_v2.thread_management_service.latest_steerable_run(projection) {
+        .Some(run) => assert orchestration_v2.support.get_str(run, "id") == .Some("run:2"),
+        .None => assert false,
+    }
+    let idle = parse("{\"runs\":[{\"id\":\"run:1\",\"ordinal\":1,\"status\":\"completed\"}],\"providerTurns\":[]}")
+    assert orchestration_v2.thread_management_service.latest_active_run(idle.clone()).is_none()
+    assert orchestration_v2.thread_management_service.latest_steerable_run(idle).is_none()
+}
+
+test "decides the wait run window for long threads" {
+    let short: Vec<std.json.Value> = []
+    for i in 0..10i64 {
+        short.push(parse("{\"id\":\"run:${i}\",\"ordinal\":${i},\"status\":\"completed\"}"))
+    }
+    assert orchestration_v2.thread_management_service.wait_window_decides(short, .None)
+    let long: Vec<std.json.Value> = []
+    for i in 1i64..31i64 {
+        long.push(parse("{\"id\":\"run:${i}\",\"ordinal\":${i},\"status\":\"completed\"}"))
+    }
+    assert orchestration_v2.thread_management_service.wait_window_decides(long.clone(), .Some("run:30".clone()))
+    assert orchestration_v2.thread_management_service.wait_window_decides(long.clone(), .Some("run:5".clone()))
+    assert !orchestration_v2.thread_management_service.wait_window_decides(long.clone(), .Some("run:missing".clone()))
+    let with_cancelled = long.clone()
+    with_cancelled.push(parse("{\"id\":\"run:31\",\"ordinal\":31,\"status\":\"cancelled\"}"))
+    assert !orchestration_v2.thread_management_service.wait_window_decides(with_cancelled, .Some("run:31".clone()))
+    // Without a target, the latest unheld run decides if fewer than 25 runs follow it.
+    assert orchestration_v2.thread_management_service.wait_window_decides(long, .None)
+    let newer: Vec<std.json.Value> = []
+    newer.push(parse("{\"id\":\"run:1\",\"ordinal\":1,\"status\":\"completed\"}"))
+    for i in 2i64..27i64 {
+        newer.push(parse("{\"id\":\"run:${i}\",\"ordinal\":${i},\"status\":\"queued\",\"queueHeld\":true}"))
+    }
+    assert !orchestration_v2.thread_management_service.wait_window_decides(newer, .None)
+}
+
+test "classifies background-work wake messages and filters own lost work" {
+    assert orchestration_v2.thread_management_service.reports_background_work(parse("{\"creationSource\":\"provider\"}"))
+    assert orchestration_v2.thread_management_service.reports_background_work(parse("{\"creationSource\":\"server\",\"notification\":{\"source\":{\"kind\":\"command\"}}}"))
+    assert orchestration_v2.thread_management_service.reports_background_work(parse("{\"creationSource\":\"server\",\"notification\":{\"source\":{\"kind\":\"subagent\"}}}"))
+    assert orchestration_v2.thread_management_service.reports_background_work(parse("{\"creationSource\":\"server\",\"notification\":{\"source\":{\"kind\":\"background_task\"}}}"))
+    assert !orchestration_v2.thread_management_service.reports_background_work(parse("{\"creationSource\":\"server\",\"notification\":{\"source\":{\"kind\":\"monitor\"}}}"))
+    assert !orchestration_v2.thread_management_service.reports_background_work(parse("{\"creationSource\":\"web\"}"))
+
+    let run = parse("{\"id\":\"run:1\",\"status\":\"completed\",\"restartCancelledBackgroundWork\":[{\"kind\":\"shell\",\"label\":\"dev\",\"runId\":\"run:1\"},{\"kind\":\"subagent\",\"label\":\"child\",\"runId\":\"run:2\"},{\"kind\":\"task\",\"label\":\"tool\"}]}")
+    let kept = orchestration_v2.thread_management_service.with_own_lost_work(run.clone(), ["run:1".clone()])
+    let work = orchestration_v2.support.get_list(kept, "restartCancelledBackgroundWork")
+    assert work.len() == 2u64
+    assert orchestration_v2.support.get_str(work[0].clone(), "label") == .Some("dev")
+    assert orchestration_v2.support.get_str(work[1].clone(), "label") == .Some("tool")
+    let untouched = parse("{\"id\":\"run:2\",\"status\":\"completed\"}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.thread_management_service.with_own_lost_work(untouched.clone(), ["run:1".clone()]), untouched)
+}

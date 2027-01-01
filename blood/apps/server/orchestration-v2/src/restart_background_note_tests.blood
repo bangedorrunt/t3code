@@ -1,0 +1,616 @@
+namespace orchestration_v2.restart_background_note_tests
+
+// Ported from apps/server/src/orchestration-v2/RestartBackgroundNote.test.ts.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn merge(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    let out = base.clone()
+    match extra {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out = orchestration_v2.support.set_key(out, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+const CLAUDE_THREAD: str = "provider-thread:claude"
+const CODEX_THREAD: str = "provider-thread:codex"
+
+fn make_run(ordinal: i64, provider_thread: str, extra: std.json.Value) -> std.json.Value {
+    let base = parse("{\"id\":\"run:${ordinal}\",\"ordinal\":${ordinal},\"providerThreadId\":\"${provider_thread}\",\"userMessageId\":\"message:${ordinal}\",\"activeAttemptId\":\"attempt:${ordinal}\",\"status\":\"completed\"}")
+    merge(base, extra)
+}
+
+fn turn_for(source: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("runAttemptId", orchestration_v2.support.get(source.clone(), "activeAttemptId") ?? std.json.Value.Null),
+        ("providerThreadId", orchestration_v2.support.get(source.clone(), "providerThreadId") ?? std.json.Value.Null),
+        ("status", orchestration_v2.support.str_val("completed".clone())),
+    ])
+}
+
+fn lost_work() -> std.json.Value {
+    parse("[{\"kind\":\"subagent\",\"label\":\"Background subagent test\"}]")
+}
+
+fn turns_for(runs: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        out.push(turn_for(runs[i].clone()))
+    }
+    out
+}
+
+fn attempts_for(runs: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        out.push(orchestration_v2.support.obj_with([
+            ("id", orchestration_v2.support.get(runs[i].clone(), "activeAttemptId") ?? std.json.Value.Null),
+            ("runId", orchestration_v2.support.get(runs[i].clone(), "id") ?? std.json.Value.Null),
+        ]))
+    }
+    out
+}
+
+fn pending(
+    target: std.json.Value,
+    runs: Vec<std.json.Value>,
+    turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+) -> Vec<std.json.Value> {
+    orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(parse("{}").clone())
+        .clone()
+}
+
+fn pending_with(
+    target: std.json.Value,
+    runs: Vec<std.json.Value>,
+    turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+) -> Vec<std.json.Value> {
+    let input = orchestration_v2.support.obj_with([
+        ("runs", orchestration_v2.support.list_val(runs.clone())),
+        ("providerTurns", orchestration_v2.support.list_val(turns.clone())),
+        ("compactionMessageIds", orchestration_v2.support.list_val([])),
+        ("run", target.clone()),
+        ("attempts", orchestration_v2.support.list_val(attempts.clone())),
+    ])
+    orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(input)
+}
+
+fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    orchestration_v2.support.json_equal(a, b)
+}
+
+fn work_eq(work: Vec<std.json.Value>, expected: std.json.Value) -> bool {
+    json_eq(orchestration_v2.support.list_val(work.clone()), expected)
+}
+
+fn at_iso(minute: i64) -> str {
+    "2026-10-03T10:0${minute}:00.000Z"
+}
+
+fn ms_iso(ms: i64) -> str {
+    orchestration_v2.support.format_iso(ms)
+}
+
+test "keeps the note for the provider thread that lost the work across a provider switch" {
+    let root = make_run(1i64, CLAUDE_THREAD.clone(), parse("{\"restartCancelledBackgroundWork\":[{\"kind\":\"subagent\",\"label\":\"Background subagent test\"}]}"))
+    let on_codex = make_run(2i64, CODEX_THREAD.clone(), parse("{}"))
+    let back_on_claude = make_run(3i64, CLAUDE_THREAD.clone(), parse("{}"))
+    let check_on_codex = pending_with(on_codex.clone(), [root.clone(), on_codex.clone()], turns_for([root.clone()].to_vec()), [parse("{\"id\":\"attempt:2\",\"runId\":\"run:2\"}")])
+    assert work_eq(check_on_codex, parse("[]"))
+    let back_runs = [root.clone(), on_codex.clone(), back_on_claude.clone()].to_vec()
+    let back_turns = turns_for([root.clone(), on_codex.clone()].to_vec())
+    let check_back = pending_with(back_on_claude.clone(), back_runs.clone(), back_turns.clone(), [parse("{\"id\":\"attempt:3\",\"runId\":\"run:3\"}")])
+    assert work_eq(check_back, lost_work())
+    let later = make_run(4i64, CLAUDE_THREAD.clone(), parse("{}"))
+    let later_runs = [root.clone(), on_codex.clone(), back_on_claude.clone(), later.clone()].to_vec()
+    let later_turns = turns_for([root.clone(), on_codex.clone(), back_on_claude.clone()].to_vec())
+    let check_later = pending_with(later.clone(), later_runs, later_turns, [parse("{\"id\":\"attempt:4\",\"runId\":\"run:4\"}")])
+    assert work_eq(check_later, parse("[]"))
+}
+
+test "lists each native child once across unfinished restarts, including pre-upgrade runs" {
+    let shell = parse("{\"kind\":\"shell\",\"id\":\"resume:codex:child-a\",\"label\":\"build\"}")
+    let runs: Vec<std.json.Value> = []
+    let resume_ids = ["child-a".clone(), "child-b".clone(), "child-c".clone()]
+    for ordinal in 1i64..7i64 {
+        let children: Vec<std.json.Value> = []
+        for i in 0..resume_ids.len() {
+            let resume_id = resume_ids[i].clone()
+            if ordinal <= 2i64 {
+                children.push(parse("{\"kind\":\"subagent\",\"id\":\"turn-item:provider:codex:native-item:call_${ordinal}%3A${resume_id}\",\"label\":\"Audit (id ${resume_id})\"}"))
+            } else {
+                let item = parse("{\"type\":\"subagent\",\"origin\":\"provider_native\",\"driver\":\"codex\",\"id\":\"item:${ordinal}:${resume_id}\",\"title\":\"Resume audit\"}")
+                match orchestration_v2.restart_background_note.cancelled_turn_item_work(item, .Some(resume_id)) {
+                    .Some(work) => children.push(work),
+                    .None => assert false,
+                }
+            }
+        }
+        let work_list = if ordinal == 6i64 {
+            let all = children.clone()
+            all.push(shell.clone())
+            all
+        } else {
+            children
+        }
+        let extra = orchestration_v2.support.obj_with([
+            ("status", orchestration_v2.support.str_val("cancelled".clone())),
+            ("restartCancelledBackgroundWork", orchestration_v2.support.list_val(work_list)),
+        ])
+        let extra = if ordinal > 1i64 {
+            orchestration_v2.support.set_key(extra, "restartContinuationOfRunId", orchestration_v2.support.str_val("run:${ordinal - 1i64}".clone()))
+        } else {
+            extra
+        }
+        runs.push(make_run(ordinal, CODEX_THREAD.clone(), extra))
+    }
+    let note = orchestration_v2.restart_background_note.restart_continuation_note(
+        runs[runs.len() - 1u64].clone(),
+        runs.clone(),
+        [],
+        [],
+    )
+    let expected = runs[0].clone()
+    let expected_work = orchestration_v2.support.get_list(expected.clone(), "restartCancelledBackgroundWork")
+    let with_shell = expected_work.clone()
+    with_shell.push(shell)
+    assert work_eq(note.work, orchestration_v2.support.list_val(with_shell))
+}
+
+test "counts a prompted mid-turn or chained continuation as delivering the note" {
+    let cut = make_run(1i64, CLAUDE_THREAD.clone(), parse("{\"status\":\"cancelled\",\"restartCancelledBackgroundWork\":[{\"kind\":\"subagent\",\"label\":\"Background subagent test\"}]}"))
+    let cut_turn = parse("{\"runAttemptId\":\"attempt:1\",\"providerThreadId\":\"${CLAUDE_THREAD}\",\"status\":\"cancelled\"}")
+    let continuation = make_run(2i64, CLAUDE_THREAD.clone(), parse("{\"restartContinuationOfRunId\":\"run:1\"}"))
+    assert orchestration_v2.restart_background_note.is_restart_note_continuation(continuation.clone(), [cut.clone(), continuation.clone()].to_vec(), [cut_turn.clone()].to_vec(), [])
+    let cut_without_work = orchestration_v2.support.set_key(cut.clone(), "restartCancelledBackgroundWork", orchestration_v2.support.list_val([]))
+    assert !orchestration_v2.restart_background_note.is_restart_note_continuation(continuation.clone(), [cut_without_work, continuation.clone()].to_vec(), [cut_turn.clone()].to_vec(), [])
+    let later = make_run(3i64, CLAUDE_THREAD.clone(), parse("{}"))
+    let delivered_turns = [cut_turn.clone(), turn_for(continuation.clone())].to_vec()
+    let undelivered_turns = [cut_turn.clone()].to_vec()
+    let delivered_input = orchestration_v2.support.obj_with([
+        ("runs", orchestration_v2.support.list_val([cut.clone(), continuation.clone(), later.clone()])),
+        ("providerTurns", orchestration_v2.support.list_val(delivered_turns)),
+        ("compactionMessageIds", orchestration_v2.support.list_val([])),
+        ("run", later.clone()),
+        ("attempts", orchestration_v2.support.list_val([parse("{\"id\":\"attempt:3\",\"runId\":\"run:3\"}")])),
+    ])
+    assert work_eq(orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(delivered_input), parse("[]"))
+    let undelivered_input = orchestration_v2.support.obj_with([
+        ("runs", orchestration_v2.support.list_val([cut.clone(), continuation.clone(), later.clone()])),
+        ("providerTurns", orchestration_v2.support.list_val(undelivered_turns)),
+        ("compactionMessageIds", orchestration_v2.support.list_val([])),
+        ("run", later.clone()),
+        ("attempts", orchestration_v2.support.list_val([parse("{\"id\":\"attempt:3\",\"runId\":\"run:3\"}")])),
+    ])
+    assert work_eq(orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(undelivered_input), lost_work())
+
+    let unstarted = orchestration_v2.support.set_key(continuation.clone(), "status", orchestration_v2.support.str_val("cancelled".clone()))
+    let chained = make_run(3i64, CLAUDE_THREAD.clone(), parse("{\"restartContinuationOfRunId\":\"run:2\"}"))
+    let note = orchestration_v2.restart_background_note.restart_continuation_note(unstarted.clone(), [cut.clone(), unstarted.clone()].to_vec(), [cut_turn.clone()].to_vec(), [])
+    assert work_eq(note.work, lost_work())
+    assert !note.settled
+    assert orchestration_v2.restart_background_note.is_restart_note_continuation(chained.clone(), [cut.clone(), unstarted.clone(), chained.clone()].to_vec(), [cut_turn.clone()].to_vec(), [])
+    let statuses = ["running".clone(), "cancelled".clone()]
+    for status in statuses {
+        let unstarted_turn = turn_for(unstarted.clone())
+        let unstarted_turn = orchestration_v2.support.set_key(unstarted_turn, "status", orchestration_v2.support.str_val(status.clone()))
+        let turns = [cut_turn.clone(), unstarted_turn].to_vec()
+        let note_running = orchestration_v2.restart_background_note.restart_continuation_note(unstarted.clone(), [cut.clone(), unstarted.clone()], turns.clone(), [])
+        assert work_eq(note_running.work, lost_work())
+        assert !note_running.settled
+        let input = orchestration_v2.support.obj_with([
+            ("runs", orchestration_v2.support.list_val([cut.clone(), unstarted.clone(), later.clone()])),
+            ("providerTurns", orchestration_v2.support.list_val(turns.clone())),
+            ("compactionMessageIds", orchestration_v2.support.list_val([])),
+            ("run", later.clone()),
+            ("attempts", orchestration_v2.support.list_val([parse("{\"id\":\"attempt:3\",\"runId\":\"run:3\"}")])),
+        ])
+        assert work_eq(orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(input), lost_work())
+    }
+
+    let command = parse("[{\"kind\":\"shell\",\"id\":\"command\",\"label\":\"sleep 900\"}]")
+    let cut_again = orchestration_v2.support.set_key(unstarted.clone(), "restartCancelledBackgroundWork", command.clone())
+    let cut_again = orchestration_v2.support.set_key(cut_again, "restartNoteRead", orchestration_v2.support.bool_val(true))
+    let cut_again_turn = turn_for(cut_again.clone())
+    let cut_again_turn = orchestration_v2.support.set_key(cut_again_turn, "status", orchestration_v2.support.str_val("cancelled".clone()))
+    let cut_turns = [cut_turn.clone(), cut_again_turn].to_vec()
+    let note_again = orchestration_v2.restart_background_note.restart_continuation_note(cut_again.clone(), [cut.clone(), cut_again.clone()], cut_turns.clone(), [])
+    assert work_eq(note_again.work, command.clone())
+    let cut_again_input = orchestration_v2.support.obj_with([
+        ("runs", orchestration_v2.support.list_val([cut.clone(), cut_again.clone(), later.clone()])),
+        ("providerTurns", orchestration_v2.support.list_val(cut_turns.clone())),
+        ("compactionMessageIds", orchestration_v2.support.list_val([])),
+        ("run", later.clone()),
+        ("attempts", orchestration_v2.support.list_val([])),
+    ])
+    assert work_eq(orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(cut_again_input), command.clone())
+
+    let steered = orchestration_v2.support.set_key(unstarted.clone(), "activeAttemptId", orchestration_v2.support.str_val("attempt:replacement".clone()))
+    let attempts = [parse("{\"id\":\"attempt:2\",\"runId\":\"run:2\"}")].to_vec()
+    let steered_turn = turn_for(steered.clone())
+    let steered_turn = orchestration_v2.support.set_key(steered_turn, "status", orchestration_v2.support.str_val("cancelled".clone()))
+    let turns = [cut_turn.clone(), turn_for(unstarted.clone()), steered_turn].to_vec()
+    let note_steered = orchestration_v2.restart_background_note.restart_continuation_note(steered.clone(), [cut.clone(), steered.clone()], turns.clone(), attempts.clone())
+    assert work_eq(note_steered.work, parse("[]"))
+    assert !orchestration_v2.restart_background_note.is_restart_note_continuation(chained.clone(), [cut.clone(), steered.clone(), chained.clone()], turns.clone(), attempts.clone())
+    let steered_input = orchestration_v2.support.obj_with([
+        ("runs", orchestration_v2.support.list_val([cut.clone(), steered.clone(), later.clone()])),
+        ("providerTurns", orchestration_v2.support.list_val(turns.clone())),
+        ("compactionMessageIds", orchestration_v2.support.list_val([])),
+        ("run", later.clone()),
+        ("attempts", orchestration_v2.support.list_val(attempts.clone())),
+    ])
+    assert work_eq(orchestration_v2.restart_background_note.pending_restart_cancelled_background_work(steered_input), parse("[]"))
+}
+
+
+test "tells the next completed turn about delegated tasks its Stop interrupted, once" {
+    let spawning = make_run(1i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(0i64)}\",\"delegatedCompletion\":{\"disposition\":\"stopped\",\"nextGeneration\":1,\"delivery\":null}}"))
+    let stopped = make_task_with("stopped".clone(), parse("{\"title\":\"Build A\"}"))
+    let cancelled = make_task_with("cancelled".clone(), parse("{\"cancelledRunId\":\"run:child\"}"))
+    let finished = make_task_with("finished".clone(), parse("{\"status\":\"completed\"}"))
+    let delivered = make_task_with("delivered".clone(), parse("{\"completionDelivery\":{\"state\":\"delivered\",\"observedByRunId\":null}}"))
+    let subagents = orchestration_v2.support.list_val([stopped.clone(), cancelled, finished, delivered])
+    let check1 = pending_for_runs([spawning.clone()].to_vec(), CLAUDE_THREAD.clone(), subagents.clone())
+    assert json_eq(check1, parse("[{\"id\":\"stopped\",\"runId\":\"run:1\",\"origin\":\"app_owned\",\"prompt\":\"Run stopped.\",\"title\":\"Build A\",\"status\":\"interrupted\",\"completionDelivery\":{\"state\":\"disposed\",\"observedByRunId\":null},\"completedAt\":\"${at_iso(1i64)}\"}]"))
+    let check_codex = pending_for_runs([spawning.clone()].to_vec(), CODEX_THREAD.clone(), subagents.clone())
+    assert json_eq(check_codex, parse("[]"))
+    let lines = std.text.split(orchestration_v2.restart_background_note.stopped_delegated_tasks_note([stopped.clone()].to_vec()), "\n")
+    assert lines[1] == "- Build A (task stopped)"
+    let racing = make_run(2i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(0i64)}\",\"startedAt\":\"${at_iso(2i64)}\"}"))
+    assert json_eq(pending_for_runs([spawning.clone(), racing.clone()].to_vec(), CLAUDE_THREAD.clone(), subagents.clone()), parse("[{\"id\":\"stopped\",\"runId\":\"run:1\",\"origin\":\"app_owned\",\"prompt\":\"Run stopped.\",\"title\":\"Build A\",\"status\":\"interrupted\",\"completionDelivery\":{\"state\":\"disposed\",\"observedByRunId\":null},\"completedAt\":\"${at_iso(1i64)}\"}]"))
+    let told = make_run(3i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(2i64)}\"}"))
+    assert json_eq(pending_for_runs([spawning.clone(), racing.clone(), told.clone()].to_vec(), CLAUDE_THREAD.clone(), subagents.clone()), parse("[]"))
+    let other_thread = make_run(3i64, CODEX_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(2i64)}\"}"))
+    assert json_eq(pending_for_runs([spawning.clone(), other_thread.clone()].to_vec(), CLAUDE_THREAD.clone(), subagents.clone()), parse("[{\"id\":\"stopped\",\"runId\":\"run:1\",\"origin\":\"app_owned\",\"prompt\":\"Run stopped.\",\"title\":\"Build A\",\"status\":\"interrupted\",\"completionDelivery\":{\"state\":\"disposed\",\"observedByRunId\":null},\"completedAt\":\"${at_iso(1i64)}\"}]"))
+    let rolled_back = make_run(3i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(2i64)}\",\"status\":\"rolled_back\"}"))
+    assert json_eq(pending_for_runs([spawning.clone(), rolled_back].to_vec(), CLAUDE_THREAD.clone(), subagents.clone()), parse("[{\"id\":\"stopped\",\"runId\":\"run:1\",\"origin\":\"app_owned\",\"prompt\":\"Run stopped.\",\"title\":\"Build A\",\"status\":\"interrupted\",\"completionDelivery\":{\"state\":\"disposed\",\"observedByRunId\":null},\"completedAt\":\"${at_iso(1i64)}\"}]"))
+    let spawning_rolled = orchestration_v2.support.set_key(spawning.clone(), "status", orchestration_v2.support.str_val("rolled_back".clone()))
+    assert json_eq(pending_for_runs([spawning_rolled].to_vec(), CLAUDE_THREAD.clone(), subagents), parse("[]"))
+}
+
+
+fn make_task_with(id: str, extra: std.json.Value) -> std.json.Value {
+    let base = parse("{\"id\":\"${id}\",\"runId\":\"run:1\",\"origin\":\"app_owned\",\"prompt\":\"Run ${id}.\",\"title\":null,\"status\":\"interrupted\",\"completionDelivery\":{\"state\":\"disposed\",\"observedByRunId\":null},\"completedAt\":\"${at_iso(1i64)}\"}")
+    merge(base, extra)
+}
+
+
+fn pending_for_runs(
+    runs: Vec<std.json.Value>,
+    provider_thread: str,
+    subagents: std.json.Value,
+) -> std.json.Value {
+    let input = orchestration_v2.support.obj_with([
+        ("providerThreadId", orchestration_v2.support.str_val(provider_thread)),
+        ("runs", orchestration_v2.support.list_val(runs.clone())),
+        ("providerTurns", orchestration_v2.support.list_val(turns_for(runs.clone()))),
+        ("attempts", orchestration_v2.support.list_val(attempts_for(runs))),
+        ("subagents", subagents.clone()),
+        ("compactionMessageIds", orchestration_v2.support.list_val([])),
+    ])
+    orchestration_v2.support.list_val(orchestration_v2.restart_background_note.pending_stopped_delegated_tasks(input))
+}
+
+test "tells the next completed turn about pull request watches Stop ended, once" {
+    let pr_stopped = make_pr(147i64, parse("{\"endedWatch\":{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0,\"stoppedAt\":\"${at_iso(1i64)}\"}}"))
+    let pr_empty_ended = make_pr(148i64, parse("{\"endedWatch\":{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0}}"))
+    let pr_with_watch = make_pr(149i64, parse("{\"watch\":{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0},\"endedWatch\":{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0,\"stoppedAt\":\"${at_iso(1i64)}\"}}"))
+    let pr_merged = make_pr(150i64, parse("{\"endedWatch\":{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0,\"stoppedAt\":\"${at_iso(1i64)}\"},\"snapshot\":{\"state\":\"merged\",\"title\":\"Merged\",\"headBranch\":\"feat/a\",\"baseBranch\":\"main\",\"isDraft\":false,\"updatedAt\":null,\"syncedAt\":\"${at_iso(1i64)}\"}}"))
+    let pr_dismissed = make_pr(151i64, parse("{\"source\":\"stack-dismissed\",\"endedWatch\":{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0,\"stoppedAt\":\"${at_iso(1i64)}\"}}"))
+    let pull_requests = orchestration_v2.support.list_val([pr_stopped.clone(), pr_empty_ended, pr_with_watch, pr_merged, pr_dismissed])
+    let initial = make_run(1i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(0i64)}\"}"))
+    let check = pending_prs([initial.clone()].to_vec(), CLAUDE_THREAD.clone(), [], pull_requests.clone())
+    assert json_eq(check, parse("[${std.json.encode(pr_stopped.clone())}]"))
+    let lines = std.text.split(orchestration_v2.restart_background_note.stopped_pull_request_watches_note([pr_stopped.clone()].to_vec()), "\n")
+    assert lines[1] == "- #147 (https://github.com/acme/app/pull/147)"
+    let codex_later = make_run(2i64, CODEX_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(2i64)}\"}"))
+    assert json_eq(pending_prs([initial.clone(), codex_later].to_vec(), CODEX_THREAD.clone(), [], pull_requests.clone()), parse("[]"))
+    let compact = make_run(2i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(2i64)}\"}"))
+    assert json_eq(pending_prs([initial.clone(), compact.clone()].to_vec(), CLAUDE_THREAD.clone(), ["message:2".clone()].to_vec(), pull_requests.clone()), parse("[${std.json.encode(pr_stopped.clone())}]"))
+    let told = make_run(2i64, CLAUDE_THREAD.clone(), parse("{\"requestedAt\":\"${at_iso(2i64)}\"}"))
+    assert json_eq(pending_prs([initial.clone(), told].to_vec(), CLAUDE_THREAD.clone(), [], pull_requests.clone()), parse("[]"))
+    let rolled = orchestration_v2.support.set_key(initial.clone(), "status", orchestration_v2.support.str_val("rolled_back".clone()))
+    assert json_eq(pending_prs([rolled].to_vec(), CLAUDE_THREAD.clone(), [], pull_requests), parse("[]"))
+}
+
+
+fn make_watch_with(extra: std.json.Value) -> std.json.Value {
+    let base = parse("{\"startedAt\":\"${at_iso(0i64)}\",\"headSha\":\"abc123\",\"failedChecks\":[],\"passed\":false,\"passedChecks\":[],\"remarksThrough\":\"${at_iso(0i64)}\",\"remarkIds\":[],\"conflicting\":false,\"wakes\":0}")
+    merge(base, extra)
+}
+
+fn make_pr(number: i64, extra: std.json.Value) -> std.json.Value {
+    let base = parse("{\"host\":\"github.com\",\"repository\":\"acme/app\",\"number\":${number},\"url\":\"https://github.com/acme/app/pull/${number}\",\"source\":\"created\",\"linkedAt\":\"${at_iso(0i64)}\",\"snapshot\":null,\"stack\":null}")
+    merge(base, extra)
+}
+
+fn pending_prs(
+    runs: Vec<std.json.Value>,
+    provider_thread: str,
+    compaction_ids: Vec<str>,
+    pull_requests: std.json.Value,
+) -> std.json.Value {
+    let compaction: Vec<std.json.Value> = []
+    for i in 0..compaction_ids.len() {
+        compaction.push(orchestration_v2.support.str_val(compaction_ids[i].clone()))
+    }
+    let input = orchestration_v2.support.obj_with([
+        ("providerThreadId", orchestration_v2.support.str_val(provider_thread)),
+        ("runs", orchestration_v2.support.list_val(runs.clone())),
+        ("providerTurns", orchestration_v2.support.list_val(turns_for(runs.clone()))),
+        ("attempts", orchestration_v2.support.list_val(attempts_for(runs))),
+        ("pullRequests", pull_requests.clone()),
+        ("compactionMessageIds", orchestration_v2.support.list_val(compaction)),
+    ])
+    orchestration_v2.support.list_val(orchestration_v2.restart_background_note.pending_stopped_pull_request_watches(input))
+}
+
+test "tells the next turn only after a failed run whose turn T3 interrupted" {
+    let failed = started_run(1i64, parse("{\"status\":\"failed\"}"))
+    let next = make_run(2i64, CLAUDE_THREAD.clone(), parse("{\"status\":\"starting\",\"startedAt\":\"${ms_iso(2000i64)}\",\"completedAt\":null}"))
+    assert previous_interrupted([failed.clone(), next.clone()].to_vec(), "interrupted".clone())
+    assert !previous_interrupted([failed.clone(), next.clone()].to_vec(), "failed".clone())
+    let user_stopped = started_run(1i64, parse("{\"status\":\"interrupted\"}"))
+    let input = orchestration_v2.support.obj_with([
+        ("run", next.clone()),
+        ("runs", orchestration_v2.support.list_val([user_stopped, next.clone()].to_vec())),
+        ("providerTurns", orchestration_v2.support.list_val([parse("{\"runAttemptId\":\"attempt:1\",\"ordinal\":1,\"status\":\"interrupted\"}")].to_vec())),
+    ])
+    assert !orchestration_v2.restart_background_note.previous_turn_interrupted_on_failure(input)
+    let later = make_run(3i64, CLAUDE_THREAD.clone(), parse("{\"status\":\"starting\",\"startedAt\":\"${ms_iso(3000i64)}\",\"completedAt\":null}"))
+    let input_later = orchestration_v2.support.obj_with([
+        ("run", later.clone()),
+        ("runs", orchestration_v2.support.list_val([failed.clone(), started_run(2i64, parse("{}")), later.clone()].to_vec())),
+        ("providerTurns", orchestration_v2.support.list_val([parse("{\"runAttemptId\":\"attempt:1\",\"ordinal\":1,\"status\":\"interrupted\"}")].to_vec())),
+    ])
+    assert !orchestration_v2.restart_background_note.previous_turn_interrupted_on_failure(input_later)
+}
+
+
+fn started_run(ordinal: i64, extra: std.json.Value) -> std.json.Value {
+    let base = parse("{\"startedAt\":\"${ms_iso(ordinal * 1000i64)}\",\"completedAt\":\"${ms_iso(ordinal * 1000i64 + 500i64)}\"}")
+    make_run(ordinal, CLAUDE_THREAD.clone(), merge(base, extra))
+}
+
+fn previous_interrupted(runs: Vec<std.json.Value>, status: str) -> bool {
+    let failed_id = "run:1".clone()
+    let turns: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if orchestration_v2.support.get_str(run.clone(), "id") != .Some(failed_id.clone()) { continue }
+        let turn = orchestration_v2.support.obj_with([
+            ("runAttemptId", orchestration_v2.support.get(run.clone(), "activeAttemptId") ?? std.json.Value.Null),
+            ("ordinal", orchestration_v2.support.get(run.clone(), "ordinal") ?? std.json.Value.Null),
+            ("status", orchestration_v2.support.str_val(status.clone())),
+        ])
+        turns.push(turn)
+    }
+    let input = orchestration_v2.support.obj_with([
+        ("run", runs[runs.len() - 1u64].clone()),
+        ("runs", orchestration_v2.support.list_val(runs.clone())),
+        ("providerTurns", orchestration_v2.support.list_val(turns.clone())),
+    ])
+    orchestration_v2.restart_background_note.previous_turn_interrupted_on_failure(input)
+}
+
+test "computes per-task bounded backoff for delegated completion wakes that fail before prompt delivery" {
+    let parent = make_run(1i64, CODEX_THREAD.clone(), parse("{}"))
+    let task_a = "node:delegated-task:a".clone()
+    let task_b = "node:delegated-task:b".clone()
+    let task_c = "node:delegated-task:c".clone()
+    let attempt1 = delivery_run(2i64, "failed".clone())
+    let attempt2 = delivery_run(3i64, "failed".clone())
+    let attempt3 = delivery_run(4i64, "failed".clone())
+    let messages = orchestration_v2.support.list_val([
+        delivery_message(2i64, 1i64, [task_a.clone()].to_vec()),
+        delivery_message(3i64, 2i64, [task_a.clone()].to_vec()),
+        delivery_message(4i64, 3i64, [task_a.clone()].to_vec()),
+    ].to_vec())
+    assert orchestration_v2.restart_background_note.delegated_delivery_failed_before_prompt(attempt1.clone(), [])
+    let plan1 = orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        attempt1.clone(),
+        "run:1".clone(),
+        [task_a.clone()].to_vec(),
+        delivery_projection([parent.clone(), attempt1.clone()].to_vec(), messages.clone(), [], [error_item(attempt1.clone(), "provider_error".clone())]),
+    )
+    match plan1 {
+        .Some(plan) => {
+            assert plan.retry_task_ids == [task_a.clone()].to_vec()
+            assert plan.delay_ms == .Some(5000i64)
+        },
+        .None => assert false,
+    }
+    let plan2 = orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        attempt2.clone(),
+        "run:1".clone(),
+        [task_a.clone()].to_vec(),
+        delivery_projection(
+            [parent.clone(), attempt1.clone(), attempt2.clone()].to_vec(),
+            messages.clone(),
+            [parse("{\"runAttemptId\":\"attempt:3\",\"promptDropped\":true}")].to_vec(),
+            [error_item(attempt2.clone(), "provider_error".clone())].to_vec(),
+        ),
+    )
+    match plan2 {
+        .Some(plan) => {
+            assert plan.retry_task_ids == [task_a.clone()].to_vec()
+            assert plan.delay_ms == .Some(30_000i64)
+        },
+        .None => assert false,
+    }
+    let plan3 = orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        attempt3.clone(),
+        "run:1".clone(),
+        [task_a.clone()].to_vec(),
+        delivery_projection(
+            [parent.clone(), attempt1.clone(), attempt2.clone(), attempt3.clone()].to_vec(),
+            messages.clone(),
+            [],
+            [error_item(attempt3.clone(), "provider_error".clone())],
+        ),
+    )
+    assert plan3.is_none()
+
+    let interrupted_run = delivery_run(2i64, "interrupted".clone())
+    assert !orchestration_v2.restart_background_note.delegated_delivery_failed_before_prompt(interrupted_run.clone(), [])
+    assert !orchestration_v2.restart_background_note.delegated_delivery_failed_before_prompt(interrupted_run.clone(), [parse("{\"runAttemptId\":\"attempt:2\"}")])
+    assert orchestration_v2.restart_background_note.delegated_delivery_failed_before_prompt(interrupted_run.clone(), [parse("{\"runAttemptId\":\"attempt:2\",\"promptDropped\":true}")])
+    let plan_interrupted = orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        interrupted_run.clone(),
+        "run:1".clone(),
+        [task_a.clone()].to_vec(),
+        delivery_projection(
+            [parent.clone(), interrupted_run.clone()].to_vec(),
+            messages.clone(),
+            [parse("{\"runAttemptId\":\"attempt:2\",\"promptDropped\":true}")].to_vec(),
+            [],
+        ),
+    )
+    match plan_interrupted {
+        .Some(plan) => {
+            assert plan.retry_task_ids == [task_a.clone()].to_vec()
+            assert plan.delay_ms == .Some(5000i64)
+        },
+        .None => assert false,
+    }
+    assert !orchestration_v2.restart_background_note.delegated_delivery_failed_before_prompt(attempt1.clone(), [parse("{\"runAttemptId\":\"attempt:2\"}")])
+    assert orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        attempt1.clone(),
+        "run:1".clone(),
+        [task_a.clone()].to_vec(),
+        delivery_projection(
+            [parent.clone(), attempt1.clone()].to_vec(),
+            messages.clone(),
+            [parse("{\"runAttemptId\":\"attempt:2\"}")].to_vec(),
+            [],
+        ),
+    ).is_none()
+    for failure_class in ["usage_limit".clone(), "permission_error".clone(), "validation_error".clone()] {
+        assert orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+            attempt1.clone(),
+            "run:1".clone(),
+            [task_a.clone()],
+            delivery_projection(
+                [parent.clone(), attempt1.clone()],
+                messages.clone(),
+                [],
+                [error_item(attempt1.clone(), failure_class)].to_vec(),
+            ),
+        ).is_none()
+    }
+    let shared_batch = delivery_run(4i64, "failed".clone())
+    let shared_plan = orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        shared_batch.clone(),
+        "run:1".clone(),
+        [task_a.clone(), task_b.clone()].to_vec(),
+        delivery_projection(
+            [parent.clone(), attempt1.clone(), attempt2.clone(), shared_batch.clone()].to_vec(),
+            orchestration_v2.support.list_val([
+                delivery_message(2i64, 1i64, [task_a.clone()].to_vec()),
+                delivery_message(3i64, 2i64, [task_a.clone()].to_vec()),
+                delivery_message(4i64, 3i64, [task_a.clone(), task_b.clone()].to_vec()),
+            ].to_vec()),
+            [],
+            [error_item(shared_batch.clone(), "provider_error".clone())],
+        ),
+    )
+    match shared_plan {
+        .Some(plan) => {
+            assert plan.retry_task_ids == [task_b.clone()].to_vec()
+            assert plan.delay_ms == .Some(5000i64)
+        },
+        .None => assert false,
+    }
+    let mixed1 = delivery_run(5i64, "failed".clone())
+    let mixed2 = delivery_run(6i64, "failed".clone())
+    let mixed_plan = orchestration_v2.restart_background_note.delegated_delivery_start_retry(
+        mixed2.clone(),
+        "run:1".clone(),
+        [task_b.clone(), task_c.clone()].to_vec(),
+        delivery_projection(
+            [parent.clone(), mixed1.clone(), mixed2.clone()].to_vec(),
+            orchestration_v2.support.list_val([
+                delivery_message(5i64, 4i64, [task_c.clone()].to_vec()),
+                delivery_message(6i64, 5i64, [task_b.clone(), task_c.clone()].to_vec()),
+            ].to_vec()),
+            [],
+            [error_item(mixed2.clone(), "provider_error".clone())],
+        ),
+    )
+    match mixed_plan {
+        .Some(plan) => {
+            assert plan.retry_task_ids == [task_b.clone(), task_c.clone()].to_vec()
+            assert plan.delay_ms == .Some(30_000i64)
+        },
+        .None => assert false,
+    }
+}
+
+
+fn delivery_run(ordinal: i64, status: str) -> std.json.Value {
+    let extra = orchestration_v2.support.obj_with([
+        ("status", orchestration_v2.support.str_val(status)),
+        ("rootNodeId", std.json.Value.Null),
+        ("startedAt", orchestration_v2.support.str_val(ms_iso(ordinal * 1000i64))),
+        ("completedAt", orchestration_v2.support.str_val(ms_iso(ordinal * 1000i64))),
+    ])
+    make_run(ordinal, CODEX_THREAD.clone(), extra)
+}
+
+fn delivery_message(ordinal: i64, generation: i64, task_ids: Vec<str>) -> std.json.Value {
+    let ids: Vec<std.json.Value> = []
+    for i in 0..task_ids.len() {
+        ids.push(orchestration_v2.support.str_val(task_ids[i].clone()))
+    }
+    let completion = orchestration_v2.support.obj_with([
+        ("parentRunId", orchestration_v2.support.str_val("run:1".clone())),
+        ("generation", orchestration_v2.support.int_val(generation)),
+        ("taskIds", orchestration_v2.support.list_val(ids)),
+    ])
+    orchestration_v2.support.obj_with([
+        ("id", orchestration_v2.support.str_val("message:${ordinal}".clone())),
+        ("delegatedCompletion", completion),
+    ])
+}
+
+fn error_item(run: std.json.Value, failure_class: str) -> std.json.Value {
+    let run_id = orchestration_v2.support.get_str(run.clone(), "id") ?? ""
+    let failure = orchestration_v2.support.obj_with([
+        ("class", orchestration_v2.support.str_val(failure_class.clone())),
+        ("message", orchestration_v2.support.str_val(failure_class)),
+    ])
+    orchestration_v2.support.obj_with([
+        ("id", orchestration_v2.support.str_val("item:err:${run_id}".clone())),
+        ("runId", orchestration_v2.support.str_val(run_id)),
+        ("nodeId", std.json.Value.Null),
+        ("ordinal", orchestration_v2.support.int_val(1i64)),
+        ("status", orchestration_v2.support.str_val("failed".clone())),
+        ("updatedAt", orchestration_v2.support.str_val(ms_iso(1000i64))),
+        ("type", orchestration_v2.support.str_val("error".clone())),
+        ("failure", failure),
+    ])
+}
+
+fn delivery_projection(
+    runs: Vec<std.json.Value>,
+    messages: std.json.Value,
+    provider_turns: Vec<std.json.Value>,
+    turn_items: Vec<std.json.Value>,
+) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("runs", orchestration_v2.support.list_val(runs.clone())),
+        ("messages", messages.clone()),
+        ("providerTurns", orchestration_v2.support.list_val(provider_turns.clone())),
+        ("turnItems", orchestration_v2.support.list_val(turn_items.clone())),
+    ])
+}

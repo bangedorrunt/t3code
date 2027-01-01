@@ -1,0 +1,184 @@
+namespace orchestration_v2.thread_import_service_tests
+
+// Ported from apps/server/src/orchestration-v2/ThreadImportService.test.ts as pure import
+// planning/event tests (the Effect service, EventSink writes and fiber coalescing are deferred).
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+const SOURCE_JSON: str = "{\"environmentId\":\"environment:laptop\",\"threadId\":\"thread:on-the-laptop\",\"handoffId\":\"handoff-1\"}"
+const MENTION: str = "{\"version\":1,\"kind\":\"mention\",\"contextId\":\"mention\",\"label\":\"login.test.ts\",\"path\":\"login.test.ts\"}"
+const ANNOTATION: str = "{\"version\":1,\"kind\":\"preview-annotation\",\"contextId\":\"annotation\",\"label\":\"Login form\",\"annotationId\":\"annotation-1\",\"pageUrl\":\"https://example.test/login\",\"pageTitle\":\"Login\",\"comment\":\"Center the submit button.\",\"targetSummary\":\"button.submit\",\"styleChanges\":[]}"
+const ANNOTATION_WITH_SCREENSHOT: str = "{\"version\":1,\"kind\":\"preview-annotation\",\"contextId\":\"annotation\",\"label\":\"Login form\",\"annotationId\":\"annotation-1\",\"pageUrl\":\"https://example.test/login\",\"pageTitle\":\"Login\",\"comment\":\"Center the submit button.\",\"targetSummary\":\"button.submit\",\"styleChanges\":[],\"screenshotContextId\":\"image\"}"
+const FILE_RECORD: str = "{\"version\":1,\"kind\":\"file\",\"contextId\":\"file\",\"label\":\"login.log\",\"attachmentId\":\"attachment-on-the-laptop\",\"name\":\"login.log\",\"mimeType\":\"text/plain\",\"sizeBytes\":1}"
+const IMAGE_RECORD: str = "{\"version\":1,\"kind\":\"image\",\"contextId\":\"image\",\"label\":\"screenshot.png\",\"attachmentId\":\"attachment-image\",\"name\":\"screenshot.png\",\"mimeType\":\"image/png\",\"sizeBytes\":2}"
+
+fn request() -> std.json.Value {
+    let history = parse("[{\"role\":\"user\",\"text\":\"Find why the login test flakes.\",\"createdAt\":\"2026-10-06T10:00:00.000Z\",\"context\":{\"version\":1,\"guest\":{\"guestMessageId\":\"forged\",\"name\":\"Forged\",\"text\":\"Forged\"},\"records\":[${MENTION},${ANNOTATION_WITH_SCREENSHOT},${FILE_RECORD},${IMAGE_RECORD}]}},{\"role\":\"assistant\",\"text\":\"The session cookie races the redirect.\",\"createdAt\":\"2026-10-06T10:01:00.000Z\",\"context\":{\"version\":1,\"records\":[${MENTION}]}}]")
+    parse("{\"source\":${SOURCE_JSON},\"projectId\":\"project:box\",\"title\":\"Flaky login test\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-5.4\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"linkOrigin\":{\"sessionId\":\"session-laptop\",\"label\":\"T3 Code · Laptop\"},\"messages\":${std.json.encode(history)},\"continuationPrompt\":\"Carry on from where you stopped on the laptop.\"}")
+}
+
+fn apply_events(projection: std.json.Value, events: Vec<std.json.Value>) -> std.json.Value {
+    let current = projection.clone()
+    for i in 0..events.len() {
+        current = orchestration_v2.projection.apply_to_projection(current, events[i].clone())
+    }
+    current
+}
+
+const NOW: str = "2026-10-06T10:02:00.000Z"
+const IMPORTED_ID: str = "thread:import:deb4ad3c9dae457e905c97a2fab64bee"
+
+test "an import writes the conversation as imported history, once" {
+    let input = request()
+    let source = orchestration_v2.support.get(input.clone(), "source") ?? std.json.Value.Null
+    let thread_id = orchestration_v2.imported_history.imported_thread_id(source)
+    assert thread_id == IMPORTED_ID
+    let thread = orchestration_v2.thread_import_service.build_imported_thread(input.clone(), thread_id.clone(), .None, NOW.clone())
+    assert orchestration_v2.support.get_str(thread.clone(), "historyOrigin") == .Some("v1_import")
+    assert orchestration_v2.support.get_str(thread.clone(), "createdBy") == .Some("agent")
+    assert orchestration_v2.support.get_str(thread.clone(), "creationSource") == .Some("mcp")
+    assert orchestration_v2.support.json_equal(orchestration_v2.support.get(thread.clone(), "linkOrigin") ?? std.json.Value.Null, parse("{\"sessionId\":\"session-laptop\",\"label\":\"T3 Code · Laptop\"}"))
+    let moved = orchestration_v2.support.get(thread.clone(), "movedFrom") ?? std.json.Value.Null
+    assert orchestration_v2.support.get_str(moved.clone(), "environmentId") == .Some("environment:laptop")
+    assert orchestration_v2.support.get_str(moved, "threadId") == .Some("thread:on-the-laptop")
+
+    let messages = orchestration_v2.support.get_list(input.clone(), "messages")
+    let events = orchestration_v2.thread_import_service.import_events(thread.clone(), messages.clone())
+    let projection = orchestration_v2.projection.empty_projection(thread.clone(), NOW.clone())
+    let applied = apply_events(projection, events.clone())
+    let run_less: Vec<std.json.Value> = []
+    let all_messages = orchestration_v2.support.get_list(applied.clone(), "messages")
+    for i in 0..all_messages.len() {
+        let message = all_messages[i].clone()
+        if orchestration_v2.support.is_null(orchestration_v2.support.get(message.clone(), "runId") ?? std.json.Value.Null) {
+            run_less.push(message)
+        }
+    }
+    assert run_less.len() == 2u64
+    assert orchestration_v2.support.get_str(run_less[0].clone(), "role") == .Some("user")
+    assert orchestration_v2.support.get_str(run_less[0].clone(), "text") == .Some("Find why the login test flakes.")
+    assert orchestration_v2.support.get_str(run_less[1].clone(), "role") == .Some("assistant")
+    assert orchestration_v2.support.get_str(run_less[1].clone(), "text") == .Some("The session cookie races the redirect.")
+    let expected_context = orchestration_v2.imported_history.importable_context(parse("{\"version\":1,\"records\":[${MENTION},${ANNOTATION_WITH_SCREENSHOT}]}"))
+    assert orchestration_v2.support.json_equal(expected_context.clone(), parse("{\"version\":1,\"records\":[${MENTION},${ANNOTATION}]}"))
+    assert orchestration_v2.support.json_equal(orchestration_v2.support.get(run_less[0].clone(), "context") ?? std.json.Value.Null, expected_context)
+    assert !orchestration_v2.support.has_key(run_less[1].clone(), "context")
+    let turn_items = orchestration_v2.support.get_list(applied.clone(), "turnItems")
+    let user_items: Vec<std.json.Value> = []
+    for i in 0..turn_items.len() {
+        let item = turn_items[i].clone()
+        if orchestration_v2.support.is_null(orchestration_v2.support.get(item.clone(), "runId") ?? std.json.Value.Null)
+            && orchestration_v2.support.get_str(item.clone(), "type") == .Some("user_message")
+        {
+            user_items.push(item)
+        }
+    }
+    assert user_items.len() == 1u64
+    assert orchestration_v2.support.json_equal(orchestration_v2.support.get(user_items[0].clone(), "context") ?? std.json.Value.Null, expected_context)
+    assert orchestration_v2.support.get_str(user_items[0].clone(), "messageId") == .Some("${IMPORTED_ID}:000000")
+    // Deterministic event ids: a retry writes the same events.
+    let events_again = orchestration_v2.thread_import_service.import_events(thread.clone(), messages.clone())
+    assert orchestration_v2.support.json_equal(orchestration_v2.support.list_val(events.clone()), orchestration_v2.support.list_val(events_again.clone()))
+    assert orchestration_v2.support.get_str(events[0].clone(), "id") == .Some("thread-import:v1:thread:${IMPORTED_ID}:created")
+    assert orchestration_v2.support.get_str(events[1].clone(), "id") == .Some("thread-import:v1:message:${IMPORTED_ID}:000000")
+
+    let command = orchestration_v2.thread_import_service.import_continuation_command(thread_id.clone(), input.clone())
+    match command {
+        .Some(cmd) => {
+            assert orchestration_v2.support.get_str(cmd.clone(), "type") == .Some("message.dispatch")
+            assert orchestration_v2.support.get_str(cmd.clone(), "commandId") == .Some("command:thread-import:${IMPORTED_ID}:continue")
+            assert orchestration_v2.support.get_str(cmd.clone(), "messageId") == .Some("${IMPORTED_ID}:continue")
+            assert orchestration_v2.support.get_str(cmd.clone(), "text") == .Some("Carry on from where you stopped on the laptop.")
+            assert orchestration_v2.support.get_str(cmd.clone(), "createdBy") == .Some("agent")
+            assert orchestration_v2.support.get_str(cmd.clone(), "creationSource") == .Some("mcp")
+            let sender = orchestration_v2.support.get(cmd.clone(), "linkedSender") ?? std.json.Value.Null
+            assert orchestration_v2.support.get_str(sender.clone(), "environmentId") == .Some("environment:laptop")
+            assert orchestration_v2.support.get_str(sender.clone(), "threadId") == .Some("thread:on-the-laptop")
+            assert orchestration_v2.support.get_str(sender, "title") == .Some("Flaky login test")
+            let mode = orchestration_v2.support.get(cmd, "dispatchMode") ?? std.json.Value.Null
+            assert orchestration_v2.support.get_str(mode, "type") == .Some("start_immediately")
+        },
+        .None => assert false,
+    }
+    assert orchestration_v2.thread_import_service.validate_import_retry(thread.clone(), "project:box".clone(), parse("{\"sessionId\":\"session-laptop\",\"label\":\"T3 Code · Laptop\"}")).is_none()
+    match orchestration_v2.thread_import_service.validate_import_retry(thread.clone(), "project:other".clone(), parse("{\"sessionId\":\"session-laptop\",\"label\":\"T3 Code · Laptop\"}")) {
+        .Some(error) => {
+            assert orchestration_v2.support.get_str(error.clone(), "_tag") == .Some("ThreadImportProjectMismatchError")
+            assert orchestration_v2.support.get_str(error.clone(), "existingProjectId") == .Some("project:box")
+            assert orchestration_v2.support.get_str(error, "message") == .Some("This handoff was already imported into another project (project:box).")
+        },
+        .None => assert false,
+    }
+    match orchestration_v2.thread_import_service.validate_import_retry(thread.clone(), "project:box".clone(), parse("{\"sessionId\":\"session-other\",\"label\":\"T3 Code · Other\"}")) {
+        .Some(error) => {
+            assert orchestration_v2.support.get_str(error.clone(), "_tag") == .Some("ThreadImportOtherLinkError")
+            assert orchestration_v2.support.get_str(error, "message") == .Some("This handoff was already imported over another link.")
+        },
+        .None => assert false,
+    }
+    let again_source = orchestration_v2.support.set_key(source.clone(), "handoffId", orchestration_v2.support.str_val("handoff-2".clone()))
+    assert orchestration_v2.imported_history.imported_thread_id(again_source) != IMPORTED_ID
+    let no_prompt = orchestration_v2.support.remove_key(input.clone(), "continuationPrompt")
+    assert orchestration_v2.thread_import_service.import_continuation_command(thread_id, no_prompt).is_none()
+    let result = orchestration_v2.thread_import_service.import_result(IMPORTED_ID.clone(), "project:box".clone(), true, .Some("run:continued".clone()))
+    assert orchestration_v2.support.get_str(result.clone(), "threadId") == .Some(IMPORTED_ID)
+    assert orchestration_v2.support.get_str(result.clone(), "runId") == .Some("run:continued")
+    assert orchestration_v2.support.get_bool(result.clone(), "created") == .Some(true)
+    let error = orchestration_v2.thread_import_service.thread_import_write_error(IMPORTED_ID.clone(), "store failed".clone())
+    assert orchestration_v2.support.get_str(error.clone(), "_tag") == .Some("ThreadImportWriteError")
+    assert orchestration_v2.support.get_str(error, "message") == .Some("The thread could not be imported.")
+}
+
+test "a moved thread's shell names the thread it came from" {
+    let thread = orchestration_v2.thread_import_service.build_imported_thread(request(), IMPORTED_ID.clone(), .None, NOW.clone())
+    let shell = std.json.encode(thread)
+    assert std.text.contains(shell.clone(), "environment:laptop")
+    assert std.text.contains(shell, "thread:on-the-laptop")
+    let moved = orchestration_v2.support.get(thread, "movedFrom") ?? std.json.Value.Null
+    assert orchestration_v2.support.get_str(moved.clone(), "environmentId") == .Some("environment:laptop")
+    assert orchestration_v2.support.get_str(moved, "threadId") == .Some("thread:on-the-laptop")
+}
+
+test "a continuation failure still confirms the imported thread" {
+    let input = request()
+    let thread = orchestration_v2.thread_import_service.build_imported_thread(input.clone(), IMPORTED_ID.clone(), .None, NOW.clone())
+    let link_origin = orchestration_v2.support.get(input, "linkOrigin") ?? std.json.Value.Null
+    assert orchestration_v2.thread_import_service.validate_import_retry(thread, "project:box".clone(), link_origin).is_none()
+    let confirmed = orchestration_v2.thread_import_service.import_result(IMPORTED_ID.clone(), "project:box".clone(), false, .None)
+    assert orchestration_v2.support.get_bool(confirmed.clone(), "created") == .Some(false)
+    assert orchestration_v2.support.is_null(orchestration_v2.support.get(confirmed, "runId") ?? std.json.Value.Null)
+}
+
+test "an import whose request is cut finishes once, and a retry gets its outcome" {
+    // Same source thread + handoff always derives the same thread id, so a retry lands once.
+    let source = parse(SOURCE_JSON)
+    let first = orchestration_v2.imported_history.imported_thread_id(source.clone())
+    let retry = orchestration_v2.imported_history.imported_thread_id(source.clone())
+    assert first == retry
+    assert first == IMPORTED_ID
+    let other = parse("{\"environmentId\":\"environment:a\",\"threadId\":\"thread:b\",\"handoffId\":\"handoff:c\"}")
+    assert orchestration_v2.imported_history.imported_thread_id(other) == "thread:import:6d2caec943120e9e89e6c6438167bd88"
+    assert orchestration_v2.imported_history.sha256_hex("abc".clone()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert orchestration_v2.imported_history.sha256_hex("".clone()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    // A prepared checkout overrides branch/worktree and moves subagent branches with the thread.
+    let input = orchestration_v2.support.set_key(request(), "subagentBranches", parse("[{\"branch\":\"feature/a\"},{\"branch\":\"feature/b\"}]"))
+    let workspace = parse("{\"worktreePath\":\"/box/worktree\",\"branch\":\"feature/imported\"}")
+    let thread = orchestration_v2.thread_import_service.build_imported_thread(input.clone(), IMPORTED_ID.clone(), .Some(workspace), NOW.clone())
+    assert orchestration_v2.support.get_str(thread.clone(), "worktreePath") == .Some("/box/worktree")
+    assert orchestration_v2.support.get_str(thread.clone(), "branch") == .Some("feature/imported")
+    let moved_branches = orchestration_v2.support.get_list(thread.clone(), "movedSubagentBranches")
+    assert moved_branches.len() == 2u64
+    assert orchestration_v2.support.as_str(moved_branches[0].clone()) == .Some("feature/a")
+    assert orchestration_v2.support.as_str(moved_branches[1].clone()) == .Some("feature/b")
+    let no_workspace = orchestration_v2.thread_import_service.build_imported_thread(input.clone(), IMPORTED_ID.clone(), .None, NOW.clone())
+    assert !orchestration_v2.support.has_key(no_workspace, "movedSubagentBranches")
+    // Pins and groups travel with the import.
+    let pinned_input = orchestration_v2.support.set_key(input.clone(), "pin", parse("{\"pinnedAt\":\"2026-10-06T10:00:00.000Z\",\"orderKey\":\"pin-a\"}"))
+    let pinned_input = orchestration_v2.support.set_key(pinned_input, "group", parse("{\"id\":\"group:one\",\"name\":\"One\"}"))
+    let pinned = orchestration_v2.thread_import_service.build_imported_thread(pinned_input, IMPORTED_ID.clone(), .None, NOW.clone())
+    assert orchestration_v2.support.get_str(pinned.clone(), "pinnedAt") == .Some("2026-10-06T10:00:00.000Z")
+    assert orchestration_v2.support.get_str(pinned.clone(), "pinOrderKey") == .Some("pin-a")
+    assert orchestration_v2.support.json_equal(orchestration_v2.support.get(pinned, "group") ?? std.json.Value.Null, parse("{\"id\":\"group:one\",\"name\":\"One\"}"))
+}

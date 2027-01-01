@@ -1,0 +1,208 @@
+namespace orchestration_v2.runtime_policy
+
+// Port of the pure decision surface of apps/server/src/orchestration-v2/RuntimePolicy.ts:
+// supported runtime-mode fallback, the managed runtime-mode ceiling, resolution over
+// already-loaded project/workspace/environment inputs, and the override layer merge.
+// Effect layers (`layerFromProjectStore`, `layerEnforcingCeiling`) and provider instance
+// registries stay with the provider/session integration slice.
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+/// A runtime mode the provider does not offer falls back to Supervised (`approval-required`).
+pub fn provider_runtime_mode(runtime_mode: str, supported_runtime_modes: Vec<str>) -> str {
+    if supported_runtime_modes.len() == 0u64 || supported_runtime_modes.contains(runtime_mode.clone()) {
+        runtime_mode
+    } else {
+        "approval-required".clone()
+    }
+}
+
+pub fn managed_runtime_mode(managed_policy: std.json.Value) -> Option<str> {
+    if !orchestration_v2.support.is_object(managed_policy.clone()) { return .None }
+    let limits = jget(managed_policy, "limits")
+    if !orchestration_v2.support.is_object(limits.clone()) { return .None }
+    orchestration_v2.support.get_str(limits, "maxRuntimeMode")
+}
+
+/// `RuntimePolicyAboveCeilingError` JSON when the thread's mode is above the policy ceiling.
+pub fn refuse_above_ceiling(
+    managed_policy: std.json.Value,
+    thread: std.json.Value,
+) -> Option<std.json.Value> {
+    if !orchestration_v2.support.is_object(managed_policy.clone()) { return .None }
+    let max_runtime_mode = match managed_runtime_mode(managed_policy.clone()) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let runtime_mode = jstr(thread.clone(), "runtimeMode")
+    if !contracts.provider_policy.is_runtime_mode_above(runtime_mode.clone(), strv(max_runtime_mode.clone())) {
+        return .None
+    }
+    let organization = jstr(managed_policy, "organization")
+    let message = "${contracts.managed_policy.managed_runtime_mode_ceiling_message(organization.clone(), max_runtime_mode.clone())} Switch this thread's mode to continue."
+    let error = orchestration_v2.support.obj_with([
+        ("_tag", strv("RuntimePolicyAboveCeilingError")),
+        ("threadId", jget(thread, "id")),
+        ("runtimeMode", strv(runtime_mode)),
+        ("maxRuntimeMode", strv(max_runtime_mode)),
+        ("organization", strv(organization)),
+        ("message", strv(message)),
+    ])
+    .Some(error)
+}
+
+pub fn is_runtime_policy_above_ceiling_error(error: std.json.Value) -> bool {
+    jstr(error, "_tag") == "RuntimePolicyAboveCeilingError"
+}
+
+pub fn runtime_policy_resolve_error(
+    project_id: str,
+    provider_instance_id: str,
+    cause: Option<std.json.Value>,
+) -> std.json.Value {
+    let message = "Failed to resolve runtime policy for provider instance ${provider_instance_id} in project ${project_id}."
+    let error = orchestration_v2.support.obj_with([
+        ("_tag", strv("RuntimePolicyResolveError")),
+        ("projectId", strv(project_id)),
+        ("providerInstanceId", strv(provider_instance_id)),
+    ])
+    let error = match cause {
+        .Some(value) => set(error, "cause", value),
+        .None => error,
+    }
+    set(error, "message", strv(message))
+}
+
+fn string_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = orchestration_v2.support.as_list(v)
+    for i in 0..items.len() {
+        match orchestration_v2.support.as_str(items[i].clone()) {
+            .Some(value) => out.push(value),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn object_len(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, .. } => keys.len(),
+        _ => 0u64,
+    }
+}
+
+/// Pure mirror of `RuntimePolicy.layerFromProjectStore.resolve`. Input fields:
+/// `thread`, `modelSelection` (`{instanceId}`), optional `managedPolicy`, `project`
+/// (`{found, workspaceRoot}`), optional `supportedRuntimeModes` list, optional
+/// `workspaceFolders` (`forThread` result), optional `agentEnvironment` record,
+/// `instanceSetsGitHubToken` bool and `includeWorkspace` bool (default true).
+pub fn resolve_runtime_policy(input: std.json.Value) -> std.json.Value {
+    let thread = jget(input.clone(), "thread")
+    let model_selection = jget(input.clone(), "modelSelection")
+    let provider_instance_id = jstr(model_selection.clone(), "instanceId")
+    let managed_policy = jget(input.clone(), "managedPolicy")
+    match refuse_above_ceiling(managed_policy.clone(), thread.clone()) {
+        .Some(error) => return error,
+        .None => (),
+    }
+    let project = jget(input.clone(), "project")
+    let project_found = orchestration_v2.support.get_bool(project.clone(), "found") ?? false
+    let worktree_path = orchestration_v2.support.get_str(thread.clone(), "worktreePath")
+    let cwd = match worktree_path {
+        .Some(path) => path,
+        .None => {
+            if project_found {
+                jstr(project, "workspaceRoot")
+            } else {
+                return runtime_policy_resolve_error(
+                    jstr(thread, "projectId"),
+                    provider_instance_id,
+                    .Some(strv("Project not found.")),
+                )
+            }
+        },
+    }
+    let supported: Vec<str> = match orchestration_v2.support.get(input.clone(), "supportedRuntimeModes") {
+        .Some(value) => string_list(value),
+        .None => [],
+    }
+    let runtime_mode = provider_runtime_mode(jstr(thread.clone(), "runtimeMode"), supported)
+    let max_runtime_mode = managed_runtime_mode(managed_policy)
+    let policy = orchestration_v2.support.obj_with([
+        ("runtimeMode", strv(runtime_mode)),
+        ("interactionMode", jget(thread.clone(), "interactionMode")),
+        ("cwd", strv(cwd.clone())),
+    ])
+    let policy = match max_runtime_mode {
+        .Some(value) => set(policy, "maxRuntimeMode", strv(value)),
+        .None => policy,
+    }
+    let include_workspace = orchestration_v2.support.get_bool(input.clone(), "includeWorkspace") ?? true
+    if !include_workspace { return policy }
+    let workspace = jget(input.clone(), "workspaceFolders")
+    let policy = if orchestration_v2.support.is_object(workspace.clone())
+        && orchestration_v2.support.get_list(workspace.clone(), "folders").len() > 0u64
+    {
+        set(policy, "workspace", workspace)
+    } else {
+        policy
+    }
+    let instance_sets_token = orchestration_v2.support.get_bool(input.clone(), "instanceSetsGitHubToken") ?? false
+    let environment = jget(input, "agentEnvironment")
+    if !instance_sets_token
+        && orchestration_v2.support.is_object(environment.clone())
+        && object_len(environment.clone()) > 0u64
+    {
+        set(policy, "environment", environment)
+    } else {
+        policy
+    }
+}
+
+/// `layerWithOverride`: overlays the explicit override fields over a resolved policy.
+pub fn apply_runtime_policy_override(
+    policy: std.json.Value,
+    override: std.json.Value,
+) -> std.json.Value {
+    let out = policy.clone()
+    if orchestration_v2.support.has_key(override.clone(), "cwd") {
+        out = set(out, "cwd", jget(override.clone(), "cwd"))
+    }
+    if orchestration_v2.support.has_key(override.clone(), "approvalPolicy") {
+        out = set(out, "approvalPolicy", jget(override.clone(), "approvalPolicy"))
+    }
+    if orchestration_v2.support.has_key(override.clone(), "sandboxPolicy") {
+        out = set(out, "sandboxPolicy", jget(override.clone(), "sandboxPolicy"))
+    }
+    if orchestration_v2.support.has_key(override, "reasoningEffort") {
+        out = set(out, "reasoningEffort", jget(override, "reasoningEffort"))
+    }
+    out
+}
+
+/// `runtimePolicyEnvironment`: plain values from the policy's environment record.
+pub fn runtime_policy_environment(policy: std.json.Value) -> std.json.Value {
+    let environment = jget(policy, "environment")
+    if !orchestration_v2.support.is_object(environment) {
+        return orchestration_v2.support.empty_obj()
+    }
+    environment
+}

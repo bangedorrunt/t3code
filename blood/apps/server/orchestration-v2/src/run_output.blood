@@ -1,0 +1,723 @@
+namespace orchestration_v2.run_output
+
+// Port of the pure surface of apps/server/src/orchestration-v2/runOutput.ts: provider-command
+// detection, output-schema admission (JSON Schema subset with unguarded-$ref cycle rejection),
+// output validation, prompt instructions, rejection text and the cut-owing-output predicate.
+// The Effect schema compiler (JsonSchema/SchemaRepresentation) is replaced by an equivalent
+// JSON-level validator for the output-schema features agents submit.
+
+pub const MAX_SCHEMA_CHARS: i64 = 32_000i64
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn ascii_lower(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// Whether a message is a command its provider runs itself, which takes no appended instructions.
+pub fn is_provider_command(message: std.json.Value) -> bool {
+    let attachments = orchestration_v2.support.get_list(message.clone(), "attachments")
+    if attachments.len() != 0u64 { return false }
+    let text = orchestration_v2.support.get_str(message.clone(), "text") ?? ""
+    let trimmed = contracts.base_schemas.js_trim(text)
+    if !trimmed.starts_with("/") { return false }
+    let lower = ascii_lower(trimmed)
+    if lower == "/compact" || lower == "/logout" { return true }
+    contracts.orchestration_v2_pure.parse_goal_command(message) != std.json.Value.Null
+}
+
+fn valid_type_name(name: str) -> bool {
+    name == "object"
+        || name == "array"
+        || name == "string"
+        || name == "number"
+        || name == "integer"
+        || name == "boolean"
+        || name == "null"
+}
+
+fn ref_name(ref_text: str) -> str {
+    if ref_text.starts_with("#/$$defs/") {
+        return ref_text[8u64..ref_text.len()].clone()
+    }
+    if ref_text.starts_with("#/definitions/") {
+        return ref_text[14u64..ref_text.len()].clone()
+    }
+    "".clone()
+}
+
+fn resolve_ref(root: std.json.Value, ref_text: str) -> Option<std.json.Value> {
+    if ref_text == "#" { return .Some(root.clone()) }
+    if ref_text.starts_with("#/$$defs/") {
+        let defs = jget(root, "$$defs")
+        let name = ref_text[8u64..ref_text.len()].clone()
+        return orchestration_v2.support.get(defs, name)
+    }
+    if ref_text.starts_with("#/definitions/") {
+        let defs = jget(root, "definitions")
+        let name = ref_text[14u64..ref_text.len()].clone()
+        return orchestration_v2.support.get(defs, name)
+    }
+    .None
+}
+
+struct ShapeState {
+    root: std.json.Value,
+    visited_refs: Vec<str>,
+    depth: u64,
+}
+
+fn schema_shape_ok(mut st: ShapeState, node: std.json.Value, path: str) -> bool {
+    if st.depth > 128u64 { return false }
+    match node.clone() {
+        .Bool { .. } => return true,
+        .Object { .. } => (),
+        _ => return false,
+    }
+    match orchestration_v2.support.get(node.clone(), "$$ref") {
+        .Some(ref_value) => {
+            let ref_text = match orchestration_v2.support.as_str(ref_value) {
+                .Some(text) => text,
+                .None => return false,
+            }
+            let name = ref_name(ref_text.clone())
+            if name.len() == 0u64 { return false }
+            if st.visited_refs.contains(name.clone()) { return true }
+            let def = match resolve_ref(st.root.clone(), ref_text) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            st.visited_refs.push(name.clone())
+            st.depth += 1u64
+            let ok = schema_shape_ok(mut st, def, "def:${name}")
+            st.depth -= 1u64
+            return ok
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node.clone(), "type") {
+        .Some(type_value) => {
+            match type_value {
+                .Str { value } => if !valid_type_name(value.clone()) { return false },
+                .List { items } => {
+                    if items.len() == 0u64 { return false }
+                    for i in 0..items.len() {
+                        let name = match orchestration_v2.support.as_str(items[i].clone()) {
+                            .Some(value) => value,
+                            .None => return false,
+                        }
+                        if !valid_type_name(name) { return false }
+                    }
+                },
+                _ => return false,
+            }
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node.clone(), "required") {
+        .Some(required_value) => {
+            match required_value {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        if orchestration_v2.support.as_str(items[i].clone()).is_none() { return false }
+                    }
+                },
+                _ => return false,
+            }
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node.clone(), "properties") {
+        .Some(properties) => {
+            match properties.clone() {
+                .Object { keys, values } => {
+                    for i in 0..keys.len() {
+                        st.depth += 1u64
+                        let ok = schema_shape_ok(mut st, values[i].clone(), "${path}/properties/${keys[i]}")
+                        st.depth -= 1u64
+                        if !ok { return false }
+                    }
+                },
+                _ => return false,
+            }
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node.clone(), "additionalProperties") {
+        .Some(extra) => {
+            match extra.clone() {
+                .Bool { .. } => (),
+                _ => {
+                    st.depth += 1u64
+                    let ok = schema_shape_ok(mut st, extra, "${path}/additionalProperties")
+                    st.depth -= 1u64
+                    if !ok { return false }
+                },
+            }
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node.clone(), "items") {
+        .Some(items_value) => {
+            match items_value.clone() {
+                .List { items } => {
+                    for i in 0..items.len() {
+                        st.depth += 1u64
+                        let ok = schema_shape_ok(mut st, items[i].clone(), "${path}/items/${i}")
+                        st.depth -= 1u64
+                        if !ok { return false }
+                    }
+                },
+                _ => {
+                    st.depth += 1u64
+                    let ok = schema_shape_ok(mut st, items_value, "${path}/items")
+                    st.depth -= 1u64
+                    if !ok { return false }
+                },
+            }
+        },
+        .None => (),
+    }
+    let union_keys = ["anyOf".clone(), "oneOf".clone(), "allOf".clone()]
+    for k in 0..union_keys.len() {
+        let key = union_keys[k].clone()
+        match orchestration_v2.support.get(node.clone(), key.clone()) {
+            .Some(value) => match value.clone() {
+                .List { items } => {
+                    if items.len() == 0u64 { return false }
+                    for i in 0..items.len() {
+                        st.depth += 1u64
+                        let ok = schema_shape_ok(mut st, items[i].clone(), "${path}/${key}/${i}")
+                        st.depth -= 1u64
+                        if !ok { return false }
+                    }
+                },
+                _ => return false,
+            },
+            .None => (),
+        }
+    }
+    match orchestration_v2.support.get(node, "enum") {
+        .Some(value) => match value {
+            .List { .. } => (),
+            _ => return false,
+        },
+        .None => (),
+    }
+    true
+}
+
+struct CycleState {
+    root: std.json.Value,
+    checked: Vec<str>,
+    active: Vec<str>,
+}
+
+fn cycle_node(mut st: CycleState, node: std.json.Value, path: str) -> bool {
+    if st.checked.contains(path.clone()) { return false }
+    st.checked.push(path.clone())
+    match node.clone() {
+        .Bool { .. } => return false,
+        .Object { .. } => (),
+        _ => return false,
+    }
+    match orchestration_v2.support.get(node.clone(), "$$ref") {
+        .Some(ref_value) => {
+            let ref_text = match orchestration_v2.support.as_str(ref_value) {
+                .Some(text) => text,
+                .None => return false,
+            }
+            let name = ref_name(ref_text.clone())
+            if name.len() == 0u64 { return false }
+            if st.active.contains(name.clone()) { return true }
+            let def = match resolve_ref(st.root.clone(), ref_text) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            st.active.push(name.clone())
+            let cyclic = cycle_node(mut st, def, "def:${name}")
+            st.active.truncate(st.active.len() - 1u64)
+            return cyclic
+        },
+        .None => (),
+    }
+    let union_keys = ["anyOf".clone(), "oneOf".clone(), "allOf".clone()]
+    for k in 0..union_keys.len() {
+        let key = union_keys[k].clone()
+        match orchestration_v2.support.get(node.clone(), key.clone()) {
+            .Some(value) => {
+                let items = orchestration_v2.support.as_list(value)
+                for i in 0..items.len() {
+                    if cycle_node(mut st, items[i].clone(), "${path}/${key}/${i}") { return true }
+                }
+            },
+            .None => (),
+        }
+    }
+    // Object properties, array items and additionalProperties consume input, so a reference
+    // reached through them is guarded and starts a fresh active set.
+    match orchestration_v2.support.get(node.clone(), "properties") {
+        .Some(properties) => match properties.clone() {
+            .Object { keys, values } => {
+                let saved = st.active.clone()
+                for i in 0..keys.len() {
+                    st.active = []
+                    if cycle_node(mut st, values[i].clone(), "${path}/properties/${keys[i]}") {
+                        st.active = saved
+                        return true
+                    }
+                }
+                st.active = saved
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node.clone(), "items") {
+        .Some(items_value) => match items_value.clone() {
+            .List { items } => {
+                let saved = st.active.clone()
+                for i in 0..items.len() {
+                    st.active = []
+                    if cycle_node(mut st, items[i].clone(), "${path}/items/${i}") {
+                        st.active = saved
+                        return true
+                    }
+                }
+                st.active = saved
+            },
+            _ => {
+                let saved = st.active.clone()
+                st.active = []
+                let cyclic = cycle_node(mut st, items_value, "${path}/items")
+                st.active = saved
+                if cyclic { return true }
+            },
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(node, "additionalProperties") {
+        .Some(extra) => match extra.clone() {
+            .Object { .. } => {
+                let saved = st.active.clone()
+                st.active = []
+                let cyclic = cycle_node(mut st, extra, "${path}/additionalProperties")
+                st.active = saved
+                if cyclic { return true }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+    false
+}
+
+fn schema_usable(schema: std.json.Value) -> bool {
+    let shape = ShapeState { root: schema.clone(), visited_refs: [], depth: 0u64 }
+    if !schema_shape_ok(mut shape, schema.clone(), "root".clone()) { return false }
+    let cycles = CycleState { root: schema.clone(), checked: [], active: [] }
+    !cycle_node(mut cycles, schema, "root".clone())
+}
+
+/// Why a declared output schema cannot be used, or None when it can.
+pub fn output_schema_problem(schema: std.json.Value) -> Option<str> {
+    let serialized = std.json.encode(schema.clone())
+    if serialized.len() > MAX_SCHEMA_CHARS.to_u64() {
+        return .Some("The output schema is larger than 32000 characters.".clone())
+    }
+    if !schema_usable(schema) {
+        return .Some("The output schema is not a usable JSON Schema.".clone())
+    }
+    .None
+}
+
+/// Why a message cannot be asked for a result under this schema, or None when it can.
+pub fn output_request_problem(schema: std.json.Value, message: std.json.Value) -> Option<str> {
+    if is_provider_command(message) {
+        return .Some("A command cannot be asked for a result. Ask for it in a message.".clone())
+    }
+    output_schema_problem(schema)
+}
+
+/// Whether a restart cut the run before it gave the result it was asked for.
+pub fn was_cut_owing_output(run: std.json.Value) -> bool {
+    jstr(run.clone(), "status") == "cancelled"
+        && orchestration_v2.support.has_key(run.clone(), "outputSchema")
+        && !orchestration_v2.support.has_key(run, "output")
+}
+
+/// Appended to the turn's prompt: the agent learns the shape and how to hand the result back.
+pub fn output_instructions(schema: std.json.Value) -> str {
+    let lines: Vec<str> = []
+    lines.push("A program reads the result of this turn, not a person.".clone())
+    lines.push("When the work is done, call the `t3_submit_output` tool once with `json` set to JSON text matching this JSON Schema:".clone())
+    lines.push(std.json.encode(schema))
+    lines.push("If you could not finish, still submit, with the fields that say so. A rejected submission names what did not fit: correct it and submit again.".clone())
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { std.text.push(mut out, "\n".clone()) }
+        std.text.push(mut out, lines[i].clone())
+    }
+    out
+}
+
+fn utf16_unit_at(text: str, index: u64) -> Option<u32> {
+    let pos: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let n = contracts.utf8.scalar_len(text.clone(), i)
+        let cp = contracts.utf8.scalar_at(text.clone(), i)
+        if cp > 65535u32 {
+            let offset = cp - 65536u32
+            if index == pos { return .Some(0xd800u32 + (offset >> 10u32)) }
+            if index == pos + 1u64 { return .Some(0xdc00u32 + (offset & 0x3ffu32)) }
+            pos += 2u64
+        } else {
+            if index == pos { return .Some(cp) }
+            pos += 1u64
+        }
+        i += n
+    }
+    .None
+}
+
+/// `splitsSurrogatePair` from packages/shared/src/assistantCitations.ts.
+pub fn splits_surrogate_pair(text: str, offset: u64) -> bool {
+    if offset == 0u64 { return false }
+    let before = match utf16_unit_at(text.clone(), offset - 1u64) {
+        .Some(unit) => unit,
+        .None => return false,
+    }
+    let after = match utf16_unit_at(text, offset) {
+        .Some(unit) => unit,
+        .None => return false,
+    }
+    before >= 0xd800u32 && before <= 0xdbffu32 && after >= 0xdc00u32 && after <= 0xdfffu32
+}
+
+fn scalar_count(text: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        i += contracts.utf8.scalar_len(text.clone(), i)
+        count += 1u64
+    }
+    count
+}
+
+fn slice_scalars(text: str, start: u64, end: u64) -> str {
+    let out: str = ""
+    let index: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() && index < end {
+        let n = contracts.utf8.scalar_len(text.clone(), i)
+        if index >= start {
+            std.text.push(mut out, text[i..(i + n)].clone())
+        }
+        index += 1u64
+        i += n
+    }
+    out
+}
+
+/// The rejection as told to whoever wrote the value: the problem, then what in it did not fit.
+pub fn rejection_text(rejection: std.json.Value) -> str {
+    let problem = jstr(rejection.clone(), "problem")
+    let cause = jget(rejection, "cause")
+    if !orchestration_v2.support.is_object(cause.clone()) { return problem }
+    let message = orchestration_v2.support.get_str(cause, "message")
+    match message {
+        .None => problem,
+        .Some(text) => {
+            let limit: u64 = if splits_surrogate_pair(text.clone(), 2000u64) { 1999u64 } else { 2000u64 }
+            let cut = if scalar_count(text.clone()) > limit {
+                slice_scalars(text.clone(), 0u64, limit)
+            } else {
+                text
+            }
+            "${problem}\n${cut}"
+        },
+    }
+}
+
+fn value_is_integer(value: std.json.Value) -> bool {
+    match value.clone() {
+        .Number { .. } => std.json.Value.as_i64(value).is_some(),
+        _ => false,
+    }
+}
+
+fn type_matches(type_name: str, value: std.json.Value) -> bool {
+    match type_name {
+        "object" => orchestration_v2.support.is_object(value),
+        "array" => contracts.json_value.is_list(value),
+        "string" => match value { .Str { .. } => true, _ => false },
+        "number" => match value { .Number { .. } => true, _ => false },
+        "integer" => value_is_integer(value),
+        "boolean" => match value { .Bool { .. } => true, _ => false },
+        "null" => orchestration_v2.support.is_null(value),
+        _ => false,
+    }
+}
+
+fn object_has_key(keys: buf<str>, key: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == key { return true }
+    }
+    false
+}
+
+struct ValidationContext {
+    root: std.json.Value,
+    depth: u64,
+}
+
+fn validate_node(mut ctx: ValidationContext, schema: std.json.Value, value: std.json.Value) -> Option<str> {
+    if ctx.depth > 256u64 { return .Some("The result does not match the schema.".clone()) }
+    match schema.clone() {
+        .Bool { value: allowed } => {
+            if allowed { return .None }
+            return .Some("The result does not match the schema.".clone())
+        },
+        .Object { .. } => (),
+        _ => return .Some("The result does not match the schema.".clone()),
+    }
+    match orchestration_v2.support.get(schema.clone(), "$$ref") {
+        .Some(ref_value) => {
+            let ref_text = match orchestration_v2.support.as_str(ref_value) {
+                .Some(text) => text,
+                .None => return .Some("The result does not match the schema.".clone()),
+            }
+            let def = match resolve_ref(ctx.root.clone(), ref_text) {
+                .Some(found) => found,
+                .None => return .Some("The result does not match the schema.".clone()),
+            }
+            ctx.depth += 1u64
+            let result = validate_node(mut ctx, def, value)
+            ctx.depth -= 1u64
+            return result
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(schema.clone(), "type") {
+        .Some(type_value) => {
+            let matched = match type_value {
+                .Str { value: name } => type_matches(name.clone(), value.clone()),
+                .List { items } => {
+                    let ok = false
+                    for i in 0..items.len() {
+                        match orchestration_v2.support.as_str(items[i].clone()) {
+                            .Some(name) => if type_matches(name, value.clone()) { ok = true; break },
+                            .None => (),
+                        }
+                    }
+                    ok
+                },
+                _ => false,
+            }
+            if !matched { return .Some("The result does not match the schema.".clone()) }
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(schema.clone(), "const") {
+        .Some(expected) => {
+            if !orchestration_v2.support.json_equal(expected, value.clone()) {
+                return .Some("The result does not match the schema.".clone())
+            }
+        },
+        .None => (),
+    }
+    match orchestration_v2.support.get(schema.clone(), "enum") {
+        .Some(enum_value) => {
+            let items = orchestration_v2.support.as_list(enum_value)
+            let found = false
+            for i in 0..items.len() {
+                if orchestration_v2.support.json_equal(items[i].clone(), value.clone()) {
+                    found = true
+                    break
+                }
+            }
+            if !found { return .Some("The result does not match the schema.".clone()) }
+        },
+        .None => (),
+    }
+    let union_keys = ["anyOf".clone(), "oneOf".clone(), "allOf".clone()]
+    for k in 0..union_keys.len() {
+        let key = union_keys[k].clone()
+        match orchestration_v2.support.get(schema.clone(), key.clone()) {
+            .Some(union_value) => {
+                let members = orchestration_v2.support.as_list(union_value)
+                let matches = 0u64
+                for i in 0..members.len() {
+                    ctx.depth += 1u64
+                    let result = validate_node(mut ctx, members[i].clone(), value.clone())
+                    ctx.depth -= 1u64
+                    if result.is_none() { matches += 1u64 }
+                }
+                if key == "anyOf" && matches == 0u64 {
+                    return .Some("The result does not match the schema.".clone())
+                }
+                if key == "oneOf" && matches != 1u64 {
+                    return .Some("The result does not match the schema.".clone())
+                }
+                if key == "allOf" && matches != members.len() {
+                    return .Some("The result does not match the schema.".clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    match orchestration_v2.support.get(schema.clone(), "not") {
+        .Some(not_schema) => {
+            ctx.depth += 1u64
+            let result = validate_node(mut ctx, not_schema, value.clone())
+            ctx.depth -= 1u64
+            if result.is_none() { return .Some("The result does not match the schema.".clone()) }
+        },
+        .None => (),
+    }
+    match value.clone() {
+        .Object { keys, values } => {
+            let required = orchestration_v2.support.get_list(schema.clone(), "required")
+            for i in 0..required.len() {
+                let key = match orchestration_v2.support.as_str(required[i].clone()) {
+                    .Some(name) => name,
+                    .None => continue,
+                }
+                if !object_has_key(keys.clone(), key.clone()) {
+                    return .Some("Missing required key ${key}.".clone())
+                }
+            }
+            let properties = jget(schema.clone(), "properties")
+            let additional = orchestration_v2.support.get(schema.clone(), "additionalProperties")
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                match orchestration_v2.support.get(properties.clone(), key.clone()) {
+                    .Some(prop_schema) => {
+                        ctx.depth += 1u64
+                        let result = validate_node(mut ctx, prop_schema, values[i].clone())
+                        ctx.depth -= 1u64
+                        match result {
+                            .Some(error) => return .Some(error),
+                            .None => (),
+                        }
+                    },
+                    .None => {
+                        match additional.clone() {
+                            .Some(extra_schema) => {
+                                match extra_schema.clone() {
+                                    .Bool { value: allowed } => {
+                                        if !allowed {
+                                            return .Some("Unexpected key ${key}.".clone())
+                                        }
+                                    },
+                                    _ => {
+                                        ctx.depth += 1u64
+                                        let result = validate_node(mut ctx, extra_schema, values[i].clone())
+                                        ctx.depth -= 1u64
+                                        match result {
+                                            .Some(error) => return .Some(error),
+                                            .None => (),
+                                        }
+                                    },
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                }
+            }
+            .None
+        },
+        .List { items } => {
+            match orchestration_v2.support.get(schema.clone(), "items") {
+                .Some(items_schema) => {
+                    match items_schema.clone() {
+                        .List { items: tuple } => {
+                            for i in 0..items.len() {
+                                if i >= tuple.len() { break }
+                                ctx.depth += 1u64
+                                let result = validate_node(mut ctx, tuple[i].clone(), items[i].clone())
+                                ctx.depth -= 1u64
+                                match result {
+                                    .Some(error) => return .Some(error),
+                                    .None => (),
+                                }
+                            }
+                        },
+                        _ => {
+                            for i in 0..items.len() {
+                                ctx.depth += 1u64
+                                let result = validate_node(mut ctx, items_schema.clone(), items[i].clone())
+                                ctx.depth -= 1u64
+                                match result {
+                                    .Some(error) => return .Some(error),
+                                    .None => (),
+                                }
+                            }
+                        },
+                    }
+                },
+                .None => (),
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub struct OutputCheck {
+    pub ok: bool,
+    pub value: Option<std.json.Value>,
+    pub problem: Option<str>,
+    pub cause: Option<std.json.Value>,
+}
+
+fn rejected(problem: str) -> OutputCheck {
+    OutputCheck { ok: false, value: .None, problem: .Some(problem.clone()), cause: .None }
+}
+
+/// Checks what an agent submitted against the schema its run declared. The value is kept as
+/// submitted. A schema that closes its object turns down keys it does not name; an open one keeps them.
+pub fn check_output(schema: std.json.Value, json: str) -> OutputCheck {
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(json)?) } catch { _ => Option.None }
+    let parsed = match parsed {
+        .Some(value) => value,
+        .None => return rejected("`json` is not valid JSON text.".clone()),
+    }
+    if output_schema_problem(schema.clone()).is_some() {
+        return rejected("The output schema is not a usable JSON Schema.".clone())
+    }
+    let ctx = ValidationContext { root: schema.clone(), depth: 0u64 }
+    match validate_node(mut ctx, schema, parsed.clone()) {
+        .None => OutputCheck { ok: true, value: .Some(parsed), problem: .None, cause: .None },
+        .Some(message) => OutputCheck {
+            ok: false,
+            value: .None,
+            problem: .Some("The result does not match the schema.".clone()),
+            cause: .Some(orchestration_v2.support.obj_with([("message", strv(message))])),
+        },
+    }
+}
