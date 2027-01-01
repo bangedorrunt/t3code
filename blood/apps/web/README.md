@@ -1,4 +1,4 @@
-# `blood/apps/web` — t3code web client foundation (C0 slice 1)
+# `blood/apps/web` — t3code web client foundation (C0 slices 1–2)
 
 Minimal Blood web client built on `anomalyco/blood-web` pinned at
 `9c1cdb0d2d75698029ccb1a8493283bfba56f726`, wired as `.Git` dependencies in each package's
@@ -10,10 +10,10 @@ Minimal Blood web client built on `anomalyco/blood-web` pinned at
 | Package | Name | Caps | Role |
 | --- | --- | --- | --- |
 | `contract/` | `t3web.contract` | `[]` | Route table (47 addressable URLs from the 49 upstream route files, 29 settings routes), typed RPC descriptors (`/rpc/echo` JSON, `/rpc/echo-wire` Wire), `LiveEvent`, island `Props`. |
-| `ui/` | `t3web.ui` | `[]` | Single root `web.App` shell + scoped stores (`shell.blood`, `session.blood`, `threads.blood`). SSR on native, zero-import wasm32 in the browser. |
+| `ui/` | `t3web.ui` | `[]` | Single root `web.App` shell + scoped stores (`shell.blood`, `session.blood`, `threads.blood`, `uikit_demo.blood`). SSR on native, zero-import wasm32 in the browser. Depends on `i18n` + `ui_kit`. |
 | `wasm/` | `t3web.wasm` | `[]` | Thin cdylib entry exporting `bw_call` → `web.host.dispatch(t3web.ui.app(), …)`. |
-| `server/` | `t3web.server` | Clock/Env/Fs/Net/Process/Random/Scheduler/Stdio | Native `pkg/http` host: SSR shell for every route, `web.http.page` island mount, embedded `web.runtime` JS, `/assets/{app.wasm,app.css}`, typed JSON + Wire RPC, SSE `/live` subscription, `/__health`, `X-Blood-Contract`. |
-| `public/` | — | — | `app.css` (shell, sidebar, cards, live pill). |
+| `server/` | `t3web.server` | Clock/Env/Fs/Net/Process/Random/Scheduler/Stdio | Native `pkg/http` host: SSR shell for every route, `web.http.page` island mount, embedded `web.runtime` JS, `/assets/{app.wasm,app.css,ui-kit.css,ui-fonts.js}`, `/assets/fonts/{inter.woff2,meslo.woff2}`, typed JSON + Wire RPC, SSE `/live` subscription, `/__health`, `X-Blood-Contract`. |
+| `public/` | — | — | `app.css` (shell, sidebar, cards, live pill, `/ui-kit` demo layout) + `fonts/` (Inter variable woff2, MesloLGS NF subset woff2). |
 
 ## Build, run, test
 
@@ -21,10 +21,10 @@ Minimal Blood web client built on `anomalyco/blood-web` pinned at
 cd blood
 export BLOOD_WASM_LD=/Users/bangedorrunt/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld
 blood check --all-errors
-blood test --engine native            # 23 tests: contracts 12 + webhost 3 + t3web.ui 8
+blood test --engine native            # 52 tests: i18n 8 + ui-kit 5 + contracts/webhost/t3web.ui
 
 apps/web/scripts/build.sh             # target/app.wasm + target/webhost-server (prod; --dev for fast dev)
-node apps/web/scripts/smoke.mjs       # 29 headless-Chromium checks (spawns the server itself)
+node apps/web/scripts/smoke.mjs       # 39 headless-Chromium checks (spawns the server itself)
 ```
 
 Manual run:
@@ -32,6 +32,7 @@ Manual run:
 ```sh
 ./target/webhost-server --port 0 --port-file target/port.txt --root . --wasm target/app.wasm
 # then open http://127.0.0.1:<port>/ (or any of the 47 routes, e.g. /settings/general, /threads/local/demo)
+# demo route: http://127.0.0.1:<port>/ui-kit (theme/appearance + locale switchers, primitives showcase)
 ```
 
 ## What the slice demonstrates
@@ -50,8 +51,14 @@ Manual run:
   `threads.Store` (`web.Keyed<str, Draft>` per-thread drafts). Route changes go through
   `Subs.route` without reloading or remounting; shell state and thread drafts survive route
   round-trips.
-- **Route table**: 47 addressable URL routes (`api.sample_routes()`), 29 settings routes, plus
-  `NotFound`; `web.Route` `parse`/`href` round-trip tested for all 47.
+- **Route table**: 47 addressable upstream URL routes (`api.sample_routes()`), 29 settings routes,
+  plus `NotFound` and the additive `/ui-kit` demo route (`Route.UiKit`); `web.Route`
+  `parse`/`href` round-trip tested for all 47 upstream routes.
+- **Design system + i18n (slice 2)**: `/ui-kit` renders the `ui_kit` primitives inside a
+  `[data-theme-id]` token scope with 5 theme buttons, a light/dark toggle and an 11-locale tab
+  switcher; real catalog keys from `i18n` label the buttons, locale tabs and sample strings.
+  `apps/web/public/fonts/{inter.woff2,meslo.woff2}` are registered by `/assets/ui-fonts.js` via the
+  FontFace API; `/assets/ui-kit.css` serves `ui_kit.all_css()` (tokens + icon masks + components).
 
 ## Dev loop (HMR)
 
@@ -76,7 +83,11 @@ Without HMR, `apps/web/scripts/build.sh` (wasm ~2–5 s, server ~2 s) + `smoke.m
 ## Related tooling
 
 - `blood/tools/apply-blood-web-patch.mjs` — materialize pinned checkout + apply the dev patch.
-- `blood/tools/i18n-export.mjs` — GT catalogs → Blood-friendly data (`keys.json` +
-  `messages.<locale>.json` + manifest; 12,043 keys × 11 locales, script only for this slice).
+- `blood/tools/i18n-export.mjs` — GT catalogs → intermediate JSON export (manifest + per-locale
+  messages; 12,052 keys × 11 locales at current head).
+- `blood/tools/i18n-codegen.mjs` — GT catalogs → generated `blood/packages/i18n/src/catalog_data.blood`
+  + parity fixtures (`--check`).
+- `blood/tools/ui-kit-codegen.mjs` — `themePalettes.ts` + `apps/web/src/index.css` + Lucide SVG icons
+  → generated `ui-kit` token/icon data + fixtures (`--check`).
 - `parity/ui/` — L6 UI parity ledgers, validator, golden harness (`validate-ui-ledgers.mjs`,
   `capture-goldens.mjs`, `render-web.mjs`, `a11y-snapshot.mjs`).

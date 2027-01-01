@@ -189,6 +189,48 @@ try {
   await page.waitForFunction(() => document.querySelector(".live-message")?.textContent === "hello Grace", null, { timeout: 8000 });
   ok("second tab receives live update from server", true);
 
+  // /ui-kit demo route: SSR + generated ui-kit assets + theme/locale/dialog interaction.
+  const kitHtml = await (await fetch(`${base}/ui-kit`)).text();
+  ok("SSR /ui-kit renders demo route", kitHtml.includes('class="ui-demo dark"') && kitHtml.includes('data-theme-id="t3-chat"') && kitHtml.includes(">UI kit<"));
+  const kitCssRes = await fetch(`${base}/assets/ui-kit.css`);
+  const kitCss = await kitCssRes.text();
+  ok("ui-kit stylesheet served", kitCssRes.status === 200 && kitCss.includes("--app-theme-canvas") && kitCss.includes(".ui-btn--primary") && kitCss.includes(".ui-btn--icon-x::before"));
+  const fontsJsRes = await fetch(`${base}/assets/ui-fonts.js`);
+  const fontsJs = await fontsJsRes.text();
+  ok("ui-fonts script served", fontsJsRes.status === 200 && fontsJs.includes("new FontFace") && fontsJs.includes("/assets/fonts/inter.woff2"));
+  const interRes = await fetch(`${base}/assets/fonts/inter.woff2`);
+  const mesloRes = await fetch(`${base}/assets/fonts/meslo.woff2`);
+  ok("font files served", interRes.status === 200 && mesloRes.status === 200 && (await interRes.arrayBuffer()).byteLength > 10000 && (await mesloRes.arrayBuffer()).byteLength > 5000);
+
+  const kitPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const kitErrors = [];
+  const kitFailed = [];
+  kitPage.on("pageerror", (e) => kitErrors.push(String(e)));
+  kitPage.on("requestfailed", (r) => kitFailed.push(`${r.url()} ${r.failure()?.errorText || ""}`));
+  await kitPage.goto(`${base}/ui-kit`, { waitUntil: "domcontentloaded" });
+  await kitPage.waitForSelector('[data-bw-hydrated="1"]', { timeout: 15000 });
+  const kitFonts = await kitPage.evaluate(async () => {
+    await document.fonts.ready;
+    return document.fonts.check("16px 'Inter Variable'") && document.fonts.check("16px 'MesloLGS NF'");
+  });
+  ok("ui-kit fonts registered", kitFonts);
+  const bgBefore = await kitPage.locator(".ui-demo").evaluate((el) => getComputedStyle(el).backgroundColor);
+  await kitPage.locator("button", { hasText: "grove" }).click();
+  await kitPage.waitForFunction(() => document.querySelector(".ui-demo")?.getAttribute("data-theme-id") === "grove", null, { timeout: 5000 });
+  const bgAfter = await kitPage.locator(".ui-demo").evaluate((el) => getComputedStyle(el).backgroundColor);
+  ok("theme switcher updates data-theme-id + tokens", bgBefore !== bgAfter, `${bgBefore} -> ${bgAfter}`);
+  await kitPage.locator('[role="tab"]', { hasText: "Deutsch" }).click();
+  await kitPage.waitForFunction(() => document.querySelector(".ui-demo-sample")?.textContent?.includes("Speichern"), null, { timeout: 5000 });
+  ok("locale switcher renders German catalog strings", (await kitPage.locator(".ui-demo-sample").first().textContent()).includes("Abbrechen"));
+  await kitPage.locator("button", { hasText: "Open dialog" }).click();
+  await kitPage.waitForSelector('[role="dialog"]', { timeout: 5000 });
+  ok("dialog opens with role=dialog", (await kitPage.locator(".ui-dialog-title").textContent()) === "Löschen");
+  await kitPage.locator(".ui-dialog-close").click();
+  await kitPage.waitForFunction(() => document.querySelector(".ui-dialog") === null, null, { timeout: 5000 });
+  ok("dialog closes via close button", true);
+  ok("ui-kit page has no errors", kitErrors.length === 0 && kitFailed.length === 0, JSON.stringify([...kitErrors, ...kitFailed]));
+  await kitPage.close();
+
   await page.screenshot({ path: join(targetDir, "smoke.png") });
   ok("no page errors", errors.length === 0, JSON.stringify(errors));
   ok("no failed requests", failed.length === 0, JSON.stringify(failed));

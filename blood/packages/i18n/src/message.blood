@@ -1,0 +1,392 @@
+/// GT compiled-message evaluation: named variables, interpolation, plural/select/selectordinal
+/// branches, element nodes, and indexed (`$N`) variable slots.
+///
+/// Variable conventions:
+///   ["name"]                          named variable
+///   [name, "plural"|"selectordinal", branches]  named count / ordinal
+///   [name, "select", branches]        named select
+///   { i, v }                          variable slot "$<i>" (`v:"n"` number, `v:"#"` plural count)
+///   { t, i, c }                       element/component (plain-text renderer keeps children)
+///   { t, i, d: { b, t } }             <Plural>/<Ordinal>/<Select> on slot "$<i>"
+namespace i18n
+
+@derive(Eq, Show)
+pub enum Var {
+    Text(str)
+    Num(f64)
+}
+
+@derive(Eq, Show, Default)
+pub struct Vars {
+    pub items: Vec<(str, Var)> = []
+}
+
+pub fn Vars.new() -> Vars {
+    Vars { items: [] }
+}
+
+pub fn Vars.text(mut v: Vars, name: str, value: str) {
+    set_var(mut v, name, move Var.Text(value.clone()))
+}
+
+pub fn Vars.num(mut v: Vars, name: str, value: f64) {
+    set_var(mut v, name, move Var.Num(value))
+}
+
+priv fn set_var(mut v: Vars, name: str, move value: Var) {
+    v.items.push((name.clone(), move value))
+}
+
+pub fn Vars.get(v: Vars, name: str) -> Option<Var> {
+    let n = v.items.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if v.items[i].0 == name { return .Some(v.items[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn Vars.len(v: Vars) -> u64 {
+    v.items.len()
+}
+
+pub fn number_text(n: f64) -> str {
+    if !std.f64.is_finite(n) { return "" }
+    if n == 0.0 { return "0" }
+    let neg = n < 0.0
+    let a = if neg { 0.0 - n } else { n }
+    let out: str = ""
+    if neg { std.text.push(mut out, "-") }
+    if a < 9000000000000000000.0 && a == a.to_i64().to_f64() {
+        std.text.push(mut out, "${a.to_i64()}")
+    } else {
+        std.text.push_f64_shortest_compact(mut out, a)
+    }
+    out
+}
+
+priv fn var_to_text(v: Var) -> str {
+    match v {
+        .Text(s) => s.clone(),
+        .Num(n) => number_text(n),
+    }
+}
+
+/// Unescapes the `s`-line encoding (`\\`, `\n`, `\r`, `\t`, `\uXXXX`).
+pub fn unescape_text(raw: str) -> str {
+    let has_escape = false
+    for i in 0..raw.len() {
+        if raw.byte(i) == '\\' {
+            has_escape = true
+            break
+        }
+    }
+    if !has_escape { return raw.clone() }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\\' && i + 1u64 < raw.len() {
+            let n = raw.byte(i + 1u64)
+            if n == 'n' {
+                std.text.push_byte(mut out, 0x0au8)
+                i += 2u64
+                continue
+            }
+            if n == 'r' {
+                std.text.push_byte(mut out, 0x0du8)
+                i += 2u64
+                continue
+            }
+            if n == 't' {
+                std.text.push_byte(mut out, 0x09u8)
+                i += 2u64
+                continue
+            }
+            if n == '\\' {
+                std.text.push_byte(mut out, 0x5cu8)
+                i += 2u64
+                continue
+            }
+            if n == 'u' && i + 5u64 < raw.len() {
+                let code: u32 = 0u32
+                let ok = true
+                for k in 0..4u64 {
+                    let h = hex_val(raw.byte(i + 2u64 + k))
+                    if h < 0i64 {
+                        ok = false
+                        break
+                    }
+                    code = code * 16u32 + h.to_u32()
+                }
+                if ok && code < 0x110000u32 && (code < 0xd800u32 || code > 0xdfffu32) {
+                    std.text.push_scalar(mut out, code)
+                    i += 6u64
+                    continue
+                }
+            }
+        }
+        let decoded = std.text.decode_char(raw, i)
+        std.text.push_scalar(mut out, decoded.c)
+        i += decoded.len
+    }
+    out
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a' + 10u8).to_i64() }
+    if b >= 'A' && b <= 'F' { return (b - 'A' + 10u8).to_i64() }
+    -1i64
+}
+
+priv fn is_ident(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let alpha = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+        let digit = b >= '0' && b <= '9'
+        if i == 0u64 {
+            if !alpha { return false }
+        } else if !alpha && !digit {
+            return false
+        }
+    }
+    true
+}
+
+priv fn obj_get(keys: buf<str>, values: buf<std.json.Value>, key: str) -> Option<std.json.Value> {
+    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == key { return .Some(values[i].clone()) }
+    }
+    .None
+}
+
+priv fn json_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+priv fn value_to_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+/// Value of slot `"$<i>"` where `i` is the numeric id from a compiled node.
+priv fn slot_key(id: str) -> str {
+    let out = "$"
+    std.text.push(mut out, id)
+    out
+}
+
+priv fn slot_name(i_value: Option<std.json.Value>) -> str {
+    match i_value {
+        .Some(iv) => value_to_text(iv),
+        .None => "",
+    }
+}
+
+priv fn node_id(keys: buf<str>, values: buf<std.json.Value>, name: str) -> str {
+    match obj_get(keys, values, name) {
+        .Some(iv) => slot_name(.Some(iv)),
+        .None => "",
+    }
+}
+
+priv fn var_text(vars: Vars, name: str) -> str {
+    match Vars.get(vars, name) {
+        .Some(v) => var_to_text(v),
+        .None => "",
+    }
+}
+
+/// Picks a plural/ordinal branch: exact `=<n>`, then the locale category, then `other`.
+priv fn pick_plural_branch(locale: str, n: Option<f64>, ordinal_form: bool, keys: buf<str>, values: buf<std.json.Value>) -> Option<std.json.Value> {
+    if n is .Some(num) {
+        if std.f64.is_finite(num) {
+            let exact = "=${number_text(num)}"
+            match obj_get(keys.clone(), values.clone(), exact) {
+                .Some(v) => return .Some(v),
+                .None => {},
+            }
+        }
+    }
+    let has_category = false
+    let has_other = false
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "other" { has_other = true }
+        if k != "other" && !k.starts_with("=") { has_category = true }
+    }
+    if has_category {
+        if n is .Some(num) {
+            let cat = i18n.plural_category(locale, num, ordinal_form)
+            if obj_get(keys.clone(), values.clone(), cat.key()) is .Some(v) { return .Some(v) }
+        }
+    }
+    if has_other {
+        return obj_get(keys.clone(), values.clone(), "other")
+    }
+    .None
+}
+
+priv fn pick_select_branch(value: str, keys: buf<str>, values: buf<std.json.Value>) -> Option<std.json.Value> {
+    match obj_get(keys.clone(), values.clone(), value) {
+        .Some(v) => .Some(v),
+        .None => obj_get(keys.clone(), values.clone(), "other"),
+    }
+}
+
+priv fn render_list(locale: str, items: buf<std.json.Value>, vars: Vars, count: Option<f64>, mut out: str) {
+    let n = items.len()
+    if n == 1u64 {
+        if json_str(items[0].clone()) is .Some(s) {
+            if is_ident(s) {
+                std.text.push(mut out, var_text(vars, s))
+                return
+            }
+        }
+    }
+    if n == 3u64 {
+        if json_str(items[0].clone()) is .Some(name) {
+            if json_str(items[1].clone()) is .Some(kind) {
+                if kind == "plural" || kind == "selectordinal" || kind == "select" {
+                    match items[2] {
+                        .Object { keys, values } => {
+                            if kind == "select" {
+                                let raw = var_text(vars, name)
+                                if pick_select_branch(raw, keys, values) is .Some(branch) {
+                                    render_value(locale, branch, vars, count, mut out)
+                                }
+                            } else {
+                                let ordinal_form = kind == "selectordinal"
+                                let num: Option<f64> = .None
+                                match Vars.get(vars, name) {
+                                    .Some(.Num(x)) => { num = .Some(x) },
+                                    _ => {},
+                                }
+                                if pick_plural_branch(locale, num, ordinal_form, keys, values) is .Some(branch) {
+                                    let next_count = if num is .Some(_) { num } else { count }
+                                    render_value(locale, branch, vars, next_count, mut out)
+                                }
+                            }
+                            return
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        render_value(locale, items[i].clone(), vars, count, mut out)
+    }
+}
+
+priv fn render_object(locale: str, keys: buf<str>, values: buf<std.json.Value>, vars: Vars, count: Option<f64>, mut out: str) {
+    let v_field = obj_get(keys.clone(), values.clone(), "v")
+    if v_field is .Some(vv) {
+        if json_str(vv) is .Some(vkind) {
+            if vkind == "#" {
+                if count is .Some(c) { std.text.push(mut out, number_text(c)) }
+                return
+            }
+            let id = node_id(keys.clone(), values.clone(), "i")
+            let slot = slot_key(id)
+            match Vars.get(vars, slot) {
+                .Some(v) => std.text.push(mut out, var_to_text(v)),
+                .None => {},
+            }
+            return
+        }
+    }
+    let d_field = obj_get(keys.clone(), values.clone(), "d")
+    if d_field is .Some(dv) {
+        match dv {
+            .Object { keys: dkeys, values: dvalues } => {
+                if obj_get(dkeys.clone(), dvalues.clone(), "b") is .Some(bv) {
+                    match bv {
+                        .Object { keys: bkeys, values: bvalues } => {
+                            let t_name = obj_get(keys.clone(), values.clone(), "t")
+                            let kind_raw = obj_get(dkeys.clone(), dvalues.clone(), "t")
+                            let kind_text = if kind_raw is .Some(kv) { value_to_text(kv) } else { "" }
+                            let is_select = kind_text == "s" || (kind_text.is_empty() && t_name is .Some(tv) && value_to_text(tv) == "Select")
+                            let ordinal_form = kind_text == "o" || (kind_text.is_empty() && t_name is .Some(tv) && value_to_text(tv) == "Ordinal")
+                            let id = node_id(keys.clone(), values.clone(), "i")
+            let slot = slot_key(id)
+                            let raw = Vars.get(vars, slot)
+                            if is_select {
+                                let s = match raw {
+                                    .Some(v) => var_to_text(v),
+                                    .None => "",
+                                }
+                                if pick_select_branch(s, bkeys, bvalues) is .Some(branch) {
+                                    render_value(locale, branch, vars, count, mut out)
+                                }
+                            } else {
+                                let num: Option<f64> = .None
+                                match raw {
+                                    .Some(.Num(x)) => { num = .Some(x) },
+                                    _ => {},
+                                }
+                                if pick_plural_branch(locale, num, ordinal_form, bkeys, bvalues) is .Some(branch) {
+                                    let next_count = if num is .Some(_) { num } else { count }
+                                    render_value(locale, branch, vars, next_count, mut out)
+                                }
+                            }
+                            return
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if obj_get(keys.clone(), values.clone(), "c") is .Some(children) {
+        render_value(locale, children, vars, count, mut out)
+    }
+}
+
+priv fn render_value(locale: str, value: std.json.Value, vars: Vars, count: Option<f64>, mut out: str) {
+    match value {
+        .Str { value: s } => std.text.push(mut out, s),
+        .Number { value: n } => std.text.push(mut out, n.text),
+        .Bool { value: b } => std.text.push(mut out, if b { "true" } else { "false" }),
+        .List { items } => render_list(locale, items, vars, count, mut out),
+        .Object { keys, values } => render_object(locale, keys, values, vars, count, mut out),
+        _ => {},
+    }
+}
+
+/// Renders one encoded catalog line (`s<text>` or `j<JSON>`) for `locale`.
+pub fn render_line(locale: str, line: str, vars: Vars) -> str {
+    if line.len() == 0u64 { return "" }
+    let tag = line.byte(0u64)
+    if tag == 's' {
+        return unescape_text(line[1..line.len()].clone())
+    }
+    if tag == 'j' {
+        let body = line[1..line.len()].clone()
+        let parsed = std.json.Value.parse(body) ?? std.json.Value.Null
+        let out: str = ""
+        render_value(locale, parsed, vars, .None, mut out)
+        return out
+    }
+    line.clone()
+}
+
+/// Renders a parsed GT compiled value (for tests and callers with a JSON AST).
+pub fn render_compiled(locale: str, value: std.json.Value, vars: Vars) -> str {
+    let out: str = ""
+    render_value(locale, value, vars, .None, mut out)
+    out
+}
