@@ -3,6 +3,7 @@
 //
 // Run through generate.mts (node blood/packages/contracts/fixtures/generate.mts).
 
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -43,7 +44,29 @@ const STRIPPED_SCHEMA_NAMES = [
   "settings.ObservabilitySettings",
   "settings.TelemetryTier",
 ];
-const STRIPPED_SCHEMA_SET = new Set(STRIPPED_SCHEMA_NAMES);
+// Whole telemetry schemas from parity/goldens/L1-contracts/schema-catalog.json (20 total).
+// STRIPPED_SCHEMA_NAMES above stays the 3-schema slice-2 target count; the set covers every
+// catalog-stripped schema so RPC closure never pulls telemetry contracts into the registry.
+const ADDITIONAL_STRIPPED_SCHEMA_NAMES = [
+  "agentFeedback.AgentFeedbackAnswerInput",
+  "agentFeedback.AgentFeedbackKind",
+  "agentFeedback.AgentFeedbackPreview",
+  "agentFeedback.AgentFeedbackRequestError",
+  "agentFeedback.AgentFeedbackRequestStatus",
+  "agentFeedback.AgentFeedbackTrace",
+  "relay.RelayMobileTelemetrySignal",
+  "server.ClientErrorSource",
+  "server.OtlpEndpointCheckInput",
+  "server.OtlpEndpointCheckResult",
+  "server.OtlpEndpointSource",
+  "server.OtlpSignal",
+  "server.ServerReportClientErrorInput",
+  "server.ServerSetTelemetryTierInput",
+  "server.ServerTelemetryStatus",
+  "server.TelemetryLockSource",
+  "server.TelemetryLockedError",
+];
+const STRIPPED_SCHEMA_SET = new Set([...STRIPPED_SCHEMA_NAMES, ...ADDITIONAL_STRIPPED_SCHEMA_NAMES]);
 const STRIPPED_FIELDS: Record<string, string[]> = {
   "settings.ClientSettingsSchema": ["telemetryTier", "telemetryTierUpdatedAt"],
   "settings.ClientServerSettingsPatch": ["agentFeedback", "observability"],
@@ -54,8 +77,44 @@ const STRIPPED_FIELDS: Record<string, string[]> = {
   "environment.ExecutionEnvironmentCapabilities": ["otlpEndpointCheck", "agentFeedback", "telemetryTiers"],
   "managedPolicy.ManagedPolicyLimits": ["telemetry"],
   "managedPolicy.ManagedPolicySummaryLimits": ["telemetry"],
+  "desktopBootstrap.DesktopBackendBootstrap": [
+    "otlpTracesUrl",
+    "otlpMetricsUrl",
+    "otlpLogsUrl",
+    "desktopTelemetryFd",
+    "desktopTelemetryControlFd",
+  ],
+  "resourceTelemetry.ShellEnvironmentPatch": ["DO_NOT_TRACK", "T3CODE_TELEMETRY_ENABLED", "T3CODE_TELEMETRY_TIER"],
+  "server.ServerConfigSettingsUpdatedPayload": ["telemetry", "relayTracingAllowed"],
+  "server.ServerObservability": [
+    "otlpTracesUrl",
+    "otlpTracesSource",
+    "otlpTracesVariable",
+    "otlpTracesEnabled",
+    "otlpMetricsUrl",
+    "otlpMetricsSource",
+    "otlpMetricsVariable",
+    "otlpMetricsEnabled",
+    "otlpLogsUrl",
+    "otlpLogsSource",
+    "otlpLogsVariable",
+    "otlpLogsEnabled",
+    "relayTracingAllowed",
+    "telemetry",
+  ],
 };
 
+// Nested telemetry fields (dotted paths rooted at a descriptor name) not covered by the
+// catalog's root-level mixed-field map. server.ServerConfigStreamSettingsPatchedEvent spreads
+// TelemetryStatusPush into its payload, which is not a named schema of its own.
+const STRIPPED_PATHS: string[] = [
+  "server.ServerConfigStreamSettingsPatchedEvent.payload.telemetry",
+  "server.ServerConfigStreamSettingsPatchedEvent.payload.relayTracingAllowed",
+  "server.CompactServerConfig.settings.agentFeedback",
+  "server.CompactServerConfig.settings.telemetryTier",
+  "server.CompactServerConfig.settings.telemetryTierUpdatedAt",
+  "server.CompactServerConfig.settings.observability",
+];
 const STRIPPED_VARIANT_FIELDS: Record<string, string[]> = {
   feedback_request: ["preview", "conversationTrace", "feedbackStatus"],
   "feedback_request.record": ["preview", "conversationTrace", "feedbackStatus"],
@@ -100,6 +159,9 @@ function toModelJson(value: unknown): unknown {
   if (value === undefined) return undefined;
   if (value === null || typeof value === "string" || typeof value === "boolean") return value;
   if (typeof value === "number") return Object.is(value, -0) ? 0 : value;
+  if (Option.isOption(value)) {
+    return Option.isSome(value) ? { _tag: "Some", value: toModelJson(value.value) } : { _tag: "None" };
+  }
   if (typeof value === "bigint") return Number(value);
   if (DateTime.isDateTime(value)) return DateTime.formatIso(value);
   if (Duration.isDuration(value)) return Duration.toMillis(value);
@@ -143,30 +205,200 @@ function toModelJson(value: unknown): unknown {
   return String(value);
 }
 
+function findErrorStructAst(ast: any, tag: string, depth = 0): any | undefined {
+  if (!ast || typeof ast !== "object" || depth > 60) return undefined;
+  if (ast._tag === "Objects") {
+    const tagProp = (ast.propertySignatures ?? []).find((p: any) => String(p.name) === "_tag");
+    if (tagProp?.type?._tag === "Literal" && tagProp.type.literal === tag) return ast;
+  }
+  if (ast._tag === "Declaration") {
+    const tp = ast.typeParameters?.[0];
+    if (tp?._tag === "Objects") {
+      const tagProp = (tp.propertySignatures ?? []).find((p: any) => String(p.name) === "_tag");
+      if (tagProp?.type?._tag === "Literal" && tagProp.type.literal === tag) return tp;
+    }
+  }
+  if (ast._tag === "Suspend") return findErrorStructAst(ast.thunk(), tag, depth + 1);
+  for (const key of ["types", "propertySignatures", "rest", "elements", "typeParameters"]) {
+    const arr = ast[key];
+    if (Array.isArray(arr)) {
+      for (const item of arr) {
+        const found = findErrorStructAst(item?.type ?? item, tag, depth + 1);
+        if (found) return found;
+      }
+    }
+  }
+  return undefined;
+}
+
 function toModelJsonForAst(value: unknown, ast: any): unknown {
-  if (
-    value instanceof Error &&
-    ast?._tag === "Declaration" &&
-    ast.typeParameters?.[0]?._tag === "Objects" &&
-    Array.isArray(ast.typeParameters[0].propertySignatures)
-  ) {
+  if (value instanceof Error) {
+    const tag = (value as any)._tag;
+    const struct = typeof tag === "string" ? findErrorStructAst(ast, tag) : undefined;
+    if (struct && Array.isArray(struct.propertySignatures)) {
+      const out: Record<string, unknown> = {};
+      for (const prop of struct.propertySignatures) {
+        const name = String(prop.name);
+        let raw: unknown;
+        if (name === "cause") {
+          raw = (value as any).cause;
+        } else if (Object.prototype.hasOwnProperty.call(value, name) || (value as any)[name] !== undefined) {
+          raw = (value as any)[name];
+        }
+        if (raw !== undefined) {
+          const converted = toModelJsonForAst(raw, prop.type);
+          if (converted !== undefined) out[name] = converted;
+        }
+      }
+      return out;
+    }
+  }
+  return toModelJson(value);
+}
+
+function unwrapSchemaItem(item: any): any {
+  return item && typeof item === "object" && item._tag === undefined && item.type ? item.type : item;
+}
+
+function matchUnionBranch(value: unknown, ast: any): any {
+  const members = (ast.types ?? []).filter((m: any) => m?._tag !== "Undefined");
+  if (members.length === 0) return undefined;
+  if (members.length === 1) return members[0];
+  const memberObjects = (m: any): any => {
+    if (m?._tag === "Objects") return m;
+    if (m?._tag === "Declaration") {
+      if (m.typeParameters?.[0]?._tag === "Objects") return m.typeParameters[0];
+      const link = (m.links ?? [])[0];
+      if (link?.to?._tag === "Objects") return link.to;
+    }
+    return undefined;
+  };
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>;
+    for (const key of ["_tag", "type", "kind", "event", "mode"]) {
+      if (typeof record[key] !== "string") continue;
+      for (const m of members) {
+        const obj = memberObjects(m);
+        if (!obj) continue;
+        const prop = (obj.propertySignatures ?? []).find((p: any) => String(p.name) === key);
+        if (prop?.type?._tag === "Literal" && prop.type.literal === record[key]) return m;
+      }
+    }
+    for (const m of members) {
+      const obj = memberObjects(m);
+      if (!obj) continue;
+      let matched = false;
+      let mismatch = false;
+      for (const prop of obj.propertySignatures ?? []) {
+        if (prop.type?._tag !== "Literal") continue;
+        const name = String(prop.name);
+        if (!(name in record)) continue;
+        if (record[name] === prop.type.literal) matched = true;
+        else mismatch = true;
+      }
+      if (matched && !mismatch) return m;
+    }
+    return undefined;
+  }
+  for (const m of members) {
+    if (m._tag === "Literal" && m.literal === value) return m;
+    if (m._tag === "Null" && value === null) return m;
+    if (m._tag === "Boolean" && typeof value === "boolean") return m;
+    if (m._tag === "String" && typeof value === "string") return m;
+    if (m._tag === "Number" && typeof value === "number") return m;
+  }
+  return undefined;
+}
+
+function stripModelByAst(
+  value: unknown,
+  ast: any,
+  ownerPath: string,
+  rootAst: any,
+  rootName: string,
+  isRoot = false,
+): unknown {
+  if (!ast || typeof ast !== "object") return value;
+  if (value === undefined) return value;
+  let canonical: string | undefined;
+  if (isRoot) canonical = rootName;
+  else if (ast !== rootAst) {
+    canonical = astCanonicalName.get(ast);
+    if (canonical === undefined && ast._tag === "Suspend") {
+      const thunk = ast.thunk();
+      canonical = astCanonicalName.get(thunk);
+    }
+  }
+  const path = canonical ?? ownerPath;
+  const stripFields = canonical ? STRIPPED_FIELDS[canonical] ?? [] : [];
+  const tag = ast._tag;
+  if (tag === "Suspend") {
+    const thunk = ast.thunk();
+    return stripModelByAst(value, thunk, path, rootAst, rootName, false);
+  }
+  if (tag === "Declaration") {
+    const rep = ast.annotations?.representation?.id;
+    if (rep === "effect/schema/Option") {
+      if (value && typeof value === "object" && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>;
+        if (record._tag === "Some" && "value" in record) {
+          return { ...record, value: stripModelByAst(record.value, ast.typeParameters?.[0], path + ">option", rootAst, rootName) };
+        }
+      }
+      return value;
+    }
+    if (rep === "effect/schema/DateTimeUtc" || rep === "effect/schema/Json" || rep === "effect/schema/Duration" || rep === "effect/schema/Redacted") {
+      return value;
+    }
+    const links = (ast.links ?? []).filter((l: any) => l && l._tag !== undefined);
+    const unknownLink = links.find((l: any) => l.to?._tag === "Objects" && String(l.source ?? "").length >= 0 && l.to !== ast.typeParameters?.[0]);
+    const inner = ast.typeParameters?.[0] ?? links[0]?.to;
+    if (!inner) return value;
+    if (stripFields.length > 0 && value && typeof value === "object" && !Array.isArray(value)) {
+      const filtered: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (!stripFields.includes(key)) filtered[key] = entry;
+      }
+      return stripModelByAst(filtered, inner, path, rootAst, rootName);
+    }
+    return stripModelByAst(value, inner, path, rootAst, rootName);
+  }
+  if (tag === "Union") {
+    if (ast.context?.isOptional === true && value === undefined) return value;
+    const branch = matchUnionBranch(value, ast);
+    if (!branch) return value;
+    return stripModelByAst(value, branch, path, rootAst, rootName);
+  }
+  if (tag === "Arrays") {
+    if (!Array.isArray(value)) return value;
+    const elements = ast.elements ?? [];
+    const rest = ast.rest ?? [];
+    if (elements.length > 0 && rest.length === 0) {
+      return value.map((item, i) => stripModelByAst(item, unwrapSchemaItem(elements[i]), path, rootAst, rootName));
+    }
+    const elemAst = elements.length > 0 ? unwrapSchemaItem(elements[0]) : unwrapSchemaItem(rest[0]);
+    return value.map((item) => stripModelByAst(item, elemAst, path + "[]", rootAst, rootName));
+  }
+  if (tag === "Objects") {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    const propTypes = new Map<string, any>();
+    for (const prop of ast.propertySignatures ?? []) propTypes.set(String(prop.name), prop.type);
+    const indexType = ast.indexSignatures?.[0]?.type;
     const out: Record<string, unknown> = {};
-    for (const prop of ast.typeParameters[0].propertySignatures) {
-      const name = String(prop.name);
-      let raw: unknown;
-      if (name === "cause") {
-        raw = (value as any).cause;
-      } else if (Object.prototype.hasOwnProperty.call(value, name) || (value as any)[name] !== undefined) {
-        raw = (value as any)[name];
-      }
-      if (raw !== undefined) {
-        const converted = toModelJson(raw);
-        if (converted !== undefined) out[name] = converted;
-      }
+    for (const [key, entry] of Object.entries(record)) {
+      if (stripFields.includes(key)) continue;
+      if (STRIPPED_PATHS.includes(`${path}.${key}`)) continue;
+      const propAst = propTypes.get(key) ?? indexType;
+      out[key] = propAst ? stripModelByAst(entry, propAst, `${path}.${key}`, rootAst, rootName) : entry;
     }
     return out;
   }
-  return toModelJson(value);
+  return value;
+}
+
+function stripModelForSchema(model: unknown, schemaName: string, ast: any): unknown {
+  return stripModelByAst(model, ast, schemaName, ast, schemaName, true);
 }
 
 function stripRootFields(value: unknown, fields: string[] | undefined): unknown {
@@ -255,6 +487,271 @@ for (const [ast, candidates] of astCandidates) {
 }
 
 // ---------------------------------------------------------------------------
+// RPC definitions (packages/contracts/src/rpc.ts)
+// ---------------------------------------------------------------------------
+
+function stripTsComments(source: string): string {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const c = source[i];
+    if (c === '"' || c === "'" || c === "`") {
+      const quote = c;
+      out += c;
+      i += 1;
+      while (i < source.length) {
+        const ch = source[i];
+        out += ch;
+        if (ch === "\\") {
+          if (i + 1 < source.length) {
+            out += source[i + 1];
+            i += 2;
+            continue;
+          }
+        }
+        i += 1;
+        if (ch === quote) break;
+      }
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "/") {
+      while (i < source.length && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "*") {
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) {
+        if (source[i] === "\n") out += "\n";
+        i += 1;
+      }
+      i += 2;
+      continue;
+    }
+    out += c;
+    i += 1;
+  }
+  return out;
+}
+
+function findTsMatching(source: string, start: number, open: string, close: string): number {
+  let depth = 0;
+  for (let i = start; i < source.length; i += 1) {
+    const c = source[i];
+    if (c === '"' || c === "'" || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "/" && (source[i + 1] === "/" || source[i + 1] === "*")) {
+      if (source[i + 1] === "/") {
+        while (i < source.length && source[i] !== "\n") i += 1;
+      } else {
+        i += 2;
+        while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === open) depth += 1;
+    else if (c === close) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function splitTsTopLevel(source: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    const c = source[i];
+    if (c === '"' || c === "'" || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") depth += 1;
+    else if (c === ")" || c === "]" || c === "}") depth -= 1;
+    else if (c === "," && depth === 0) {
+      parts.push(source.slice(start, i));
+      start = i + 1;
+    }
+  }
+  const tail = source.slice(start);
+  if (tail.trim().length > 0) parts.push(tail);
+  return parts;
+}
+
+function parseTsStringMap(source: string, marker: string): Record<string, string> {
+  const start = source.indexOf(marker);
+  if (start === -1) throw new Error(`Could not find ${marker}`);
+  const open = source.indexOf("{", start);
+  const close = findTsMatching(source, open, "{", "}");
+  const inner = stripTsComments(source.slice(open + 1, close));
+  const out: Record<string, string> = {};
+  for (const part of splitTsTopLevel(inner)) {
+    const match = part.trim().match(/^([A-Za-z_$][\w$]*)\s*:\s*"((?:[^"\\]|\\.)*)"$/);
+    if (!match) throw new Error(`Unparsed entry in ${marker}: ${part.slice(0, 80)}`);
+    out[match[1]] = JSON.parse(`"${match[2]}"`);
+  }
+  return out;
+}
+
+type ParsedRpcCall = { rpcVar: string | null; methodExpr: string; options: Record<string, string> };
+
+function parseRpcCalls(source: string): ParsedRpcCall[] {
+  const clean = stripTsComments(source);
+  const calls: ParsedRpcCall[] = [];
+  let index = 0;
+  while ((index = clean.indexOf("Rpc.make(", index)) !== -1) {
+    const open = clean.indexOf("(", index);
+    const close = findTsMatching(clean, open, "(", ")");
+    const args = splitTsTopLevel(clean.slice(open + 1, close));
+    const before = clean.slice(Math.max(0, index - 200), index);
+    const nameMatch = before.match(/const\s+([A-Za-z0-9_$]+)\s*=\s*$/);
+    const rpcVar = nameMatch ? nameMatch[1] : null;
+    const methodExpr = args[0].replace(/\s+/g, " ").trim();
+    const options: Record<string, string> = {};
+    if (args[1]?.trim().startsWith("{")) {
+      const inner = args[1].trim().slice(1, -1);
+      for (const part of splitTsTopLevel(inner)) {
+        const match = part.match(/^\s*([A-Za-z_$][\w$]*)\s*:\s*([\s\S]*)$/);
+        if (!match) continue;
+        options[match[1]] = match[2].replace(/\s+/g, " ").trim();
+      }
+    }
+    calls.push({ rpcVar, methodExpr, options });
+    index = close;
+  }
+  return calls;
+}
+
+const IDENT_RE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/;
+const STRIPPED_RPC_METHODS: Record<string, string> = {
+  "agentFeedback.answerRequest": "agent-feedback telemetry",
+  "server.checkOtlpEndpoint": "OTLP tracing/export",
+  "server.setTelemetryTier": "telemetry tier / fleet sync",
+  "server.reportClientError": "crash reporting",
+};
+const rpcSource = readFileSync(join(srcDir, "rpc.ts"), "utf8");
+const wsMethodTable = parseTsStringMap(rpcSource, "export const WS_METHODS = {");
+const orchRpcSource = readFileSync(join(srcDir, "orchestrationV2.ts"), "utf8");
+const orchMethodTable = parseTsStringMap(orchRpcSource, "export const ORCHESTRATION_V2_WS_METHODS = {");
+const parsedRpcCalls = parseRpcCalls(rpcSource);
+const rpcModule = mods["rpc.ts"];
+const rpcGroup = rpcModule?.WsRpcGroup;
+if (!rpcGroup?.requests) throw new Error("WsRpcGroup.requests not available");
+const parsedRpcByMethod = new Map<string, ParsedRpcCall & { key: string; table: string; method: string }>();
+for (const call of parsedRpcCalls) {
+  let key: string | null = null;
+  let table: Record<string, string> | null = null;
+  let tableName = "";
+  let m = call.methodExpr.match(/^WS_METHODS\.([A-Za-z_$][\w$]*)$/);
+  if (m) {
+    key = m[1];
+    table = wsMethodTable;
+    tableName = "wsMethods";
+  } else {
+    m = call.methodExpr.match(/^ORCHESTRATION_V2_WS_METHODS\.([A-Za-z_$][\w$]*)$/);
+    if (m) {
+      key = m[1];
+      table = orchMethodTable;
+      tableName = "orchestrationV2Methods";
+    }
+  }
+  if (!key || !table) throw new Error(`Unrecognized Rpc.make method expression: ${call.methodExpr}`);
+  if (!(key in table)) throw new Error(`Unknown method key ${key} in ${call.methodExpr}`);
+  const method = table[key];
+  if (parsedRpcByMethod.has(method)) throw new Error(`Duplicate Rpc.make for ${method}`);
+  parsedRpcByMethod.set(method, { ...call, key, table: tableName, method });
+}
+
+type RpcFieldEntry = {
+  field: "payload" | "success" | "error";
+  expr: string;
+  inline: boolean;
+  schema: any;
+  rawSchema: any;
+  ast: any;
+  descriptor: string;
+  inlineRoot: boolean;
+};
+type RpcEntry = {
+  key: string;
+  method: string;
+  rpcVar: string | null;
+  table: "wsMethods" | "orchestrationV2Methods";
+  stream: boolean;
+  stripped: boolean;
+  strippedReason?: string;
+  payload: RpcFieldEntry;
+  success: RpcFieldEntry;
+  error: RpcFieldEntry;
+};
+
+function buildRpcEntries(table: Record<string, string>, tableName: "wsMethods" | "orchestrationV2Methods"): RpcEntry[] {
+  return Object.entries(table).map(([key, method]) => {
+    const call = parsedRpcByMethod.get(method);
+    if (!call) throw new Error(`No Rpc.make call found for ${tableName}.${key} (${method})`);
+    const rpc = rpcGroup.requests.get(method);
+    if (!rpc) throw new Error(`Method ${method} is missing from WsRpcGroup`);
+    const stream = call.options.stream === "true";
+    const fieldEntry = (field: "payload" | "success" | "error"): RpcFieldEntry => {
+      const rawExpr = call.options[field];
+      const expr = rawExpr !== undefined ? rawExpr.replace(/\s+/g, " ").trim() : "Schema.Void";
+      const inline = rawExpr !== undefined && !IDENT_RE.test(expr);
+      // Streaming RPCs in Effect wrap success/error in RpcSchema.StreamSchema and leave
+      // errorSchema as Schema.Never; the wire schemas live on successSchema.success/error.
+      const wrapped = field === "payload" ? rpc.payloadSchema : stream ? rpc.successSchema?.[field] : rpc[`${field}Schema`];
+      const schema = field === "payload" ? rpc.payloadSchema : stream ? rpc.successSchema?.[field] : rpc[`${field}Schema`];
+      if (!schema?.ast) throw new Error(`RPC ${method} has no ${field} schema`);
+      return { field, expr, inline, schema, ast: schema.ast, descriptor: "", inlineRoot: false, rawSchema: rpc[`${field}Schema`] };
+    };
+    const stripped = method in STRIPPED_RPC_METHODS;
+    return {
+      key,
+      method,
+      rpcVar: call.rpcVar,
+      table: tableName,
+      stream,
+      stripped,
+      strippedReason: stripped ? STRIPPED_RPC_METHODS[method] : undefined,
+      payload: fieldEntry("payload"),
+      success: fieldEntry("success"),
+      error: fieldEntry("error"),
+    };
+  });
+}
+
+const rpcEntries: RpcEntry[] = [
+  ...buildRpcEntries(wsMethodTable, "wsMethods"),
+  ...buildRpcEntries(orchMethodTable, "orchestrationV2Methods"),
+];
+for (const method of Object.keys(STRIPPED_RPC_METHODS)) {
+  if (!rpcEntries.some((entry) => entry.method === method)) {
+    throw new Error(`strip list names unknown RPC method ${method}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // AST -> Blood descriptor expressions
 // ---------------------------------------------------------------------------
 
@@ -276,6 +773,9 @@ const STR_CHECK = {
   DeviceHostId: 4,
   McpServerName: 5,
   NoControlChars: 6,
+  IsoWithOffset: 7,
+  WebhookDedupeTemplate: 8,
+  Uuid: 9,
 } as const;
 const PATTERN = {
   None: 0,
@@ -307,8 +807,27 @@ const PATTERN = {
   Monogram: 26,
   ContextKind: 27,
   UnknownComposerContextKind: 28,
+  ImageFileExtension: 29,
+  HexColor: 30,
+  ThemeId: 31,
+  HtmlPreviewColor: 32,
+  GitMergeBase: 33,
+  NpmSpec: 34,
+  TimeHmOptionalHourZero: 35,
+  WebhookPathExpression: 36,
+  WebhookPathPrefix: 37,
+  CssVarName: 38,
+  CsvItem: 39,
+  Sha256Hex: 40,
+  AcpAgentId: 41,
+  ErrorTag: 42,
+  AssetApiPath: 43,
+  AttachmentUploadPath: 44,
+  LocalOAuthCallback: 45,
+  HttpsNoSpace: 46,
+  OaiAppClientId: 47,
 } as const;
-const ARRAY_CHECK = { None: 0, Attachments: 1, SpeechCustomWords: 2, UniqueHostIds: 3 } as const;
+const ARRAY_CHECK = { None: 0, Attachments: 1, SpeechCustomWords: 2, UniqueHostIds: 3, ProviderAttachmentLimits: 4 } as const;
 const OBJECT_CHECK = {
   None: 0,
   ManagedPolicyRemoteExclusive: 1,
@@ -320,6 +839,9 @@ const OBJECT_CHECK = {
   LimitRecoveryUpdate: 7,
   IndexRange: 8,
   AssistantCitation: 9,
+  TurnDiffRange: 10,
+  TerminalWriteAbortPair: 11,
+  CompactServerConfig: 12,
 } as const;
 const TRANSFORM = {
   Default: 0,
@@ -350,6 +872,7 @@ const TRANSFORM = {
   FcUnionArray: 25,
   ProjectedTurnItemArray: 26,
   UnknownThreadStreamEvent: 27,
+  DeviceHostSplit: 28,
 } as const;
 
 const B = (value: unknown) => JSON.stringify(value);
@@ -388,6 +911,26 @@ const PATTERN_SOURCES: Array<[string, number]> = [
   ["^[\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}\\u200c\\u200d]*$", PATTERN.Monogram],
   ["^[a-z][a-z0-9-]{0,39}$", PATTERN.ContextKind],
   ["^(?!(?:image|file|terminal|element|preview-annotation|review-comment|mention|skill|thread|environment|response)$)", PATTERN.UnknownComposerContextKind],
+  ["\\.(?:avif|gif|icns|ico|jpe?g|png|svg|webp)$", PATTERN.ImageFileExtension],
+  ["^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", PATTERN.HexColor],
+  ["^(?!(?:system|light|dark)$)[a-z0-9](?:[a-z0-9-]{0,47})$", PATTERN.ThemeId],
+  ["^(?:#[\\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?|oklch|oklab|lch|lab|hwb|color)\\([a-z\\d.,%+ /-]+\\))$", PATTERN.HtmlPreviewColor],
+  ["^(?:[0-9a-f]{40}|[0-9a-f]{64}|HEAD)$", PATTERN.GitMergeBase],
+  ["^(?:latest|nightly|\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$", PATTERN.NpmSpec],
+  ["^([01]?\\d|2[0-3]):([0-5]\\d)$", PATTERN.TimeHmOptionalHourZero],
+  ["^(body|headers|query)(\\.\\s*[^.\\s][^.]*)*$", PATTERN.WebhookPathExpression],
+  ["^(body|headers|query)(\\.|$)", PATTERN.WebhookPathPrefix],
+  ["^--[a-z0-9-]{1,40}$", PATTERN.CssVarName],
+  ["^[A-Za-z_][A-Za-z0-9_]*$", PATTERN.EnvVarName],
+  ["^[^,\\s](?:[^,]*[^,\\s])?$", PATTERN.CsvItem],
+  ["^[a-f0-9]{64}$", PATTERN.Sha256Hex],
+  ["^[a-z0-9][a-z0-9._-]*$", PATTERN.AcpAgentId],
+  ["^[a-zA-Z][a-zA-Z0-9]{0,63}$", PATTERN.ErrorTag],
+  ["^\\/api\\/assets\\/(?!\\.{1,2}\\/)[\\w.-]+\\/(?!(?:\\.|%2[eE]){1,2}$)[^/\\\\?#\\s]+$", PATTERN.AssetApiPath],
+  ["^\\/api\\/attachments\\/upload\\/(?!\\.{1,2}$)[\\w.-]+$", PATTERN.AttachmentUploadPath],
+  ["^http:\\/\\/(?:127\\.0\\.0\\.1|localhost):[1-9]\\d{0,4}\\/auth\\/callback$", PATTERN.LocalOAuthCallback],
+  ["^https:\\/\\/\\S+$", PATTERN.HttpsNoSpace],
+  ["^oaiapp_[\\w-]+$", PATTERN.OaiAppClientId],
 ];
 const PATTERN_SAMPLE: Record<number, string> = {
   [PATTERN.None]: "x",
@@ -419,6 +962,25 @@ const PATTERN_SAMPLE: Record<number, string> = {
   [PATTERN.Monogram]: "abc",
   [PATTERN.ContextKind]: "abc",
   [PATTERN.UnknownComposerContextKind]: "future-kind",
+  [PATTERN.ImageFileExtension]: "a.png",
+  [PATTERN.HexColor]: "#aabbcc",
+  [PATTERN.ThemeId]: "abc",
+  [PATTERN.HtmlPreviewColor]: "#aabbcc",
+  [PATTERN.GitMergeBase]: "HEAD",
+  [PATTERN.NpmSpec]: "latest",
+  [PATTERN.TimeHmOptionalHourZero]: "09:00",
+  [PATTERN.WebhookPathExpression]: "body.id",
+  [PATTERN.WebhookPathPrefix]: "body",
+  [PATTERN.CssVarName]: "--abc",
+  [PATTERN.CsvItem]: "abc",
+  [PATTERN.Sha256Hex]: "a".repeat(64),
+  [PATTERN.AcpAgentId]: "abc",
+  [PATTERN.ErrorTag]: "TypeError",
+  [PATTERN.AssetApiPath]: "/api/assets/x/y.png",
+  [PATTERN.AttachmentUploadPath]: "/api/attachments/upload/x",
+  [PATTERN.LocalOAuthCallback]: "http://127.0.0.1:1234/auth/callback",
+  [PATTERN.HttpsNoSpace]: "https://example.com",
+  [PATTERN.OaiAppClientId]: "oaiapp_abc",
 };
 
 function srcText(fn: any): string {
@@ -448,6 +1010,7 @@ function classifyLink(link: any): string {
   if (D.includes('value==="chatgpt"||value==="openai"')) return "ReadAloudProvider";
   if (D.includes('mode:value.length>0?"custom"')) return "LegacySourceControlWritingStyle";
   if (D.includes("value||fallback")) return "BinaryPathFallback";
+  if (D.includes("easHosts") && D.includes("simlockHosts") && D.includes("state.hosts")) return "DeviceHostSplit";
   if (D.includes('typeofvalue==="string"') && D.includes("filter")) return "HiddenThreadTags";
   if (D.includes("hydrateSparseEncodedServerSettings") || D.includes("SparseServerSettings")) return "SparseServerSettings";
   if (D.includes("isJsonError")) return "Defect";
@@ -495,7 +1058,7 @@ function defaultParamJson(link: any): string {
 
 const customCheckOf = (ast: any): any[] => (ast.checks ?? []).filter((c: any) => !c.annotations?.representation);
 
-function stringSpec(ast: any, allowBareFilter = false) {
+function stringSpec(ast: any, allowBareFilter = false, ownerPath = "") {
   let minLen = 0;
   let maxLen = 0;
   let pattern: number = PATTERN.None;
@@ -512,10 +1075,12 @@ function stringSpec(ast: any, allowBareFilter = false) {
     } else if (rep.id === "effect/schema/isPattern") {
       const source = rep.payload.source;
       const found = PATTERN_SOURCES.find(([src]) => src === source);
-      if (!found) throw new Error(`unknown pattern source ${JSON.stringify(source)} flags=${rep.payload.flags}`);
+      if (!found) throw new Error(`unknown pattern source ${JSON.stringify(source)} flags=${rep.payload.flags} at ${ownerPath}`);
       pattern = found[1];
+    } else if (rep.id === "effect/schema/isUUID") {
+      custom = STR_CHECK.Uuid;
     } else {
-      throw new Error(`unknown string check ${rep.id}`);
+      throw new Error(`unknown string check ${rep.id} at ${ownerPath}`);
     }
   }
   for (const check of customCheckOf(ast)) {
@@ -524,13 +1089,16 @@ function stringSpec(ast: any, allowBareFilter = false) {
     if (expected === "a non-blank string") custom = STR_CHECK.NonBlank;
     else if (expected === "an https URL") custom = STR_CHECK.HttpsUrl;
     else if (expected === undefined) {
-      if (pattern === PATTERN.McpServerName && maxLen === 48) custom = STR_CHECK.McpServerName;
+      const tail = ownerPath.replace(/\|+$/, "");
+      if (tail.endsWith(".runAt")) custom = STR_CHECK.IsoWithOffset;
+      else if (tail.endsWith(".replayKey") || tail.endsWith(".coalesceKey")) custom = STR_CHECK.WebhookDedupeTemplate;
+      else if (pattern === PATTERN.McpServerName && maxLen === 48) custom = STR_CHECK.McpServerName;
       else if (pattern === PATTERN.ProviderSlug && maxLen === 128) custom = STR_CHECK.DeviceHostId;
       else if (maxLen === 2048) custom = STR_CHECK.UrlHttpNoAuth;
       else if (maxLen === 64) custom = STR_CHECK.NoControlChars;
-      else throw new Error(`unknown custom string check pattern=${pattern} max=${maxLen}`);
+      else throw new Error(`unknown custom string check pattern=${pattern} max=${maxLen} at ${ownerPath}`);
     } else {
-      throw new Error(`unknown custom string expected ${JSON.stringify(expected)}`);
+      throw new Error(`unknown custom string expected ${JSON.stringify(expected)} at ${ownerPath}`);
     }
   }
   return { minLen, maxLen, pattern, custom };
@@ -607,6 +1175,9 @@ function arrayCheckOf(ast: any): number {
       }
     }
     if (memberProps.some((props) => props.includes("term") && props.includes("aliases"))) return ARRAY_CHECK.SpeechCustomWords;
+    if (memberProps.some((props) => props.includes("dataUrl") && props.includes("sizeBytes") && props.includes("mimeType"))) {
+      return ARRAY_CHECK.ProviderAttachmentLimits;
+    }
     if (memberProps.some((props) => props.includes("id"))) return ARRAY_CHECK.UniqueHostIds;
     return ARRAY_CHECK.Attachments;
   }
@@ -616,6 +1187,7 @@ function arrayCheckOf(ast: any): number {
 function objectCheckOf(ast: any, allowBareFilter = false): number {
   for (const check of customCheckOf(ast)) {
     const expected = check.annotations?.expected;
+    if (check.annotations?.identifier === "OrchestrationTurnDiffRange") return OBJECT_CHECK.TurnDiffRange;
     if (allowBareFilter && check._tag === "Filter" && check.annotations === undefined) {
       const p = (ast.propertySignatures ?? []).map((x: any) => String(x.name));
       if (p.includes("type") && p.includes("payload")) continue;
@@ -630,6 +1202,8 @@ function objectCheckOf(ast: any, allowBareFilter = false): number {
     if (props.includes("resetAt") && props.includes("autoResume") && props.includes("snooze")) return OBJECT_CHECK.LimitRecoveryUpdate;
     if (props.includes("startIndex") && props.includes("endIndex")) return OBJECT_CHECK.IndexRange;
     if (props.includes("start") && props.includes("end") && props.includes("prefix") && props.includes("suffix")) return OBJECT_CHECK.AssistantCitation;
+    if (props.includes("data") && props.includes("plainWrite")) return OBJECT_CHECK.TerminalWriteAbortPair;
+    if (props.includes("settings") && props.includes("sparseSettings") && props.includes("modelCapabilityProfiles")) return OBJECT_CHECK.CompactServerConfig;
     throw new Error(`unknown object custom check props=${props.join(",")}`);
   }
   return OBJECT_CHECK.None;
@@ -758,6 +1332,10 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
       } finally {
         ctx.allowBareFilter = prevAllow;
       }
+    } else if (rep === "effect/schema/Option") {
+      // Schema.Option JSON codec is a tagged union: { _tag: "Some", value } | { _tag: "None" }.
+      const inner = convertAst(ast.typeParameters[0], ctx, ownerPath + ">option");
+      node = `unin([stn([fld("_tag", false, lit_str("Some")), fld("value", false, ${inner})], false, 0u64), stn([fld("_tag", false, lit_str("None"))], false, 0u64)], 0u64)`;
     } else if (typeof ast.run === "function" && String(ast.run).includes("isClassValue") && ast.typeParameters?.[0]) {
       const classLink = links[0];
       if (classLink && classifyLink(classLink) === "ClassDecl") startLink = 1;
@@ -768,7 +1346,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
       throw new Error(`unknown Declaration at ${ownerPath}: rep=${rep} run=${String(ast.run).replace(/\s+/g, " ").slice(0, 80)}`);
     }
   } else if (tag === "String") {
-    const spec = stringSpec(ast, ctx.allowBareFilter);
+    const spec = stringSpec(ast, ctx.allowBareFilter, ownerPath);
     node = `strn(${u64(spec.minLen)}, ${u64(spec.maxLen)}, ${spec.pattern}u64, ${spec.custom}u64, ${TRIM.Raw}u64)`;
   } else if (tag === "Number") {
     const spec = numberSpec(ast);
@@ -781,6 +1359,12 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
     node = "n_bool()";
   } else if (tag === "Null") {
     node = "n_null()";
+  } else if (tag === "Void") {
+    // Effect Schema.Void has a JSON codec that accepts only null and encodes undefined as null;
+    // the fixture model maps undefined to JSON null, so it is identical to Null on the wire.
+    node = "n_null()";
+  } else if (tag === "Never") {
+    node = "n_never()";
   } else if (tag === "Undefined") {
     node = "n_undef()";
   } else if (tag === "Unknown") {
@@ -801,33 +1385,38 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
   } else if (tag === "Arrays") {
     const elements = ast.elements ?? [];
     const rest = ast.rest ?? [];
-    let minLen = 0;
-    let elemAst: any;
-    if (elements.length > 0 && rest.length > 0) {
-      minLen = 1;
-      elemAst = rest[0].type ?? rest[0];
-    } else if (elements.length === 0 && rest.length >= 1) {
-      elemAst = rest[0].type ?? rest[0];
+    if (elements.length > 0 && rest.length === 0) {
+      const elemNodes = elements.map((e: any, i: number) => convertAst(e, ctx, ownerPath + "[" + String(i) + "]"));
+      node = `tupn([${elemNodes.join(", ")}])`;
     } else {
-      throw new Error(`unexpected Arrays shape at ${ownerPath}: elements=${elements.length} rest=${rest.length}`);
-    }
-    let maxLen = 0;
-    for (const check of ast.checks ?? []) {
-      const rep = check.annotations?.representation;
-      if (!rep) continue;
-      if (rep.id === "effect/schema/isMaxLength") {
-        const m = rep.payload.maxLength;
-        if (maxLen === 0 || m < maxLen) maxLen = m;
-      } else if (rep.id === "effect/schema/isMinLength") {
-        const m = rep.payload.minLength;
-        if (m > minLen) minLen = m;
+      let minLen = 0;
+      let elemAst: any;
+      if (elements.length > 0 && rest.length > 0) {
+        minLen = 1;
+        elemAst = rest[0].type ?? rest[0];
+      } else if (elements.length === 0 && rest.length >= 1) {
+        elemAst = rest[0].type ?? rest[0];
       } else {
-        throw new Error(`unknown array check ${rep.id} at ${ownerPath}`);
+        throw new Error(`unexpected Arrays shape at ${ownerPath}: elements=${elements.length} rest=${rest.length}`);
       }
+      let maxLen = 0;
+      for (const check of ast.checks ?? []) {
+        const rep = check.annotations?.representation;
+        if (!rep) continue;
+        if (rep.id === "effect/schema/isMaxLength") {
+          const m = rep.payload.maxLength;
+          if (maxLen === 0 || m < maxLen) maxLen = m;
+        } else if (rep.id === "effect/schema/isMinLength") {
+          const m = rep.payload.minLength;
+          if (m > minLen) minLen = m;
+        } else {
+          throw new Error(`unknown array check ${rep.id} at ${ownerPath}`);
+        }
+      }
+      const check = arrayCheckOf(ast);
+      const elemNode = convertAst(elemAst, ctx, ownerPath + "[]");
+      node = `arrn(${elemNode}, ${u64(minLen)}, ${u64(maxLen)}, ${check}u64)`;
     }
-    const check = arrayCheckOf(ast);
-    const elemNode = convertAst(elemAst, ctx, ownerPath + "[]");
-    node = `arrn(${elemNode}, ${u64(minLen)}, ${u64(maxLen)}, ${check}u64)`;
   } else if (tag === "Objects") {
     const stripped = ctx.stripFields;
     ctx.stripFields = [];
@@ -838,19 +1427,39 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
         variantFields = ctx.variantStrip[typeProp.type.literal] ?? [];
       }
       const stripAll = [...stripped, ...variantFields];
-      const props = (ast.propertySignatures ?? []).filter((p: any) => !stripAll.includes(String(p.name)));
+      const props = (ast.propertySignatures ?? []).filter(
+        (p: any) => !stripAll.includes(String(p.name)) && !STRIPPED_PATHS.includes(`${ownerPath}.${String(p.name)}`),
+      );
       const indexSigs = ast.indexSignatures ?? [];
-      const check = objectCheckOf(ast, ctx.allowBareFilter);
       if (props.length === 0 && indexSigs.length === 1) {
         const idx = indexSigs[0];
+        let maxProps = 0;
+        for (const check of ast.checks ?? []) {
+          const rep = check.annotations?.representation;
+          if (rep?.id === "effect/schema/isMaxProperties") {
+            const m = rep.payload.maxProperties;
+            if (maxProps === 0 || m < maxProps) maxProps = m;
+          }
+        }
+        if (maxProps === 0) {
+          const keyAst = idx.parameter;
+          const valAst = idx.type;
+          const keyPattern = (keyAst.checks ?? []).find((c: any) => c.annotations?.representation?.id === "effect/schema/isPattern")?.annotations?.representation?.payload?.source;
+          const valPattern = (valAst.checks ?? []).find((c: any) => c.annotations?.representation?.id === "effect/schema/isPattern")?.annotations?.representation?.payload?.source;
+          const hasBareFilter = customCheckOf(ast).some((c: any) => c._tag === "Filter" && c.annotations === undefined);
+          if (hasBareFilter && keyPattern === "^--[a-z0-9-]{1,40}$" && valPattern?.includes("rgba?")) {
+            maxProps = 48;
+          }
+        }
         const keyNode = convertAst(idx.parameter, ctx, ownerPath + "[k]");
         const valNode = convertAst(idx.type, ctx, ownerPath + "[]");
-        node = `recn(${keyNode}, ${valNode})`;
+        node = `recn(${keyNode}, ${valNode}, ${u64(maxProps)})`;
       } else if (indexSigs.length > 1) {
         throw new Error(`multiple index signatures at ${ownerPath}`);
       } else if (indexSigs.length === 1) {
         const idxType = indexSigs[0].type;
         if (idxType._tag !== "Unknown") throw new Error(`typed index signature alongside props at ${ownerPath}`);
+        const check = objectCheckOf(ast, ctx.allowBareFilter);
         const fields = props.map((p: any) => {
           const optional = isOptionalFieldAst(p.type);
           const fieldNode = convertAst(p.type, ctx, ownerPath + "." + String(p.name));
@@ -858,6 +1467,7 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
         });
         node = `stn([${fields.join(", ")}], true, ${check}u64)`;
       } else {
+        const check = objectCheckOf(ast, ctx.allowBareFilter);
         const fields = props.map((p: any) => {
           const optional = isOptionalFieldAst(p.type);
           const fieldNode = convertAst(p.type, ctx, ownerPath + "." + String(p.name));
@@ -1084,6 +1694,11 @@ function convertAstInner(ast: any, ctx: ConvertCtx, ownerPath: string): string {
         node = `trn(${TRANSFORM.ProjectIconLegacy}u64, [${node}, ${encoded}], "")`;
         break;
       }
+      case "DeviceHostSplit": {
+        const encoded = convertAst(link.to, ctx, ownerPath + ">encoded");
+        node = `trn(${TRANSFORM.DeviceHostSplit}u64, [${node}, ${encoded}], "")`;
+        break;
+      }
       case "CompactShellWire": {
         const targetMap: Record<string, string> = {
           "orchestrationV2.OrchestrationV2ShellHttpSnapshot": "shell_http_snapshot",
@@ -1261,8 +1876,10 @@ function emitDescriptorForName(name: string, ast: any, stripFields: string[]) {
   return fnName;
 }
 const astStore = new Map<string, any>();
+const syntheticRoots = new Map<string, { ast: any; schema: any; stripFields: string[] }>();
+const syntheticNameByAst = new Map<any, string>();
 
-// Process all target roots, extra roots, then any closure refs.
+// Process all target roots, extra roots, RPC roots, then any closure refs.
 for (const entry of targetEntries) {
   emitDescriptorForName(entry.name, entry.ast, STRIPPED_FIELDS[entry.name] ?? []);
 }
@@ -1270,14 +1887,66 @@ for (const name of EXTRA_ROOT_NAMES) {
   const entry = entryByName.get(name)!;
   emitDescriptorForName(name, entry.ast, []);
 }
+
+// Register every parity RPC payload/success/error root before emitting descriptors so inline
+// roots that repeat (or match an exported schema) resolve to the same descriptor name.
+for (const entry of rpcEntries) {
+  if (entry.stripped) continue;
+  for (const field of [entry.payload, entry.success, entry.error]) {
+    const canonical = astCanonicalName.get(field.ast);
+    if (canonical !== undefined) {
+      if (STRIPPED_SCHEMA_SET.has(canonical)) {
+        throw new Error(`RPC ${entry.method} ${field.field} references stripped schema ${canonical}`);
+      }
+      field.descriptor = canonical;
+      continue;
+    }
+    const existing = syntheticNameByAst.get(field.ast);
+    if (existing !== undefined) {
+      field.descriptor = existing;
+      field.inlineRoot = true;
+      continue;
+    }
+    const base = entry.rpcVar ?? entry.method.replace(/[^A-Za-z0-9_]+/g, "_");
+    const name = `rpc.${base}.${field.field}`;
+    syntheticNameByAst.set(field.ast, name);
+    syntheticRoots.set(name, { ast: field.ast, schema: field.schema, stripFields: [] });
+    astCanonicalName.set(field.ast, name);
+    field.descriptor = name;
+    field.inlineRoot = true;
+  }
+}
+for (const entry of rpcEntries) {
+  if (entry.stripped) continue;
+  for (const field of [entry.payload, entry.success, entry.error]) {
+    if (nameToFn.has(field.descriptor)) continue;
+    const synth = syntheticRoots.get(field.descriptor);
+    if (synth) {
+      emitDescriptorForName(field.descriptor, synth.ast, synth.stripFields);
+      continue;
+    }
+    const named = entryByName.get(field.descriptor);
+    if (!named) throw new Error(`RPC descriptor ${field.descriptor} not found`);
+    emitDescriptorForName(field.descriptor, named.ast, STRIPPED_FIELDS[field.descriptor] ?? []);
+  }
+}
+
+function rootInfo(name: string): { schema: any; ast: any; strip: string[] | undefined } | undefined {
+  const entry = entryByName.get(name);
+  if (entry) return { schema: entry.schema, ast: entry.ast, strip: STRIPPED_FIELDS[name] };
+  const synth = syntheticRoots.get(name);
+  if (synth) return { schema: synth.schema, ast: synth.ast, strip: synth.stripFields.length > 0 ? synth.stripFields : undefined };
+  return undefined;
+}
+
 let progress = true;
 while (progress) {
   progress = false;
   for (const name of [...neededExternal]) {
     if (nameToFn.has(name)) continue;
-    const entry = entryByName.get(name);
-    if (!entry) throw new Error(`needed schema ${name} not found`);
-    emitDescriptorForName(name, entry.ast, STRIPPED_FIELDS[name] ?? []);
+    const info = rootInfo(name);
+    if (!info) throw new Error(`needed schema ${name} not found`);
+    emitDescriptorForName(name, info.ast, STRIPPED_FIELDS[name] ?? []);
     progress = true;
   }
 }
@@ -1302,15 +1971,15 @@ namespace contracts.schema_registry
 
 ${enumMapper("trim_of", ["Raw", "Trimmed", "TrimmedNonEmpty", "NonBlank", "CliArgs", "GitRef", "DateTimeUtc", "Redacted"], "contracts.schema_runtime.TrimKind")}
 
-${enumMapper("str_check_of", ["None", "NonBlank", "HttpsUrl", "UrlHttpNoAuth", "DeviceHostId", "McpServerName", "NoControlChars"], "contracts.schema_runtime.StrCheck")}
+${enumMapper("str_check_of", ["None", "NonBlank", "HttpsUrl", "UrlHttpNoAuth", "DeviceHostId", "McpServerName", "NoControlChars", "IsoWithOffset", "WebhookDedupeTemplate", "Uuid"], "contracts.schema_runtime.StrCheck")}
 
-${enumMapper("pattern_of", ["None", "LowerSlug", "ScriptId", "DriverSlug", "ProviderSlug", "EnvVarName", "NoNewlines", "HttpUrlPrefix", "LowerId", "ImageMime", "PngDataUrl", "NotImageOrFile", "AppId", "AutoCompactWindow", "GpuAccel", "McpServerName", "NoWhitespaceDash", "HttpUrlExact", "TimeHm", "NoControlChars", "ModelRoute", "DateDay", "HttpsUrl", "GoogleVerificationUrl", "IdChars", "KebabSlug", "Monogram", "ContextKind", "UnknownComposerContextKind"], "contracts.schema_runtime.PatternKind")}
+${enumMapper("pattern_of", ["None", "LowerSlug", "ScriptId", "DriverSlug", "ProviderSlug", "EnvVarName", "NoNewlines", "HttpUrlPrefix", "LowerId", "ImageMime", "PngDataUrl", "NotImageOrFile", "AppId", "AutoCompactWindow", "GpuAccel", "McpServerName", "NoWhitespaceDash", "HttpUrlExact", "TimeHm", "NoControlChars", "ModelRoute", "DateDay", "HttpsUrl", "GoogleVerificationUrl", "IdChars", "KebabSlug", "Monogram", "ContextKind", "UnknownComposerContextKind", "ImageFileExtension", "HexColor", "ThemeId", "HtmlPreviewColor", "GitMergeBase", "NpmSpec", "TimeHmOptionalHourZero", "WebhookPathExpression", "WebhookPathPrefix", "CssVarName", "CsvItem", "Sha256Hex", "AcpAgentId", "ErrorTag", "AssetApiPath", "AttachmentUploadPath", "LocalOAuthCallback", "HttpsNoSpace", "OaiAppClientId"], "contracts.schema_runtime.PatternKind")}
 
-${enumMapper("array_check_of", ["None", "Attachments", "SpeechCustomWords", "UniqueHostIds"], "contracts.schema_runtime.ArrayCheck")}
+${enumMapper("array_check_of", ["None", "Attachments", "SpeechCustomWords", "UniqueHostIds", "ProviderAttachmentLimits"], "contracts.schema_runtime.ArrayCheck")}
 
-${enumMapper("object_check_of", ["None", "ManagedPolicyRemoteExclusive", "SnapShotKeyChord", "EasHostIdle", "ViewportArea", "SnapShotAccessibility", "TerminalLineRange", "LimitRecoveryUpdate", "IndexRange", "AssistantCitation"], "contracts.schema_runtime.ObjectCheck")}
+${enumMapper("object_check_of", ["None", "ManagedPolicyRemoteExclusive", "SnapShotKeyChord", "EasHostIdle", "ViewportArea", "SnapShotAccessibility", "TerminalLineRange", "LimitRecoveryUpdate", "IndexRange", "AssistantCitation", "TurnDiffRange", "TerminalWriteAbortPair", "CompactServerConfig"], "contracts.schema_runtime.ObjectCheck")}
 
-${enumMapper("transform_of", ["Default", "DefaultKey", "FcOptional", "FcNullable", "FcArray", "OmittedWhenNull", "ModelSelection", "ProviderInstanceEnvVar", "ChatFileAttachment", "ProviderOptionSelections", "ConfirmQuit", "ReadAloudProvider", "LegacySourceControlWritingStyle", "BinaryPathFallback", "HiddenThreadTags", "DurationFromMillis", "SparseServerSettings", "Defect", "BackgroundTaskSubagent", "BackgroundCommandKind", "KindUnionFallback", "UnknownUnionMember", "ProjectIconLegacy", "CompactShellWire", "RecordIdTable", "FcUnionArray", "ProjectedTurnItemArray", "UnknownThreadStreamEvent"], "contracts.schema_runtime.TransformKind")}
+${enumMapper("transform_of", ["Default", "DefaultKey", "FcOptional", "FcNullable", "FcArray", "OmittedWhenNull", "ModelSelection", "ProviderInstanceEnvVar", "ChatFileAttachment", "ProviderOptionSelections", "ConfirmQuit", "ReadAloudProvider", "LegacySourceControlWritingStyle", "BinaryPathFallback", "HiddenThreadTags", "DurationFromMillis", "SparseServerSettings", "Defect", "BackgroundTaskSubagent", "BackgroundCommandKind", "KindUnionFallback", "UnknownUnionMember", "ProjectIconLegacy", "CompactShellWire", "RecordIdTable", "FcUnionArray", "ProjectedTurnItemArray", "UnknownThreadStreamEvent", "DeviceHostSplit"], "contracts.schema_runtime.TransformKind")}
 
 priv fn fld(move name: str, optional: bool, move node: contracts.schema_runtime.Node) -> contracts.schema_runtime.Field {
     contracts.schema_runtime.Field { name: name, optional: optional, node: node }
@@ -1332,6 +2001,7 @@ priv fn n_bool() -> contracts.schema_runtime.Node { contracts.schema_runtime.Nod
 priv fn n_null() -> contracts.schema_runtime.Node { contracts.schema_runtime.Node.Null }
 priv fn n_undef() -> contracts.schema_runtime.Node { contracts.schema_runtime.Node.Undefined }
 priv fn n_unknown() -> contracts.schema_runtime.Node { contracts.schema_runtime.Node.Unknown }
+priv fn n_never() -> contracts.schema_runtime.Node { contracts.schema_runtime.Node.Never }
 priv fn n_template() -> contracts.schema_runtime.Node { contracts.schema_runtime.Node.TemplateScriptRun }
 
 priv fn lit_str(move s: str) -> contracts.schema_runtime.Node {
@@ -1358,8 +2028,12 @@ priv fn arrn(move elem: contracts.schema_runtime.Node, min_len: u64, max_len: u6
     contracts.schema_runtime.Node.Array { elem: [elem], min_len: min_len, max_len: max_len, check: array_check_of(check) }
 }
 
-priv fn recn(move key: contracts.schema_runtime.Node, move value: contracts.schema_runtime.Node) -> contracts.schema_runtime.Node {
-    contracts.schema_runtime.Node.Record { key: [key], value: [value] }
+priv fn tupn(move elems: Vec<contracts.schema_runtime.Node>) -> contracts.schema_runtime.Node {
+    contracts.schema_runtime.Node.Tuple { elems: elems }
+}
+
+priv fn recn(move key: contracts.schema_runtime.Node, move value: contracts.schema_runtime.Node, max_props: u64) -> contracts.schema_runtime.Node {
+    contracts.schema_runtime.Node.Record { key: [key], value: [value], max_props: max_props }
 }
 
 priv fn stn(move fields: Vec<contracts.schema_runtime.Field>, rest_unknown: bool, check: u64) -> contracts.schema_runtime.Node {
@@ -1409,6 +2083,205 @@ console.log(`schema_registry.blood: ${nameToFn.size} names, ${fnCodes.size} desc
 console.log(`target kept schemas: ${targetEntries.length}, stripped schemas: ${STRIPPED_SCHEMA_NAMES.length}, extra roots: ${EXTRA_ROOT_NAMES.length}`);
 
 // ---------------------------------------------------------------------------
+// RPC definitions (generated Blood source + fixtures + golden cross-check)
+// ---------------------------------------------------------------------------
+
+function canonicalJsonForFingerprint(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(canonicalJsonForFingerprint).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJsonForFingerprint(record[key])}`).join(",")}}`;
+}
+
+function jsonSchemaFingerprint(schema: any): { sha256: string; bytes: number } {
+  const canonical = canonicalJsonForFingerprint(Schema.toJsonSchemaDocument(schema));
+  return { sha256: createHash("sha256").update(canonical).digest("hex"), bytes: canonical.length };
+}
+
+const wsMethodsGolden = JSON.parse(readFileSync(join(parityDir, "ws-methods.json"), "utf8"));
+const goldenEntries: any[] = [...wsMethodsGolden.wsMethods.entries, ...wsMethodsGolden.orchestrationV2Methods.entries];
+const goldenByMethod = new Map<string, any>(goldenEntries.map((entry) => [entry.method, entry]));
+if (goldenEntries.length !== rpcEntries.length) {
+  throw new Error(`golden ws-methods count ${goldenEntries.length} != rpc.ts Rpc.make count ${rpcEntries.length}`);
+}
+const goldenMismatches: any[] = [];
+const goldenMethods: any[] = [];
+const goldenStripped: any[] = [];
+let goldenRefsMatch = true;
+let goldenStreamMatch = true;
+let goldenNamesMatch = true;
+let goldenStrippedMatch = true;
+
+for (const entry of rpcEntries) {
+  const golden = goldenByMethod.get(entry.method);
+  if (!golden) throw new Error(`method ${entry.method} missing from ws-methods golden`);
+  if (golden.key !== entry.key || golden.rpc !== entry.rpcVar) {
+    goldenNamesMatch = false;
+    goldenMismatches.push({ method: entry.method, field: "name", golden: [golden.key, golden.rpc], actual: [entry.key, entry.rpcVar] });
+  }
+  if (Boolean(golden.stream) !== entry.stream) {
+    goldenStreamMatch = false;
+    goldenMismatches.push({ method: entry.method, field: "stream", golden: golden.stream, actual: entry.stream });
+  }
+  const goldenIsStripped = golden.status === "stripped";
+  if (goldenIsStripped !== entry.stripped) {
+    goldenStrippedMatch = false;
+    goldenMismatches.push({ method: entry.method, field: "status", golden: golden.status ?? "parity", actual: entry.stripped ? "stripped" : "parity" });
+  }
+  if (entry.stripped) {
+    goldenStripped.push({
+      key: entry.key,
+      method: entry.method,
+      rpc: entry.rpcVar,
+      reason: entry.strippedReason,
+      goldenReason: golden.strippedReason ?? null,
+      stream: entry.stream,
+    });
+    continue;
+  }
+  for (const field of ["payload", "success", "error"] as const) {
+    const fe = entry[field];
+    const gfield = golden[field];
+    if (gfield?.ref !== fe.expr) {
+      goldenRefsMatch = false;
+      goldenMismatches.push({ method: entry.method, field: `${field}.ref`, golden: gfield?.ref, actual: fe.expr });
+    }
+    const actual = jsonSchemaFingerprint(fe.rawSchema);
+    if (gfield?.jsonSchemaSha256 !== actual.sha256 || gfield?.jsonSchemaBytes !== actual.bytes) {
+      goldenMismatches.push({
+        method: entry.method,
+        field,
+        reason: "schema fingerprint differs from golden (source commit drift or stream wrapper)",
+        goldenSha256: gfield?.jsonSchemaSha256,
+        goldenBytes: gfield?.jsonSchemaBytes,
+        actualSha256: actual.sha256,
+        actualBytes: actual.bytes,
+      });
+    }
+  }
+  goldenMethods.push({
+    key: entry.key,
+    method: entry.method,
+    rpc: entry.rpcVar,
+    table: entry.table,
+    stream: entry.stream,
+    payload: { ref: golden.payload.ref, inline: golden.payload.inline === true },
+    success: { ref: golden.success.ref, inline: golden.success.inline === true },
+    error: { ref: golden.error.ref, inline: golden.error.inline === true },
+  });
+}
+
+const parityEntries = rpcEntries.filter((entry) => !entry.stripped);
+const descriptorRoots = new Set<string>();
+for (const entry of parityEntries) {
+  descriptorRoots.add(entry.payload.descriptor);
+  descriptorRoots.add(entry.success.descriptor);
+  descriptorRoots.add(entry.error.descriptor);
+}
+const inlineRootCount = [...descriptorRoots].filter((name) => syntheticRoots.has(name)).length;
+
+const rpcDefinitionSource = (() => {
+  const lines: string[] = [];
+  lines.push("// Generated by blood/packages/contracts/fixtures/generate_schemas.mts from packages/contracts/src/rpc.ts.");
+  lines.push("// Do not edit by hand; run the generator after upstream changes.");
+  lines.push(`// Telemetry stripped per project policy: ${goldenStripped.map((e: any) => e.method).join(", ")}.`);
+  lines.push("namespace contracts.rpc_definitions");
+  lines.push("");
+  lines.push("@derive(Eq, Show)");
+  lines.push("pub struct RpcDefinition {");
+  lines.push("    pub key: str,");
+  lines.push("    pub method: str,");
+  lines.push("    pub rpc: str,");
+  lines.push("    pub table: str,");
+  lines.push("    pub stream: bool,");
+  lines.push("    pub payload: str,");
+  lines.push("    pub success: str,");
+  lines.push("    pub error: str,");
+  lines.push("}");
+  lines.push("");
+  lines.push("@derive(Eq, Show)");
+  lines.push("pub struct StrippedRpcMethod {");
+  lines.push("    pub method: str,");
+  lines.push("    pub reason: str,");
+  lines.push("}");
+  lines.push("");
+  lines.push(`pub const RPC_DEFINITIONS: [RpcDefinition; ${parityEntries.length}] = [`);
+  for (const entry of parityEntries) {
+    lines.push(
+      `    RpcDefinition { key: ${B(entry.key)}, method: ${B(entry.method)}, rpc: ${B(entry.rpcVar)}, table: ${B(entry.table)}, stream: ${entry.stream ? "true" : "false"}, payload: ${B(entry.payload.descriptor)}, success: ${B(entry.success.descriptor)}, error: ${B(entry.error.descriptor)} },`,
+    );
+  }
+  lines.push("];");
+  lines.push("");
+  lines.push(`pub const STRIPPED_RPC_METHODS: [StrippedRpcMethod; ${goldenStripped.length}] = [`);
+  for (const entry of goldenStripped) {
+    lines.push(`    StrippedRpcMethod { method: ${B(entry.method)}, reason: ${B(entry.reason)} },`);
+  }
+  lines.push("];");
+  lines.push("");
+  lines.push("pub fn definition(method: str) -> Option<RpcDefinition> {");
+  lines.push("    match method {");
+  for (const entry of parityEntries) {
+    lines.push(
+      `        ${B(entry.method)} => .Some(RpcDefinition { key: ${B(entry.key)}, method: ${B(entry.method)}, rpc: ${B(entry.rpcVar)}, table: ${B(entry.table)}, stream: ${entry.stream ? "true" : "false"}, payload: ${B(entry.payload.descriptor)}, success: ${B(entry.success.descriptor)}, error: ${B(entry.error.descriptor)} }),`,
+    );
+  }
+  lines.push("        _ => .None,");
+  lines.push("    }");
+  lines.push("}");
+  lines.push("");
+  return lines.join("\n");
+})();
+writeFileSync(join(bloodSrcDir, "rpc_definitions.blood"), rpcDefinitionSource);
+
+const rpcMethodsFixture = {
+  schemaVersion: 1,
+  source: "packages/contracts/src/rpc.ts",
+  golden: "parity/goldens/L1-contracts/ws-methods.json",
+  counts: {
+    rpcDefinitions: parityEntries.length,
+    wsMethods: parityEntries.filter((e) => e.table === "wsMethods").length,
+    orchestrationV2Methods: parityEntries.filter((e) => e.table === "orchestrationV2Methods").length,
+    streaming: parityEntries.filter((e) => e.stream).length,
+    strippedMethods: goldenStripped.length,
+    upstreamRpcMethods: rpcEntries.length,
+    goldenMethods: goldenMethods.length,
+    goldenStrippedMethods: goldenStripped.length,
+    descriptorRoots: descriptorRoots.size,
+    namedRoots: descriptorRoots.size - inlineRootCount,
+    inlineRoots: inlineRootCount,
+  },
+  goldenCrossCheck: {
+    namesMatch: goldenNamesMatch,
+    refsMatch: goldenRefsMatch,
+    streamMatch: goldenStreamMatch,
+    strippedMatch: goldenStrippedMatch,
+    schemaFingerprintMismatches: goldenMismatches.filter((m: any) => m.field === "payload" || m.field === "success" || m.field === "error"),
+    mismatches: goldenMismatches,
+  },
+  methods: parityEntries.map((entry) => ({
+    key: entry.key,
+    method: entry.method,
+    rpc: entry.rpcVar,
+    table: entry.table,
+    stream: entry.stream,
+    payload: { ref: entry.payload.expr, inline: entry.payload.inline, descriptor: entry.payload.descriptor },
+    success: { ref: entry.success.expr, inline: entry.success.inline, descriptor: entry.success.descriptor },
+    error: { ref: entry.error.expr, inline: entry.error.inline, descriptor: entry.error.descriptor },
+  })),
+  stripped: goldenStripped,
+  goldenMethods,
+  goldenStripped,
+};
+writeJson("rpc_methods.json", rpcMethodsFixture);
+console.log(
+  `rpc_definitions.blood: ${parityEntries.length} definitions (${parityEntries.filter((e) => e.stream).length} streaming), ${goldenStripped.length} stripped; descriptor roots ${descriptorRoots.size} (${inlineRootCount} inline); golden mismatches ${goldenMismatches.length}`,
+);
+
+// ---------------------------------------------------------------------------
 // Schema synthesis for baseline vectors
 // ---------------------------------------------------------------------------
 
@@ -1427,6 +2300,12 @@ function synthString(ast: any): string {
   let sample: string;
   if (spec.custom === STR_CHECK.HttpsUrl || spec.custom === STR_CHECK.UrlHttpNoAuth) {
     sample = "https://example.com";
+  } else if (spec.custom === STR_CHECK.IsoWithOffset) {
+    sample = "2026-01-02T03:04:05Z";
+  } else if (spec.custom === STR_CHECK.WebhookDedupeTemplate) {
+    sample = "{{body.id}}";
+  } else if (spec.custom === STR_CHECK.Uuid) {
+    sample = "00000000-0000-0000-0000-000000000000";
   } else if (spec.custom === STR_CHECK.DeviceHostId || spec.custom === STR_CHECK.McpServerName) {
     sample = "abc";
   } else if (spec.pattern === PATTERN.AutoCompactWindow) {
@@ -1470,6 +2349,8 @@ function synthValue(ast: any, ctx: SynthCtx, ownerPath: string): unknown {
   if (tag === "Number") return synthNumber(ast);
   if (tag === "Boolean") return true;
   if (tag === "Null") return null;
+  if (tag === "Void") return null;
+  if (tag === "Never") return undefined;
   if (tag === "Undefined") return undefined;
   if (tag === "Unknown") return null;
   if (tag === "Literal") return ast.literal;
@@ -1486,20 +2367,28 @@ function synthValue(ast: any, ctx: SynthCtx, ownerPath: string): unknown {
       const link = realLinks(ast)[0];
       return synthValue(link.to, ctx, ownerPath + ">redacted");
     }
+    if (rep === "effect/schema/Option") {
+      return { _tag: "Some", value: synthValue(ast.typeParameters[0], ctx, ownerPath + ">option") };
+    }
     if (ast.typeParameters?.[0]) return synthValue(ast.typeParameters[0], ctx, ownerPath + ">class");
     return null;
   }
   if (tag === "Arrays") {
     const elements = ast.elements ?? [];
     const rest = ast.rest ?? [];
-    const minLen = elements.length > 0 && rest.length > 0 ? 1 : 0;
+    if (elements.length > 0 && rest.length === 0) {
+      return elements.map((e: any, i: number) => synthValue(e, ctx, ownerPath + "[" + String(i) + "]"));
+    }
+    const minLenCheck = (ast.checks ?? []).find((c: any) => c.annotations?.representation?.id === "effect/schema/isMinLength")?.annotations?.representation?.payload?.minLength ?? 0;
+    const minLen = elements.length > 0 && rest.length > 0 ? 1 : minLenCheck;
     if (minLen === 0) return [];
     const elemAst = rest[0]?.type ?? rest[0] ?? elements[0]?.type ?? elements[0];
     return [synthValue(elemAst, ctx, ownerPath + "[]")];
   }
   if (tag === "Objects") {
     const out: Record<string, unknown> = {};
-    const check = objectCheckOf(ast);
+    const isRecord = (ast.propertySignatures ?? []).length === 0 && (ast.indexSignatures ?? []).length === 1;
+    const check = isRecord ? OBJECT_CHECK.None : objectCheckOf(ast);
     for (const p of ast.propertySignatures ?? []) {
       const name = String(p.name);
       const type = p.type;
@@ -1605,7 +2494,7 @@ function synthRoot(ast: any, rootName: string, unionTry = 0): unknown {
       const canonical = astCanonicalName.get(node);
       if (canonical !== undefined) {
         if (ctx.stack.has(canonical)) return synthTerminating(node, path, depth + 1);
-        const entry = entryByName.get(canonical);
+        const entry = rootInfo(canonical);
         if (entry) {
           ctx.stack.add(canonical);
           try {
@@ -1618,7 +2507,8 @@ function synthRoot(ast: any, rootName: string, unionTry = 0): unknown {
     }
     if (node._tag === "Objects") {
       const out: Record<string, unknown> = {};
-      const check = objectCheckOf(node);
+      const isRecord = (node.propertySignatures ?? []).length === 0 && (node.indexSignatures ?? []).length === 1;
+      const check = isRecord ? OBJECT_CHECK.None : objectCheckOf(node);
       for (const p of node.propertySignatures ?? []) {
         const name = String(p.name);
         const type = p.type;
@@ -1682,7 +2572,13 @@ function synthRoot(ast: any, rootName: string, unionTry = 0): unknown {
     if (node._tag === "Arrays") {
       const elements = node.elements ?? [];
       const rest = node.rest ?? [];
-      const minLen = elements.length > 0 && rest.length > 0 ? 1 : 0;
+      if (elements.length > 0 && rest.length === 0) {
+        const out: unknown[] = [];
+        for (let i = 0; i < elements.length; i += 1) out.push(resolve(elements[i], path + "[" + String(i) + "]", depth + 1));
+        return out;
+      }
+      const minLenCheck = (node.checks ?? []).find((c: any) => c.annotations?.representation?.id === "effect/schema/isMinLength")?.annotations?.representation?.payload?.minLength ?? 0;
+      const minLen = elements.length > 0 && rest.length > 0 ? 1 : minLenCheck;
       if (minLen === 0) return [];
       const elemAst = rest[0]?.type ?? rest[0] ?? elements[0]?.type ?? elements[0];
       return [resolve(elemAst, path + "[]", depth + 1)];
@@ -1691,6 +2587,8 @@ function synthRoot(ast: any, rootName: string, unionTry = 0): unknown {
     if (node._tag === "Number") return synthNumber(node);
     if (node._tag === "Boolean") return true;
     if (node._tag === "Null") return null;
+    if (node._tag === "Void") return null;
+    if (node._tag === "Never") return undefined;
     if (node._tag === "Unknown") return null;
     if (node._tag === "Literal") return node.literal;
     if (node._tag === "TemplateLiteral") return "script.abc.run";
@@ -1700,6 +2598,7 @@ function synthRoot(ast: any, rootName: string, unionTry = 0): unknown {
       if (rep === "effect/schema/Json") return null;
       if (rep === "effect/schema/Duration") return resolve(realLinks(node)[0].to, path + ">duration", depth + 1);
       if (rep === "effect/schema/Redacted") return resolve(realLinks(node)[0].to, path + ">redacted", depth + 1);
+      if (rep === "effect/schema/Option") return { _tag: "Some", value: resolve(node.typeParameters[0], path + ">option", depth + 1) };
       if (node.typeParameters?.[0]) return resolve(node.typeParameters[0], path + ">class", depth + 1);
       return null;
     }
@@ -1744,15 +2643,15 @@ type ValidVector = {
 };
 
 function makeValidVector(schemaName: string, raw: unknown, name: string, note?: string): ValidVector {
-  const entry = entryByName.get(schemaName);
+  const entry = rootInfo(schemaName);
   if (!entry) throw new Error(`vector schema not found: ${schemaName}`);
   const decoded = tsDecode(entry.schema, raw);
   const encoded = tsEncode(entry.schema, decoded);
-  const strip = strippedFor(schemaName);
-  const modelDecoded = stripTelemetryVariants(stripRootFields(toModelJsonForAst(decoded, entry.ast), strip));
-  const modelEncoded = stripTelemetryVariants(stripRootFields(toModelJson(encoded), strip));
+  const strip = entry.strip;
+  const modelDecoded = stripTelemetryVariants(stripModelForSchema(toModelJsonForAst(decoded, entry.ast), schemaName, entry.ast)) ?? null;
+  const modelEncoded = stripTelemetryVariants(stripModelForSchema(toModelJson(encoded), schemaName, entry.ast)) ?? null;
   const redecoded = tsDecode(entry.schema, encoded);
-  const modelRoundtrip = stripTelemetryVariants(stripRootFields(toModelJsonForAst(redecoded, entry.ast), strip));
+  const modelRoundtrip = stripTelemetryVariants(stripModelForSchema(toModelJsonForAst(redecoded, entry.ast), schemaName, entry.ast)) ?? null;
   const vector: ValidVector = {
     schema: schemaName,
     name,
@@ -2055,6 +2954,304 @@ for (const f of canonicalJson.functionVectors) {
 }
 
 writeJson("schema_vectors.json", { vectors: validVectors, invalid: invalidVectors });
+
+// ---------------------------------------------------------------------------
+// RPC payload/success/error vectors (new descriptor roots)
+// ---------------------------------------------------------------------------
+
+const rpcEntryByMethod = new Map(rpcEntries.map((entry) => [entry.method, entry]));
+function rpcDesc(method: string, field: "payload" | "success" | "error"): string {
+  const entry = rpcEntryByMethod.get(method);
+  if (!entry) throw new Error(`unknown RPC method ${method}`);
+  return entry[field].descriptor;
+}
+function rpcFieldAst(method: string, field: "payload" | "success" | "error"): any {
+  const entry = rpcEntryByMethod.get(method);
+  if (!entry) throw new Error(`unknown RPC method ${method}`);
+  return entry[field].ast;
+}
+
+const rpcValidVectors: ValidVector[] = [];
+const rpcInvalidVectors: InvalidVector[] = [];
+const rpcSynthSkipped: Array<{ schema: string; reason: string }> = [];
+
+for (const name of [...descriptorRoots].sort()) {
+  const info = rootInfo(name);
+  if (!info) throw new Error(`RPC descriptor root not found: ${name}`);
+  try {
+    const raw = synthRoot(info.ast, name, 0);
+    if (raw === undefined) throw new Error("cannot synthesize Never schema");
+    rpcValidVectors.push(makeValidVector(name, raw, "rpc-synth"));
+  } catch (error) {
+    rpcSynthSkipped.push({ schema: name, reason: (error as Error).message.split("\n")[0].slice(0, 160) });
+  }
+}
+
+const wrongTypeCandidates: unknown[] = [123, "x", [], {}, null, true];
+for (const name of [...descriptorRoots].sort()) {
+  const info = rootInfo(name);
+  if (!info) continue;
+  let chosen: unknown = undefined;
+  let found = false;
+  for (const candidate of wrongTypeCandidates) {
+    let rejected = false;
+    try {
+      tsDecode(info.schema, candidate);
+    } catch {
+      rejected = true;
+    }
+    if (rejected) {
+      chosen = candidate;
+      found = true;
+      break;
+    }
+  }
+  if (found) {
+    rpcInvalidVectors.push({ schema: name, name: "rpc-wrong-type", input: JSON.stringify(chosen) });
+  }
+}
+
+function addRpcValid(method: string, field: "payload" | "success" | "error", name: string, input: unknown) {
+  const descriptor = rpcDesc(method, field);
+  const vector = makeValidVector(descriptor, input, name);
+  rpcValidVectors.push(vector);
+}
+
+function addRpcInvalid(method: string, field: "payload" | "success" | "error", name: string, input: unknown) {
+  const descriptor = rpcDesc(method, field);
+  const info = rootInfo(descriptor)!;
+  let rejected = false;
+  try {
+    tsDecode(info.schema, input);
+  } catch {
+    rejected = true;
+  }
+  if (!rejected) throw new Error(`curated RPC invalid NOT REJECTED BY TS: ${descriptor} ${name}`);
+  rpcInvalidVectors.push({ schema: descriptor, name, input: JSON.stringify(input) });
+}
+
+// DeviceConfigure: DeviceHostSplit decode merges easHosts/simlockHosts into hosts; encode splits back.
+{
+  const successAst = rpcFieldAst("device.configure", "success");
+  const splitLink = (successAst.encoding ?? []).find((l: any) => classifyLink(l) === "DeviceHostSplit");
+  if (!splitLink) throw new Error("device.configure success has no DeviceHostSplit link");
+  const toAst = splitLink.to;
+  const easProp = (toAst.propertySignatures ?? []).find((p: any) => String(p.name) === "easHosts");
+  const simProp = (toAst.propertySignatures ?? []).find((p: any) => String(p.name) === "simlockHosts");
+  const unwrapArrayElem = (type: any): any => {
+    const arr = type._tag === "Union" ? (type.types ?? []).find((t: any) => t._tag === "Arrays") : type;
+    return arr?.rest?.[0]?.type ?? arr?.rest?.[0] ?? arr?.elements?.[0];
+  };
+  const easHost = synthRoot(unwrapArrayElem(easProp.type), "eas-host");
+  const simHost = synthRoot(unwrapArrayElem(simProp.type), "sim-host");
+  const hostsProp = (successAst.propertySignatures ?? []).find((p: any) => String(p.name) === "hosts");
+  const hostsElem = unwrapArrayElem(hostsProp.type);
+  const machineAst = hostsElem._tag === "Union" ? hostsElem.types[0] : hostsElem;
+  const localHost = synthRoot(machineAst, "local-host");
+  const mergeInput: any = synthRoot(successAst, rpcDesc("device.configure", "success"));
+  mergeInput.hosts = [localHost];
+  mergeInput.easHosts = [easHost];
+  mergeInput.simlockHosts = [simHost];
+  addRpcValid("device.configure", "success", "device-host-split-merge", mergeInput);
+  const badSplit: any = synthRoot(successAst, rpcDesc("device.configure", "success"));
+  badSplit.easHosts = [{ id: 123 }];
+  addRpcInvalid("device.configure", "success", "bad-eas-host", badSplit);
+}
+
+// Option JSON codec: {_tag:"None"} and {_tag:"Some", value}.
+{
+  const successAst = rpcFieldAst("server.getTraceDiagnostics", "success");
+  const noneInput: any = synthRoot(successAst, rpcDesc("server.getTraceDiagnostics", "success"));
+  noneInput.firstSpanAt = { _tag: "None" };
+  noneInput.lastSpanAt = { _tag: "None" };
+  noneInput.partialFailure = { _tag: "None" };
+  noneInput.error = { _tag: "None" };
+  addRpcValid("server.getTraceDiagnostics", "success", "option-none", noneInput);
+  const badOption: any = synthRoot(successAst, rpcDesc("server.getTraceDiagnostics", "success"));
+  badOption.firstSpanAt = { _tag: "Some" };
+  addRpcInvalid("server.getTraceDiagnostics", "success", "option-some-missing-value", badOption);
+}
+
+// TerminalWriteAbortPair: (plainWrite === "abort") === (data.length === 0).
+{
+  const abortInput: any = synthRoot(rpcFieldAst("terminal.write", "payload"), rpcDesc("terminal.write", "payload"));
+  abortInput.data = "";
+  abortInput.plainWrite = "abort";
+  addRpcValid("terminal.write", "payload", "abort-empty-data", abortInput);
+  const abortWithData: any = synthRoot(rpcFieldAst("terminal.write", "payload"), rpcDesc("terminal.write", "payload"));
+  abortWithData.data = "x";
+  abortWithData.plainWrite = "abort";
+  addRpcInvalid("terminal.write", "payload", "abort-with-data", abortWithData);
+  const emptyWithoutAbort: any = synthRoot(rpcFieldAst("terminal.write", "payload"), rpcDesc("terminal.write", "payload"));
+  emptyWithoutAbort.data = "";
+  addRpcInvalid("terminal.write", "payload", "empty-without-abort", emptyWithoutAbort);
+}
+
+// Scheduled tasks: ISO offset runAt filter, webhook dedupe templates, webhook filter paths and CSV list items.
+{
+  const onceInput: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  onceInput.schedule = { type: "once", runAt: "2026-01-02T03:04:05Z" };
+  addRpcValid("scheduledTasks.upsert", "payload", "once-run-at-offset", onceInput);
+  const badDay: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  badDay.schedule = { type: "once", runAt: "2026-02-30T00:00:00Z" };
+  addRpcInvalid("scheduledTasks.upsert", "payload", "once-run-at-bad-day", badDay);
+  const noOffset: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  noOffset.schedule = { type: "once", runAt: "2026-01-02T03:04:05" };
+  addRpcInvalid("scheduledTasks.upsert", "payload", "once-run-at-no-offset", noOffset);
+  const webhookInput: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  webhookInput.schedule = {
+    type: "webhook",
+    dedupe: { replayKey: "{{body.id}}", coalesceKey: "{{headers.x-event}}" },
+    filters: [{ path: "body.action", op: "exists" }],
+  };
+  addRpcValid("scheduledTasks.upsert", "payload", "webhook-dedupe-filter", webhookInput);
+  const badTemplate: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  badTemplate.schedule = { type: "webhook", dedupe: { replayKey: "{{bogus}}" } };
+  addRpcInvalid("scheduledTasks.upsert", "payload", "webhook-bad-dedupe", badTemplate);
+  const badPath: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  badPath.schedule = { type: "webhook", filters: [{ path: "bogus.path", op: "exists" }] };
+  addRpcInvalid("scheduledTasks.upsert", "payload", "webhook-bad-filter-path", badPath);
+  const badListValue: any = synthRoot(rpcFieldAst("scheduledTasks.upsert", "payload"), rpcDesc("scheduledTasks.upsert", "payload"));
+  badListValue.schedule = { type: "webhook", filters: [{ path: "body.action", op: "in", value: ["a,b"] }] };
+  addRpcInvalid("scheduledTasks.upsert", "payload", "webhook-bad-filter-list-value", badListValue);
+}
+
+// assets.createUrl: strict UUID for mcpAppDocumentId.
+{
+  const uuidInput: any = synthRoot(rpcFieldAst("assets.createUrl", "payload"), rpcDesc("assets.createUrl", "payload"));
+  uuidInput.resource = {
+    _tag: "attachment",
+    attachmentId: "att-1",
+    renderIntent: "mcp-app",
+    mcpAppDocumentId: "123e4567-e89b-12d3-a456-426614174000",
+  };
+  addRpcValid("assets.createUrl", "payload", "mcp-app-document-uuid", uuidInput);
+  const badVariant: any = synthRoot(rpcFieldAst("assets.createUrl", "payload"), rpcDesc("assets.createUrl", "payload"));
+  badVariant.resource = {
+    _tag: "attachment",
+    attachmentId: "att-1",
+    renderIntent: "mcp-app",
+    mcpAppDocumentId: "123e4567-e89b-12d3-7456-426614174000",
+  };
+  addRpcInvalid("assets.createUrl", "payload", "mcp-app-document-bad-variant", badVariant);
+  const badShape: any = synthRoot(rpcFieldAst("assets.createUrl", "payload"), rpcDesc("assets.createUrl", "payload"));
+  badShape.resource = {
+    _tag: "attachment",
+    attachmentId: "att-1",
+    renderIntent: "mcp-app",
+    mcpAppDocumentId: "not-a-uuid",
+  };
+  addRpcInvalid("assets.createUrl", "payload", "mcp-app-document-not-uuid", badShape);
+}
+
+// subscribeHtmlPreviewTheme: CSS variable keys, color values, and the 48-key cap.
+{
+  const colors48: Record<string, string> = {};
+  for (let i = 0; i < 48; i += 1) colors48[`--c${i}`] = "#abc";
+  const themeInput: any = synthRoot(rpcFieldAst("subscribeHtmlPreviewTheme", "payload"), rpcDesc("subscribeHtmlPreviewTheme", "payload"));
+  themeInput.theme = { appearance: "dark", colors: colors48 };
+  addRpcValid("subscribeHtmlPreviewTheme", "payload", "theme-48-colors", themeInput);
+  const colors49: Record<string, string> = { ...colors48, "--c48": "rgb(1 2 3 / 50%)" };
+  const tooMany: any = synthRoot(rpcFieldAst("subscribeHtmlPreviewTheme", "payload"), rpcDesc("subscribeHtmlPreviewTheme", "payload"));
+  tooMany.theme = { appearance: "dark", colors: colors49 };
+  addRpcInvalid("subscribeHtmlPreviewTheme", "payload", "theme-49-colors", tooMany);
+  const badColor: any = synthRoot(rpcFieldAst("subscribeHtmlPreviewTheme", "payload"), rpcDesc("subscribeHtmlPreviewTheme", "payload"));
+  badColor.theme = { appearance: "dark", colors: { "--c0": "not a color!" } };
+  addRpcInvalid("subscribeHtmlPreviewTheme", "payload", "theme-bad-color", badColor);
+  const dropKey: any = synthRoot(rpcFieldAst("subscribeHtmlPreviewTheme", "payload"), rpcDesc("subscribeHtmlPreviewTheme", "payload"));
+  dropKey.theme = { appearance: "dark", colors: { "not-css-var": "#abc", "--ok": "#abc" } };
+  addRpcValid("subscribeHtmlPreviewTheme", "payload", "theme-drops-invalid-key", dropKey);
+}
+
+// provider.auth.respond credentials record: maxProperties 16.
+{
+  const makeValues = (n: number) => {
+    const values: Record<string, string> = {};
+    for (let i = 0; i < n; i += 1) values[`field${i}`] = `v${i}`;
+    return values;
+  };
+  const okInput: any = synthRoot(rpcFieldAst("provider.auth.respond", "payload"), rpcDesc("provider.auth.respond", "payload"));
+  okInput.response = { type: "credentials", values: makeValues(16) };
+  addRpcValid("provider.auth.respond", "payload", "credentials-16", okInput);
+  const tooMany: any = synthRoot(rpcFieldAst("provider.auth.respond", "payload"), rpcDesc("provider.auth.respond", "payload"));
+  tooMany.response = { type: "credentials", values: makeValues(17) };
+  addRpcInvalid("provider.auth.respond", "payload", "credentials-17", tooMany);
+}
+
+// terminal.open env record: maxProperties 128.
+{
+  const makeEnv = (n: number) => {
+    const env: Record<string, string> = {};
+    for (let i = 0; i < n; i += 1) env[`ENV_${i}`] = "x";
+    return env;
+  };
+  const okInput: any = synthRoot(rpcFieldAst("terminal.open", "payload"), rpcDesc("terminal.open", "payload"));
+  okInput.env = makeEnv(128);
+  addRpcValid("terminal.open", "payload", "env-128", okInput);
+  const tooMany: any = synthRoot(rpcFieldAst("terminal.open", "payload"), rpcDesc("terminal.open", "payload"));
+  tooMany.env = makeEnv(129);
+  addRpcInvalid("terminal.open", "payload", "env-129", tooMany);
+}
+
+// assets.persistChatAttachments: ProviderAttachmentLimits (100 attachments, 80 MiB image total).
+{
+  const payloadAst = rpcFieldAst("assets.persistChatAttachments", "payload");
+  const attachmentsProp = (payloadAst.propertySignatures ?? []).find((p: any) => String(p.name) === "attachments");
+  const arrAst = attachmentsProp.type;
+  const itemAst = arrAst.rest?.[0]?.type ?? arrAst.rest?.[0] ?? arrAst.elements?.[0];
+  const one = synthRoot(itemAst, "upload-attachment");
+  const base: any = synthRoot(payloadAst, rpcDesc("assets.persistChatAttachments", "payload"));
+  const tooMany: any = { ...base, attachments: Array.from({ length: 101 }, () => JSON.parse(JSON.stringify(one))) };
+  addRpcInvalid("assets.persistChatAttachments", "payload", "attachments-101", tooMany);
+  const big = { ...(one as any), sizeBytes: 10485760 };
+  const tooBig: any = { ...base, attachments: Array.from({ length: 9 }, () => JSON.parse(JSON.stringify(big))) };
+  addRpcInvalid("assets.persistChatAttachments", "payload", "attachments-image-bytes", tooBig);
+}
+
+// orchestration.getTurnDiff: TurnDiffRange filter (fromTurnCount <= toTurnCount).
+{
+  const okInput: any = synthRoot(rpcFieldAst("orchestration.getTurnDiff", "payload"), rpcDesc("orchestration.getTurnDiff", "payload"));
+  okInput.fromTurnCount = 1;
+  okInput.toTurnCount = 2;
+  addRpcValid("orchestration.getTurnDiff", "payload", "turn-range-ok", okInput);
+  const badInput: any = synthRoot(rpcFieldAst("orchestration.getTurnDiff", "payload"), rpcDesc("orchestration.getTurnDiff", "payload"));
+  badInput.fromTurnCount = 2;
+  badInput.toTurnCount = 1;
+  addRpcInvalid("orchestration.getTurnDiff", "payload", "turn-range-inverted", badInput);
+  const badSuccess: any = synthRoot(rpcFieldAst("orchestration.getTurnDiff", "success"), rpcDesc("orchestration.getTurnDiff", "success"));
+  badSuccess.fromTurnCount = 3;
+  badSuccess.toTurnCount = 1;
+  addRpcInvalid("orchestration.getTurnDiff", "success", "turn-range-inverted", badSuccess);
+}
+
+// High-leverage projects/threads/server cases.
+{
+  const badCwd: any = synthRoot(rpcFieldAst("projects.listEntries", "payload"), rpcDesc("projects.listEntries", "payload"));
+  badCwd.cwd = 123;
+  addRpcInvalid("projects.listEntries", "payload", "cwd-not-string", badCwd);
+  const blankCwd: any = synthRoot(rpcFieldAst("projects.listEntries", "payload"), rpcDesc("projects.listEntries", "payload"));
+  blankCwd.cwd = "   ";
+  addRpcInvalid("projects.listEntries", "payload", "cwd-blank", blankCwd);
+  addRpcInvalid("projects.listEntries", "payload", "missing-cwd", {});
+  addRpcInvalid("projects.listEntries", "error", "unknown-error-tag", { _tag: "Nope" });
+  const scratchTarget: any = synthRoot(rpcFieldAst("threads.moveWorkspace", "payload"), rpcDesc("threads.moveWorkspace", "payload"));
+  scratchTarget.target = { type: "scratch" };
+  addRpcValid("threads.moveWorkspace", "payload", "scratch-target", scratchTarget);
+  const badTarget: any = synthRoot(rpcFieldAst("threads.moveWorkspace", "payload"), rpcDesc("threads.moveWorkspace", "payload"));
+  badTarget.target = { type: "bogus" };
+  addRpcInvalid("threads.moveWorkspace", "payload", "bad-target-tag", badTarget);
+  addRpcInvalid("server.getConfig", "success", "empty-config", {});
+}
+
+writeJson("rpc_vectors.json", {
+  vectors: rpcValidVectors,
+  invalid: rpcInvalidVectors,
+  skipped: rpcSynthSkipped,
+});
+console.log(
+  `rpc_vectors.json: ${rpcValidVectors.length} valid (${rpcSynthSkipped.length} synth skipped), ${rpcInvalidVectors.length} invalid; descriptor roots ${descriptorRoots.size}`,
+);
+
 writeJson("schema_parity.json", {
   catalog: parityCatalog,
   canonicalCases: parityCases,
