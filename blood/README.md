@@ -12,7 +12,7 @@ This is a pre-alpha compiler: keep the pin and run `blood check && blood test` f
 
 ```
 blood/
-  workspace.blood              Workspace { members: ["packages/*", "apps/web/*", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.28" }
+  workspace.blood              Workspace { members: ["packages/*", "apps/web/client", "apps/web/contract", "apps/web/ui", "apps/web/wasm", "apps/web/server", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.28" }
   packages/
     contracts/                 @t3tools/contracts port (pure: caps: [])
       package.blood            Package { name: "contracts", caps: [], test_caps: [.Fs] }
@@ -30,6 +30,13 @@ blood/
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
+    web/                       t3code web client (C1 slice 1; see apps/web/README.md)
+      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props
+      client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
+      ui/                      t3web.ui: shell, thread list/view, Settings Appearance, diagnostics, /ui-kit demo
+      wasm/                    t3web.wasm: zero-import island cdylib
+      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend
+      public/                  app.css + fonts
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
