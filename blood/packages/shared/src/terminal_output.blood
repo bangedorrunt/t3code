@@ -1,0 +1,1216 @@
+namespace shared.terminal_output
+
+// Port of packages/shared/src/terminalOutput.ts: SGR pen tracking, line redraw folding,
+// control-string stripping, tail truncation, span styling and the incremental buffer.
+
+pub const TERMINAL_OUTPUT_TAIL_CHARS: u64 = 65536u64
+const MAX_COLUMN: i64 = 256i64
+const TAB_WIDTH: i64 = 8i64
+const REDRAWN: str = "\u{1b}[K"
+const PLAIN_SGR: str = "\u{1b}[0m"
+
+fn esc() -> str { "\u{1b}".clone() }
+
+pub fn terminal_palette_dark() -> Vec<str> {
+    [
+        "#3b4048", "#f47067", "#57ab5a", "#c69026", "#539bf5", "#b083f0", "#39c5cf", "#adbac7",
+        "#768390", "#ff938a", "#6bc46d", "#daaa3f", "#6cb6ff", "#dcbdfb", "#56d4dd", "#cdd9e5",
+    ]
+}
+
+pub fn terminal_palette_light() -> Vec<str> {
+    [
+        "#24292f", "#cf222e", "#116329", "#7d4e00", "#0550ae", "#8250df", "#1b7c83", "#6e7781",
+        "#57606a", "#a40e26", "#1a7f37", "#633c01", "#0969da", "#6639ba", "#3192aa", "#8c959f",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Pen and SGR
+// ---------------------------------------------------------------------------
+
+pub struct Pen {
+    pub bold: Option<bool>,
+    pub dim: Option<bool>,
+    pub italic: Option<bool>,
+    pub underline: Option<bool>,
+    pub strike: Option<bool>,
+    pub inverse: Option<bool>,
+    pub color: Option<str>,
+    pub background_color: Option<str>,
+}
+
+pub fn empty_pen() -> Pen {
+    Pen {
+        bold: .None, dim: .None, italic: .None, underline: .None,
+        strike: .None, inverse: .None, color: .None, background_color: .None,
+    }
+}
+
+fn pen_truth(v: Option<bool>) -> bool {
+    match v {
+        .Some(b) => b,
+        .None => false,
+    }
+}
+
+fn i64_text(n: i64) -> str {
+    let out: str = ""
+    std.text.push_i64(mut out, n)
+    out
+}
+
+fn is_sgr_param_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || b == 0x3bu8 || b == 0x3au8
+}
+
+fn parse_param_number(param: str) -> Option<f64> {
+    if param.len == 0u64 { return .Some(0.0) }
+    let i: u64 = 0u64
+    while i < param.len {
+        let b: u8 = param.byte(i)
+        if b < 0x30u8 || b > 0x39u8 { return .None }
+        i = i + 1u64
+    }
+    try { .Some(std.num.parse_f64(param)?) } catch { _ => .Some(0.0) }
+}
+
+fn sgr_codes(sequence: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    if sequence.len < 3u64 { return out }
+    let inner: str = sequence[2u64..sequence.len - 1u64].clone()
+    for param in shared.text.split_str(inner, ";") {
+        let parts: Vec<str> = shared.text.split_str(param, ":")
+        if parts.len() > 1u64 && parts[0].clone() == "4" {
+            if parts[1].clone() == "0" { out.push(24i64) } else { out.push(4i64) }
+            continue
+        }
+        let mut_parts: Vec<str> = []
+        if parts.len() > 5u64 && parts[1].clone() == "2" {
+            let k: u64 = 0u64
+            while k < parts.len() {
+                if k != 2u64 { mut_parts.push(parts[k].clone()) }
+                k = k + 1u64
+            }
+        } else {
+            for p in parts { mut_parts.push(p.clone()) }
+        }
+        for part in mut_parts {
+            if part.len == 0u64 {
+                out.push(0i64)
+            } else {
+                let all_digits: bool = {
+                    let ok: bool = true
+                    let j: u64 = 0u64
+                    while j < part.len {
+                        let b: u8 = part.byte(j)
+                        if b < 0x30u8 || b > 0x39u8 { ok = false; break }
+                        j = j + 1u64
+                    }
+                    ok
+                }
+                if all_digits {
+                    out.push(try { std.num.parse_i64(part)? } catch { _ => 0i64 })
+                } else {
+                    out.push(0i64)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_sgr(pen: Pen, sequence: str) -> Pen {
+    let codes: Vec<i64> = sgr_codes(sequence)
+    let next: Pen = pen.clone()
+    let len: i64 = codes.len().to_i64()
+    let index: i64 = 0i64
+    while index < len {
+        let code: i64 = codes[index.to_u64()]
+        if code == 0i64 {
+            next = empty_pen()
+        } else if code == 1i64 { next.bold = .Some(true) }
+        else if code == 2i64 { next.dim = .Some(true) }
+        else if code == 3i64 { next.italic = .Some(true) }
+        else if code == 4i64 { next.underline = .Some(true) }
+        else if code == 7i64 { next.inverse = .Some(true) }
+        else if code == 9i64 { next.strike = .Some(true) }
+        else if code == 22i64 { next.bold = .Some(false); next.dim = .Some(false) }
+        else if code == 23i64 { next.italic = .Some(false) }
+        else if code == 24i64 { next.underline = .Some(false) }
+        else if code == 27i64 { next.inverse = .Some(false) }
+        else if code == 29i64 { next.strike = .Some(false) }
+        else if code >= 30i64 && code <= 37i64 { next.color = .Some(i64_text(code)) }
+        else if code >= 90i64 && code <= 97i64 { next.color = .Some(i64_text(code)) }
+        else if code >= 40i64 && code <= 47i64 { next.background_color = .Some(i64_text(code - 10i64)) }
+        else if code >= 100i64 && code <= 107i64 { next.background_color = .Some(i64_text(code - 10i64)) }
+        else if code == 39i64 { next.color = .None }
+        else if code == 49i64 { next.background_color = .None }
+        else if code == 38i64 || code == 48i64 || code == 58i64 {
+            let rgb: bool = index + 1i64 < len && codes[(index + 1i64).to_u64()] == 2i64
+            let start_idx: i64 = index + 2i64
+            let end_idx: i64 = index + (if rgb { 5i64 } else { 3i64 })
+            let values: Vec<i64> = []
+            let vi: i64 = start_idx
+            while vi < end_idx && vi < len {
+                values.push(codes[vi.to_u64()])
+                vi = vi + 1i64
+            }
+            index = index + (if rgb { 4i64 } else { 2i64 })
+            let need: u64 = if rgb { 3u64 } else { 1u64 }
+            let ok: bool = values.len() >= need
+            let bad: bool = false
+            for v in values.clone() {
+                if v > 255i64 { bad = true }
+            }
+            if ok && !bad {
+                let joined: str = ""
+                let k: u64 = 0u64
+                while k < values.len() {
+                    if k > 0u64 { std.text.push(mut joined, ";") }
+                    std.text.push(mut joined, i64_text(values[k]))
+                    k = k + 1u64
+                }
+                let color: str = "38;${if rgb { "2" } else { "5" }};${joined}"
+                if code == 38i64 { next.color = .Some(color.clone()) }
+                if code == 48i64 { next.background_color = .Some(color.clone()) }
+            }
+        }
+        index = index + 1i64
+    }
+    next
+}
+
+fn map_background_code(code: str) -> str {
+    let i: u64 = 0u64
+    while i < code.len && code.byte(i) >= 0x30u8 && code.byte(i) <= 0x39u8 { i = i + 1u64 }
+    if i == 0u64 { return code.clone() }
+    let leading: str = code[0u64..i].clone()
+    let value: i64 = try { std.num.parse_i64(leading)? } catch { _ => 0i64 }
+    let rest: str = code[i..code.len].clone()
+    "${i64_text(value + 10i64)}${rest}"
+}
+
+pub fn pen_sgr(pen: Pen) -> str {
+    let out: str = "\u{1b}[0"
+    if pen_truth(pen.bold.clone()) { std.text.push(mut out, ";1") }
+    if pen_truth(pen.dim.clone()) { std.text.push(mut out, ";2") }
+    if pen_truth(pen.italic.clone()) { std.text.push(mut out, ";3") }
+    if pen_truth(pen.underline.clone()) { std.text.push(mut out, ";4") }
+    if pen_truth(pen.inverse.clone()) { std.text.push(mut out, ";7") }
+    if pen_truth(pen.strike.clone()) { std.text.push(mut out, ";9") }
+    match pen.color {
+        .Some(c) => { std.text.push(mut out, ";"); std.text.push(mut out, c) },
+        .None => (),
+    }
+    match pen.background_color {
+        .Some(c) => { std.text.push(mut out, ";"); std.text.push(mut out, map_background_code(c)) },
+        .None => (),
+    }
+    std.text.push(mut out, "m")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// SGR scanning helpers
+// ---------------------------------------------------------------------------
+
+fn find_sgr(s: str, from: u64) -> Option<(u64, u64)> {
+    let i: u64 = from
+    while i < s.len {
+        if s.byte(i) == 0x1bu8 && i + 1u64 < s.len && s.byte(i + 1u64) == 0x5bu8 {
+            let j: u64 = i + 2u64
+            while j < s.len && is_sgr_param_byte(s.byte(j)) { j = j + 1u64 }
+            if j < s.len && s.byte(j) == 0x6du8 { return .Some((i, j + 1u64)) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn replace_sgr_empty(s: str) -> str {
+    let out: str = ""
+    let cursor: u64 = 0u64
+    let pos: u64 = 0u64
+    while true {
+        match find_sgr(s.clone(), pos) {
+            .Some((start, end)) => {
+                if start > cursor { std.text.push(mut out, s[cursor..start].clone()) }
+                cursor = end
+                pos = end
+            },
+            .None => break,
+        }
+    }
+    if cursor < s.len { std.text.push(mut out, s[cursor..s.len].clone()) }
+    out
+}
+
+fn has_cursor_move(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 0x0du8 {
+            if i + 1u64 >= s.len || s.byte(i + 1u64) != 0x0au8 { return true }
+        } else if b == 0x08u8 {
+            return true
+        } else if b == 0x1bu8 && i + 1u64 < s.len && s.byte(i + 1u64) == 0x5bu8 {
+            let j: u64 = i + 2u64
+            while j < s.len && s.byte(j) >= 0x30u8 && s.byte(j) <= 0x39u8 { j = j + 1u64 }
+            if j < s.len {
+                let f: u8 = s.byte(j)
+                if f == 0x43u8 || f == 0x44u8 || f == 0x47u8 || f == 0x4bu8 { return true }
+            }
+        }
+        i = i + shared.text.scalar_len_at(s, i)
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Control string / escape simplification
+// ---------------------------------------------------------------------------
+
+fn is_intermediate_byte(b: u8) -> bool { b >= 0x20u8 && b <= 0x2fu8 }
+fn is_param_byte(b: u8) -> bool { b >= 0x20u8 && b <= 0x3fu8 }
+fn is_final_byte(b: u8) -> bool { b >= 0x40u8 && b <= 0x7eu8 }
+fn is_printable_range(b: u8) -> bool { b >= 0x20u8 && b <= 0x7eu8 }
+fn is_control_opener(b: u8) -> bool {
+    b == 0x5du8 || b == 0x50u8 || b == 0x58u8 || b == 0x5eu8 || b == 0x5fu8
+}
+
+fn is_c0_control_byte(b: u8) -> bool {
+    b <= 0x07u8 || b == 0x0bu8 || b == 0x0cu8 || (b >= 0x0eu8 && b <= 0x1au8) || (b >= 0x1cu8 && b <= 0x1fu8) || b == 0x7fu8
+}
+
+fn is_kept_control(seq: str) -> bool {
+    if seq.len < 3u64 { return false }
+    if seq.byte(0u64) != 0x1bu8 || seq.byte(1u64) != 0x5bu8 { return false }
+    let last: u8 = seq.byte(seq.len - 1u64)
+    if last == 0x6du8 {
+        let i: u64 = 2u64
+        while i < seq.len - 1u64 {
+            if !is_sgr_param_byte(seq.byte(i)) { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    if last == 0x43u8 || last == 0x44u8 || last == 0x47u8 || last == 0x4bu8 {
+        let i: u64 = 2u64
+        while i < seq.len - 1u64 {
+            let b: u8 = seq.byte(i)
+            if b < 0x30u8 || b > 0x39u8 { return false }
+            i = i + 1u64
+        }
+        return true
+    }
+    false
+}
+
+fn simplify_control(sequence: str, unfinished: Option<str>, escape: str) -> str {
+    match unfinished {
+        .Some(u) => return "${u}${escape}",
+        .None => (),
+    }
+    if is_kept_control(sequence.clone()) { return sequence.clone() }
+    if sequence == "\u{1b}[J" || sequence == "\u{1b}[0J" { return "\u{1b}[K".clone() }
+    "".clone()
+}
+
+fn replace_controls(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let len: u64 = raw.len
+    while i < len {
+        let b: u8 = raw.byte(i)
+        if b == 0x1bu8 {
+            // Alternative 1: DCS with ST
+            if i + 1u64 < len && raw.byte(i + 1u64) == 0x50u8 {
+                let j: u64 = i + 2u64
+                while j < len && raw.byte(j) != 0x1bu8 { j = j + 1u64 }
+                if j + 1u64 < len && raw.byte(j) == 0x1bu8 && raw.byte(j + 1u64) == 0x5cu8 {
+                    let seq: str = raw[i..j + 2u64].clone()
+                    std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                    i = j + 2u64
+                    continue
+                }
+            }
+            // Alternative 2: terminated control string (BEL, ST, or lookahead LF/ESC-not-backslash)
+            if i + 1u64 < len && is_control_opener(raw.byte(i + 1u64)) {
+                let j: u64 = i + 2u64
+                while j < len && raw.byte(j) != 0x07u8 && raw.byte(j) != 0x1bu8 && raw.byte(j) != 0x0au8 { j = j + 1u64 }
+                let matched_end: Option<u64> = .None
+                if j < len && raw.byte(j) == 0x07u8 {
+                    matched_end = .Some(j + 1u64)
+                } else if j + 1u64 < len && raw.byte(j) == 0x1bu8 && raw.byte(j + 1u64) == 0x5cu8 {
+                    matched_end = .Some(j + 2u64)
+                } else if j < len && raw.byte(j) == 0x0au8 {
+                    matched_end = .Some(j)
+                } else if j + 1u64 < len && raw.byte(j) == 0x1bu8 && raw.byte(j + 1u64) != 0x5cu8 {
+                    matched_end = .Some(j)
+                }
+                match matched_end {
+                    .Some(e) => {
+                        let seq: str = raw[i..e].clone()
+                        std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                        i = e
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+            // Alternative 3: unterminated control string at end of input
+            if i + 1u64 < len && is_control_opener(raw.byte(i + 1u64)) {
+                let ok: bool = true
+                let final_esc: bool = false
+                let k: u64 = i + 2u64
+                let scanning: bool = true
+                while k < len && scanning {
+                    let c: u8 = raw.byte(k)
+                    if c == 0x07u8 || c == 0x0au8 {
+                        ok = false
+                        scanning = false
+                    } else if c == 0x1bu8 {
+                        if k == len - 1u64 {
+                            final_esc = true
+                            k = len
+                        } else {
+                            ok = false
+                            scanning = false
+                        }
+                    } else {
+                        k = k + 1u64
+                    }
+                }
+                if ok {
+                    let opener: str = raw[i..i + 2u64].clone()
+                    let escape: str = if final_esc { "\u{1b}".clone() } else { "".clone() }
+                    std.text.push(mut out, simplify_control(raw[i..len].clone(), .Some(opener), escape))
+                    i = len
+                    continue
+                }
+            }
+            // Alternative 4: CSI
+            if i + 1u64 < len && raw.byte(i + 1u64) == 0x5bu8 {
+                let j: u64 = i + 2u64
+                while j < len && is_param_byte(raw.byte(j)) { j = j + 1u64 }
+                if j < len && is_final_byte(raw.byte(j)) {
+                    let seq: str = raw[i..j + 1u64].clone()
+                    std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                    i = j + 1u64
+                    continue
+                }
+                if j < len && !is_printable_range(raw.byte(j)) {
+                    let seq: str = raw[i..j].clone()
+                    std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                    i = j
+                    continue
+                }
+            }
+            // Alternative 5: two-byte escapes
+            let j: u64 = i + 1u64
+            while j < len && is_intermediate_byte(raw.byte(j)) { j = j + 1u64 }
+            if j > i + 1u64 && j < len && raw.byte(j) >= 0x30u8 && raw.byte(j) <= 0x7eu8 {
+                let seq: str = raw[i..j + 1u64].clone()
+                std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                i = j + 1u64
+                continue
+            }
+            if i + 1u64 < len {
+                let c: u8 = raw.byte(i + 1u64)
+                let allowed: bool = (c >= 0x30u8 && c <= 0x4fu8) || (c >= 0x51u8 && c <= 0x57u8)
+                    || c == 0x59u8 || c == 0x5au8 || c == 0x5cu8 || (c >= 0x60u8 && c <= 0x7eu8)
+                if allowed {
+                    let seq: str = raw[i..i + 2u64].clone()
+                    std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                    i = i + 2u64
+                    continue
+                }
+            }
+            if j < len && !is_printable_range(raw.byte(j)) {
+                let seq: str = raw[i..j].clone()
+                std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                i = j
+                continue
+            }
+            // Alternative 6: overlong CSI params at end of input
+            let k: u64 = i + 1u64
+            let has_bracket: bool = k < len && raw.byte(k) == 0x5bu8
+            let start_params: u64 = if has_bracket { k + 1u64 } else { k }
+            let mut_k: u64 = start_params
+            while mut_k < len && is_param_byte(raw.byte(mut_k)) { mut_k = mut_k + 1u64 }
+            if mut_k == len && mut_k - start_params >= 65u64 {
+                let seq: str = raw[i..len].clone()
+                std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+                i = len
+                continue
+            }
+        } else if is_c0_control_byte(b) {
+            let seq: str = raw[i..i + 1u64].clone()
+            std.text.push(mut out, simplify_control(seq, .None, "".clone()))
+            i = i + 1u64
+            continue
+        }
+        let slen: u64 = shared.text.scalar_len_at(raw, i)
+        std.text.push(mut out, raw[i..i + slen].clone())
+        i = i + slen
+    }
+    out
+}
+
+fn suffix_matches_unfinished(s: str, i: u64) -> bool {
+    let len: u64 = s.len
+    if i + 1u64 < len && s.byte(i + 1u64) == 0x5bu8 {
+        let k: u64 = i + 2u64
+        let ok: bool = true
+        while k < len {
+            if !is_param_byte(s.byte(k)) { ok = false; break }
+            k = k + 1u64
+        }
+        if ok { return true }
+    }
+    let k: u64 = i + 1u64
+    let ok2: bool = true
+    while k < len {
+        if !is_intermediate_byte(s.byte(k)) { ok2 = false; break }
+        k = k + 1u64
+    }
+    if ok2 { return true }
+    if i + 2u64 == len && is_control_opener(s.byte(i + 1u64)) { return true }
+    if i + 3u64 == len && is_control_opener(s.byte(i + 1u64)) && s.byte(i + 2u64) == 0x1bu8 { return true }
+    false
+}
+
+fn unfinished_escape_start(controlled: str) -> u64 {
+    let i: u64 = 0u64
+    while i < controlled.len {
+        if controlled.byte(i) == 0x1bu8 && suffix_matches_unfinished(controlled.clone(), i) {
+            return i
+        }
+        i = i + shared.text.scalar_len_at(controlled, i)
+    }
+    controlled.len
+}
+
+// ---------------------------------------------------------------------------
+// Line folding
+// ---------------------------------------------------------------------------
+
+pub struct FoldedLine {
+    pub text: str,
+    pub cursor: str,
+    pub pen: Pen,
+}
+
+fn pad_to(mut characters: Vec<str>, mut styles: Vec<str>, width: i64) {
+    while characters.len().to_i64() < width {
+        characters.push(" ".clone())
+        styles.push(PLAIN_SGR.clone())
+    }
+}
+
+fn set_char(mut characters: Vec<str>, mut styles: Vec<str>, index: i64, ch: str, style: str) {
+    while characters.len().to_i64() <= index {
+        characters.push(" ".clone())
+        styles.push(PLAIN_SGR.clone())
+    }
+    characters[index.to_u64()] = ch.clone()
+    styles[index.to_u64()] = style.clone()
+}
+
+fn fold_line(raw: str, line_pen: Pen) -> FoldedLine {
+    let end: u64 = raw.len
+    while end > 0u64 && raw.byte(end - 1u64) == 0x0du8 { end = end - 1u64 }
+    let line: str = raw[0u64..end].clone()
+    let pen: Pen = line_pen.clone()
+    if !has_cursor_move(line.clone()) {
+        let pos: u64 = 0u64
+        let keep: bool = true
+        while keep {
+            match find_sgr(line.clone(), pos) {
+                .Some((s, e)) => {
+                    pen = apply_sgr(pen.clone(), line[s..e].clone())
+                    pos = e
+                },
+                .None => keep = false,
+            }
+        }
+        return FoldedLine { text: line, cursor: "".clone(), pen: pen }
+    }
+    let characters: Vec<str> = []
+    let styles: Vec<str> = []
+    let initial_style: str = pen_sgr(pen.clone())
+    let style: str = initial_style.clone()
+    let written: str = initial_style.clone()
+    let column: i64 = 0i64
+    let pos: u64 = 0u64
+    while pos < line.len {
+        let b: u8 = line.byte(pos)
+        if b == 0x1bu8 && pos + 1u64 < line.len && line.byte(pos + 1u64) == 0x5bu8 {
+            let j: u64 = pos + 2u64
+            while j < line.len && is_sgr_param_byte(line.byte(j)) { j = j + 1u64 }
+            let valid_final: bool = j < line.len && {
+                let f: u8 = line.byte(j)
+                f == 0x43u8 || f == 0x44u8 || f == 0x47u8 || f == 0x4bu8 || f == 0x6du8
+            }
+            if valid_final {
+                let param: str = line[pos + 2u64..j].clone()
+                let fin: u8 = line.byte(j)
+                let token: str = line[pos..j + 1u64].clone()
+                let count: i64 = match parse_param_number(param.clone()) {
+                    .Some(v) => if v < 1.0 { 1i64 } else { v.to_i64() },
+                    .None => 1i64,
+                }
+                if fin == 0x6du8 {
+                    pen = apply_sgr(pen.clone(), token)
+                    style = pen_sgr(pen.clone())
+                } else if fin == 0x4bu8 {
+                    if param == "1" {
+                        let limit: i64 = column + 1i64
+                        let n: i64 = std.num.min<i64>(limit, characters.len().to_i64())
+                        let idx: i64 = 0i64
+                        while idx < n {
+                            characters[idx.to_u64()] = " ".clone()
+                            styles[idx.to_u64()] = PLAIN_SGR.clone()
+                            idx = idx + 1i64
+                        }
+                    } else {
+                        let is_zero: bool = match parse_param_number(param.clone()) {
+                            .Some(v) => v == 0.0,
+                            .None => false,
+                        }
+                        let new_len: i64 = if is_zero { std.num.min<i64>(characters.len().to_i64(), column) } else { 0i64 }
+                        let clamped: u64 = if new_len < 0i64 { 0u64 } else { new_len.to_u64() }
+                        characters.truncate(clamped)
+                        styles.truncate(clamped)
+                    }
+                } else {
+                    let target: i64 = if fin == 0x47u8 { count - 1i64 }
+                        else if fin == 0x43u8 { column + count }
+                        else { std.num.max<i64>(0i64, column - count) }
+                    let cap: i64 = std.num.max<i64>(characters.len().to_i64(), MAX_COLUMN)
+                    column = std.num.min<i64>(target, cap)
+                }
+                pos = j + 1u64
+                continue
+            }
+            pos = pos + 1u64
+            continue
+        }
+        if b == 0x0du8 { column = 0i64; pos = pos + 1u64; continue }
+        if b == 0x08u8 { column = std.num.max<i64>(0i64, column - 1i64); pos = pos + 1u64; continue }
+        if b == 0x09u8 {
+            column = column + (TAB_WIDTH - (column % TAB_WIDTH))
+            pad_to(mut characters, mut styles, column)
+            pos = pos + 1u64
+            continue
+        }
+        if b != 0x1bu8 {
+            let start: u64 = pos
+            while pos < line.len {
+                let bb: u8 = line.byte(pos)
+                if bb == 0x0du8 || bb == 0x08u8 || bb == 0x09u8 || bb == 0x1bu8 { break }
+                pos = pos + shared.text.scalar_len_at(line, pos)
+            }
+            let token: str = line[start..pos].clone()
+            pad_to(mut characters, mut styles, column)
+            let k: u64 = 0u64
+            while k < token.len {
+                let clen: u64 = shared.text.scalar_len_at(token, k)
+                let ch: str = token[k..k + clen].clone()
+                set_char(mut characters, mut styles, column, ch, style.clone())
+                column = column + 1i64
+                k = k + clen
+            }
+            continue
+        }
+        pos = pos + 1u64
+    }
+    let text: str = ""
+    let index: u64 = 0u64
+    while index < characters.len() {
+        let st: str = styles[index].clone()
+        if st != written { std.text.push(mut text, st.clone()); written = st }
+        std.text.push(mut text, characters[index].clone())
+        index = index + 1u64
+    }
+    if style != written { std.text.push(mut text, style) }
+    let offset: i64 = column - characters.len().to_i64()
+    let cursor: str = if offset == 0i64 { REDRAWN.clone() }
+        else if column == 0i64 { "\r".clone() }
+        else {
+            let abs: i64 = if offset < 0i64 { 0i64 - offset } else { offset }
+            "\u{1b}[${abs}${if offset < 0i64 { "D" } else { "C" }}"
+        }
+    FoldedLine { text: text, cursor: cursor, pen: pen }
+}
+
+// ---------------------------------------------------------------------------
+// Fold terminal output chunk
+// ---------------------------------------------------------------------------
+
+pub struct FoldedOutput {
+    pub text: str,
+    pub pending: str,
+    pub line_pen: Pen,
+}
+
+fn fold_terminal_output(line: str, line_pending: str, chunk: str, line_pen: Pen) -> FoldedOutput {
+    let redrawn: bool = line_pending.starts_with(REDRAWN) && !std.text.contains(chunk.clone(), "\t")
+    let rest_pending: str = if redrawn { line_pending[REDRAWN.len..line_pending.len].clone() } else { line_pending.clone() }
+    let raw: str = "${line}${rest_pending}${chunk}"
+    let controlled: str = replace_controls(raw)
+    let end: u64 = if std.text.contains(controlled.clone(), "\u{1b}") { unfinished_escape_start(controlled.clone()) } else { controlled.len }
+    let complete: str = controlled[0u64..end].clone()
+    let pending: str = controlled[end..controlled.len].clone()
+    let pen: Pen = line_pen.clone()
+    if !has_cursor_move(complete.clone()) {
+        let last_nl: Option<u64> = utf8_last_byte(complete.clone(), 0x0au8)
+        let settled_end: u64 = match last_nl {
+            .Some(idx) => idx + 1u64,
+            .None => 0u64,
+        }
+        let settled: str = complete[0u64..settled_end].clone()
+        let pos: u64 = 0u64
+        let keep: bool = true
+        while keep {
+            match find_sgr(settled.clone(), pos) {
+                .Some((s, e)) => {
+                    pen = apply_sgr(pen.clone(), settled[s..e].clone())
+                    pos = e
+                },
+                .None => keep = false,
+            }
+        }
+        let text: str = std.text.replace(complete, "\r\n", "\n")
+        let out_pending: str = if redrawn && settled == "" { "${REDRAWN}${pending}" } else { pending }
+        return FoldedOutput { text: text, pending: out_pending, line_pen: pen }
+    }
+    let lines: Vec<str> = shared.text.split_str(complete, "\n")
+    let last_idx: u64 = lines.len() - 1u64
+    let last: str = lines[last_idx].clone()
+    let text: str = ""
+    let i: u64 = 0u64
+    while i < last_idx {
+        let folded: FoldedLine = fold_line(lines[i].clone(), pen.clone())
+        std.text.push(mut text, folded.text.clone())
+        std.text.push(mut text, "\n")
+        pen = folded.pen
+        i = i + 1u64
+    }
+    let folded_last: FoldedLine = fold_line(last.clone(), pen.clone())
+    std.text.push(mut text, folded_last.text.clone())
+    let cursor_part: str = if last.ends_with("\r") { "\r".clone() } else { folded_last.cursor.clone() }
+    FoldedOutput { text: text, pending: "${cursor_part}${pending}", line_pen: pen }
+}
+
+fn utf8_last_byte(s: str, ch: u8) -> Option<u64> {
+    let i: u64 = s.len
+    while i > 0u64 {
+        if s.byte(i - 1u64) == ch { return .Some(i - 1u64) }
+        i = i - 1u64
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Tail truncation
+// ---------------------------------------------------------------------------
+
+pub struct RestoredStyle {
+    pub style: str,
+    pub truncated: bool,
+}
+
+fn restore_style(dropped: str) -> RestoredStyle {
+    let pen: Pen = empty_pen()
+    let style_chars: u64 = 0u64
+    let pos: u64 = 0u64
+    let keep: bool = true
+    while keep {
+        match find_sgr(dropped.clone(), pos) {
+            .Some((s, e)) => {
+                let seq: str = dropped[s..e].clone()
+                pen = apply_sgr(pen.clone(), seq.clone())
+                style_chars = style_chars + shared.text.utf16_len(seq)
+                pos = e
+            },
+            .None => keep = false,
+        }
+    }
+    let style: str = pen_sgr(pen)
+    let out_style: str = if style == PLAIN_SGR { "".clone() } else { style }
+    RestoredStyle { style: out_style, truncated: shared.text.utf16_len(dropped) > style_chars }
+}
+
+pub struct KeptTail {
+    pub text: str,
+    pub truncated: bool,
+}
+
+fn keep_tail(text: str, max_chars: u64) -> KeptTail {
+    let total_units: u64 = shared.text.utf16_len(text.clone())
+    if total_units <= max_chars { return KeptTail { text: text.clone(), truncated: false } }
+    let mut_start: u64 = total_units - max_chars
+    let start: u64 = mut_start
+    let from_unit: u64 = if start == 0u64 { 0u64 } else { start - 1u64 }
+    let newline_opt: Option<u64> = shared.text.utf16_index_of_byte(text.clone(), 0x0au8, from_unit)
+    let mut_start2: u64 = start
+    match newline_opt {
+        .Some(nl) => {
+            if (nl.to_i64() - start.to_i64()).to_f64() < max_chars.to_f64() / 4.0 {
+                mut_start2 = nl + 1u64
+            } else {
+                let esc_opt: Option<u64> = shared.text.utf16_last_index_of_byte(text.clone(), 0x1bu8, from_unit)
+                match esc_opt {
+                    .Some(esc_pos) => {
+                        let m_opt: Option<u64> = shared.text.utf16_index_of_byte(text.clone(), 0x6du8, esc_pos)
+                        let after_m: u64 = match m_opt { .Some(m) => m + 1u64, .None => 0u64 }
+                        if after_m > mut_start2 { mut_start2 = after_m }
+                    },
+                    .None => (),
+                }
+                if shared.text.utf16_is_low_surrogate_at(text.clone(), mut_start2) {
+                    mut_start2 = mut_start2 + 1u64
+                }
+            }
+        },
+        .None => {
+            let esc_opt: Option<u64> = shared.text.utf16_last_index_of_byte(text.clone(), 0x1bu8, from_unit)
+            match esc_opt {
+                .Some(esc_pos) => {
+                    let m_opt: Option<u64> = shared.text.utf16_index_of_byte(text.clone(), 0x6du8, esc_pos)
+                    let after_m: u64 = match m_opt { .Some(m) => m + 1u64, .None => 0u64 }
+                    if after_m > mut_start2 { mut_start2 = after_m }
+                },
+                .None => (),
+            }
+            if shared.text.utf16_is_low_surrogate_at(text.clone(), mut_start2) {
+                mut_start2 = mut_start2 + 1u64
+            }
+        },
+    }
+    let final_start: u64 = mut_start2
+    let dropped: str = shared.text.js_slice_utf16(text.clone(), 0u64, final_start)
+    let cut: RestoredStyle = restore_style(dropped)
+    let tail: str = shared.text.js_slice_utf16(text.clone(), final_start, total_units)
+    KeptTail { text: "${cut.style}${tail}", truncated: cut.truncated }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+pub struct TerminalOutputState {
+    pub text: str,
+    pub pending: str,
+    pub truncated: bool,
+    pub line_pen: Pen,
+}
+
+pub fn empty_terminal_output() -> TerminalOutputState {
+    TerminalOutputState { text: "".clone(), pending: "".clone(), truncated: false, line_pen: empty_pen() }
+}
+
+fn copy_tail(text: str) -> str { text.clone() }
+
+pub fn append_terminal_output(state: TerminalOutputState, chunk: str, max_chars: u64) -> TerminalOutputState {
+    let settled_end: u64 = match utf8_last_byte(state.text.clone(), 0x0au8) {
+        .Some(idx) => idx + 1u64,
+        .None => 0u64,
+    }
+    let open_line: str = state.text[settled_end..state.text.len].clone()
+    let folded: FoldedOutput = fold_terminal_output(open_line, state.pending.clone(), chunk.clone(), state.line_pen.clone())
+    let full: str = "${state.text[0u64..settled_end].clone()}${folded.text}"
+    let kept: KeptTail = keep_tail(full, max_chars)
+    let oversized: bool = shared.text.utf16_len(chunk) > 2u64 * max_chars
+    let out_text: str = if oversized { copy_tail(kept.text) } else { kept.text.clone() }
+    let out_pending: str = if oversized { copy_tail(folded.pending.clone()) } else { folded.pending.clone() }
+    let out_line_pen: Pen = if kept.truncated && !std.text.contains(out_text.clone(), "\n") { empty_pen() } else { folded.line_pen }
+    TerminalOutputState {
+        text: out_text,
+        pending: out_pending,
+        truncated: state.truncated || kept.truncated,
+        line_pen: out_line_pen,
+    }
+}
+
+pub struct NormalizedTerminalOutput {
+    pub text: str,
+    pub truncated: bool,
+}
+
+pub fn normalize_terminal_output(text: str, max_chars: u64) -> NormalizedTerminalOutput {
+    let state: TerminalOutputState = append_terminal_output(empty_terminal_output(), text, max_chars)
+    NormalizedTerminalOutput { text: state.text, truncated: state.truncated }
+}
+
+pub fn terminal_output_plain_text(text: str) -> str {
+    let folded: FoldedOutput = fold_terminal_output("".clone(), "".clone(), text, empty_pen())
+    replace_sgr_empty(folded.text)
+}
+
+// ---------------------------------------------------------------------------
+// Spans
+// ---------------------------------------------------------------------------
+
+fn css_color(params: str, palette: Vec<str>) -> Option<str> {
+    let parts: Vec<str> = shared.text.split_str(params, ";")
+    let numbers: Vec<i64> = []
+    for p in parts {
+        if p.len == 0u64 {
+            numbers.push(0i64)
+        } else {
+            numbers.push(try { std.num.parse_i64(p)? } catch { _ => 0i64 })
+        }
+    }
+    let code: i64 = if numbers.len() > 0u64 { numbers[0] } else { 0i64 }
+    let values: Vec<i64> = []
+    if numbers.len() > 2u64 {
+        let k: u64 = 2u64
+        while k < numbers.len() { values.push(numbers[k]); k = k + 1u64 }
+    }
+    if code != 38i64 {
+        let idx: i64 = if code < 90i64 { code - 30i64 } else { code - 82i64 }
+        if idx < 0i64 || idx.to_u64() >= palette.len() { return .None }
+        return .Some(palette[idx.to_u64()].clone())
+    }
+    if values.len() == 3u64 {
+        return .Some("rgb(${values[0]},${values[1]},${values[2]})")
+    }
+    if values.len() == 0u64 { return .None }
+    let index: i64 = values[0]
+    if index < 16i64 {
+        if index < 0i64 || index.to_u64() >= palette.len() { return .None }
+        return .Some(palette[index.to_u64()].clone())
+    }
+    if index >= 232i64 {
+        let level: i64 = 8i64 + (index - 232i64) * 10i64
+        return .Some("rgb(${level},${level},${level})")
+    }
+    let cube: i64 = index - 16i64
+    let r: i64 = cube_channel(cube / 36i64)
+    let g: i64 = cube_channel((cube / 6i64) % 6i64)
+    let b: i64 = cube_channel(cube % 6i64)
+    .Some("rgb(${r},${g},${b})")
+}
+
+fn cube_channel(value: i64) -> i64 {
+    if value == 0i64 { 0i64 } else { 55i64 + value * 40i64 }
+}
+
+fn parse_css_color(color: str) -> Option<(i64, i64, i64)> {
+    if color.starts_with("#") && color.len == 7u64 {
+        let r: i64 = try { std.num.parse_i64_radix(color[1u64..3u64].clone(), 16u8)? } catch { _ => return .None }
+        let g: i64 = try { std.num.parse_i64_radix(color[3u64..5u64].clone(), 16u8)? } catch { _ => return .None }
+        let b: i64 = try { std.num.parse_i64_radix(color[5u64..7u64].clone(), 16u8)? } catch { _ => return .None }
+        return .Some((r, g, b))
+    }
+    if !color.starts_with("rgb(") || !color.ends_with(")") { return .None }
+    let inner: str = color[4u64..color.len - 1u64].clone()
+    let parts: Vec<str> = shared.text.split_str(inner, ",")
+    if parts.len() != 3u64 { return .None }
+    let nums: Vec<i64> = []
+    for p in parts {
+        if p.len == 0u64 { return .None }
+        let i: u64 = 0u64
+        while i < p.len {
+            if p.byte(i) < 0x30u8 || p.byte(i) > 0x39u8 { return .None }
+            i = i + 1u64
+        }
+        nums.push(try { std.num.parse_i64(p)? } catch { _ => return .None })
+    }
+    .Some((nums[0], nums[1], nums[2]))
+}
+
+fn luminance_channel(value: i64) -> f64 {
+    let scaled: f64 = value.to_f64() / 255.0
+    if scaled <= 0.03928 { scaled / 12.92 } else {
+        let t: f64 = (scaled + 0.055) / 1.055
+        std.f64.pow(t, 2.4)
+    }
+}
+
+fn luminance(rgb: (i64, i64, i64)) -> f64 {
+    0.2126 * luminance_channel(rgb.0) + 0.7152 * luminance_channel(rgb.1) + 0.0722 * luminance_channel(rgb.2)
+}
+
+fn contrast_ratio(a: (i64, i64, i64), b: (i64, i64, i64)) -> f64 {
+    let first: f64 = luminance(a)
+    let second: f64 = luminance(b)
+    (std.f64.max(first, second) + 0.05) / (std.f64.min(first, second) + 0.05)
+}
+
+fn span_style(pen: Pen, palette: Vec<str>) -> std.json.Value {
+    let color: Option<str> = match pen.color.clone() {
+        .Some(c) => css_color(c, palette.clone()),
+        .None => .None,
+    }
+    let background: Option<str> = match pen.background_color.clone() {
+        .Some(c) => css_color(c, palette.clone()),
+        .None => .None,
+    }
+    let mut_color: Option<str> = color
+    let mut_background: Option<str> = background
+    if pen_truth(pen.inverse.clone()) {
+        let old_color: Option<str> = mut_color
+        mut_color = mut_background
+        mut_background = match old_color {
+            .Some(c) => .Some(c),
+            .None => .Some(palette[7u64].clone()),
+        }
+    }
+    match mut_background.clone() {
+        .Some(bg_str) => {
+            match parse_css_color(bg_str.clone()) {
+                .Some(bg_rgb) => {
+                    let fg_parse: Option<(i64, i64, i64)> = match mut_color.clone() {
+                        .Some(fg) => parse_css_color(fg),
+                        .None => .None,
+                    }
+                    let needs_fix: bool = match fg_parse {
+                        .None => true,
+                        .Some(fg_rgb) => contrast_ratio(fg_rgb, bg_rgb) < 3.0,
+                    }
+                    if needs_fix {
+                        mut_color = .Some(if luminance(bg_rgb) > 0.3 { "#1f2328".clone() } else { "#ffffff".clone() })
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let bg_present: bool = match mut_background { .Some(_) => true, .None => false }
+    let fg_present: bool = match mut_color { .Some(_) => true, .None => false }
+    let dimmed: Option<(i64, i64, i64)> = if pen_truth(pen.dim.clone()) && bg_present && fg_present {
+        match mut_color.clone() {
+            .Some(c) => parse_css_color(c),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    match dimmed {
+        .Some(rgb) => {
+            mut_color = .Some("rgba(${rgb.0},${rgb.1},${rgb.2},0.65)")
+        },
+        .None => (),
+    }
+    let decoration: Option<str> = if pen_truth(pen.underline.clone()) {
+        if pen_truth(pen.strike.clone()) { .Some("underline line-through".clone()) } else { .Some("underline".clone()) }
+    } else if pen_truth(pen.strike.clone()) {
+        .Some("line-through".clone())
+    } else {
+        .None
+    }
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    match mut_color {
+        .Some(c) => o.append("color", contracts.json_value.str_value(c)),
+        .None => (),
+    }
+    match mut_background {
+        .Some(c) => o.append("backgroundColor", contracts.json_value.str_value(c)),
+        .None => (),
+    }
+    if pen_truth(pen.bold.clone()) { o.append("fontWeight", contracts.json_value.str_value("600".clone())) }
+    if pen_truth(pen.dim.clone()) && dimmed.is_none() {
+        o.append("opacity", std.json.Value.from_f64(0.65))
+    }
+    if pen_truth(pen.italic.clone()) { o.append("fontStyle", contracts.json_value.str_value("italic".clone())) }
+    match decoration {
+        .Some(d) => o.append("textDecorationLine", contracts.json_value.str_value(d)),
+        .None => (),
+    }
+    if o.keys.len() == 0u64 { std.json.Value.Null } else { o.to_value() }
+}
+
+pub fn terminal_output_spans_json(text: str, palette: Vec<str>, max_spans: u64) -> std.json.Value {
+    let spans: Vec<std.json.Value> = []
+    let pen: Pen = empty_pen()
+    let cursor: u64 = 0u64
+    let pos: u64 = 0u64
+    let keep: bool = true
+    while keep {
+        match find_sgr(text.clone(), pos) {
+            .Some((start, end)) => {
+                if start > cursor {
+                    let so: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                    so.append("text", contracts.json_value.str_value(text[cursor..start].clone()))
+                    so.append("style", span_style(pen.clone(), palette.clone()))
+                    spans.push(so.to_value())
+                }
+                cursor = end
+                pos = end
+                pen = apply_sgr(pen.clone(), text[start..end].clone())
+                if spans.len() >= max_spans {
+                    pen = empty_pen()
+                    keep = false
+                }
+            },
+            .None => keep = false,
+        }
+    }
+    let rest: str = replace_sgr_empty(text[cursor..text.len].clone())
+    if rest != "" {
+        let so: contracts.json_value.Obj = contracts.json_value.Obj.new()
+        so.append("text", contracts.json_value.str_value(rest))
+        so.append("style", span_style(pen, palette))
+        spans.push(so.to_value())
+    }
+    contracts.json_value.list_from(move spans)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental buffer
+// ---------------------------------------------------------------------------
+
+pub struct TerminalOutputBuffer {
+    pub style: str,
+    pub settled: str,
+    pub start: u64,
+    pub recent: str,
+    pub line: str,
+    pub pending: str,
+    pub line_pen: Pen,
+    pub has_dropped: bool,
+    pub max_chars: u64,
+}
+
+pub fn TerminalOutputBuffer.new(max_chars: u64) -> TerminalOutputBuffer {
+    TerminalOutputBuffer {
+        style: "".clone(),
+        settled: "".clone(),
+        start: 0u64,
+        recent: "".clone(),
+        line: "".clone(),
+        pending: "".clone(),
+        line_pen: empty_pen(),
+        has_dropped: false,
+        max_chars: max_chars,
+    }
+}
+
+pub fn TerminalOutputBuffer.is_truncated(b: TerminalOutputBuffer) -> bool {
+    b.has_dropped
+}
+
+pub fn TerminalOutputBuffer.text_of(b: TerminalOutputBuffer) -> str {
+    let tail_settled: str = shared.text.js_slice_utf16(b.settled.clone(), b.start, shared.text.utf16_len(b.settled.clone()))
+    "${b.style}${tail_settled}${b.recent}${b.line}"
+}
+
+pub fn TerminalOutputBuffer.settle(mut b: TerminalOutputBuffer) {
+    if b.style == "" && b.start == 0u64 && b.recent == "" { return }
+    let tail_settled: str = shared.text.js_slice_utf16(b.settled.clone(), b.start, shared.text.utf16_len(b.settled.clone()))
+    b.settled = "${b.style}${tail_settled}${b.recent}"
+    b.style = "".clone()
+    b.recent = "".clone()
+    b.start = 0u64
+}
+
+pub fn TerminalOutputBuffer.replace_text(mut b: TerminalOutputBuffer, text: str) {
+    let line_start: u64 = match utf8_last_byte(text.clone(), 0x0au8) {
+        .Some(idx) => idx + 1u64,
+        .None => 0u64,
+    }
+    // `line_start` is a byte offset here; JS uses a UTF-16 index, so convert to units.
+    let units_before: u64 = shared.text.utf16_len(text[0u64..line_start].clone())
+    let total_units: u64 = shared.text.utf16_len(text.clone())
+    b.settled = shared.text.js_slice_utf16(text.clone(), 0u64, units_before)
+    b.line = shared.text.js_slice_utf16(text.clone(), units_before, total_units)
+    b.style = "".clone()
+    b.recent = "".clone()
+    b.start = 0u64
+    if units_before == 0u64 { b.line_pen = empty_pen() }
+}
+
+pub fn TerminalOutputBuffer.drop_settled_lines(mut b: TerminalOutputBuffer) -> bool {
+    let style_units: u64 = shared.text.utf16_len(b.style.clone())
+    let settled_units: u64 = shared.text.utf16_len(b.settled.clone())
+    let recent_units: u64 = shared.text.utf16_len(b.recent.clone())
+    let line_units: u64 = shared.text.utf16_len(b.line.clone())
+    let kept: i64 = style_units.to_i64() + (settled_units.to_i64() - b.start.to_i64()) + recent_units.to_i64() + line_units.to_i64()
+    if kept <= b.max_chars.to_i64() { return true }
+    let cut: i64 = b.start.to_i64() + kept - b.max_chars.to_i64() - style_units.to_i64()
+    let from_unit: u64 = if cut - 1i64 < b.start.to_i64() { b.start } else { (cut - 1i64).to_u64() }
+    let newline_opt: Option<u64> = shared.text.utf16_index_of_byte(b.settled.clone(), 0x0au8, from_unit)
+    let newline: u64 = match newline_opt {
+        .Some(nl) => nl,
+        .None => return false,
+    }
+    if newline == settled_units - 1u64 { return false }
+    if (newline.to_i64() - cut).to_f64() >= b.max_chars.to_f64() / 4.0 { return false }
+    let slice_settled: str = shared.text.js_slice_utf16(b.settled.clone(), b.start, newline + 1u64)
+    let dropped: str = "${b.style}${slice_settled}"
+    let restored: RestoredStyle = restore_style(dropped)
+    b.style = restored.style
+    b.start = newline + 1u64
+    b.has_dropped = b.has_dropped || restored.truncated
+    true
+}
+
+pub fn TerminalOutputBuffer.append(mut b: TerminalOutputBuffer, chunk: str) {
+    let folded: FoldedOutput = fold_terminal_output(b.line.clone(), b.pending.clone(), chunk.clone(), b.line_pen.clone())
+    let line_start: u64 = match utf8_last_byte(folded.text.clone(), 0x0au8) {
+        .Some(idx) => idx + 1u64,
+        .None => 0u64,
+    }
+    let before_line: str = folded.text[0u64..line_start].clone()
+    let after_line: str = folded.text[line_start..folded.text.len].clone()
+    b.recent = "${b.recent}${before_line}"
+    b.line = after_line
+    b.line_pen = folded.line_pen
+    let oversized: bool = shared.text.utf16_len(chunk) > 2u64 * b.max_chars
+    b.pending = if oversized { copy_tail(folded.pending.clone()) } else { folded.pending.clone() }
+    if oversized || !b.drop_settled_lines() {
+        let current_text: str = b.text_of()
+        let kept: KeptTail = keep_tail(current_text, b.max_chars)
+        b.has_dropped = b.has_dropped || kept.truncated
+        let replacement: str = if oversized { copy_tail(kept.text) } else { kept.text }
+        b.replace_text(replacement)
+    } else if shared.text.utf16_len(b.recent.clone()).to_f64() > b.max_chars.to_f64() / 4.0 {
+        b.settle()
+    }
+}
+
+pub fn TerminalOutputBuffer.read(mut b: TerminalOutputBuffer) -> TerminalOutputState {
+    b.settle()
+    TerminalOutputState {
+        text: "${b.settled}${b.line}",
+        pending: b.pending.clone(),
+        truncated: b.has_dropped,
+        line_pen: b.line_pen.clone(),
+    }
+}
+
+// JSON helpers for tests/boundaries.
+
+pub fn pen_to_json(pen: Pen) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    match pen.bold { .Some(v) => o.append("bold", std.json.Value.Bool { value: v }), .None => () }
+    match pen.dim { .Some(v) => o.append("dim", std.json.Value.Bool { value: v }), .None => () }
+    match pen.italic { .Some(v) => o.append("italic", std.json.Value.Bool { value: v }), .None => () }
+    match pen.underline { .Some(v) => o.append("underline", std.json.Value.Bool { value: v }), .None => () }
+    match pen.strike { .Some(v) => o.append("strike", std.json.Value.Bool { value: v }), .None => () }
+    match pen.inverse { .Some(v) => o.append("inverse", std.json.Value.Bool { value: v }), .None => () }
+    match pen.color { .Some(c) => o.append("color", contracts.json_value.str_value(c)), .None => () }
+    match pen.background_color { .Some(c) => o.append("backgroundColor", contracts.json_value.str_value(c)), .None => () }
+    o.to_value()
+}
+
+pub fn state_to_json(state: TerminalOutputState) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("text", contracts.json_value.str_value(state.text))
+    o.append("pending", contracts.json_value.str_value(state.pending))
+    o.append("linePen", pen_to_json(state.line_pen))
+    o.append("truncated", std.json.Value.Bool { value: state.truncated })
+    o.to_value()
+}
+
+pub fn palettes_to_json() -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("dark", shared.test_support.str_list_value(terminal_palette_dark()))
+    o.append("light", shared.test_support.str_list_value(terminal_palette_light()))
+    o.to_value()
+}

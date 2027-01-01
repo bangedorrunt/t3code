@@ -1,0 +1,140 @@
+/// Revisioned query cache tests: ports the scenarios from state/revisionedQuery.test.ts.
+namespace client_runtime.query_cache
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn status_json(insertions: i64, head_sha: str) -> std.json.Value {
+    let files: str = if insertions > 0i64 { "[{\"path\":\"a.txt\",\"insertions\":${insertions},\"deletions\":0}]" } else { "[]" }
+    jv("{\"isRepo\":true,\"refName\":\"dev\",\"headSha\":\"${head_sha}\",\"workingTree\":{\"rootPath\":\"/repo\",\"files\":${files},\"insertions\":${insertions},\"deletions\":0}}")
+}
+
+priv fn opts(has_revision: bool, revision: Option<str>, detail: Option<str>, subscription: bool, waiting: bool) -> ReadOptions {
+    ReadOptions { has_revision, revision: revision.clone(), started_under: Option.None, detail: detail.clone(), subscription, waiting }
+}
+
+priv fn opts_started(has_revision: bool, revision: Option<str>, started_under: Option<str>) -> ReadOptions {
+    ReadOptions { has_revision, revision: revision.clone(), started_under: started_under.clone(), detail: Option.None, subscription: false, waiting: false }
+}
+
+test "rereads the Uncommitted list when Git status reports a commit no mutation made" {
+    let cache: QueryCache = QueryCache.new()
+    let key: str = "uncommitted"
+    let d1: str = client_runtime.state.working_tree_status_revision(status_json(1i64, "sha-a")) ?? ""
+    let d0: str = client_runtime.state.working_tree_status_revision(status_json(0i64, "sha-a")) ?? ""
+    let d0b: str = client_runtime.state.working_tree_status_revision(status_json(0i64, "sha-b")) ?? ""
+    // First read with revision null + detail: fresh fetch, no refetch.
+    let r1: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.None, Option.Some(d1.clone()), false, false), true)
+    assert r1.recorded_revision
+    assert r1.stale
+    assert r1.action is ReadAction.Return
+    QueryCache.begin_fetch(mut cache, key)
+    QueryCache.finish_fetch(mut cache, key, jv("\"read-1\""), true)
+    assert QueryCache.cached(cache, key)
+    // Same status read again does not refetch.
+    let r2: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.None, Option.Some(d1.clone()), false, false), true)
+    assert !r2.stale
+    assert r2.action is ReadAction.Return
+    // Status changed: cached + stale -> refresh.
+    let r3: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.None, Option.Some(d0.clone()), false, false), true)
+    assert r3.stale
+    assert r3.action is ReadAction.Refresh
+    QueryCache.finish_fetch(mut cache, key, jv("\"read-2\""), true)
+    // HEAD moved with the same totals.
+    let r4: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.None, Option.Some(d0b.clone()), false, false), true)
+    assert r4.stale
+    assert r4.action is ReadAction.Refresh
+    assert QueryCache.last_detail(cache, key) == Option.Some(Option.Some(d0b))
+}
+
+test "rereads a query cached under several layers when its workspace changed while closed" {
+    let cache: QueryCache = QueryCache.new()
+    let key: str = "layered"
+    let r1: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-1"), Option.None, false, false), true)
+    assert r1.action is ReadAction.Return
+    QueryCache.finish_fetch(mut cache, key, jv("1"), true)
+    let r2: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-2"), Option.None, false, false), true)
+    assert r2.stale
+    assert r2.action is ReadAction.Refresh
+    assert QueryCache.last_revision(cache, key) == Option.Some(Option.Some("mutation-2"))
+}
+
+test "restarts an overtaken read once, then lets it end and reads once more" {
+    let cache: QueryCache = QueryCache.new()
+    let key: str = "overtaken"
+    // First read (mutation-1) starts a fetch.
+    let r1: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-1"), Option.None, false, false), true)
+    assert r1.action is ReadAction.Return
+    QueryCache.begin_fetch(mut cache, key)
+    // One change does not wait for the read it overtook: restarts it once.
+    let r2: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-2"), Option.None, false, true), true)
+    assert r2.action is ReadAction.Refresh
+    assert QueryCache.overtaken(cache, key) is Overtaken.Restarted
+    QueryCache.begin_fetch(mut cache, key)
+    // Workspace keeps changing: owed until the running read ends, never restarted again.
+    let r3: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-2"), Option.Some("d1"), false, true), true)
+    assert r3.action is ReadAction.RefreshAfterEnd
+    assert QueryCache.overtaken(cache, key) is Overtaken.Owed
+    let r4: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-2"), Option.Some("d2"), false, true), true)
+    assert r4.action is ReadAction.RefreshAfterEnd
+    assert QueryCache.overtaken(cache, key) is Overtaken.Owed
+    // Read ends -> one follow-up read starts.
+    QueryCache.finish_fetch(mut cache, key, jv("\"read-2\""), true)
+    assert QueryCache.read_ended(mut cache, key)
+    assert QueryCache.overtaken(cache, key) is Overtaken.Restarted
+    QueryCache.begin_fetch(mut cache, key)
+    // Further changes while the follow-up runs are owed again.
+    let r5: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-2"), Option.Some("d1"), false, true), true)
+    assert r5.action is ReadAction.RefreshAfterEnd
+    QueryCache.finish_fetch(mut cache, key, jv("\"read-3\""), true)
+    assert QueryCache.read_ended(mut cache, key)
+    QueryCache.begin_fetch(mut cache, key)
+    QueryCache.finish_fetch(mut cache, key, jv("\"read-4\""), true)
+    assert !QueryCache.read_ended(mut cache, key)
+    // A mounted rebuild clears the completed restart marker.
+    QueryCache.rebuild(mut cache, key)
+    assert QueryCache.overtaken(cache, key) is Overtaken.None
+}
+
+test "a subscription is always waiting, so every change restarts it" {
+    let cache: QueryCache = QueryCache.new()
+    let key: str = "live"
+    let r0: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-1"), Option.None, true, false), true)
+    assert r0.action is ReadAction.Return
+    QueryCache.begin_fetch(mut cache, key)
+    QueryCache.finish_fetch(mut cache, key, jv("1"), true)
+    let r1: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-2"), Option.None, true, true), true)
+    assert r1.action is ReadAction.Refresh
+    QueryCache.begin_fetch(mut cache, key)
+    let r2: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("mutation-3"), Option.None, true, true), true)
+    assert r2.action is ReadAction.Refresh
+    assert !(QueryCache.overtaken(cache, key) is Overtaken.Owed)
+}
+
+test "first read before its status loads records a null detail and refetches when detail arrives" {
+    let cache: QueryCache = QueryCache.new()
+    let key: str = "before-status"
+    let r1: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("m1"), Option.None, false, false), true)
+    assert r1.action is ReadAction.Return
+    QueryCache.finish_fetch(mut cache, key, jv("1"), true)
+    assert QueryCache.last_detail(cache, key) == Option.Some(Option.None)
+    let r2: ReadDecision = QueryCache.read(mut cache, key, opts(true, Option.Some("m1"), Option.Some("detail"), false, false), true)
+    assert r2.stale
+    assert r2.action is ReadAction.Refresh
+}
+
+test "started_under records a fresh fetch's revision; failures are not cached; invalidate drops cache" {
+    let cache: QueryCache = QueryCache.new()
+    let key: str = "started"
+    let r1: ReadDecision = QueryCache.read(mut cache, key, opts_started(false, Option.None, Option.Some("m9")), true)
+    assert r1.action is ReadAction.Return
+    assert QueryCache.last_revision(cache, key) == Option.Some(Option.Some("m9"))
+    QueryCache.finish_fetch(mut cache, key, jv("1"), false)
+    assert !QueryCache.cached(cache, key)
+    QueryCache.finish_fetch(mut cache, key, jv("2"), true)
+    assert QueryCache.cached(cache, key)
+    QueryCache.invalidate(mut cache, key)
+    assert !QueryCache.cached(cache, key)
+    assert QueryCache.value(cache, key) is .None
+}

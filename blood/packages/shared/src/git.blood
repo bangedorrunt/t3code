@@ -1,0 +1,1418 @@
+namespace shared.git
+
+// Port of packages/shared/src/git.ts (pure helpers): branch naming, remote URL parsing and
+// normalization, Git config parsing, ref search folding, and VCS status merging.
+
+pub const WORKTREE_BRANCH_PREFIX: str = "t3"
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 0x41u8 && b <= 0x5au8 { b + 32u8 } else { b }
+}
+
+fn starts_with_ci(s: str, prefix: str) -> bool {
+    if prefix.len > s.len { return false }
+    let i: u64 = 0u64
+    while i < prefix.len {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn ends_with_ci(s: str, suffix: str) -> bool {
+    if suffix.len > s.len { return false }
+    let start: u64 = s.len - suffix.len
+    let i: u64 = 0u64
+    while i < suffix.len {
+        if ascii_lower_byte(s.byte(start + i)) != ascii_lower_byte(suffix.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn matches_ci(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len > s.len { return false }
+    let i: u64 = 0u64
+    while i < lit.len {
+        if ascii_lower_byte(s.byte(at + i)) != ascii_lower_byte(lit.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn eq_ci(a: str, b: str) -> bool {
+    if a.len != b.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn re_matches(pattern: str, text: str) -> bool {
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn is_git_ws_cp(cp: u32) -> bool {
+    cp == 0x20u32 || cp == 0x09u32 || cp == 0x0au32 || cp == 0x0du32 || cp == 0x0cu32 || cp == 0x0bu32
+}
+
+fn trim_git_ws_start(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len {
+        let cp: u32 = shared.text.scalar_at(s, i)
+        if !is_git_ws_cp(cp) { break }
+        i = i + shared.text.scalar_len_at(s, i)
+    }
+    if i == 0u64 { s.clone() } else { s[i..s.len].clone() }
+}
+
+fn strip_trailing_byte(s: str, ch: u8) -> str {
+    let end: u64 = s.len
+    while end > 0u64 && s.byte(end - 1u64) == ch { end = end - 1u64 }
+    if end == s.len { s.clone() } else { s[0u64..end].clone() }
+}
+
+fn strip_git_suffix(path: str) -> str {
+    if ends_with_ci(path.clone(), ".git") { path[0u64..path.len - 4u64].clone() } else { path }
+}
+
+fn collapse_runs(s: str, ch: u8) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == ch {
+            std.text.push(mut out, s[i..i + 1u64].clone())
+            while i < s.len && s.byte(i) == ch { i = i + 1u64 }
+        } else {
+            let len: u64 = shared.text.scalar_len_at(s, i)
+            std.text.push(mut out, s[i..i + len].clone())
+            i = i + len
+        }
+    }
+    out
+}
+
+fn is_edge_char(b: u8) -> bool {
+    b == 0x2fu8 || b == 0x5fu8 || b == 0x2du8
+}
+
+fn trim_edge_chars(s: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = s.len
+    while start < end && is_edge_char(s.byte(start)) { start = start + 1u64 }
+    while end > start && is_edge_char(s.byte(end - 1u64)) { end = end - 1u64 }
+    s[start..end].clone()
+}
+
+fn is_branch_fragment_char(b: u8) -> bool {
+    (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2fu8 || b == 0x5fu8 || b == 0x2du8
+}
+
+pub fn sanitize_branch_fragment(raw: str) -> str {
+    let folded: str = shared.path.fold_latin_diacritics(raw)
+    let trimmed: str = shared.text.js_trim(folded)
+    let lowered: str = shared.text.js_lowercase(trimmed)
+    let no_quotes: str = ""
+    let i: u64 = 0u64
+    while i < lowered.len {
+        let b: u8 = lowered.byte(i)
+        if b == 0x27u8 || b == 0x22u8 || b == 0x60u8 {
+            i = i + 1u64
+        } else {
+            let len: u64 = shared.text.scalar_len_at(lowered, i)
+            std.text.push(mut no_quotes, lowered[i..i + len].clone())
+            i = i + len
+        }
+    }
+    let replaced: str = ""
+    let j: u64 = 0u64
+    while j < no_quotes.len {
+        let b: u8 = no_quotes.byte(j)
+        if is_branch_fragment_char(b) {
+            std.text.push(mut replaced, no_quotes[j..j + 1u64].clone())
+            j = j + 1u64
+        } else {
+            let len: u64 = shared.text.scalar_len_at(no_quotes, j)
+            std.text.push(mut replaced, "-")
+            j = j + len
+            while j < no_quotes.len {
+                let nb: u8 = no_quotes.byte(j)
+                if is_branch_fragment_char(nb) { break }
+                j = j + shared.text.scalar_len_at(no_quotes, j)
+            }
+        }
+    }
+    let collapsed_slash: str = collapse_runs(replaced, 0x2fu8)
+    let collapsed_dash: str = collapse_runs(collapsed_slash, 0x2du8)
+    let trimmed_edges: str = trim_edge_chars(collapsed_dash)
+    let sliced: str = if trimmed_edges.len > 64u64 { trimmed_edges[0u64..64u64].clone() } else { trimmed_edges }
+    let stripped: str = ""
+    let end: u64 = sliced.len
+    let mut_index: u64 = end
+    while mut_index > 0u64 {
+        let b: u8 = sliced.byte(mut_index - 1u64)
+        if b == 0x2eu8 || b == 0x2fu8 || b == 0x5fu8 || b == 0x2du8 {
+            mut_index = mut_index - 1u64
+        } else {
+            break
+        }
+    }
+    std.text.push(mut stripped, sliced[0u64..mut_index].clone())
+    if stripped.len > 0u64 { stripped } else { "update".clone() }
+}
+
+fn static_prefix_part(part: str) -> str {
+    let folded: str = shared.path.fold_latin_diacritics(part)
+    let replaced: str = ""
+    let i: u64 = 0u64
+    while i < folded.len {
+        let b: u8 = folded.byte(i)
+        let allowed: bool = (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+            || (b >= 0x30u8 && b <= 0x39u8) || b == 0x5fu8 || b == 0x2du8
+        if allowed {
+            std.text.push(mut replaced, folded[i..i + 1u64].clone())
+            i = i + 1u64
+        } else {
+            std.text.push(mut replaced, "-")
+            i = i + shared.text.scalar_len_at(folded, i)
+            while i < folded.len {
+                let nb: u8 = folded.byte(i)
+                let nallowed: bool = (nb >= 0x41u8 && nb <= 0x5au8) || (nb >= 0x61u8 && nb <= 0x7au8)
+                    || (nb >= 0x30u8 && nb <= 0x39u8) || nb == 0x5fu8 || nb == 0x2du8
+                if nallowed { break }
+                i = i + shared.text.scalar_len_at(folded, i)
+            }
+        }
+    }
+    let collapsed: str = collapse_runs(replaced, 0x2du8)
+    let start: u64 = 0u64
+    let end: u64 = collapsed.len
+    while start < end && collapsed.byte(start) == 0x2du8 { start = start + 1u64 }
+    while end > start && collapsed.byte(end - 1u64) == 0x2du8 { end = end - 1u64 }
+    collapsed[start..end].clone()
+}
+
+fn naming_mode(naming: Option<std.json.Value>) -> Option<str> {
+    match naming {
+        .None => .None,
+        .Some(v) => contracts.json_value.get_str(v, "mode"),
+    }
+}
+
+pub fn format_generated_branch_name(raw: str, naming: Option<std.json.Value>) -> str {
+    let mode: Option<str> = naming_mode(naming.clone())
+    match mode.clone() {
+        .Some(m) => if m == "custom" { return shared.text.js_trim(raw) },
+        .None => (),
+    }
+    let no_curly: str = ""
+    let i: u64 = 0u64
+    while i < raw.len {
+        let cp: u32 = shared.text.scalar_at(raw, i)
+        let len: u64 = shared.text.scalar_len_at(raw, i)
+        if cp != 0x2018u32 && cp != 0x2019u32 {
+            std.text.push(mut no_curly, raw[i..i + len].clone())
+        }
+        i = i + len
+    }
+    let branch: str = sanitize_branch_fragment(no_curly)
+    let is_static: bool = match mode {
+        .Some(m) => m == "static",
+        .None => false,
+    }
+    if !is_static { return branch }
+    let prefix_raw: str = match naming {
+        .Some(v) => contracts.json_value.get_str(v, "prefix") ?? "".clone(),
+        .None => "".clone(),
+    }
+    let prefix_parts: Vec<str> = []
+    for part in shared.text.split_str(prefix_raw, "/") {
+        let cleaned: str = static_prefix_part(part)
+        if cleaned.len > 0u64 { prefix_parts.push(cleaned) }
+    }
+    let prefix: str = shared.text.join_str(prefix_parts, "/")
+    if prefix.len > 0u64 { "${prefix}/${branch}" } else { branch }
+}
+
+fn is_unicode_letter_scalar(c: str) -> bool {
+    re_matches(r#"^\p{L}$"#, c)
+}
+
+pub fn branch_name_from_title(title: str) -> Option<str> {
+    let folded: str = shared.path.fold_latin_diacritics(title)
+    let lowered: str = shared.text.js_lowercase(folded)
+    let letter_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lowered.len {
+        let len: u64 = shared.text.scalar_len_at(lowered, i)
+        let c: str = lowered[i..i + len].clone()
+        if is_unicode_letter_scalar(c.clone()) {
+            let cp: u32 = shared.text.scalar_at(lowered, i)
+            if cp < 0x61u32 || cp > 0x7au32 { return .None }
+            letter_count = letter_count + 1u64
+        }
+        i = i + len
+    }
+    if letter_count == 0u64 { return .None }
+    let generated: str = format_generated_branch_name(title, .None)
+    let name: str = std.text.replace(generated, "/", "-")
+    if name.len <= 40u64 { return .Some(name) }
+    let head: str = name[0u64..41u64].clone()
+    let last_dash: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < head.len {
+        if head.byte(k) == 0x2du8 { last_dash = .Some(k) }
+        k = k + 1u64
+    }
+    let trimmed: str = match last_dash {
+        .Some(at) => head[0u64..at].clone(),
+        .None => head,
+    }
+    if trimmed.len > 40u64 { .Some(trimmed[0u64..40u64].clone()) } else { .Some(trimmed) }
+}
+
+pub fn sanitize_feature_branch_name(raw: str) -> str {
+    let sanitized: str = format_generated_branch_name(raw, .None)
+    if std.text.contains(sanitized.clone(), "/") { sanitized } else { "feature/${sanitized}" }
+}
+
+fn vec_contains(items: Vec<str>, needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+pub fn resolve_branch_name_suffix(existing_refs: Vec<str>, base: str, is_leaf: bool) -> str {
+    let nested: Vec<str> = []
+    if is_leaf {
+        for ref_name in existing_refs.clone() {
+            if std.text.starts_with(ref_name.clone(), base.clone()) {
+                let slash: Option<u64> = find_byte(ref_name.clone(), base.len, 0x2fu8)
+                match slash {
+                    .Some(at) => nested.push(ref_name[0u64..at].clone()),
+                    .None => (),
+                }
+            }
+        }
+    }
+    let candidate: str = base.clone()
+    let suffix: i64 = 2i64
+    while vec_contains(existing_refs.clone(), candidate.clone()) || (is_leaf && vec_contains(nested.clone(), candidate.clone())) {
+        candidate = "${base}-${suffix}"
+        suffix = suffix + 1i64
+    }
+    candidate
+}
+
+fn find_byte(s: str, from: u64, target: u8) -> Option<u64> {
+    let i: u64 = from
+    while i < s.len {
+        if s.byte(i) == target { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn resolve_auto_feature_branch_name(existing_branch_names: Vec<str>, preferred_branch: Option<str>) -> str {
+    let preferred: Option<str> = match preferred_branch {
+        .Some(p) => .Some(shared.text.js_trim(p)),
+        .None => .None,
+    }
+    let base_input: str = match preferred {
+        .Some(p) => if p.len > 0u64 { p } else { "feature/update".clone() },
+        .None => "feature/update".clone(),
+    }
+    let resolved_base: str = sanitize_feature_branch_name(base_input)
+    let existing_refs: Vec<str> = []
+    for name in existing_branch_names {
+        existing_refs.push(shared.text.js_lowercase(name))
+    }
+    let parts: Vec<str> = shared.text.split_str(resolved_base, "/")
+    let resolved: str = ""
+    let index: u64 = 0u64
+    while index < parts.len() {
+        let part: str = parts[index].clone()
+        let base: str = if resolved != "" { "${resolved}/${part}" } else { part }
+        resolved = resolve_branch_name_suffix(existing_refs.clone(), base, index == parts.len() - 1u64)
+        index = index + 1u64
+    }
+    resolved
+}
+
+pub fn derive_local_branch_name_from_remote_ref(branch_name: str, remote_name: Option<str>) -> str {
+    match remote_name {
+        .Some(remote) => {
+            if remote != "" && branch_name.starts_with("${remote}/") {
+                return branch_name[remote.len + 1u64..branch_name.len].clone()
+            }
+        },
+        .None => (),
+    }
+    match find_byte(branch_name.clone(), 0u64, 0x2fu8) {
+        .Some(at) => {
+            if at == 0u64 || at == branch_name.len - 1u64 { branch_name } else { branch_name[at + 1u64..branch_name.len].clone() }
+        },
+        .None => branch_name,
+    }
+}
+
+pub fn build_temporary_worktree_branch_name_hex(hex: str) -> str {
+    let lowered: str = shared.text.js_lowercase(hex)
+    let token: str = ""
+    let i: u64 = 0u64
+    while i < lowered.len && token.len < 8u64 {
+        let b: u8 = lowered.byte(i)
+        let is_hex: bool = (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8)
+        if is_hex { std.text.push(mut token, lowered[i..i + 1u64].clone()) }
+        i = i + 1u64
+    }
+    "${WORKTREE_BRANCH_PREFIX}/${token}"
+}
+
+pub fn flatten_temporary_worktree_branch_name(ref_name: str) -> str {
+    let trimmed: str = shared.text.js_trim(ref_name)
+    let normalized: str = shared.text.js_lowercase(trimmed)
+    let token_start: u64 = 0u64
+    let unit: u64 = 0u64
+    let i: u64 = 0u64
+    while i < normalized.len {
+        let cp: u32 = shared.text.scalar_at(normalized, i)
+        let units: u64 = if cp > 0xffffu32 { 2u64 } else { 1u64 }
+        if cp == 0x2du32 || cp == 0x2fu32 {
+            token_start = unit + 1u64
+            break
+        }
+        unit = unit + units
+        i = i + shared.text.scalar_len_at(normalized, i)
+    }
+    let token: str = shared.text.js_slice_utf16(normalized, token_start, token_start + 8u64)
+    "${WORKTREE_BRANCH_PREFIX}-${token}"
+}
+
+pub fn sanitize_new_ref_name(raw_name: str) -> str {
+    let trimmed: str = contracts.base_schemas.trim_ascii_whitespace(raw_name)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < trimmed.len {
+        let cp: u32 = shared.text.scalar_at(trimmed, i)
+        if is_git_ws_cp(cp) {
+            std.text.push(mut out, "-")
+            while i < trimmed.len {
+                let wcp: u32 = shared.text.scalar_at(trimmed, i)
+                if !is_git_ws_cp(wcp) { break }
+                i = i + shared.text.scalar_len_at(trimmed, i)
+            }
+        } else {
+            let len: u64 = shared.text.scalar_len_at(trimmed, i)
+            std.text.push(mut out, trimmed[i..i + len].clone())
+            i = i + len
+        }
+    }
+    out
+}
+
+pub fn is_temporary_worktree_branch(ref_name: str) -> bool {
+    let trimmed: str = contracts.base_schemas.trim_ascii_whitespace(ref_name)
+    let lowered: str = shared.text.js_lowercase(trimmed)
+    re_matches(
+        r#"^(?:t3[-/][0-9a-f]{8}|t3code(?:[-/][0-9a-f]{8}|/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}))$"#,
+        lowered,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Remote URLs and repository paths
+// ---------------------------------------------------------------------------
+
+fn is_hex_byte(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8) || (b >= 0x41u8 && b <= 0x46u8)
+}
+
+fn replace_invalid_percent_escapes(segment: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < segment.len {
+        if segment.byte(i) == 0x25u8 {
+            let ok: bool = i + 2u64 < segment.len && is_hex_byte(segment.byte(i + 1u64)) && is_hex_byte(segment.byte(i + 2u64))
+            if ok {
+                std.text.push(mut out, "%")
+                i = i + 1u64
+            } else {
+                std.text.push(mut out, "%25")
+                i = i + 1u64
+            }
+        } else {
+            let len: u64 = shared.text.scalar_len_at(segment, i)
+            std.text.push(mut out, segment[i..i + len].clone())
+            i = i + len
+        }
+    }
+    out
+}
+
+pub fn canonical_path_segment(segment: str) -> str {
+    let fixed: str = replace_invalid_percent_escapes(segment.clone())
+    match shared.text.js_decode_uri_component(fixed) {
+        .Some(decoded) => {
+            let lowered: str = shared.text.js_lowercase(decoded)
+            let encoded: str = shared.text.js_encode_uri_component(lowered)
+            shared.text.js_lowercase(encoded)
+        },
+        .None => shared.text.js_lowercase(segment),
+    }
+}
+
+pub fn canonical_repository_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for segment in shared.text.split_str(path, "/") {
+        parts.push(canonical_path_segment(segment))
+    }
+    shared.text.join_str(parts, "/")
+}
+
+pub fn canonical_scp_repository_path(host: str, path: str) -> str {
+    let azure_v3: bool = (host == "ssh.dev.azure.com" || host == "vs-ssh.visualstudio.com") && path.starts_with("v3/")
+    let input: str = if azure_v3 { path } else { std.text.replace(path, "%", "%25") }
+    canonical_repository_path(input)
+}
+
+/// Matches Git's `<helper>::<address>` remote form; returns (helper, address).
+fn git_remote_helper(value: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < value.len {
+        let cp: u32 = shared.text.scalar_at(value, i)
+        if !shared.text.is_js_whitespace(cp) { break }
+        i = i + shared.text.scalar_len_at(value, i)
+    }
+    let start: u64 = i
+    if i >= value.len { return .None }
+    let b0: u8 = value.byte(i)
+    if !((b0 >= 0x41u8 && b0 <= 0x5au8) || (b0 >= 0x61u8 && b0 <= 0x7au8)) { return .None }
+    i = i + 1u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        let ok: bool = (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8)
+            || b == 0x2bu8 || b == 0x2du8 || b == 0x2eu8
+        if !ok { break }
+        i = i + 1u64
+    }
+    if i + 1u64 >= value.len { return .None }
+    if value.byte(i) != 0x3au8 || value.byte(i + 1u64) != 0x3au8 { return .None }
+    .Some((value[start..i].clone(), value[i + 2u64..value.len].clone()))
+}
+
+fn is_sep_token(s: str, at: u64) -> bool {
+    if at < s.len && s.byte(at) == 0x2fu8 { return true }
+    matches_ci(s, at, "%2f")
+}
+
+pub fn decode_git_remote_path_separators(remote: str) -> str {
+    let prefix_len: u64 = 0u64
+    let scheme_len: u64 = if starts_with_ci(remote.clone(), "ssh://") { 6u64 }
+        else if starts_with_ci(remote.clone(), "git://") { 6u64 }
+        else { 0u64 }
+    if scheme_len > 0u64 {
+        let mut_end: u64 = scheme_len
+        while mut_end < remote.len && remote.byte(mut_end) != 0x2fu8 { mut_end = mut_end + 1u64 }
+        if mut_end > scheme_len { prefix_len = mut_end }
+    }
+    if prefix_len == 0u64 { return remote.clone() }
+    let prefix: str = remote[0u64..prefix_len].clone()
+    let out: str = prefix.clone()
+    let i: u64 = prefix_len
+    while i < remote.len {
+        if is_sep_token(remote.clone(), i) {
+            let j: u64 = i
+            while j < remote.len {
+                if j < remote.len && remote.byte(j) == 0x2fu8 {
+                    j = j + 1u64
+                } else if matches_ci(remote.clone(), j, "%2f") {
+                    j = j + 3u64
+                } else {
+                    break
+                }
+            }
+            std.text.push(mut out, "/")
+            i = j
+        } else {
+            let len: u64 = shared.text.scalar_len_at(remote, i)
+            std.text.push(mut out, remote[i..i + len].clone())
+            i = i + len
+        }
+    }
+    out
+}
+
+fn normalize_remote_for_parsing(value: str) -> str {
+    let trimmed: str = shared.text.js_trim(value)
+    let decoded: str = decode_git_remote_path_separators(trimmed)
+    let no_slash: str = strip_trailing_byte(decoded, 0x2fu8)
+    let remote: str = shared.text.js_lowercase(no_slash)
+    if remote.starts_with("ssh://") || remote.starts_with("git://") {
+        std.text.replace(remote, "#", "%23")
+    } else {
+        remote
+    }
+}
+
+fn has_non_ascii(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) >= 0x80u8 { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn ascii_host(host: str) -> str {
+    match shared.text.js_decode_uri_component(host.clone()) {
+        .None => host,
+        .Some(decoded) => {
+            if !has_non_ascii(decoded.clone()) { return host.clone() }
+            let parsed: Option<std.url.Url> = try { .Some(std.url.parse("https://${decoded}")?) } catch { std.Malformed { .. } => .None }
+            match parsed {
+                .Some(u) => u.host.clone(),
+                .None => host,
+            }
+        },
+    }
+}
+
+pub struct RemoteRepository {
+    pub host: str,
+    pub path: str,
+}
+
+fn is_drive_prefix(s: str) -> bool {
+    if s.len < 2u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    let letter: bool = (b0 >= 0x41u8 && b0 <= 0x5au8) || (b0 >= 0x61u8 && b0 <= 0x7au8)
+    letter && s.byte(1u64) == 0x3au8
+}
+
+fn starts_with_url_scheme(s: str) -> bool {
+    starts_with_ci(s.clone(), "ssh://") || starts_with_ci(s.clone(), "http://") || starts_with_ci(s.clone(), "https://")
+        || starts_with_ci(s, "git://")
+}
+
+fn is_scp_path_allowed(cp: u32) -> bool {
+    cp != 0x2fu32 && (!shared.text.is_js_whitespace(cp) || cp == 0x20u32)
+}
+
+fn is_scp_host_bracket_char(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8) || (b >= 0x41u8 && b <= 0x46u8) || b == 0x3au8 || b == 0x2eu8
+}
+
+fn is_scp_userinfo_first(cp: u32) -> bool {
+    cp != 0x2du32 && cp != 0x40u32 && cp != 0x2fu32 && cp != 0x5cu32 && cp != 0x3au32 && !shared.text.is_js_whitespace(cp)
+}
+
+fn is_scp_userinfo_char(cp: u32) -> bool {
+    cp != 0x2fu32 && cp != 0x5cu32 && cp != 0x3au32 && !shared.text.is_js_whitespace(cp)
+}
+
+/// Matches the SCP-style `[user@]host:path` form; returns (host, path).
+fn parse_scp_host_and_path(s: str) -> Option<(str, str)> {
+    let host_start: u64 = 0u64
+    let at: Option<u64> = last_byte(s.clone(), 0x40u8)
+    match at {
+        .Some(at_index) => {
+            if at_index == 0u64 { return .None }
+            let first_cp: u32 = shared.text.scalar_at(s, 0u64)
+            if !is_scp_userinfo_first(first_cp) { return .None }
+            let j: u64 = shared.text.scalar_len_at(s, 0u64)
+            while j < at_index {
+                let cp: u32 = shared.text.scalar_at(s, j)
+                if !is_scp_userinfo_char(cp) { return .None }
+                j = j + shared.text.scalar_len_at(s, j)
+            }
+            host_start = at_index + 1u64
+        },
+        .None => (),
+    }
+    let host: str = ""
+    let after_host: u64 = 0u64
+    if host_start < s.len && s.byte(host_start) == 0x5bu8 {
+        let close: Option<u64> = find_byte(s.clone(), host_start + 1u64, 0x5du8)
+        let close_at: u64 = match close {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if close_at == host_start + 1u64 { return .None }
+        let k: u64 = host_start + 1u64
+        while k < close_at {
+            if !is_scp_host_bracket_char(s.byte(k)) { return .None }
+            k = k + 1u64
+        }
+        host = s[host_start..close_at + 1u64].clone()
+        after_host = close_at + 1u64
+    } else {
+        let k: u64 = host_start
+        while k < s.len {
+            let cp: u32 = shared.text.scalar_at(s, k)
+            if cp == 0x40u32 || cp == 0x3au32 || cp == 0x2fu32 || cp == 0x5cu32 || cp == 0x5bu32 || cp == 0x5du32
+                || shared.text.is_js_whitespace(cp) {
+                break
+            }
+            k = k + shared.text.scalar_len_at(s, k)
+        }
+        if k == host_start { return .None }
+        host = s[host_start..k].clone()
+        after_host = k
+    }
+    if after_host >= s.len || s.byte(after_host) != 0x3au8 { return .None }
+    let mut_path_start: u64 = after_host + 1u64
+    if mut_path_start < s.len && s.byte(mut_path_start) == 0x2fu8 { mut_path_start = mut_path_start + 1u64 }
+    if mut_path_start >= s.len { return .None }
+    // Path grammar: allowed+ ( "/"+ allowed+ )+
+    let i: u64 = mut_path_start
+    let mut_i: u64 = i
+    let mut_count: u64 = 0u64
+    while mut_i < s.len {
+        let cp: u32 = shared.text.scalar_at(s, mut_i)
+        if !is_scp_path_allowed(cp) { break }
+        mut_i = mut_i + shared.text.scalar_len_at(s, mut_i)
+        mut_count = mut_count + 1u64
+    }
+    if mut_count == 0u64 { return .None }
+    let mut_pos: u64 = mut_i
+    let mut_slashes: u64 = 0u64
+    while mut_pos < s.len {
+        if s.byte(mut_pos) != 0x2fu8 { return .None }
+        while mut_pos < s.len && s.byte(mut_pos) == 0x2fu8 { mut_pos = mut_pos + 1u64 }
+        let seg_start: u64 = mut_pos
+        while mut_pos < s.len {
+            let cp: u32 = shared.text.scalar_at(s, mut_pos)
+            if !is_scp_path_allowed(cp) { break }
+            mut_pos = mut_pos + shared.text.scalar_len_at(s, mut_pos)
+        }
+        if mut_pos == seg_start { return .None }
+        mut_slashes = mut_slashes + 1u64
+    }
+    if mut_slashes == 0u64 { return .None }
+    .Some((host, s[mut_path_start..s.len].clone()))
+}
+
+fn last_byte(s: str, target: u8) -> Option<u64> {
+    let i: u64 = s.len
+    while i > 0u64 {
+        if s.byte(i - 1u64) == target { return .Some(i - 1u64) }
+        i = i - 1u64
+    }
+    .None
+}
+
+pub fn parse_git_remote_repository(value: str, keep_git_suffix: bool) -> Option<RemoteRepository> {
+    match git_remote_helper(value.clone()) {
+        .Some(_) => return .None,
+        .None => (),
+    }
+    let normalized: str = normalize_remote_for_parsing(value)
+    if starts_with_url_scheme(normalized.clone()) {
+        let parsed: Option<std.url.Url> = try { .Some(std.url.parse(normalized.clone())?) } catch { std.Malformed { .. } => .None }
+        match parsed {
+            .None => return .None,
+            .Some(url) => {
+                let pathname: str = strip_trailing_byte(url.path.clone(), 0x2fu8)
+                let canonical: str = canonical_repository_path(pathname)
+                let raw_segments: Vec<str> = shared.text.split_str(canonical, "/")
+                let segments: Vec<str> = []
+                for seg in raw_segments {
+                    if seg.len > 0u64 { segments.push(seg.clone()) }
+                }
+                if url.host.len > 0u64 && segments.len() > 1u64 {
+                    let joined: str = shared.text.join_str(segments, "/")
+                    let dropped: str = if keep_git_suffix { joined } else { strip_git_suffix(joined) }
+                    let path: str = strip_trailing_byte(dropped, 0x2fu8)
+                    return .Some(RemoteRepository { host: ascii_host(url.host.clone()), path: path })
+                }
+            },
+        }
+    }
+    if is_drive_prefix(normalized.clone()) { return .None }
+    let scp: Option<(str, str)> = parse_scp_host_and_path(normalized)
+    let (scp_host, scp_path): (str, str) = match scp {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let collapsed: str = collapse_runs(scp_path, 0x2fu8)
+    let canonical: str = canonical_scp_repository_path(scp_host.clone(), collapsed)
+    let dropped: str = if keep_git_suffix { canonical } else { strip_git_suffix(canonical) }
+    let path: str = strip_trailing_byte(dropped, 0x2fu8)
+    if !scp_host.starts_with("[") {
+        return .Some(RemoteRepository { host: ascii_host(scp_host), path: path })
+    }
+    let parsed_v6: Option<std.url.Url> = try { .Some(std.url.parse("ssh://${scp_host}")?) } catch { std.Malformed { .. } => .None }
+    match parsed_v6 {
+        .Some(u) => .Some(RemoteRepository { host: u.host.clone(), path: path }),
+        .None => .None,
+    }
+}
+
+fn match_scheme_url_parts(remote: str) -> Option<(str, str, str)> {
+    if remote.len == 0u64 { return .None }
+    let b0: u8 = remote.byte(0u64)
+    if b0 < 0x61u8 || b0 > 0x7au8 { return .None }
+    let i: u64 = 1u64
+    while i < remote.len {
+        let b: u8 = remote.byte(i)
+        let ok: bool = (b >= 0x61u8 && b <= 0x7au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2bu8 || b == 0x2du8 || b == 0x2eu8
+        if !ok { break }
+        i = i + 1u64
+    }
+    if i + 2u64 >= remote.len { return .None }
+    if remote.byte(i) != 0x3au8 || remote.byte(i + 1u64) != 0x2fu8 || remote.byte(i + 2u64) != 0x2fu8 { return .None }
+    let scheme: str = remote[0u64..i].clone()
+    let pos: u64 = i + 3u64
+    let boundary: u64 = first_of_qhash_slash(remote.clone(), pos)
+    let segment: str = remote[pos..boundary].clone()
+    let last_at: Option<u64> = last_byte(segment.clone(), 0x40u8)
+    let userinfo: str = ""
+    let rest_start: u64 = pos
+    match last_at {
+        .Some(at) => {
+            userinfo = segment[0u64..at].clone()
+            rest_start = pos + at + 1u64
+        },
+        .None => (),
+    }
+    let rest_end: u64 = first_of_qhash(remote.clone(), rest_start)
+    .Some((scheme, userinfo, remote[rest_start..rest_end].clone()))
+}
+
+fn first_of_qhash_slash(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 0x2fu8 || b == 0x3fu8 || b == 0x23u8 { return i }
+        i = i + 1u64
+    }
+    s.len
+}
+
+fn first_of_qhash(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 0x3fu8 || b == 0x23u8 { return i }
+        i = i + 1u64
+    }
+    s.len
+}
+
+pub fn normalize_git_remote_url(value: str) -> str {
+    match git_remote_helper(value.clone()) {
+        .Some((name, rest)) => return "${shared.text.js_lowercase(name)}::${normalize_git_remote_url(rest)}",
+        .None => (),
+    }
+    match parse_git_remote_repository(value.clone(), false) {
+        .Some(repo) => return "${repo.host}/${repo.path}",
+        .None => (),
+    }
+    let remote: str = normalize_remote_for_parsing(value)
+    match match_scheme_url_parts(remote.clone()) {
+        .None => strip_git_suffix(remote),
+        .Some((scheme, userinfo, rest)) => {
+            let colon: Option<u64> = find_byte(userinfo.clone(), 0u64, 0x3au8)
+            let user: str = match colon {
+                .Some(at) => userinfo[0u64..at].clone(),
+                .None => userinfo,
+            }
+            let auth: str = if scheme == "ssh" && user != "" { "${user}@" } else { "".clone() }
+            let rebuilt: str = "${scheme}://${auth}${rest}"
+            let normalized: str = normalize_remote_for_parsing(rebuilt)
+            strip_trailing_byte(strip_git_suffix(normalized), 0x2fu8)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Git config parsing
+// ---------------------------------------------------------------------------
+
+fn strip_one_bom(s: str) -> str {
+    if s.starts_with("\u{feff}") { s[3u64..s.len].clone() } else { s.clone() }
+}
+
+fn git_config_lines(config_text: str) -> Vec<str> {
+    let text: str = strip_one_bom(config_text)
+    let raw_lines: Vec<str> = shared.text.split_str(text, "\n")
+    let lines: Vec<str> = []
+    for raw in raw_lines {
+        if raw.ends_with("\r") {
+            lines.push(raw[0u64..raw.len - 1u64].clone())
+        } else {
+            lines.push(raw.clone())
+        }
+    }
+    let out: Vec<str> = []
+    let pending: str = ""
+    let quoted: bool = false
+    for line in lines {
+        let continued: bool = false
+        if line.ends_with("\\") || pending.len > 0u64 {
+            let i: u64 = 0u64
+            let scanning: bool = true
+            while i < line.len && scanning {
+                let b: u8 = line.byte(i)
+                if b == 0x5cu8 {
+                    if i + 1u64 < line.len {
+                        i = i + 1u64 + shared.text.scalar_len_at(line, i + 1u64)
+                    } else {
+                        continued = true
+                        i = i + 1u64
+                    }
+                } else if b == 0x22u8 {
+                    quoted = !quoted
+                    i = i + 1u64
+                } else if b == 0x23u8 || b == 0x3bu8 {
+                    if !quoted { scanning = false } else { i = i + 1u64 }
+                } else {
+                    i = i + shared.text.scalar_len_at(line, i)
+                }
+            }
+        }
+        if continued {
+            pending = "${pending}${line[0u64..line.len - 1u64].clone()}"
+            continue
+        }
+        if !quoted {
+            out.push("${pending}${line}")
+        }
+        pending = ""
+        quoted = false
+    }
+    if pending.len > 0u64 && !quoted { out.push(pending) }
+    out
+}
+
+fn parse_git_config_value(raw: str) -> str {
+    let out: str = ""
+    let pending_spaces: u64 = 0u64
+    let quoted: bool = false
+    let i: u64 = 0u64
+    while i < raw.len {
+        let cp: u32 = shared.text.scalar_at(raw, i)
+        let len: u64 = shared.text.scalar_len_at(raw, i)
+        if !quoted && is_git_ws_cp(cp) {
+            if out.len > 0u64 { pending_spaces = pending_spaces + 1u64 }
+            i = i + len
+            continue
+        }
+        if !quoted && (cp == 0x23u32 || cp == 0x3bu32) { break }
+        if pending_spaces > 0u64 {
+            for _ in 0..pending_spaces { std.text.push(mut out, " ") }
+            pending_spaces = 0u64
+        }
+        if cp == 0x5cu32 && i + len < raw.len {
+            let ncp: u32 = shared.text.scalar_at(raw, i + len)
+            let nlen: u64 = shared.text.scalar_len_at(raw, i + len)
+            let escaped: u32 = if ncp == 0x74u32 { 0x09u32 }
+                else if ncp == 0x6eu32 { 0x0au32 }
+                else if ncp == 0x62u32 { 0x08u32 }
+                else { ncp }
+            std.text.push_scalar(mut out, escaped)
+            i = i + len + nlen
+            continue
+        }
+        if cp == 0x22u32 {
+            quoted = !quoted
+            i = i + len
+            continue
+        }
+        std.text.push(mut out, raw[i..i + len].clone())
+        i = i + len
+    }
+    out
+}
+
+fn is_hex_lower(b: u8) -> bool {
+    (b >= 0x30u8 && b <= 0x39u8) || (b >= 0x61u8 && b <= 0x66u8)
+}
+
+fn parse_radix_f64(digits: str, radix: f64) -> f64 {
+    let value: f64 = 0.0
+    let i: u64 = 0u64
+    while i < digits.len {
+        let b: u8 = digits.byte(i)
+        let d: u32 = if b >= 0x30u8 && b <= 0x39u8 { (b - 0x30u8).to_u32() } else { (b - 0x61u8 + 10u8).to_u32() }
+        value = value * radix + d.to_f64()
+        i = i + 1u64
+    }
+    value
+}
+
+fn is_true_git_config_value(value: str) -> bool {
+    if value == "true" || value == "yes" || value == "on" { return true }
+    let s: str = trim_git_ws_start(value)
+    if s.len == 0u64 { return false }
+    let i: u64 = 0u64
+    let sign: f64 = 1.0
+    if s.byte(i) == 0x2bu8 || s.byte(i) == 0x2du8 {
+        if s.byte(i) == 0x2du8 { sign = -1.0 }
+        i = i + 1u64
+    }
+    if i >= s.len { return false }
+    let magnitude: f64 = 0.0
+    if i + 1u64 < s.len && s.byte(i) == 0x30u8 && s.byte(i + 1u64) == 0x78u8 {
+        i = i + 2u64
+        let start: u64 = i
+        while i < s.len && is_hex_lower(s.byte(i)) { i = i + 1u64 }
+        if i == start { return false }
+        magnitude = parse_radix_f64(s[start..i].clone(), 16.0)
+    } else if s.byte(i) == 0x30u8 {
+        let start: u64 = i
+        i = i + 1u64
+        while i < s.len && s.byte(i) >= 0x30u8 && s.byte(i) <= 0x37u8 { i = i + 1u64 }
+        magnitude = parse_radix_f64(s[start..i].clone(), 8.0)
+    } else if s.byte(i) >= 0x31u8 && s.byte(i) <= 0x39u8 {
+        let start: u64 = i
+        i = i + 1u64
+        while i < s.len && s.byte(i) >= 0x30u8 && s.byte(i) <= 0x39u8 { i = i + 1u64 }
+        magnitude = parse_radix_f64(s[start..i].clone(), 10.0)
+    } else {
+        return false
+    }
+    let scale: f64 = 1.0
+    if i < s.len {
+        let c: u8 = s.byte(i)
+        if c == 0x6bu8 { scale = 1024.0; i = i + 1u64 }
+        else if c == 0x6du8 { scale = 1048576.0; i = i + 1u64 }
+        else if c == 0x67u8 { scale = 1073741824.0; i = i + 1u64 }
+        else { return false }
+    }
+    if i != s.len { return false }
+    let number: f64 = magnitude * scale * sign
+    number != 0.0 && number >= -2147483648.0 && number <= 2147483647.0
+}
+
+fn match_section_header(line: str) -> Option<(str, str)> {
+    if line.len == 0u64 || line.byte(0u64) != 0x5bu8 { return .None }
+    let close: Option<u64> = find_byte(line.clone(), 1u64, 0x5du8)
+    let close_at: u64 = match close {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let inside: str = line[1u64..close_at].clone()
+    .Some((shared.text.js_trim(inside), line[close_at + 1u64..line.len].clone()))
+}
+
+/// `Some(None)` for a bare line with no value, `Some(Some(raw))` for `bare = raw`.
+fn match_bare_line(line: str) -> Option<Option<str>> {
+    if line.len < 4u64 { return .None }
+    if !matches_ci(line.clone(), 0u64, "bare") { return .None }
+    let i: u64 = 4u64
+    let mut_pos: u64 = i
+    while mut_pos < line.len {
+        let cp: u32 = shared.text.scalar_at(line, mut_pos)
+        if !shared.text.is_js_whitespace(cp) { break }
+        mut_pos = mut_pos + shared.text.scalar_len_at(line, mut_pos)
+    }
+    if mut_pos >= line.len { return .Some(.None) }
+    let b: u8 = line.byte(mut_pos)
+    if b == 0x3du8 { return .Some(.Some(line[mut_pos + 1u64..line.len].clone())) }
+    if b == 0x23u8 || b == 0x3bu8 { return .Some(.None) }
+    .None
+}
+
+pub fn is_bare_git_config(config_text: str) -> bool {
+    let in_core: bool = false
+    let bare: bool = false
+    for raw_line in git_config_lines(config_text) {
+        let mut_line: str = shared.text.js_trim(raw_line)
+        match match_section_header(mut_line.clone()) {
+            .Some((name, rest)) => {
+                in_core = shared.text.js_lowercase(name) == "core"
+                mut_line = shared.text.js_trim(rest)
+            },
+            .None => (),
+        }
+        if !in_core { continue }
+        match match_bare_line(mut_line) {
+            .Some(value_opt) => {
+                let value: str = match value_opt {
+                    .Some(raw) => shared.text.js_lowercase(parse_git_config_value(raw)),
+                    .None => "true".clone(),
+                }
+                bare = is_true_git_config_value(value)
+            },
+            .None => (),
+        }
+    }
+    bare
+}
+
+fn is_line_terminator_cp(cp: u32) -> bool {
+    cp == 0x0au32 || cp == 0x0du32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+fn unescape_git_quoted(content: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < content.len {
+        let cp: u32 = shared.text.scalar_at(content, i)
+        let len: u64 = shared.text.scalar_len_at(content, i)
+        if cp == 0x5cu32 && i + len < content.len {
+            let ncp: u32 = shared.text.scalar_at(content, i + len)
+            if !is_line_terminator_cp(ncp) {
+                let nlen: u64 = shared.text.scalar_len_at(content, i + len)
+                std.text.push(mut out, content[i + len..i + len + nlen].clone())
+                i = i + len + nlen
+                continue
+            }
+        }
+        std.text.push(mut out, content[i..i + len].clone())
+        i = i + len
+    }
+    out
+}
+
+fn skip_js_ws_pos(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len {
+        let cp: u32 = shared.text.scalar_at(s, i)
+        if !shared.text.is_js_whitespace(cp) { break }
+        i = i + shared.text.scalar_len_at(s, i)
+    }
+    i
+}
+
+/// Matches `[remote "..."]` / `[remote.section]` headers; returns (section, rest).
+fn match_remote_header(line: str) -> Option<(str, str)> {
+    if line.len == 0u64 || line.byte(0u64) != 0x5bu8 { return .None }
+    let i: u64 = skip_js_ws_pos(line.clone(), 1u64)
+    if !matches_ci(line.clone(), i, "remote") { return .None }
+    let after: u64 = i + 6u64
+    if after < line.len && shared.text.is_js_whitespace(shared.text.scalar_at(line, after)) {
+        let q: u64 = skip_js_ws_pos(line.clone(), after)
+        if q >= line.len || line.byte(q) != 0x22u8 { return .None }
+        let content: str = ""
+        let k: u64 = q + 1u64
+        let closed: bool = false
+        while k < line.len {
+            let b: u8 = line.byte(k)
+            if b == 0x5cu8 {
+                if k + 1u64 >= line.len { return .None }
+                let nlen: u64 = shared.text.scalar_len_at(line, k + 1u64)
+                std.text.push(mut content, line[k..k + 1u64 + nlen].clone())
+                k = k + 1u64 + nlen
+            } else if b == 0x22u8 {
+                closed = true
+                k = k + 1u64
+                break
+            } else {
+                let len: u64 = shared.text.scalar_len_at(line, k)
+                std.text.push(mut content, line[k..k + len].clone())
+                k = k + len
+            }
+        }
+        if !closed || content.len == 0u64 { return .None }
+        let close: u64 = skip_js_ws_pos(line.clone(), k)
+        if close >= line.len || line.byte(close) != 0x5du8 { return .None }
+        return .Some((unescape_git_quoted(content), line[close + 1u64..line.len].clone()))
+    }
+    if after < line.len && line.byte(after) == 0x2eu8 {
+        let start: u64 = after + 1u64
+        let k: u64 = start
+        while k < line.len {
+            let cp: u32 = shared.text.scalar_at(line, k)
+            if cp == 0x5du32 || shared.text.is_js_whitespace(cp) { break }
+            k = k + shared.text.scalar_len_at(line, k)
+        }
+        if k == start { return .None }
+        let section_raw: str = line[start..k].clone()
+        let close: u64 = skip_js_ws_pos(line.clone(), k)
+        if close >= line.len || line.byte(close) != 0x5du8 { return .None }
+        return .Some((shared.text.js_lowercase(section_raw), line[close + 1u64..line.len].clone()))
+    }
+    .None
+}
+
+fn match_url_line(line: str) -> Option<str> {
+    if line.len < 4u64 { return .None }
+    if !matches_ci(line.clone(), 0u64, "url") { return .None }
+    let i: u64 = skip_js_ws_pos(line.clone(), 3u64)
+    if i < line.len && line.byte(i) == 0x3du8 {
+        return .Some(line[i + 1u64..line.len].clone())
+    }
+    .None
+}
+
+fn is_empty_url_value(raw: str) -> bool {
+    let i: u64 = 0u64
+    let pos: u64 = i
+    let scanning: bool = true
+    while pos < raw.len && scanning {
+        let b: u8 = raw.byte(pos)
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0du8 {
+            pos = pos + 1u64
+        } else if b == 0x22u8 && pos + 1u64 < raw.len && raw.byte(pos + 1u64) == 0x22u8 {
+            pos = pos + 2u64
+        } else {
+            scanning = false
+        }
+    }
+    if pos >= raw.len { return true }
+    let b: u8 = raw.byte(pos)
+    b == 0x23u8 || b == 0x3bu8
+}
+
+pub fn parse_origin_url_from_git_config(config_text: str) -> Option<str> {
+    let section: Option<str> = .None
+    let fetch_urls: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for raw_line in git_config_lines(config_text) {
+        let mut_line: str = trim_git_ws_start(raw_line)
+        if mut_line.len == 0u64 || mut_line.starts_with("#") || mut_line.starts_with(";") { continue }
+        match match_remote_header(mut_line.clone()) {
+            .Some((sec, rest)) => {
+                section = .Some(sec)
+                mut_line = trim_git_ws_start(rest)
+            },
+            .None => {
+                if mut_line.starts_with("[") {
+                    section = .None
+                    continue
+                }
+            },
+        }
+        let sec_name: str = match section.clone() {
+            .Some(sec) => sec,
+            .None => continue,
+        }
+        match match_url_line(mut_line) {
+            .Some(raw) => {
+                if is_empty_url_value(raw) {
+                    fetch_urls = fetch_urls.without(sec_name)
+                } else if !fetch_urls.has(sec_name.clone()) {
+                    let url: str = parse_git_config_value(raw)
+                    if url.len > 0u64 {
+                        fetch_urls.set(sec_name, contracts.json_value.str_value(url))
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let url_opt: Option<str> = match fetch_urls.get("origin") {
+        .Some(v) => contracts.json_value.as_str(v),
+        .None => if fetch_urls.keys.len() > 0u64 { contracts.json_value.as_str(fetch_urls.values[0].clone()) } else { .None },
+    }
+    match url_opt {
+        .None => .None,
+        .Some(url) => {
+            if trim_git_ws_start(url.clone()).len == 0u64 { .None } else { .Some(url) }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ref search
+// ---------------------------------------------------------------------------
+
+fn fold_ref_search_text(value: str) -> str {
+    let lowered: str = shared.text.js_lowercase(value)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < lowered.len {
+        let cp: u32 = shared.text.scalar_at(lowered, i)
+        let len: u64 = shared.text.scalar_len_at(lowered, i)
+        if cp == 0x3c2u32 {
+            std.text.push_scalar(mut out, 0x3c3u32)
+        } else if cp == 0x2018u32 || cp == 0x2019u32 {
+            std.text.push(mut out, "'")
+        } else {
+            std.text.push(mut out, lowered[i..i + len].clone())
+        }
+        i = i + len
+    }
+    out
+}
+
+pub fn ref_search_matches(name: str, query: str) -> bool {
+    let literal: str = fold_ref_search_text(query.clone())
+    let decomposed: str = fold_ref_search_text(shared.text.nfd(query.clone()))
+    let unaccented: str = shared.path.fold_search_text(query)
+    if shared.text.is_ascii(name.clone()) {
+        return std.text.contains(shared.text.js_lowercase(name), unaccented)
+    }
+    if std.text.contains(fold_ref_search_text(name.clone()), literal) { return true }
+    if std.text.contains(fold_ref_search_text(shared.text.nfd(name.clone())), decomposed) { return true }
+    std.text.contains(shared.path.fold_search_text(name), unaccented)
+}
+
+// ---------------------------------------------------------------------------
+// VCS refs and status
+// ---------------------------------------------------------------------------
+
+fn get_field(v: std.json.Value, key: str) -> std.json.Value {
+    contracts.json_value.get(v, key) ?? std.json.Value.Null
+}
+
+fn has_field(v: std.json.Value, key: str) -> bool {
+    contracts.json_value.has(v, key)
+}
+
+pub fn is_origin_ref_shadowed_by_local(ref_name: std.json.Value, local_branch_names: Vec<str>) -> bool {
+    let is_remote: bool = contracts.json_value.get_bool(ref_name.clone(), "isRemote") ?? false
+    let remote_name: Option<str> = contracts.json_value.get_str(ref_name.clone(), "remoteName")
+    let is_origin: bool = match remote_name {
+        .Some(r) => r == "origin",
+        .None => false,
+    }
+    if !is_remote || !is_origin { return false }
+    let name: str = contracts.json_value.get_str(ref_name, "name") ?? "".clone()
+    let local: str = derive_local_branch_name_from_remote_ref(name, .None)
+    if local.len == 0u64 { return false }
+    vec_contains(local_branch_names, local)
+}
+
+pub fn dedupe_remote_branches_with_local_matches(refs: Vec<std.json.Value>) -> std.json.Value {
+    let locals: Vec<str> = []
+    for ref in refs.clone() {
+        let is_remote: bool = contracts.json_value.get_bool(ref.clone(), "isRemote") ?? false
+        if !is_remote {
+            match contracts.json_value.get_str(ref, "name") {
+                .Some(name) => locals.push(name),
+                .None => (),
+            }
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for ref in refs {
+        if !is_origin_ref_shadowed_by_local(ref.clone(), locals.clone()) {
+            kept.push(ref.clone())
+        }
+    }
+    contracts.json_value.list_from(move kept)
+}
+
+fn js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let x: f64 = try { std.num.parse_f64(value.text)? } catch { _ => 0.0 }
+            x != 0.0
+        },
+        .Str { value } => value.len > 0u64,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+fn empty_remote_status() -> contracts.json_value.Obj {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("hasUpstream", std.json.Value.Bool { value: false })
+    o.append("aheadCount", std.json.Value.from_i64(0i64))
+    o.append("behindCount", std.json.Value.from_i64(0i64))
+    o.append("aheadOfDefaultCount", std.json.Value.from_i64(0i64))
+    o.append("pr", std.json.Value.Null)
+    o
+}
+
+pub fn merge_git_status_parts(local: std.json.Value, remote: Option<std.json.Value>) -> std.json.Value {
+    let out: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(local) {
+        .Some(o) => o,
+        .None => contracts.json_value.Obj.new(),
+    }
+    let remote_value: Option<std.json.Value> = match remote {
+        .Some(v) => if contracts.json_value.is_null(v.clone()) { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+    let remote_obj: contracts.json_value.Obj = match remote_value {
+        .Some(v) => match contracts.json_value.Obj.from_value(v) {
+            .Some(o) => o,
+            .None => empty_remote_status(),
+        },
+        .None => empty_remote_status(),
+    }
+    for i in 0..remote_obj.keys.len() {
+        out.set(remote_obj.keys[i].clone(), remote_obj.values[i].clone())
+    }
+    out.to_value()
+}
+
+fn to_remote_status_part(status: std.json.Value) -> std.json.Value {
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    out.append("hasUpstream", get_field(status.clone(), "hasUpstream"))
+    out.append("aheadCount", get_field(status.clone(), "aheadCount"))
+    out.append("behindCount", get_field(status.clone(), "behindCount"))
+    if has_field(status.clone(), "aheadOfDefaultCount") {
+        out.append("aheadOfDefaultCount", get_field(status.clone(), "aheadOfDefaultCount"))
+    }
+    out.append("pr", get_field(status.clone(), "pr"))
+    if has_field(status.clone(), "refsRevision") {
+        out.append("refsRevision", get_field(status, "refsRevision"))
+    }
+    out.to_value()
+}
+
+fn to_local_status_part(status: std.json.Value) -> std.json.Value {
+    let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    out.append("isRepo", get_field(status.clone(), "isRepo"))
+    let provider: std.json.Value = get_field(status.clone(), "sourceControlProvider")
+    if js_truthy(provider.clone()) { out.append("sourceControlProvider", provider) }
+    out.append("hasPrimaryRemote", get_field(status.clone(), "hasPrimaryRemote"))
+    if js_truthy(get_field(status.clone(), "hasOnlyOriginRemote")) {
+        out.append("hasOnlyOriginRemote", std.json.Value.Bool { value: true })
+    }
+    out.append("isDefaultRef", get_field(status.clone(), "isDefaultRef"))
+    out.append("refName", get_field(status.clone(), "refName"))
+    let head_sha: std.json.Value = get_field(status.clone(), "headSha")
+    if js_truthy(head_sha.clone()) { out.append("headSha", head_sha) }
+    out.append("hasWorkingTreeChanges", get_field(status.clone(), "hasWorkingTreeChanges"))
+    out.append("workingTree", get_field(status.clone(), "workingTree"))
+    let branch_changes: std.json.Value = get_field(status.clone(), "branchChanges")
+    if js_truthy(branch_changes.clone()) { out.append("branchChanges", branch_changes) }
+    out.to_value()
+}
+
+fn default_local_status() -> std.json.Value {
+    let working_tree: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    working_tree.append("files", contracts.json_value.empty_list())
+    working_tree.append("insertions", std.json.Value.from_i64(0i64))
+    working_tree.append("deletions", std.json.Value.from_i64(0i64))
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("isRepo", std.json.Value.Bool { value: true })
+    o.append("hasPrimaryRemote", std.json.Value.Bool { value: false })
+    o.append("isDefaultRef", std.json.Value.Bool { value: false })
+    o.append("refName", std.json.Value.Null)
+    o.append("hasWorkingTreeChanges", std.json.Value.Bool { value: false })
+    o.append("workingTree", working_tree.to_value())
+    o.to_value()
+}
+
+pub fn apply_git_status_stream_event(current: Option<std.json.Value>, event: std.json.Value) -> std.json.Value {
+    let tag: str = contracts.json_value.get_str(event.clone(), "_tag") ?? "".clone()
+    if tag == "snapshot" {
+        let local: std.json.Value = get_field(event.clone(), "local")
+        let remote: Option<std.json.Value> = match contracts.json_value.get(event, "remote") {
+            .Some(v) => if contracts.json_value.is_null(v.clone()) { .None } else { .Some(v.clone()) },
+            .None => .None,
+        }
+        return merge_git_status_parts(local, remote)
+    }
+    if tag == "localUpdated" {
+        let local: std.json.Value = get_field(event.clone(), "local")
+        let remote_part: Option<std.json.Value> = match current {
+            .Some(cur) => .Some(to_remote_status_part(cur)),
+            .None => .None,
+        }
+        return merge_git_status_parts(local, remote_part)
+    }
+    if tag == "remoteUpdated" {
+        let remote_raw: std.json.Value = get_field(event, "remote")
+        let remote_part: Option<std.json.Value> = if contracts.json_value.is_null(remote_raw.clone()) { .None } else { .Some(remote_raw) }
+        match current {
+            .None => merge_git_status_parts(default_local_status(), remote_part),
+            .Some(cur) => merge_git_status_parts(to_local_status_part(cur), remote_part),
+        }
+    } else {
+        std.json.Value.Null
+    }
+}

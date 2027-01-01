@@ -1,0 +1,82 @@
+/// Subscription multiplexer tests (state/sharedSubscriptions.ts behavior).
+namespace client_runtime.subscriptions
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "runs once per key and gives a late reader the latest value" {
+    let mux: Multiplexer = Multiplexer.new(60_000u64)
+    let key: str = "subscribeAuthAccess:{}"
+    let first: SubscribeResult = Multiplexer.subscribe(mut mux, key.clone(), 0u64)
+    assert first.started
+    assert first.generation == 1u64
+    assert first.latest is .None
+    assert Multiplexer.publish(mut mux, key.clone(), jv("{\"revision\":1}"))
+    assert Multiplexer.latest(mux, key.clone()) is .Some(std.json.Value.Object { .. })
+    let late: SubscribeResult = Multiplexer.subscribe(mut mux, key.clone(), 10u64)
+    assert !late.started
+    assert late.generation == 1u64
+    assert late.latest is .Some(std.json.Value.Object { .. })
+    assert Multiplexer.refcount(mux, key.clone()) == 2u64
+    assert Multiplexer.active_runs(mux) == 1u64
+    assert Multiplexer.len(mux) == 1u64
+}
+
+test "invalidates failed runs so the next reader retries fresh" {
+    let mux: Multiplexer = Multiplexer.new(60_000u64)
+    let key: str = "k"
+    let _ = Multiplexer.subscribe(mut mux, key.clone(), 0u64)
+    assert Multiplexer.fail(mut mux, key.clone(), jv("{\"_tag\":\"RpcClientError\",\"message\":\"boom\"}"))
+    assert Multiplexer.error(mux, key.clone()) is .Some(std.json.Value.Object { .. })
+    assert !Multiplexer.is_active(mux, key.clone())
+    let next: SubscribeResult = Multiplexer.subscribe(mut mux, key.clone(), 1u64)
+    assert next.started
+    assert next.generation == 2u64
+    assert next.latest is .None
+    assert !next.failed
+    assert Multiplexer.refcount(mux, key.clone()) == 1u64
+    assert Multiplexer.error(mux, key.clone()) is .None
+}
+
+test "unsubscribe stops immediately at ttl 0 and expires idle runs after ttl" {
+    let m0: Multiplexer = Multiplexer.new(0u64)
+    let _ = Multiplexer.subscribe(mut m0, "a", 0u64)
+    let _ = Multiplexer.subscribe(mut m0, "a", 0u64)
+    assert !Multiplexer.unsubscribe(mut m0, "a", 1u64).stopped
+    assert Multiplexer.unsubscribe(mut m0, "a", 2u64).stopped
+    assert Multiplexer.len(m0) == 0u64
+    assert Multiplexer.subscribe(mut m0, "a", 3u64).started
+
+    let m: Multiplexer = Multiplexer.new(1_000u64)
+    let _ = Multiplexer.subscribe(mut m, "b", 0u64)
+    assert Multiplexer.publish(mut m, "b", jv("1"))
+    assert !Multiplexer.unsubscribe(mut m, "b", 100u64).stopped
+    assert Multiplexer.len(m) == 1u64
+    // Within TTL a late reader joins the idle run and gets the latest value.
+    let join: SubscribeResult = Multiplexer.subscribe(mut m, "b", 500u64)
+    assert !join.started
+    assert join.latest is .Some(std.json.Value.Number { .. })
+    assert !Multiplexer.unsubscribe(mut m, "b", 600u64).stopped
+    let stopped: Vec<str> = Multiplexer.expire(mut m, 1_599u64)
+    assert stopped.len() == 0u64
+    let stopped2: Vec<str> = Multiplexer.expire(mut m, 1_600u64)
+    assert stopped2.len() == 1u64
+    assert stopped2[0] == "b"
+    assert Multiplexer.len(m) == 0u64
+}
+
+test "subscription_key is independent of payload key order" {
+    let a: str = subscription_key("demo.subscribeRoom", jv("{\"room\":\"r1\",\"limit\":2}"))
+    let b: str = subscription_key("demo.subscribeRoom", jv("{\"limit\":2,\"room\":\"r1\"}"))
+    assert a == b
+    assert a != subscription_key("demo.say", jv("{\"room\":\"r1\",\"limit\":2}"))
+}
+
+test "complete removes a finished run so the next reader starts fresh" {
+    let mux: Multiplexer = Multiplexer.new(60_000u64)
+    let _ = Multiplexer.subscribe(mut mux, "k", 0u64)
+    assert Multiplexer.complete(mut mux, "k")
+    assert Multiplexer.len(mux) == 0u64
+    assert Multiplexer.subscribe(mut mux, "k", 1u64).started
+}
