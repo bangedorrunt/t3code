@@ -1,0 +1,1027 @@
+namespace shared.markdown_links
+
+// Port of the pure destination, image-source, inline-code and file-link helpers in
+// packages/shared/src/markdownLinks.ts (the block scanner/remark plugin chain is outside
+// this slice).
+
+fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn is_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+fn is_sep(b: u8) -> bool { b == '/' || b == '\\' }
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+fn starts_with_ci(s: str, lower_prefix: str) -> bool {
+    if lower_prefix.len > s.len { return false }
+    for i in 0..lower_prefix.len {
+        if ascii_lower(s.byte(i)) != lower_prefix.byte(i) { return false }
+    }
+    true
+}
+
+fn contains_byte(s: str, ch: u8) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == ch { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn find_byte(s: str, ch: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == ch { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn pcre_match(pattern: str, text: str) -> bool {
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn has_js_whitespace(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let cp: u32 = shared.text.scalar_at(s, i)
+        if shared.text.is_js_whitespace(cp) { return true }
+        i = i + shared.text.scalar_len_at(s, i)
+    }
+    false
+}
+
+fn trim_ascii(value: str) -> str {
+    let end: u64 = value.len
+    while end > 0u64 {
+        let b: u8 = value.byte(end - 1u64)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end = end - 1u64 } else { break }
+    }
+    let start: u64 = 0u64
+    while start < end {
+        let b: u8 = value.byte(start)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { start = start + 1u64 } else { break }
+    }
+    if start == 0u64 && end == value.len { value.clone() } else { value[start..end].clone() }
+}
+
+pub fn normalize_markdown_link_destination(value: str) -> str {
+    let trimmed: str = trim_ascii(value)
+    if trimmed.len == 0u64 { return trimmed }
+    if trimmed.byte(0u64) == '<' && trimmed.byte(trimmed.len - 1u64) == '>' {
+        if trimmed.len <= 1u64 { return "".clone() }
+        return trimmed[1u64..trimmed.len - 1u64].clone()
+    }
+    trimmed
+}
+
+pub struct SearchAndHash {
+    pub path: str,
+    pub hash: str,
+}
+
+pub fn split_markdown_link_search_and_hash(value: str) -> SearchAndHash {
+    let hash_index: Option<u64> = find_byte(value, '#')
+    let path_with_search: str = match hash_index {
+        .Some(idx) => value[0u64..idx].clone(),
+        .None => value.clone(),
+    }
+    let hash: str = match hash_index {
+        .Some(idx) => value[idx..value.len].clone(),
+        .None => "".clone(),
+    }
+    let query_index: Option<u64> = find_byte(path_with_search.clone(), '?')
+    let path: str = match query_index {
+        .Some(idx) => path_with_search[0u64..idx].clone(),
+        .None => path_with_search,
+    }
+    SearchAndHash { path: path, hash: hash }
+}
+
+pub fn safe_decode_uri_component(value: str) -> str {
+    match shared.text.js_decode_uri_component(value) {
+        .Some(s) => s,
+        .None => value.clone(),
+    }
+}
+
+fn starts_with_file_scheme(value: str) -> bool {
+    starts_with_ci(value, "file:")
+}
+
+pub fn markdown_destination_host_path(source: str) -> Option<str> {
+    if starts_with_file_scheme(source) {
+        match shared.file_links.parse_file_url_href(source, .None) {
+            .None => .None,
+            .Some(target) => {
+                let decoded: str = safe_decode_uri_component(target.path)
+                .Some(shared.path.strip_slash_prefixed_windows_drive(decoded))
+            },
+        }
+    } else {
+        let parts: SearchAndHash = split_markdown_link_search_and_hash(source)
+        let decoded: str = safe_decode_uri_component(parts.path)
+        .Some(shared.path.strip_slash_prefixed_windows_drive(decoded))
+    }
+}
+
+pub fn markdown_image_size_key(destination: str) -> str {
+    let normalized: str = normalize_markdown_link_destination(destination)
+    match markdown_destination_host_path(normalized.clone()) {
+        .Some(path) => path,
+        .None => normalized,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline code file links
+// ---------------------------------------------------------------------------
+
+fn colon_suffix_match_at(s: str, start: u64) -> bool {
+    if start >= s.len || s.byte(start) != ':' { return false }
+    let mut_after: u64 = start + 1u64
+    if mut_after >= s.len || !is_digit(s.byte(mut_after)) { return false }
+    while mut_after < s.len && is_digit(s.byte(mut_after)) { mut_after = mut_after + 1u64 }
+    if mut_after == s.len { return true }
+    let b: u8 = s.byte(mut_after)
+    if b == ':' || b == '-' {
+        let j: u64 = mut_after + 1u64
+        if j >= s.len || !is_digit(s.byte(j)) { return false }
+        while j < s.len && is_digit(s.byte(j)) { j = j + 1u64 }
+        return j == s.len
+    }
+    if b == 0xe2u8 && mut_after + 3u64 <= s.len && s.byte(mut_after + 1u64) == 0x80u8 && s.byte(mut_after + 2u64) == 0x93u8 {
+        let j: u64 = mut_after + 3u64
+        if j >= s.len || !is_digit(s.byte(j)) { return false }
+        while j < s.len && is_digit(s.byte(j)) { j = j + 1u64 }
+        return j == s.len
+    }
+    false
+}
+
+fn hash_suffix_match_at(s: str, start: u64) -> bool {
+    if start + 3u64 > s.len || s.byte(start) != '#' { return false }
+    if ascii_lower(s.byte(start + 1u64)) != 'l' { return false }
+    let i: u64 = start + 2u64
+    if i >= s.len || !is_digit(s.byte(i)) { return false }
+    let j: u64 = i
+    while j < s.len && is_digit(s.byte(j)) { j = j + 1u64 }
+    if j < s.len && ascii_lower(s.byte(j)) == 'c' {
+        let k: u64 = j + 1u64
+        if k >= s.len || !is_digit(s.byte(k)) { return false }
+        while k < s.len && is_digit(s.byte(k)) { k = k + 1u64 }
+        j = k
+    }
+    if j == s.len { return true }
+    let b: u8 = s.byte(j)
+    let range_start: Option<u64> = if b == '-' {
+        .Some(j + 1u64)
+    } else if b == 0xe2u8 && j + 3u64 <= s.len && s.byte(j + 1u64) == 0x80u8 && s.byte(j + 2u64) == 0x93u8 {
+        .Some(j + 3u64)
+    } else {
+        .None
+    }
+    match range_start {
+        .None => false,
+        .Some(rs0) => {
+            let rs: u64 = rs0
+            if rs < s.len && ascii_lower(s.byte(rs)) == 'l' { rs = rs + 1u64 }
+            if rs >= s.len || !is_digit(s.byte(rs)) { return false }
+            let k: u64 = rs
+            while k < s.len && is_digit(s.byte(k)) { k = k + 1u64 }
+            if k < s.len && ascii_lower(s.byte(k)) == 'c' {
+                let m: u64 = k + 1u64
+                if m >= s.len || !is_digit(s.byte(m)) { return false }
+                while m < s.len && is_digit(s.byte(m)) { m = m + 1u64 }
+                k = m
+            }
+            k == s.len
+        },
+    }
+}
+
+fn inline_code_position_start(s: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == ':' && colon_suffix_match_at(s, i) { return .Some(i) }
+        if b == '#' && hash_suffix_match_at(s, i) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn has_file_extension(basename: str) -> bool {
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < basename.len {
+        if basename.byte(i) == '.' { dot = i.to_i64() }
+        i = i + 1u64
+    }
+    if dot < 0i64 { return false }
+    let start: u64 = dot.to_u64() + 1u64
+    if start >= basename.len { return false }
+    let mut_ok: bool = true
+    let j: u64 = start
+    while j < basename.len {
+        let b: u8 = basename.byte(j)
+        let allowed: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_digit(b) || b == '_' || b == '-'
+        if !allowed { mut_ok = false; break }
+        j = j + 1u64
+    }
+    mut_ok
+}
+
+fn is_dotfile_name(basename: str) -> bool {
+    pcre_match(shared.markdown_regex_data.dotfile_name(), basename)
+}
+
+pub fn has_extension_or_is_dotfile(basename: str) -> bool {
+    has_file_extension(basename) || is_dotfile_name(basename)
+}
+
+fn has_any_file_extension(basename: str) -> bool {
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < basename.len {
+        if basename.byte(i) == '.' { dot = i.to_i64() }
+        i = i + 1u64
+    }
+    if dot < 0i64 { return false }
+    let start: u64 = dot.to_u64() + 1u64
+    if start >= basename.len { return false }
+    let j: u64 = start
+    while j < basename.len {
+        let b: u8 = basename.byte(j)
+        if b == '.' || b == '/' || b == '\\' { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+fn has_version_suffix(basename: str) -> bool {
+    let end: u64 = basename.len
+    let start: u64 = end
+    while start > 0u64 {
+        let b: u8 = basename.byte(start - 1u64)
+        if b == '.' || b == '\\' || b == '/' { break }
+        start = start - 1u64
+    }
+    if start < 1u64 || start >= end { return false }
+    is_digit(basename.byte(start - 1u64)) && start + 1u64 < end && is_digit(basename.byte(start + 1u64))
+}
+
+fn is_numeric_dotted(s: str) -> bool {
+    let i: u64 = 0u64
+    if i >= s.len || !is_digit(s.byte(i)) { return false }
+    while i < s.len && is_digit(s.byte(i)) { i = i + 1u64 }
+    let groups: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) != '.' { return false }
+        i = i + 1u64
+        if i >= s.len || !is_digit(s.byte(i)) { return false }
+        while i < s.len && is_digit(s.byte(i)) { i = i + 1u64 }
+        groups = groups + 1u64
+    }
+    groups > 0u64
+}
+
+pub fn is_extensionless_file_name(name: str) -> bool {
+    let names: Vec<str> = [
+        "Makefile", "makefile", "GNUmakefile", "Dockerfile", "Containerfile", "Justfile",
+        "justfile", "Rakefile", "Gemfile", "Procfile", "Brewfile", "Caddyfile", "Vagrantfile",
+        "Jenkinsfile", "Podfile", "Fastfile", "Appfile", "Pipfile", "Tiltfile", "Earthfile",
+        "Snakefile", "Dangerfile", "Guardfile", "Capfile", "Cartfile", "Berksfile", "BUILD",
+        "WORKSPACE", "LICENSE", "LICENCE", "COPYING", "NOTICE", "AUTHORS", "CONTRIBUTORS",
+        "CHANGELOG", "README", "CODEOWNERS",
+    ]
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+fn is_generic_tld(tld: str) -> bool {
+    let tlds: Vec<str> = [
+        "com", "net", "org", "io", "dev", "app", "ai", "co", "edu", "gov", "mil", "info",
+        "biz", "xyz", "me", "tv", "gg", "chat", "cloud", "site", "online", "tech", "store",
+        "link",
+    ]
+    for t in tlds {
+        if t == tld { return true }
+    }
+    false
+}
+
+fn is_country_tld(tld: str) -> bool {
+    let tlds: Vec<str> = [
+        "uk", "de", "fr", "nl", "se", "no", "fi", "dk", "pl", "ch", "at", "be", "es", "it",
+        "pt", "eu", "us", "ca", "au", "nz", "jp", "kr", "cn", "br", "ru", "mx", "ie", "cz",
+        "tr", "sg", "hk", "cc",
+    ]
+    for t in tlds {
+        if t == tld { return true }
+    }
+    false
+}
+
+fn looks_like_hostname(segment: str, has_position: bool) -> bool {
+    if segment.len > 0u64 && segment.byte(0u64) == '.' { return false }
+    let lowered: str = shared.text.js_lowercase(segment)
+    if lowered == "localhost" { return true }
+    if is_numeric_dotted(segment) { return true }
+    let labels: Vec<str> = shared.text.split_str(lowered, ".")
+    if labels.len() < 2u64 { return false }
+    let last: str = labels[labels.len() - 1u64].clone()
+    if is_generic_tld(last.clone()) { return true }
+    !has_position && is_country_tld(last)
+}
+
+fn starts_with_relative_prefix(s: str) -> bool {
+    if s.len >= 2u64 && s.byte(0u64) == '~' && s.byte(1u64) == '/' { return true }
+    if s.len >= 2u64 && s.byte(0u64) == '.' && s.byte(1u64) == '/' { return true }
+    if s.len >= 3u64 && s.byte(0u64) == '.' && s.byte(1u64) == '.' && s.byte(2u64) == '/' { return true }
+    false
+}
+
+fn is_root_only_path(s: str) -> bool {
+    if s == "~/" || s == "./" || s == "../" || s == "/" || s == "\\\\" { return true }
+    if s.len == 3u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == ':' && is_sep(s.byte(2u64)) { return true }
+    false
+}
+
+fn is_escaped_currency(s: str) -> bool {
+    let i: u64 = 0u64
+    if i < s.len && s.byte(i) == '~' { i = i + 1u64 }
+    if i + 2u64 >= s.len { return false }
+    if s.byte(i) != '\\' || s.byte(i + 1u64) != '$' { return false }
+    is_digit(s.byte(i + 2u64))
+}
+
+fn strip_trailing_path_seps(s: str) -> str {
+    let end: u64 = s.len
+    let e: u64 = end
+    while e > 0u64 && is_sep(s.byte(e - 1u64)) { e = e - 1u64 }
+    s[0u64..e].clone()
+}
+
+fn is_elided_path_segment(s: str) -> bool {
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= s.len {
+        if i == s.len || is_sep(s.byte(i)) {
+            let seg: str = s[seg_start..i].clone()
+            if seg.len >= 3u64 && seg == "..." { return true }
+            if seg.len >= 3u64 {
+                let all_dots: bool = true
+                for k in 0..seg.len {
+                    if seg.byte(k) != '.' { all_dots = false; break }
+                }
+                if all_dots { return true }
+            }
+            if seg.len == 3u64 && seg.byte(0u64) == 0xe2u8 && seg.byte(1u64) == 0x80u8 && seg.byte(2u64) == 0xa6u8 {
+                return true
+            }
+            seg_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn name_start(path: str, drive: bool) -> u64 {
+    let sep: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b == '/' || (drive && b == '\\') { sep = i.to_i64() }
+        i = i + 1u64
+    }
+    if sep < 0i64 { 0u64 } else { sep.to_u64() + 1u64 }
+}
+
+fn split_path_separators_simple(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len {
+        if is_sep(s.byte(i)) {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push(s[start..s.len].clone())
+    out
+}
+
+fn last_segment_sep(s: str) -> str {
+    let segs: Vec<str> = split_path_separators_simple(s)
+    if segs.len() == 0u64 { return "".clone() }
+    segs[segs.len() - 1u64].clone()
+}
+
+fn contains_path_separator(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if is_sep(s.byte(i)) { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn is_spaced_absolute_file_path(text: str) -> bool {
+    let root: str = ""
+    if text.len >= 1u64 && text.byte(0u64) == '/' {
+        root = "/"
+    } else if text.len >= 2u64 && text.byte(0u64) == '~' && text.byte(1u64) == '/' {
+        root = "~/"
+    } else if text.len >= 3u64 && is_ascii_alpha(text.byte(0u64)) && text.byte(1u64) == ':' && is_sep(text.byte(2u64)) {
+        root = text[0u64..3u64].clone()
+    } else if text.len >= 2u64 && text.byte(0u64) == '\\' && text.byte(1u64) == '\\' {
+        root = "\\\\"
+    } else {
+        return false
+    }
+    let after_root: str = text[root.len..text.len].clone()
+    let body: str = match inline_code_position_start(after_root.clone()) {
+        .Some(start) => after_root[0u64..start].clone(),
+        .None => after_root,
+    }
+    if !pcre_match(shared.markdown_regex_data.spaced_path_body(), body.clone()) { return false }
+    let first_space: i64 = match find_byte(body.clone(), ' ') { .Some(i) => i.to_i64(), .None => -1i64 }
+    let prefix: str = if first_space >= 0i64 {
+        body[0u64..first_space.to_u64()].clone()
+    } else if body.len > 0u64 {
+        body[0u64..body.len - 1u64].clone()
+    } else {
+        "".clone()
+    }
+    let folders_all: Vec<str> = split_path_separators_simple(prefix)
+    let folders: Vec<str> = []
+    for i in 0..folders_all.len() {
+        if i + 1u64 < folders_all.len() { folders.push(folders_all[i].clone()) }
+    }
+    for folder in folders.clone() {
+        if folder == "bin" || folder == "sbin" { return false }
+    }
+    let space_in_folder: bool = if first_space >= 0i64 {
+        contains_path_separator(body[first_space.to_u64()..body.len].clone())
+    } else {
+        false
+    }
+    if root == "\\\\" && folders.len() < if space_in_folder { 1u64 } else { 2u64 } { return false }
+    if !space_in_folder && root == "/" {
+        let users_or_home: bool = std.text.starts_with(body.clone(), "Users/")
+            || std.text.starts_with(body.clone(), "Users\\")
+            || std.text.starts_with(body.clone(), "home/")
+            || std.text.starts_with(body.clone(), "home\\")
+        if !users_or_home {
+            if !std.text.starts_with(body.clone(), "Applications/") { return false }
+            if !ends_with_ci(body, ".app") { return false }
+            return true
+        }
+    }
+    if body.len > 0u64 && is_sep(body.byte(body.len - 1u64)) { return true }
+    let basename: str = last_segment_sep(body)
+    has_extension_or_is_dotfile(basename.clone()) || is_extensionless_file_name(basename)
+}
+
+fn ends_with_ci(s: str, lower_suffix: str) -> bool {
+    if lower_suffix.len > s.len { return false }
+    let start: u64 = s.len - lower_suffix.len
+    for i in 0..lower_suffix.len {
+        if ascii_lower(s.byte(start + i)) != lower_suffix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn inline_code_file_path_candidate(code_text: str) -> Option<str> {
+    let trimmed: str = shared.text.js_trim(code_text)
+    if trimmed.len == 0u64 || contains_byte(trimmed.clone(), '`') { return .None }
+    if contains_byte(trimmed.clone(), '<') || contains_byte(trimmed.clone(), '>') { return .None }
+    if has_js_whitespace(trimmed.clone()) && !is_spaced_absolute_file_path(trimmed.clone()) {
+        return .None
+    }
+    if is_escaped_currency(trimmed.clone()) { return .None }
+    let candidate: str = if shared.path.is_windows_absolute_path(trimmed.clone()) {
+        trimmed.clone()
+    } else {
+        trimmed.replace("\\", "/")
+    }
+    let position_start: Option<u64> = inline_code_position_start(candidate.clone())
+    let has_position: bool = match position_start { .Some(_) => true, .None => false }
+    let without_position: str = match position_start {
+        .Some(start) => candidate[0u64..start].clone(),
+        .None => candidate.clone(),
+    }
+    if contains_byte(without_position.clone(), '#') || contains_byte(without_position.clone(), '?') || contains_byte(without_position.clone(), '*') {
+        return .None
+    }
+    // /^\$[A-Z_][A-Z0-9_]*\//
+    if candidate.len >= 3u64 && candidate.byte(0u64) == '$' {
+        let b1: u8 = candidate.byte(1u64)
+        if b1 == '_' || (b1 >= 'A' && b1 <= 'Z') {
+            let i: u64 = 2u64
+            while i < candidate.len {
+                let b: u8 = candidate.byte(i)
+                if b == '_' || (b >= 'A' && b <= 'Z') || is_digit(b) {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            if i < candidate.len && candidate.byte(i) == '/' { return .None }
+        }
+    }
+    if !has_position && !contains_path_separator(candidate.clone()) { return .None }
+    if is_elided_path_segment(without_position.clone()) { return .None }
+    if is_root_only_path(without_position.clone()) { return .None }
+    let has_explicit_shape: bool = starts_with_relative_prefix(candidate.clone())
+        || std.text.starts_with(candidate.clone(), "/")
+        || shared.path.is_windows_absolute_path(candidate.clone())
+    if !has_explicit_shape {
+        if std.text.ends_with(without_position.clone(), "/") { return .None }
+        let parts: SearchAndHash = split_markdown_link_search_and_hash(without_position.clone())
+        let decoded_path: str = safe_decode_uri_component(parts.path)
+        if contains_byte(decoded_path.clone(), '&') || contains_byte(decoded_path.clone(), '\'')
+            || contains_byte(decoded_path.clone(), ',') || contains_byte(decoded_path.clone(), '!')
+            || contains_byte(decoded_path.clone(), '#') || contains_byte(decoded_path.clone(), '%')
+            || contains_byte(decoded_path.clone(), '?')
+        {
+            return .None
+        }
+        let first_segment: str = match find_byte(without_position.clone(), '/') {
+            .Some(idx) => without_position[0u64..idx].clone(),
+            .None => without_position.clone(),
+        }
+        if looks_like_hostname(first_segment, has_position) { return .None }
+        let path: str = strip_trailing_path_seps(without_position.clone())
+        let basename: str = path[name_start(path.clone(), true)..path.len].clone()
+        if has_version_suffix(basename.clone()) { return .None }
+        if !has_extension_or_is_dotfile(basename.clone()) {
+            if !has_position {
+                if is_extensionless_file_name(basename) { return .Some(candidate) }
+                return .None
+            }
+            if contains_byte(without_position.clone(), '/')
+                && !has_any_file_extension(basename.clone())
+                && !is_extensionless_file_name(basename)
+            {
+                return .None
+            }
+        }
+    }
+    .Some(candidate)
+}
+
+pub fn is_inline_code_file_link(code: str, file_link_kind: str) -> bool {
+    let pattern: str = if file_link_kind == "withoutDrives" {
+        shared.markdown_regex_data.inline_without_drives()
+    } else {
+        shared.markdown_regex_data.inline_with_drives()
+    }
+    if pcre_match(pattern, code.clone()) { return true }
+    if !has_js_whitespace(code.clone()) { return false }
+    if inline_code_file_path_candidate(code.clone()) is .None { return false }
+    return file_link_kind != "withoutDrives" || !shared.path.is_windows_drive_path(code)
+}
+
+// ---------------------------------------------------------------------------
+// Image sources and destinations
+// ---------------------------------------------------------------------------
+
+fn join_workspace_path(workspace_root: str, relative_path: str) -> str {
+    if !shared.path.is_windows_absolute_path(workspace_root.clone()) {
+        let end: u64 = workspace_root.len
+        let e: u64 = end
+        while e > 0u64 && workspace_root.byte(e - 1u64) == '/' { e = e - 1u64 }
+        let root: str = workspace_root[0u64..e].clone()
+        let start: u64 = 0u64
+        while start < relative_path.len && relative_path.byte(start) == '/' { start = start + 1u64 }
+        let out: str = root
+        std.text.push(mut out, "/")
+        std.text.push(mut out, relative_path[start..relative_path.len].clone())
+        out
+    } else {
+        let end: u64 = workspace_root.len
+        let e: u64 = end
+        while e > 0u64 && is_sep(workspace_root.byte(e - 1u64)) { e = e - 1u64 }
+        let root: str = workspace_root[0u64..e].clone()
+        let rel: str = ""
+        let i: u64 = 0u64
+        while i < relative_path.len {
+            let b: u8 = relative_path.byte(i)
+            if is_sep(b) { std.text.push(mut rel, "\\") } else { std.text.push_byte(mut rel, b) }
+            i = i + 1u64
+        }
+        let start: u64 = 0u64
+        while start < rel.len && rel.byte(start) == '\\' { start = start + 1u64 }
+        let out: str = root
+        std.text.push(mut out, "\\")
+        std.text.push(mut out, rel[start..rel.len].clone())
+        out
+    }
+}
+
+fn blocked_source() -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Blocked"))
+    o.to_value()
+}
+
+fn workspace_file_source(path: str, relative: bool) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("WorkspaceFile"))
+    o.append("path", contracts.json_value.str_value(path))
+    if relative { o.append("relative", std.json.Value.Bool { value: true }) }
+    o.to_value()
+}
+
+fn host_file_source(path: str, workspace_root: Option<str>) -> std.json.Value {
+    if shared.path.is_network_path(path.clone()) {
+        match shared.path.workspace_relative_file_path(path.clone(), workspace_root) {
+            .None => return blocked_source(),
+            .Some(_) => (),
+        }
+    }
+    workspace_file_source(path, false)
+}
+
+pub fn classify_markdown_image_source(value: Option<str>, workspace_root: Option<str>) -> std.json.Value {
+    let raw: str = match value {
+        .Some(v) => v,
+        .None => return blocked_source(),
+    }
+    let source: str = normalize_markdown_link_destination(raw)
+    if source.len == 0u64 || source.byte(0u64) == '#' || source.byte(0u64) == '?' {
+        return blocked_source()
+    }
+    if starts_with_ci(source.clone(), "http:") || starts_with_ci(source.clone(), "https:")
+        || starts_with_ci(source.clone(), "data:") || starts_with_ci(source.clone(), "blob:")
+        || std.text.starts_with(source.clone(), "//")
+    {
+        let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+        o.append("_tag", contracts.json_value.str_value("Direct"))
+        o.append("uri", contracts.json_value.str_value(source))
+        return o.to_value()
+    }
+    let path: str = match markdown_destination_host_path(source.clone()) {
+        .Some(p) => p,
+        .None => return blocked_source(),
+    }
+    if starts_with_file_scheme(source.clone()) {
+        return host_file_source(path, workspace_root)
+    }
+    if path.len == 0u64 { return blocked_source() }
+    if path.byte(0u64) == '/' || shared.path.is_windows_absolute_path(path.clone()) {
+        return host_file_source(path, workspace_root)
+    }
+    if has_uri_scheme(path.clone()) || std.text.starts_with(path.clone(), "~/") || std.text.starts_with(path.clone(), "~\\") {
+        return blocked_source()
+    }
+    match workspace_root {
+        .None => blocked_source(),
+        .Some(root) => {
+            if root.len == 0u64 { return blocked_source() }
+            workspace_file_source(join_workspace_path(root, path), true)
+        },
+    }
+}
+
+fn has_uri_scheme(path: str) -> bool {
+    if path.len < 2u64 || !is_ascii_alpha(path.byte(0u64)) { return false }
+    let i: u64 = 1u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b == ':' { return true }
+        let allowed: bool = is_ascii_alpha(b) || is_digit(b) || b == '+' || b == '.' || b == '-'
+        if !allowed { return false }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn viewed_image_markdown_source(path: str) -> str {
+    if starts_with_file_scheme(path.clone()) { return path.clone() }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b == '%' {
+            std.text.push(mut out, "%25")
+        } else if b == '#' {
+            std.text.push(mut out, "%23")
+        } else if b == '?' {
+            std.text.push(mut out, "%3F")
+        } else {
+            let start: u64 = i
+            while i < path.len {
+                let c: u8 = path.byte(i)
+                if c == '%' || c == '#' || c == '?' { break }
+                i = i + 1u64
+            }
+            std.text.push(mut out, path[start..i].clone())
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn should_render_markdown_image_as_file_link(source: std.json.Value, media_kind: Option<str>) -> bool {
+    let tag: Option<str> = contracts.json_value.get_str(source, "_tag")
+    let is_workspace: bool = match tag { .Some(t) => t == "WorkspaceFile", .None => false }
+    let no_kind: bool = match media_kind { .None => true, .Some(_) => false }
+    is_workspace && no_kind
+}
+
+pub fn is_relative_file_path(path: str) -> bool {
+    starts_with_relative_prefix(path.clone())
+        || (!std.text.starts_with(path.clone(), "/") && !shared.path.is_windows_absolute_path(path))
+}
+
+pub fn is_windows_drive_path_href(href: str) -> bool {
+    let decoded: str = safe_decode_uri_component(href)
+    if decoded.len < 3u64 { return false }
+    is_ascii_alpha(decoded.byte(0u64)) && decoded.byte(1u64) == ':' && is_sep(decoded.byte(2u64))
+}
+
+// ---------------------------------------------------------------------------
+// Table delimiter and script punctuation
+// ---------------------------------------------------------------------------
+
+fn table_column_count(row: str) -> i64 {
+    let trimmed: str = shared.text.js_trim_end(row)
+    let columns: i64 = 1i64
+    let i: u64 = 0u64
+    while i < trimmed.len {
+        let b: u8 = trimmed.byte(i)
+        if b == '\\' && i + 1u64 < trimmed.len {
+            let next: u8 = trimmed.byte(i + 1u64)
+            if next == '\\' || next == '|' {
+                i = i + 2u64
+                continue
+            }
+        }
+        if b == '|' && i > 0u64 && i + 1u64 < trimmed.len {
+            columns = columns + 1i64
+        }
+        i = i + 1u64
+    }
+    columns
+}
+
+pub fn is_table_delimiter(header: str, line: str) -> bool {
+    if line.len == 0u64 { return false }
+    let first: u8 = line.byte(0u64)
+    if first != '|' && first != ':' && first != '-' && first != ' ' { return false }
+    if shared.text.js_trim_end(header) == "|" { return false }
+    if !contains_byte(line.clone(), '|') && !contains_byte(line.clone(), ':') { return false }
+    if !pcre_match(r#"\A\|? *:?-+:? *(?:\| *:?-+:? *)*\|? *\z"#, line.clone()) { return false }
+    table_column_count(line) == table_column_count(header)
+}
+
+fn is_script_punctuation_scalar(cp: u32) -> bool {
+    let in_range: bool = (cp >= 0x3000u32 && cp <= 0x303fu32)
+        || (cp >= 0xff00u32 && cp <= 0xffefu32)
+        || cp == 0x060cu32 || cp == 0x061bu32 || cp == 0x061fu32 || cp == 0x06d4u32
+    if !in_range { return false }
+    pcre_match(r#"\A[\p{P}\p{S}]\z"#, shared.text.scalar_str(cp))
+}
+
+pub fn script_punctuation_after_ascii(text: str) -> i64 {
+    let u: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let cp: u32 = shared.text.scalar_at(text, i)
+        if cp < 0x21u32 || cp > 0x7eu32 {
+            if u == 0u64 { return -1i64 }
+            if cp > 0xffffu32 { return -1i64 }
+            return if is_script_punctuation_scalar(cp) { u.to_i64() } else { -1i64 }
+        }
+        u = u + 1u64
+        i = i + shared.text.scalar_len_at(text, i)
+    }
+    -1i64
+}
+
+// ---------------------------------------------------------------------------
+// parseMarkdownFileLink / parseMarkdownSandboxFileLink
+// ---------------------------------------------------------------------------
+
+fn is_posix_file_root_prefix(path: str) -> bool {
+    let prefixes: Vec<str> = [
+        "/Users/", "/home/", "/tmp/", "/var/", "/etc/", "/opt/", "/mnt/", "/Volumes/",
+        "/private/", "/root/", "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/srv/",
+        "/dev/", "/proc/", "/sys/", "/run/", "/boot/", "/media/", "/workspace/",
+        "/workspaces/",
+    ]
+    for p in prefixes {
+        if std.text.starts_with(path.clone(), p) { return true }
+    }
+    false
+}
+
+fn looks_like_posix_filesystem_path(path: str, has_line_position: bool) -> bool {
+    if !std.text.starts_with(path.clone(), "/") { return false }
+    if is_posix_file_root_prefix(path.clone()) { return true }
+    // POSITION_SUFFIX_PATTERN.test(path): find any colon suffix at the end.
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == ':' && colon_suffix_match_at(path.clone(), i) { return true }
+        i = i + 1u64
+    }
+    let basename: str = path[name_start(path.clone(), false)..path.len].clone()
+    if has_line_position && basename.len > 0u64 { return true }
+    is_extensionless_file_name(basename.clone()) || has_extension_or_is_dotfile(shared.text.js_trim_end(basename))
+}
+
+fn relative_file_path_matches(path: str) -> bool {
+    pcre_match(shared.markdown_regex_data.relative_file_path(), path)
+}
+
+fn relative_file_name_matches(path: str) -> bool {
+    pcre_match(shared.markdown_regex_data.relative_file_name(), path)
+}
+
+fn looks_like_file_path(path: str, authored_path: str, has_line_position: bool) -> bool {
+    if shared.path.is_windows_absolute_path(path.clone()) || starts_with_relative_prefix(path.clone()) {
+        return true
+    }
+    if std.text.starts_with(path.clone(), "/") {
+        return looks_like_posix_filesystem_path(authored_path, has_line_position)
+    }
+    if is_extensionless_file_name(path.clone()) || is_dotfile_name(path.clone()) { return true }
+    relative_file_path_matches(authored_path) || relative_file_name_matches(path)
+}
+
+fn is_position_only(s: str) -> bool {
+    if s.len == 0u64 || !is_digit(s.byte(0u64)) { return false }
+    let i: u64 = 0u64
+    while i < s.len && is_digit(s.byte(i)) { i = i + 1u64 }
+    if i == s.len { return true }
+    if s.byte(i) == ':' {
+        let j: u64 = i + 1u64
+        if j >= s.len || !is_digit(s.byte(j)) { return false }
+        while j < s.len && is_digit(s.byte(j)) { j = j + 1u64 }
+        return j == s.len
+    }
+    if s.byte(i) == '-' {
+        let j: u64 = i + 1u64
+        if j >= s.len || !is_digit(s.byte(j)) { return false }
+        while j < s.len && is_digit(s.byte(j)) { j = j + 1u64 }
+        return j == s.len
+    }
+    if s.byte(i) == 0xe2u8 && i + 3u64 <= s.len && s.byte(i + 1u64) == 0x80u8 && s.byte(i + 2u64) == 0x93u8 {
+        let j: u64 = i + 3u64
+        if j >= s.len || !is_digit(s.byte(j)) { return false }
+        while j < s.len && is_digit(s.byte(j)) { j = j + 1u64 }
+        return j == s.len
+    }
+    false
+}
+
+fn has_external_scheme(path: str) -> bool {
+    if shared.path.is_windows_absolute_path(path.clone()) { return false }
+    if path.len < 2u64 || !is_ascii_alpha(path.byte(0u64)) { return false }
+    let i: u64 = 1u64
+    while i < path.len {
+        let b: u8 = path.byte(i)
+        if b == ':' { break }
+        let allowed: bool = is_ascii_alpha(b) || is_digit(b) || b == '+' || b == '.' || b == '-'
+        if !allowed { return false }
+        i = i + 1u64
+    }
+    if i >= path.len || path.byte(i) != ':' { return false }
+    let rest: str = path[i + 1u64..path.len].clone()
+    if std.text.starts_with(rest.clone(), "//") { return true }
+    !is_position_only(rest)
+}
+
+pub fn parse_markdown_sandbox_file_link(href: str) -> Option<shared.file_links.FilePathPosition> {
+    if !starts_with_ci(href.clone(), "sandbox:") { return .None }
+    let after: str = href[8u64..href.len].clone()
+    let source: SearchAndHash = split_markdown_link_search_and_hash(after)
+    let path: str = safe_decode_uri_component(source.path)
+    if path.len < 2u64 { return .None }
+    if !(path.byte(0u64) == '/' || (path.len >= 3u64 && is_ascii_alpha(path.byte(0u64)) && path.byte(1u64) == ':' && is_sep(path.byte(2u64)))) {
+        return .None
+    }
+    if shared.path.is_network_path(path.clone()) { return .None }
+    if contains_byte(path.clone(), 0u8) { return .None }
+    if contains_byte(path.clone(), '\t') || contains_byte(path.clone(), '\r') || contains_byte(path.clone(), '\n') { return .None }
+    let position: shared.file_links.FilePathPosition = shared.file_links.split_file_path_position(
+        shared.path.strip_slash_prefixed_windows_drive(path),
+        safe_decode_uri_component(source.hash),
+    )
+    if is_elided_path_segment(position.path.clone()) { return .None }
+    .Some(position)
+}
+
+fn strip_stray_invisible_absolute_path_prefix(path: str) -> str {
+    let i: u64 = 0u64
+    while i < path.len {
+        let cp: u32 = shared.text.scalar_at(path, i)
+        if cp == 0x200bu32 || cp == 0x200cu32 || cp == 0x200du32 || cp == 0x2060u32 || cp == 0xfeffu32 {
+            i = i + shared.text.scalar_len_at(path, i)
+        } else {
+            break
+        }
+    }
+    if i == 0u64 { return path.clone() }
+    let rest: str = path[i..path.len].clone()
+    let ok: bool = if rest.len >= 1u64 && rest.byte(0u64) == '/' {
+        !(rest.len >= 2u64 && (rest.byte(1u64) == '/' || rest.byte(1u64) == '\\'))
+    } else if rest.len >= 3u64 && is_ascii_alpha(rest.byte(0u64)) && rest.byte(1u64) == ':' && is_sep(rest.byte(2u64)) {
+        true
+    } else {
+        false
+    }
+    if ok { rest } else { path.clone() }
+}
+
+fn parse_file_path_link(path: str, hash: str, is_file_url: bool) -> Option<shared.file_links.FilePathPosition> {
+    let position: shared.file_links.FilePathPosition = shared.file_links.split_file_path_position(path.clone(), hash)
+    if is_elided_path_segment(position.path.clone()) { return .None }
+    if is_file_url || looks_like_file_path(position.path.clone(), path, match position.line { .Some(_) => true, .None => false }) {
+        return .Some(position)
+    }
+    .None
+}
+
+pub fn parse_markdown_file_link(href: str) -> Option<shared.file_links.FilePathPosition> {
+    let normalized: str = normalize_markdown_link_destination(href)
+    if normalized.len == 0u64 || normalized.byte(0u64) == '#' || std.text.starts_with(normalized.clone(), "//") {
+        return .None
+    }
+    match parse_markdown_sandbox_file_link(normalized.clone()) {
+        .Some(sb) => return .Some(sb),
+        .None => (),
+    }
+    let file_url: Option<shared.file_links.FilePathPosition> = if starts_with_file_scheme(normalized.clone()) {
+        shared.file_links.parse_file_url_href(normalized.clone(), .None)
+    } else {
+        .None
+    }
+    let source_path: str = match file_url {
+        .Some(f) => f.path.clone(),
+        .None => split_markdown_link_search_and_hash(normalized.clone()).path,
+    }
+    let source_hash: str = match file_url {
+        .Some(f) => f.hash.clone(),
+        .None => split_markdown_link_search_and_hash(normalized.clone()).hash,
+    }
+    let trimmed_path: str = trim_ascii(source_path)
+    let decoded_path: str = safe_decode_uri_component(trimmed_path)
+    let stripped: str = strip_stray_invisible_absolute_path_prefix(decoded_path)
+    let path: str = shared.path.strip_slash_prefixed_windows_drive(stripped)
+    let hash: str = safe_decode_uri_component(trim_ascii(source_hash))
+    if path.len == 0u64 || has_external_scheme(path.clone()) { return .None }
+    let is_file_url: bool = match file_url { .Some(_) => true, .None => false }
+    match parse_file_path_link(path.clone(), hash.clone(), is_file_url) {
+        .Some(pos) => return .Some(pos),
+        .None => (),
+    }
+    if std.text.starts_with(path.clone(), "\\") || std.text.starts_with(path.clone(), "/") || shared.path.is_windows_absolute_path(path.clone()) {
+        return .None
+    }
+    if is_escaped_currency(path.clone()) { return .None }
+    if contains_byte(path.clone(), '\\') {
+        return parse_file_path_link(path.replace("\\", "/"), hash, is_file_url)
+    }
+    .None
+}
+
+// Expose helpers used by the prose-path module.
+pub fn position_suffix_start(path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == ':' && colon_suffix_match_at(path.clone(), i) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn hash_position_start(path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == '#' && hash_suffix_match_at(path.clone(), i) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn is_script_punctuation_scalar_pub(cp: u32) -> bool {
+    is_script_punctuation_scalar(cp)
+}
+
+pub fn name_start_pub(path: str, drive: bool) -> u64 {
+    name_start(path, drive)
+}
+
+pub fn is_posix_file_root_prefix_pub(path: str) -> bool {
+    is_posix_file_root_prefix(path)
+}
