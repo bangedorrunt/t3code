@@ -1,0 +1,212 @@
+namespace orchestration_v2.projection_maintenance
+
+// Port of apps/server/src/orchestration-v2/ProjectionMaintenance.ts (in-memory slice):
+// deleted-thread tombstones, fork-shown retention, event-store pruning for deleted threads
+// and settled outbox cleanup. StepRetention (pruneSteps: idle step nodes, pre-compaction
+// tool output, finished step nodes) and SQL page/byte accounting are deferred to the
+// persistence slice and listed in blood/README.md.
+
+pub const DELETED_THREAD_TITLE: str = "Deleted thread"
+
+pub const CONTENT_FIELDS: [str; 9] = [
+    "runs",
+    "messages",
+    "turnItems",
+    "nodes",
+    "subagents",
+    "contextHandoffs",
+    "runtimeRequests",
+    "plans",
+    "visibleTurnItems",
+]
+
+@derive(std.Show)
+pub struct PruneReport {
+    pub deleted_event_count: u64,
+    pub deleted_receipt_count: u64,
+    pub purged_row_count: u64,
+    pub reclaimable_bytes: u64,
+    pub deleted_effect_count: u64,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null(v: std.json.Value) -> bool {
+    orchestration_v2.support.is_null(v)
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn arr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    orchestration_v2.support.get_list(v, key)
+}
+
+fn empty_list() -> std.json.Value {
+    orchestration_v2.support.list_val([])
+}
+
+fn thread_deleted(projection: std.json.Value) -> bool {
+    let thread = jget(projection, "thread")
+    !is_null(jget(thread, "deletedAt"))
+}
+
+fn content_row_count_in(projection: std.json.Value) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..CONTENT_FIELDS.len() {
+        count += arr(projection.clone(), CONTENT_FIELDS[i].clone()).len()
+    }
+    count
+}
+
+pub fn content_row_count(store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str) -> u64 {
+    match orchestration_v2.projection_store.find_projection_index(store.projections.clone(), thread_id) {
+        .Some(idx) => content_row_count_in(store.projections[idx].clone()),
+        .None => 0u64,
+    }
+}
+
+/// Replaces a deleted thread's content with its tombstone; returns removed row count (0 when
+/// the row already is a bare tombstone).
+fn purge_thread_content_at(mut store: orchestration_v2.projection_store.MemoryProjectionStore, idx: u64) -> u64 {
+    let projection = store.projections[idx].clone()
+    let thread = jget(projection.clone(), "thread")
+    let removed = content_row_count_in(projection.clone())
+    let mut_next = projection.clone()
+    for i in 0..CONTENT_FIELDS.len() {
+        mut_next = set(mut_next, CONTENT_FIELDS[i].clone(), empty_list())
+    }
+    let mut_thread = set(thread.clone(), "title", orchestration_v2.support.str_val(DELETED_THREAD_TITLE.clone()))
+    let had_guest_share = orchestration_v2.support.has_key(thread.clone(), "guestShare")
+        && !is_null(jget(thread.clone(), "guestShare"))
+    if had_guest_share {
+        mut_thread = orchestration_v2.support.remove_key(mut_thread, "guestShare")
+    }
+    let mut_next = set(mut_next, "thread", mut_thread)
+    store.projections[idx] = mut_next
+    if removed > 0u64 { return removed }
+    if jstr(thread.clone(), "title") != DELETED_THREAD_TITLE || had_guest_share { return 1u64 }
+    0u64
+}
+
+/// Purges a deleted thread's conversation, plus deleted run-fork sources it alone kept.
+/// A deleted source still shown by a live fork keeps its content until that fork goes.
+pub fn purge_deleted_thread(mut store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str) -> u64 {
+    let target_idx = match orchestration_v2.projection_store.find_projection_index(store.projections.clone(), thread_id.clone()) {
+        .Some(idx) => idx,
+        .None => return 0u64,
+    }
+    if !thread_deleted(store.projections[target_idx].clone()) { return 0u64 }
+    let mut_total: u64 = 0u64
+    // Purge the target first when no live fork still shows its runs.
+    if orchestration_v2.projection_store.live_fork_last_shown_ordinal(store, thread_id.clone()) < 0i64 {
+        mut_total += purge_thread_content_at(mut store, target_idx)
+    }
+    // Cascade: any deleted thread whose run-fork descendants are all gone can drop its content.
+    let mut_changed = true
+    while mut_changed {
+        mut_changed = false
+        let i: u64 = 0u64
+        while i < store.projections.len() {
+            let projection = store.projections[i].clone()
+            if thread_deleted(projection.clone()) && content_row_count_in(projection.clone()) > 0u64 {
+                let tid = jstr(jget(projection, "thread"), "id")
+                if orchestration_v2.projection_store.live_fork_last_shown_ordinal(store, tid.clone()) < 0i64 {
+                    let removed = purge_thread_content_at(mut store, i)
+                    mut_total += removed
+                    if removed > 0u64 { mut_changed = true }
+                }
+            }
+            i += 1u64
+        }
+    }
+    mut_total
+}
+
+fn outbox_has_unsettled_for_thread(outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox, thread_id: str) -> bool {
+    for i in 0..outbox.rows.len() {
+        let row = outbox.rows[i].clone()
+        if row.thread_id != thread_id { continue }
+        if row.status == "pending" || row.status == "running" { return true }
+    }
+    false
+}
+
+fn prune_events_for_thread(mut events: orchestration_v2.event_store.MemoryEventStore, thread_id: str) -> u64 {
+    let kept: Vec<orchestration_v2.event_store.StoredEvent> = []
+    let mut_removed: u64 = 0u64
+    for i in 0..events.events.len() {
+        let stored = events.events[i].clone()
+        if orchestration_v2.event_store.stored_thread_id(stored.clone()) != thread_id {
+            kept.push(stored)
+            continue
+        }
+        let t = orchestration_v2.event_store.stored_event_type(stored.clone())
+        if t == "thread.created" || t == "thread.deleted" {
+            kept.push(stored)
+        } else {
+            mut_removed += 1u64
+        }
+    }
+    events.events = kept
+    mut_removed
+}
+
+fn prune_settled_outbox_for_thread(mut outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox, thread_id: str) -> u64 {
+    let kept: Vec<orchestration_v2.effect_outbox.EffectRecord> = []
+    let mut_removed: u64 = 0u64
+    for i in 0..outbox.rows.len() {
+        let row = outbox.rows[i].clone()
+        if row.thread_id == thread_id && (row.status == "succeeded" || row.status == "failed" || row.status == "cancelled") {
+            mut_removed += 1u64
+        } else {
+            kept.push(row)
+        }
+    }
+    outbox.rows = kept
+    mut_removed
+}
+
+/// Deletes content events and settled effects of deleted threads whose outbox no longer holds
+/// unfinished work, then purges their projections (and fork-source cascades).
+pub fn prune_event_store(
+    mut events: orchestration_v2.event_store.MemoryEventStore,
+    mut projections: orchestration_v2.projection_store.MemoryProjectionStore,
+    mut outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox,
+) -> PruneReport {
+    let mut_deleted_events: u64 = 0u64
+    let mut_purged_rows: u64 = 0u64
+    let mut_deleted_effects: u64 = 0u64
+    let ids = projections.list_thread_ids()
+    for i in 0..ids.len() {
+        let tid = ids[i].clone()
+        match orchestration_v2.projection_store.find_projection_index(projections.projections.clone(), tid.clone()) {
+            .Some(idx) => {
+                let projection = projections.projections[idx].clone()
+                if !thread_deleted(projection) { continue }
+            },
+            .None => continue,
+        }
+        if outbox_has_unsettled_for_thread(outbox, tid.clone()) { continue }
+        mut_purged_rows += purge_deleted_thread(mut projections, tid.clone())
+        mut_deleted_events += prune_events_for_thread(mut events, tid.clone())
+        mut_deleted_effects += prune_settled_outbox_for_thread(mut outbox, tid.clone())
+    }
+    PruneReport {
+        deleted_event_count: mut_deleted_events,
+        deleted_receipt_count: 0u64,
+        purged_row_count: mut_purged_rows,
+        reclaimable_bytes: 0u64,
+        deleted_effect_count: mut_deleted_effects,
+    }
+}
