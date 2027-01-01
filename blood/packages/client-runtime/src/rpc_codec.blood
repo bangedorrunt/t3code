@@ -1,0 +1,460 @@
+/// Client-side Effect RPC JSON wire codec + typed method bridge over the parity
+/// `contracts.rpc_definitions` table (method tag -> payload/success/error schema refs).
+///
+/// Server-to-client frames: Chunk / Exit (Success | Failure cause) / Defect / Pong.
+/// Client-to-server frames: Request / Ack / Interrupt / Ping / Eof. Shapes mirror
+/// `blood/packages/ws/src/rpc.blood` and are verified live against the ws demo server.
+namespace client_runtime.rpc_codec
+
+/// Wire request id for the Effect RPC JSON codec (`string | number`), mirroring the ws
+/// package's `RpcRequestId` without taking a library dependency on the server package.
+pub enum RpcRequestId {
+    Str { value: str },
+    Num { value: i64 },
+}
+
+pub fn RpcRequestId.dup(id: RpcRequestId) -> RpcRequestId {
+    match id {
+        .Str { value } => RpcRequestId.Str { value: value.clone() },
+        .Num { value } => RpcRequestId.Num { value },
+    }
+}
+
+pub fn RpcRequestId.to_json(id: RpcRequestId) -> std.json.Value {
+    match id {
+        .Str { value } => contracts.json_value.str_value(value),
+        .Num { value } => std.json.Value.from_i64(value),
+    }
+}
+
+/// True when both ids have the same tag and value.
+pub fn RpcRequestId.same(a: RpcRequestId, b: RpcRequestId) -> bool {
+    match a {
+        .Str { value: x } => match b {
+            .Str { value: y } => x == y,
+            .Num { value: _ } => false,
+        },
+        .Num { value: x } => match b {
+            .Num { value: y } => x == y,
+            .Str { value: _ } => false,
+        },
+    }
+}
+
+pub enum RpcCodecError {
+    UnknownMethod { tag: str },
+    StrippedMethod { tag: str },
+    Decode { schema: str, reason: str },
+    Encode { schema: str, reason: str },
+    InvalidJson,
+}
+
+@derive(Eq, Show)
+pub struct MethodInfo {
+    pub tag: str,
+    pub key: str,
+    pub rpc: str,
+    pub table: str,
+    pub stream: bool,
+    pub payload_schema: str,
+    pub success_schema: str,
+    pub error_schema: str,
+}
+
+pub fn known_method_count() -> u64 {
+    contracts.rpc_definitions.RPC_DEFINITIONS.len()
+}
+
+pub fn stripped_method_count() -> u64 {
+    contracts.rpc_definitions.STRIPPED_RPC_METHODS.len()
+}
+
+/// True when `tag` is one of the 281 parity RPC methods with a payload/success/error definition.
+pub fn is_known_method(tag: str) -> bool {
+    match contracts.rpc_definitions.definition(tag) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// True when `tag` is one of the 4 telemetry-stripped methods (never sent by the Blood port).
+pub fn is_stripped_method(tag: str) -> bool {
+    for i in 0..contracts.rpc_definitions.STRIPPED_RPC_METHODS.len() {
+        if contracts.rpc_definitions.STRIPPED_RPC_METHODS[i].method == tag { return true }
+    }
+    false
+}
+
+/// Looks up the parity RPC definition for `tag` (method tag -> schema refs + stream flag).
+pub fn method_info(tag: str) -> Option<MethodInfo> {
+    match contracts.rpc_definitions.definition(tag) {
+        .Some(d) => Option.Some(MethodInfo {
+            tag: d.method.clone(),
+            key: d.key.clone(),
+            rpc: d.rpc.clone(),
+            table: d.table.clone(),
+            stream: d.stream,
+            payload_schema: d.payload.clone(),
+            success_schema: d.success.clone(),
+            error_schema: d.error.clone(),
+        }),
+        .None => Option.None,
+    }
+}
+
+priv fn codec_error_text(err: contracts.schema_runtime.CodecError) -> str {
+    match err {
+        .UnknownSchema => "unknown schema",
+        .InvalidType => "invalid type",
+        .MissingField => "missing field",
+        .InvalidValue => "invalid value",
+        .PatternMismatch => "pattern mismatch",
+        .TooShort => "too short",
+        .TooLong => "too long",
+        .NotInteger => "not an integer",
+        .OutOfRange => "out of range",
+        .InvalidDate => "invalid date",
+        .InvalidLiteral => "invalid literal",
+        .CustomCheck => "custom check failed",
+    }
+}
+
+priv fn decode_schema(schema: str, value: std.json.Value) -> Result<std.json.Value, RpcCodecError> {
+    let res: Result<std.json.Value, contracts.schema_runtime.CodecError> = try {
+        .Ok(contracts.schema_runtime.decode_named(schema.clone(), value.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(decoded) => .Ok(decoded),
+        .Err(err) => .Err(RpcCodecError.Decode { schema: schema.clone(), reason: codec_error_text(err) }),
+    }
+}
+
+priv fn encode_schema(schema: str, value: std.json.Value) -> Result<std.json.Value, RpcCodecError> {
+    let res: Result<std.json.Value, contracts.schema_runtime.CodecError> = try {
+        .Ok(contracts.schema_runtime.encode_named(schema.clone(), value.clone())?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(encoded) => .Ok(encoded),
+        .Err(err) => .Err(RpcCodecError.Encode { schema: schema.clone(), reason: codec_error_text(err) }),
+    }
+}
+
+/// Validates and encodes an RPC payload through the method's payload schema.
+pub fn encode_payload(tag: str, payload: std.json.Value) -> Result<std.json.Value, RpcCodecError> {
+    if is_stripped_method(tag) { return .Err(RpcCodecError.StrippedMethod { tag: tag.clone() }) }
+    let info: MethodInfo = match method_info(tag) {
+        .Some(i) => i,
+        .None => return .Err(RpcCodecError.UnknownMethod { tag: tag.clone() }),
+    }
+    let decoded: Result<std.json.Value, RpcCodecError> = decode_schema(info.payload_schema.clone(), payload)
+    match decoded {
+        .Err(err) => .Err(err),
+        .Ok(normalized) => encode_schema(info.payload_schema, normalized),
+    }
+}
+
+/// Decodes a unary/stream success value through the method's success schema.
+pub fn decode_success(tag: str, value: std.json.Value) -> Result<std.json.Value, RpcCodecError> {
+    if is_stripped_method(tag) { return .Err(RpcCodecError.StrippedMethod { tag: tag.clone() }) }
+    let info: MethodInfo = match method_info(tag) {
+        .Some(i) => i,
+        .None => return .Err(RpcCodecError.UnknownMethod { tag: tag.clone() }),
+    }
+    decode_schema(info.success_schema, value)
+}
+
+/// Decodes a stream chunk value (same success schema as the method).
+pub fn decode_chunk(tag: str, value: std.json.Value) -> Result<std.json.Value, RpcCodecError> {
+    decode_success(tag, value)
+}
+
+/// Decodes a failure error value through the method's error schema.
+pub fn decode_error(tag: str, error: std.json.Value) -> Result<std.json.Value, RpcCodecError> {
+    if is_stripped_method(tag) { return .Err(RpcCodecError.StrippedMethod { tag: tag.clone() }) }
+    let info: MethodInfo = match method_info(tag) {
+        .Some(i) => i,
+        .None => return .Err(RpcCodecError.UnknownMethod { tag: tag.clone() }),
+    }
+    decode_schema(info.error_schema, error)
+}
+
+// ── Client -> server frames ───────────────────────────────────────────────────────────────────
+
+priv fn headers_json(headers: Vec<(str, str)>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..headers.len() {
+        let pair: Vec<std.json.Value> = [contracts.json_value.str_value(headers[i].0.clone()), contracts.json_value.str_value(headers[i].1.clone())]
+        out.push(contracts.json_value.list_from(move pair))
+    }
+    contracts.json_value.list_from(move out)
+}
+
+/// `{"_tag":"Request","id":...,"tag":...,"payload":...,"headers":[...]}` (plus optional
+/// `isNotification` / `discard` flags when set).
+pub fn encode_request(id: RpcRequestId, tag: str, payload: std.json.Value, headers: Vec<(str, str)>, is_notification: bool, discard: bool) -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Request"))
+    o.append("id", id.to_json())
+    o.append("tag", contracts.json_value.str_value(tag))
+    o.append("payload", payload)
+    o.append("headers", headers_json(headers))
+    if is_notification { o.append("isNotification", std.json.Value.Bool { value: true }) }
+    if discard { o.append("discard", std.json.Value.Bool { value: true }) }
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Ack","requestId":...}` acknowledging one stream chunk.
+pub fn encode_ack(id: RpcRequestId) -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Ack"))
+    o.append("requestId", id.to_json())
+    std.json.encode(o.to_value())
+}
+
+/// Acknowledges `count` stream chunks in one frame: a single Ack object for 1, otherwise a JSON
+/// array of Ack objects (the Effect RPC JSON wire format accepts message batches). The ws demo
+/// server releases one unacked slot per Ack message, so a windowed batch frees the whole window.
+pub fn encode_acks(id: RpcRequestId, count: u64) -> str {
+    if count <= 1u64 { return encode_ack(id) }
+    let parts: Vec<str> = []
+    for _ in 0..count { parts.push(encode_ack(id.dup())) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// `{"_tag":"Interrupt","requestId":...}` cancelling an in-flight request/subscription.
+pub fn encode_interrupt(id: RpcRequestId) -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Interrupt"))
+    o.append("requestId", id.to_json())
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Ping"}` keepalive probe; the server answers `{"_tag":"Pong"}`.
+pub fn encode_ping() -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Ping"))
+    std.json.encode(o.to_value())
+}
+
+/// `{"_tag":"Eof"}`: no further requests on this connection.
+pub fn encode_eof() -> str {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value("Eof"))
+    std.json.encode(o.to_value())
+}
+
+// ── Server -> client frames ───────────────────────────────────────────────────────────────────
+
+pub enum ExitCause {
+    Fail { error: std.json.Value },
+    Die { defect: str },
+    Interrupt,
+    Unknown { tag: str, raw: std.json.Value },
+}
+
+pub enum RpcExit {
+    Success { value: std.json.Value },
+    Failure { causes: Vec<ExitCause> },
+}
+
+pub enum ServerMessage {
+    Chunk { request_id: RpcRequestId, values: Vec<std.json.Value> },
+    Exit { request_id: RpcRequestId, exit: RpcExit },
+    Defect { defect: str },
+    Pong,
+    Invalid { defect: str },
+}
+
+pub fn parse_request_id(v: std.json.Value) -> Option<RpcRequestId> {
+    match v.clone() {
+        .Str { value } => Option.Some(RpcRequestId.Str { value }),
+        .Number { value } => {
+            let parsed: Option<i64> = try { Option.Some(std.num.parse_i64(value.text)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => Option.Some(RpcRequestId.Num { value: n }),
+                .None => Option.None,
+            }
+        },
+        _ => Option.None,
+    }
+}
+
+priv fn parse_cause(v: std.json.Value) -> ExitCause {
+    match contracts.json_value.get_str(v.clone(), "_tag") {
+        .Some(tag) => if tag == "Fail" {
+            ExitCause.Fail { error: contracts.json_value.get(v.clone(), "error") ?? std.json.Value.Null }
+        } else if tag == "Die" {
+            ExitCause.Die { defect: contracts.json_value.get_str(v.clone(), "defect") ?? "" }
+        } else if tag == "Interrupt" {
+            ExitCause.Interrupt
+        } else {
+            ExitCause.Unknown { tag, raw: v.clone() }
+        },
+        .None => ExitCause.Unknown { tag: "", raw: v.clone() },
+    }
+}
+
+priv fn parse_exit(v: std.json.Value) -> RpcExit {
+    match contracts.json_value.get_str(v.clone(), "_tag") {
+        .Some(tag) => if tag == "Success" {
+            RpcExit.Success { value: contracts.json_value.get(v.clone(), "value") ?? std.json.Value.Null }
+        } else if tag == "Failure" {
+            let causes: Vec<ExitCause> = []
+            match contracts.json_value.get(v.clone(), "cause") {
+                .Some(list) => match contracts.json_value.list_items(list) {
+                    .Some(items) => for i in 0..items.len() { causes.push(parse_cause(items[i].clone())) },
+                    .None => (),
+                },
+                .None => (),
+            }
+            RpcExit.Failure { causes }
+        } else {
+            RpcExit.Failure { causes: [ExitCause.Unknown { tag, raw: v.clone() }] }
+        },
+        .None => RpcExit.Failure { causes: [] },
+    }
+}
+
+priv fn parse_server_message(value: std.json.Value) -> ServerMessage {
+    if !contracts.json_value.is_object(value.clone()) {
+        return ServerMessage.Invalid { defect: "Invalid RPC message: expected object" }
+    }
+    let tag: str = match contracts.json_value.get_str(value.clone(), "_tag") {
+        .Some(t) => t,
+        .None => return ServerMessage.Invalid { defect: "Invalid RPC message: missing _tag" },
+    }
+    if tag == "Chunk" {
+        let raw_id: std.json.Value = contracts.json_value.get(value.clone(), "requestId") ?? std.json.Value.Null
+        let request_id: RpcRequestId = match parse_request_id(raw_id.clone()) {
+            .Some(id) => id,
+            .None => return ServerMessage.Invalid { defect: "Invalid request id: ${std.json.encode(raw_id)}" },
+        }
+        let values: Vec<std.json.Value> = match contracts.json_value.get(value.clone(), "values") {
+            .Some(list) => match contracts.json_value.list_items(list) {
+                .Some(items) => items,
+                .None => [],
+            },
+            .None => [],
+        }
+        return ServerMessage.Chunk { request_id, values }
+    }
+    if tag == "Exit" {
+        let raw_id: std.json.Value = contracts.json_value.get(value.clone(), "requestId") ?? std.json.Value.Null
+        let request_id: RpcRequestId = match parse_request_id(raw_id.clone()) {
+            .Some(id) => id,
+            .None => return ServerMessage.Invalid { defect: "Invalid request id: ${std.json.encode(raw_id)}" },
+        }
+        let exit_value: std.json.Value = contracts.json_value.get(value.clone(), "exit") ?? std.json.Value.Null
+        return ServerMessage.Exit { request_id, exit: parse_exit(exit_value) }
+    }
+    if tag == "Defect" {
+        let defect: str = contracts.json_value.get_str(value.clone(), "defect") ?? ""
+        return ServerMessage.Defect { defect }
+    }
+    if tag == "Pong" { return ServerMessage.Pong }
+    ServerMessage.Invalid { defect: "Unknown RPC message tag: ${tag}" }
+}
+
+/// Parses one server text frame (single message object or JSON array batch).
+pub fn parse_server_messages(text: str) -> Vec<ServerMessage> {
+    let out: Vec<ServerMessage> = []
+    let parsed: Option<std.json.Value> = try { Option.Some(std.json.Value.parse(text)?) } catch { _ => Option.None }
+    match parsed {
+        .None => out.push(ServerMessage.Invalid { defect: "Invalid RPC message JSON" }),
+        .Some(value) => match value {
+            .List { items } => for i in 0..items.len() { out.push(parse_server_message(items[i].clone())) },
+            other => out.push(parse_server_message(other)),
+        },
+    }
+    out
+}
+
+// ── Error mapping ─────────────────────────────────────────────────────────────────────────────
+
+pub enum RpcError {
+    UnknownMethod { tag: str },
+    StrippedMethod { tag: str },
+    InvalidPayload { tag: str, reason: str },
+    InvalidResponse { tag: str, reason: str },
+    Defect { defect: str },
+    Failure { tag: str, error: std.json.Value },
+    Cancelled { tag: str },
+    Timeout { tag: str, timeout_ms: u64 },
+    TransportClosed { reason: str },
+    InvalidFrame { defect: str },
+    Unavailable { reason: str },
+}
+
+pub fn codec_error_message(err: RpcCodecError) -> str {
+    match err {
+        .UnknownMethod { tag } => "unknown RPC method: ${tag}",
+        .StrippedMethod { tag } => "telemetry-stripped RPC method: ${tag}",
+        .Decode { schema, reason } => "decode ${schema} failed: ${reason}",
+        .Encode { schema, reason } => "encode ${schema} failed: ${reason}",
+        .InvalidJson => "invalid JSON",
+    }
+}
+
+pub fn codec_error_tag(err: RpcCodecError) -> str {
+    match err {
+        .UnknownMethod { .. } => "UnknownMethod",
+        .StrippedMethod { .. } => "StrippedMethod",
+        .Decode { .. } => "Decode",
+        .Encode { .. } => "Encode",
+        .InvalidJson => "InvalidJson",
+    }
+}
+
+pub fn rpc_error_tag(err: RpcError) -> str {
+    match err {
+        .UnknownMethod { .. } => "UnknownMethod",
+        .StrippedMethod { .. } => "StrippedMethod",
+        .InvalidPayload { .. } => "InvalidPayload",
+        .InvalidResponse { .. } => "InvalidResponse",
+        .Defect { .. } => "Defect",
+        .Failure { .. } => "Failure",
+        .Cancelled { .. } => "Cancelled",
+        .Timeout { .. } => "Timeout",
+        .TransportClosed { .. } => "TransportClosed",
+        .InvalidFrame { .. } => "InvalidFrame",
+        .Unavailable { .. } => "Unavailable",
+    }
+}
+
+pub fn rpc_error_message(err: RpcError) -> str {
+    match err {
+        .UnknownMethod { tag } => "Unknown RPC method: ${tag}",
+        .StrippedMethod { tag } => "Telemetry-stripped RPC method: ${tag}",
+        .InvalidPayload { tag, reason } => "Invalid payload for ${tag}: ${reason}",
+        .InvalidResponse { tag, reason } => "Invalid response for ${tag}: ${reason}",
+        .Defect { defect } => "RPC defect: ${defect}",
+        .Failure { tag, error } => "RPC ${tag} failed: ${std.json.encode(error)}",
+        .Cancelled { tag } => "RPC ${tag} cancelled",
+        .Timeout { tag, timeout_ms } => "RPC ${tag} timed out after ${timeout_ms}ms",
+        .TransportClosed { reason } => "RPC transport closed: ${reason}",
+        .InvalidFrame { defect } => "Invalid RPC frame: ${defect}",
+        .Unavailable { reason } => "RPC unavailable: ${reason}",
+    }
+}
+
+/// True when retrying the call may succeed (transport/timeout/unavailable); false for
+/// application failures, invalid payloads, unknown/stripped methods and cancellation.
+pub fn should_retry_rpc_error(err: RpcError) -> bool {
+    match err {
+        .Timeout { .. } => true,
+        .TransportClosed { .. } => true,
+        .Unavailable { .. } => true,
+        .InvalidFrame { .. } => false,
+        .Defect { .. } => false,
+        .Failure { .. } => false,
+        .Cancelled { .. } => false,
+        .UnknownMethod { .. } => false,
+        .StrippedMethod { .. } => false,
+        .InvalidPayload { .. } => false,
+        .InvalidResponse { .. } => false,
+    }
+}

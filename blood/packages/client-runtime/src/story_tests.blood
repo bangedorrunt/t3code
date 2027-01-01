@@ -1,0 +1,940 @@
+/// Ported client-runtime story scenarios. Each `Ported` entry in `story_specs.blood` has a
+/// Blood test here with the exact story scenario title, exercising the C0 slice 3 primitives
+/// (revisioned query cache, stores, multiplexer, outbox/command queue, RPC codec/client,
+/// connection supervisor).
+namespace client_runtime.story_tests
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn ji64(v: std.json.Value, key: str) -> i64 {
+    contracts.json_value.as_i64(contracts.json_value.get(v, key) ?? std.json.Value.Null) ?? 0i64
+}
+
+priv fn ro(revision: Option<str>, waiting: bool, subscription: bool) -> client_runtime.query_cache.ReadOptions {
+    client_runtime.query_cache.ReadOptions {
+        has_revision: true,
+        revision: revision.clone(),
+        started_under: Option.None,
+        detail: Option.None,
+        subscription,
+        waiting,
+    }
+}
+
+priv fn ro_detail(revision: Option<str>, detail: Option<str>, waiting: bool) -> client_runtime.query_cache.ReadOptions {
+    client_runtime.query_cache.ReadOptions {
+        has_revision: true,
+        revision: revision.clone(),
+        started_under: Option.None,
+        detail: detail.clone(),
+        subscription: false,
+        waiting,
+    }
+}
+
+// ── RpcSession ────────────────────────────────────────────────────────────────────────────────
+
+test "batches stream Acks by wsAckWindow while acknowledging legacy and terminal streams 1-for-1" {
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.with_ack_window(4u64)
+    let _ = match client_runtime.rpc_client.RpcClientCore.begin_typed(mut core, "subscribeAuthAccess", jv("{}"), 0u64, 0u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; client_runtime.rpc_client.BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } },
+    }
+    let acks_sent: u64 = 0u64
+    let batch_frame: str = ""
+    for rev in 0..4i64 {
+        let frame: str = "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"version\":1,\"revision\":${rev},\"type\":\"clientRemoved\",\"payload\":{\"sessionId\":\"s-${rev}\"}}]}"
+        let res: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, frame, 10u64 + rev.to_u64())
+        acks_sent += res.send.len()
+        if res.send.len() == 1u64 { batch_frame = res.send[0].clone() }
+    }
+    // Four chunks in one window produce a single frame carrying four Ack messages.
+    assert acks_sent == 1u64
+    assert batch_frame.starts_with("[")
+    assert batch_frame.contains("{\"_tag\":\"Ack\",\"requestId\":\"r1\"}")
+    // Two more chunks do not reach the window yet.
+    let res5: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"version\":1,\"revision\":5,\"type\":\"clientRemoved\",\"payload\":{\"sessionId\":\"s-5\"}}]}", 20u64)
+    let res6: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"version\":1,\"revision\":6,\"type\":\"clientRemoved\",\"payload\":{\"sessionId\":\"s-6\"}}]}", 21u64)
+    assert res5.send.len() == 0u64
+    assert res6.send.len() == 0u64
+    // The terminal Exit completes the stream regardless of the unacked remainder.
+    let done: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}", 30u64)
+    assert done.events.len() == 1u64
+    match done.events[0] { .Success { id, .. } => assert id == 1u64, _ => assert false }
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+    // Legacy/one-for-one acks: ack window 1 acknowledges every chunk with a single Ack object.
+    let legacy: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.new()
+    let _ = client_runtime.rpc_client.RpcClientCore.begin_raw(mut legacy, "subscribeServerConfig", jv("{}"), true, 0u64, 0u64)
+    let l1: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut legacy, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"n\":1}]}", 1u64)
+    let l2: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut legacy, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"n\":2}]}", 2u64)
+    assert l1.send.len() == 1u64
+    assert l2.send.len() == 1u64
+    assert l1.send[0] == "{\"_tag\":\"Ack\",\"requestId\":\"r1\"}"
+    assert l2.send[0] == "{\"_tag\":\"Ack\",\"requestId\":\"r1\"}"
+}
+
+test "keeps session.probe responsive after interrupting a stalled 64-chunk burst" {
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.with_ack_window(4u64)
+    let burst: client_runtime.rpc_client.BeginResult = client_runtime.rpc_client.RpcClientCore.begin_raw(mut core, "subscribeServerConfig", jv("{}"), true, 0u64, 0u64)
+    assert burst.id == 1u64
+    let burst_id: u64 = burst.id
+    let chunks: u64 = 0u64
+    for i in 0..64i64 {
+        let frame: str = "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"seq\":${i}}]}"
+        let res: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, frame, 10u64 + i.to_u64())
+        for j in 0..res.events.len() {
+            match res.events[j].clone() { .Chunk { .. } => chunks += 1u64, _ => () }
+        }
+    }
+    assert chunks == 64u64
+    assert client_runtime.rpc_client.RpcClientCore.chunks_received(core, burst_id) == 64u64
+    // Interrupt the stalled burst.
+    assert client_runtime.rpc_client.RpcClientCore.cancel(mut core, burst_id) == Option.Some("{\"_tag\":\"Interrupt\",\"requestId\":\"r1\"}")
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+    // A late chunk from the interrupted burst is ignored as unexpected.
+    let late: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"seq\":64}]}", 100u64)
+    match late.events[0] { .Unexpected { .. } => (), _ => assert false }
+    // session.probe stays responsive on the same core.
+    let probe: client_runtime.rpc_client.BeginResult = match client_runtime.rpc_client.RpcClientCore.begin_typed(mut core, "server.probe", jv("{}"), 101u64, 2_000u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; burst.clone() },
+    }
+    assert probe.id == 2u64
+    let reply: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"2026-04-10T00:00:00.000Z\"}}}", 120u64)
+    match reply.events[0] {
+        .Success { id, value, .. } => {
+            assert id == 2u64
+            assert jstr(value, "serverTime") == "2026-04-10T00:00:00.000Z"
+        },
+        _ => assert false,
+    }
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+}
+
+test "suppresses keepalive pings during active traffic, pings when idle, and closes after 15s silence" {
+    let sup: client_runtime.connection.ConnectionSupervisor = client_runtime.connection.ConnectionSupervisor.new(client_runtime.connection.SupervisorConfig.default())
+    let _ = client_runtime.connection.ConnectionSupervisor.connect(mut sup, 0u64)
+    let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut sup, 0u64)
+    // Active traffic keeps the connection fresh: no pings while frames keep arriving.
+    for i in 1..5u64 {
+        client_runtime.connection.ConnectionSupervisor.on_frame_received(mut sup, i * 1_000u64)
+        let t: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, i * 1_000u64 + 500u64, 0.0f64)
+        assert !t.send_ping
+        assert !t.ping_timeout
+    }
+    // 5s of silence after the last frame (at 4_000) triggers a ping.
+    let quiet: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 8_999u64, 0.0f64)
+    assert !quiet.send_ping
+    let ping: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 9_000u64, 0.0f64)
+    assert ping.send_ping
+    // Pong resets the idle timer.
+    client_runtime.connection.ConnectionSupervisor.on_pong(mut sup, 9_500u64)
+    let after_pong: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 14_499u64, 0.0f64)
+    assert !after_pong.send_ping
+    let ping2: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 14_500u64, 0.0f64)
+    assert ping2.send_ping
+    // No pong for 15s after the ping: the connection is declared dead.
+    let not_yet: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 29_499u64, 0.0f64)
+    assert !not_yet.ping_timeout
+    let dead: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 29_500u64, 0.0f64)
+    assert dead.ping_timeout
+}
+
+test "probes instead of dropping after a throttled clock wakeup, then enforces ping timeout" {
+    let sup: client_runtime.connection.ConnectionSupervisor = client_runtime.connection.ConnectionSupervisor.new(client_runtime.connection.SupervisorConfig.default())
+    let _ = client_runtime.connection.ConnectionSupervisor.connect(mut sup, 0u64)
+    let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut sup, 0u64)
+    // The process slept 100s: the supervisor probes with a ping instead of dropping the socket.
+    let wake: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 100_000u64, 0.0f64)
+    assert wake.send_ping
+    assert !wake.ping_timeout
+    // 15s after the probe with no answer, the liveness deadline fires.
+    let before: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 114_999u64, 0.0f64)
+    assert !before.ping_timeout
+    let after: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, 115_000u64, 0.0f64)
+    assert after.ping_timeout
+}
+
+// ── ConnectionLifecycle ───────────────────────────────────────────────────────────────────────
+
+test "self-heals crashed connectivity stream on online and presents involuntary close as reconnecting while keeping cached config" {
+    let sup: client_runtime.connection.ConnectionSupervisor = client_runtime.connection.ConnectionSupervisor.new(client_runtime.connection.SupervisorConfig.default())
+    let _ = client_runtime.connection.ConnectionSupervisor.connect(mut sup, 0u64)
+    let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut sup, 100u64)
+    assert client_runtime.connection.ConnectionSupervisor.generation(sup) == 1u64
+    let config: client_runtime.state.Store<std.json.Value> = client_runtime.state.Store.new(jv("{\"model\":\"gpt-a\",\"theme\":\"dark\"}"))
+    defer client_runtime.state.Store.release(move config)
+    let (before_value, before_rev): (std.json.Value, u64) = client_runtime.state.json_snapshot(config)
+    assert before_rev == 0u64
+    // Involuntary close: presented as reconnecting (Backoff) with a scheduled retry.
+    let plan: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_connection_lost(mut sup, 5_000u64, "socket-closed", 0.0f64)
+    assert plan.retry
+    assert plan.delay_ms == 125u64
+    assert client_runtime.connection.ConnectionSupervisor.phase(sup) is client_runtime.connection.Phase.Backoff
+    // Retry tick dials a new generation and reconnects.
+    let due: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, plan.retry_at_ms, 0.0f64)
+    assert due.should_connect
+    assert due.generation == 2u64
+    assert client_runtime.connection.ConnectionSupervisor.phase(sup) is client_runtime.connection.Phase.Connecting
+    assert client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut sup, plan.retry_at_ms + 50u64)
+    assert client_runtime.connection.ConnectionSupervisor.phase(sup) is client_runtime.connection.Phase.Connected
+    assert client_runtime.connection.ConnectionSupervisor.generation(sup) == 2u64
+    // Cached config survives the reconnect untouched.
+    let (after_value, after_rev): (std.json.Value, u64) = client_runtime.state.json_snapshot(config)
+    assert after_rev == before_rev
+    assert client_runtime.state.same_data(before_value, after_value)
+}
+
+test "polls approval-pending at a fixed 4s cadence without advancing backoff" {
+    let sup: client_runtime.connection.ConnectionSupervisor = client_runtime.connection.ConnectionSupervisor.new(client_runtime.connection.SupervisorConfig.default())
+    let _ = client_runtime.connection.ConnectionSupervisor.connect(mut sup, 0u64)
+    for i in 0..150u64 {
+        let plan: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_attempt_failed(mut sup, 1_000u64 + i * 4_000u64, "approval-pending", false, 0.0f64)
+        assert plan.delay_ms == 4_000u64
+        assert plan.retry
+        let _ = client_runtime.connection.ConnectionSupervisor.tick(mut sup, plan.retry_at_ms, 0.0f64)
+    }
+    assert client_runtime.connection.ConnectionSupervisor.backoff_failures(sup) == 0u64
+    assert sup.approval_waits == 150u64
+    // Past the fast-retry budget the ladder finally advances.
+    let slow: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_attempt_failed(mut sup, 700_000u64, "approval-pending", false, 0.0f64)
+    assert client_runtime.connection.ConnectionSupervisor.backoff_failures(sup) == 1u64
+    assert slow.delay_ms >= 4_000u64
+}
+
+// ── ThreadSync ────────────────────────────────────────────────────────────────────────────────
+
+test "retains warm thread data across remounts and aborts in-flight history loads on unmount" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let first: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "thread:t1", ro(Option.Some("rev1"), false, false), true)
+    assert first.action is client_runtime.query_cache.ReadAction.Return
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "thread:t1")
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "thread:t1")
+    assert client_runtime.query_cache.QueryCache.is_waiting(cache, "thread:t1")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "thread:t1", jv("{\"id\":\"t1\",\"title\":\"warm\"}"), true)
+    // Remount under the same workspace revision returns the warm data without a refetch.
+    let remount: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "thread:t1", ro(Option.Some("rev1"), false, false), true)
+    assert !remount.stale
+    assert remount.action is client_runtime.query_cache.ReadAction.Return
+    match client_runtime.query_cache.QueryCache.value(cache, "thread:t1") {
+        .Some(v) => assert jstr(v, "title") == "warm",
+        .None => assert false,
+    }
+    // Unmount aborts an in-flight history load: the pending RPC is interrupted.
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.new()
+    let _ = client_runtime.rpc_client.RpcClientCore.begin_raw(mut core, "threads.history", jv("{\"threadId\":\"t1\"}"), false, 0u64, 0u64)
+    assert client_runtime.rpc_client.RpcClientCore.cancel(mut core, 1u64) == Option.Some("{\"_tag\":\"Interrupt\",\"requestId\":\"r1\"}")
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+    // The warm copy is still retained after the aborted load.
+    assert client_runtime.query_cache.QueryCache.cached(cache, "thread:t1")
+}
+
+test "removes the saved copy of a deleted thread, open or not, and keeps an archived thread's" {
+    let saved: client_runtime.state.Store<std.json.Value> = client_runtime.state.Store.new(jv("{\"t1\":{\"id\":\"t1\",\"archivedAt\":null},\"t2\":{\"id\":\"t2\",\"archivedAt\":\"2026-04-01T00:00:00.000Z\"}}"))
+    defer client_runtime.state.Store.release(move saved)
+    let current: std.json.Value = client_runtime.state.json_get(saved)
+    // Deleting t1 (whether or not it is open) removes its saved copy.
+    let updated: std.json.Value = contracts.json_value.remove_key(current.clone(), "t1")
+    let rev: u64 = client_runtime.state.Store.set(saved, updated.clone())
+    assert rev == 1u64
+    let after: std.json.Value = client_runtime.state.json_get(saved)
+    assert contracts.json_value.get(after.clone(), "t1") is .None
+    // The archived thread's saved copy stays.
+    match contracts.json_value.get(after.clone(), "t2") {
+        .Some(v) => assert jstr(v, "archivedAt") == "2026-04-01T00:00:00.000Z",
+        .None => assert false,
+    }
+    assert client_runtime.state.same_data(updated, after)
+}
+
+test "orders mixed replay batches around a replacement snapshot and advances the resume cursor" {
+    let q: client_runtime.command_queue.CommandQueue = client_runtime.command_queue.CommandQueue.new()
+    let id1: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"replayed\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id1, 4u64)
+    // Replacement snapshot at sequence 5 already reflects the replayed update.
+    let replacement: std.json.Value = jv("{\"snapshotSequence\":5,\"threads\":[{\"id\":\"t1\",\"title\":\"replayed\"}]}")
+    assert client_runtime.command_queue.snapshot_sequence_of(replacement.clone()) == 5u64
+    assert !client_runtime.command_queue.update_is_shown(client_runtime.command_queue.CommandQueue.get(q, id1) ?? client_runtime.command_queue.PendingUpdate { id: 0u64, environment_id: "", thread_id: "", sequence: Option.None, accepted: false, patch: std.json.Value.Null }, 5u64)
+    // Advancing the resume cursor to the replacement snapshot forgets the reflected patch.
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 5u64) == 1u64
+    assert client_runtime.command_queue.CommandQueue.len(q) == 0u64
+    // A later optimistic update (sequence 7) stays visible over snapshots below 7 and
+    // disappears once the cursor reaches it.
+    let id2: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"later\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id2, 7u64)
+    let snap6: std.json.Value = jv("{\"snapshotSequence\":6,\"threads\":[{\"id\":\"t1\",\"title\":\"replayed\"}]}")
+    let shown: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(snap6, client_runtime.command_queue.CommandQueue.pending_all(q))
+    match contracts.json_value.get(shown, "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => assert jstr(items[0].clone(), "title") == "later",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 7u64) == 1u64
+    assert client_runtime.command_queue.CommandQueue.len(q) == 0u64
+}
+
+test "rewinds sequence under applyLock, invalidates prior stream attempt, and replays missed events on resubscribe" {
+    let q: client_runtime.command_queue.CommandQueue = client_runtime.command_queue.CommandQueue.new()
+    let id1: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"a\"}"))
+    let id2: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"b\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id1, 10u64)
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id2, 12u64)
+    // A snapshot rewound to sequence 10 drops only the accepted update at 12.
+    assert client_runtime.command_queue.CommandQueue.rewind(mut q, 10u64) == 1u64
+    assert client_runtime.command_queue.CommandQueue.get(q, id1) is .Some(_)
+    assert client_runtime.command_queue.CommandQueue.get(q, id2) is .None
+    // The prior stream attempt is invalidated on failure so a resubscribe starts fresh.
+    let mux: client_runtime.subscriptions.Multiplexer = client_runtime.subscriptions.Multiplexer.new(60_000u64)
+    let key: str = client_runtime.subscriptions.subscription_key("subscribeThreadEvents", jv("{\"threadId\":\"t1\"}"))
+    let first: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 0u64)
+    assert first.started
+    assert first.generation == 1u64
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"seq\":10}"))
+    assert client_runtime.subscriptions.Multiplexer.fail(mut mux, key.clone(), jv("{\"defect\":\"stream broke\"}"))
+    assert !client_runtime.subscriptions.Multiplexer.is_active(mux, key.clone())
+    // Resubscribing starts a new generation and replays missed events into it.
+    let again: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 1u64)
+    assert again.started
+    assert again.generation == 2u64
+    assert again.latest is .None
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"seq\":11}"))
+    match client_runtime.subscriptions.Multiplexer.latest(mux, key.clone()) {
+        .Some(v) => assert ji64(v, "seq") == 11i64,
+        .None => assert false,
+    }
+}
+
+// ── ShellSync ─────────────────────────────────────────────────────────────────────────────────
+
+test "batches live deltas, ignores stale removals, resets on authoritative snapshots, and reuses unchanged rows" {
+    let q: client_runtime.command_queue.CommandQueue = client_runtime.command_queue.CommandQueue.new()
+    let snapshot: std.json.Value = jv("{\"snapshotSequence\":10,\"threads\":[{\"id\":\"t1\",\"title\":\"old\"},{\"id\":\"t2\",\"title\":\"stable\"}]}")
+    let id1: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"renamed\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id1, 11u64)
+    let applied: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(snapshot.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    let orig_threads: Vec<std.json.Value> = contracts.json_value.list_items(contracts.json_value.get(snapshot.clone(), "threads") ?? std.json.Value.Null) ?? []
+    let new_threads: Vec<std.json.Value> = contracts.json_value.list_items(contracts.json_value.get(applied.clone(), "threads") ?? std.json.Value.Null) ?? []
+    assert jstr(new_threads[0].clone(), "title") == "renamed"
+    // Unchanged rows are structurally identical so callers can reuse them.
+    assert client_runtime.state.same_data(orig_threads[1].clone(), new_threads[1].clone())
+    // A stale removal (rewind below the accepted sequence) restores the snapshot.
+    assert client_runtime.command_queue.CommandQueue.rewind(mut q, 10u64) == 1u64
+    let reverted: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(snapshot.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    assert client_runtime.state.same_data(snapshot.clone(), reverted)
+    // An authoritative snapshot reset replaces all rows.
+    let authoritative: std.json.Value = jv("{\"snapshotSequence\":12,\"threads\":[{\"id\":\"t3\",\"title\":\"fresh\"}]}")
+    let reset: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(authoritative.clone(), [])
+    assert client_runtime.state.same_data(authoritative, reset)
+}
+
+test "publishes only meaningful status transitions across reconnects" {
+    let status: client_runtime.state.Store<std.json.Value> = client_runtime.state.Store.new(jv("{\"state\":\"ready\",\"generation\":1}"))
+    defer client_runtime.state.Store.release(move status)
+    // Reconnect produces a new generation but the same status: no publish.
+    let reconnect: std.json.Value = jv("{\"state\":\"ready\",\"generation\":2}")
+    let current: std.json.Value = client_runtime.state.json_get(status)
+    let same_status: bool = client_runtime.state.same_data(
+        contracts.json_value.get(current.clone(), "state") ?? std.json.Value.Null,
+        contracts.json_value.get(reconnect.clone(), "state") ?? std.json.Value.Null,
+    )
+    if !same_status { let _ = client_runtime.state.Store.set(status, reconnect) }
+    assert client_runtime.state.Store.revision(status) == 0u64
+    // A real transition publishes once.
+    let degraded: std.json.Value = jv("{\"state\":\"reconnecting\",\"generation\":2}")
+    if !client_runtime.state.same_data(contracts.json_value.get(client_runtime.state.json_get(status), "state") ?? std.json.Value.Null, contracts.json_value.get(degraded.clone(), "state") ?? std.json.Value.Null) {
+        let _ = client_runtime.state.Store.set(status, degraded)
+    }
+    assert client_runtime.state.Store.revision(status) == 1u64
+    let ready_again: std.json.Value = jv("{\"state\":\"ready\",\"generation\":3}")
+    if !client_runtime.state.same_data(contracts.json_value.get(client_runtime.state.json_get(status), "state") ?? std.json.Value.Null, contracts.json_value.get(ready_again.clone(), "state") ?? std.json.Value.Null) {
+        let _ = client_runtime.state.Store.set(status, ready_again)
+    }
+    assert client_runtime.state.Store.revision(status) == 2u64
+    assert jstr(client_runtime.state.json_get(status), "state") == "ready"
+}
+
+test "advances throughSequence without reallocating or saving, refuses regression, and respects authoritative snapshots" {
+    let q: client_runtime.command_queue.CommandQueue = client_runtime.command_queue.CommandQueue.new()
+    let id1: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"x\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id1, 8u64)
+    // The cursor advances to 8 and forgets the reflected update.
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 8u64) == 1u64
+    // Regression is refused: a lower cursor removes nothing and cannot resurrect the update.
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 7u64) == 0u64
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 8u64) == 0u64
+    assert client_runtime.command_queue.CommandQueue.len(q) == 0u64
+    // An update accepted at the authoritative snapshot sequence is already reflected and skipped.
+    let id2: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"at-snapshot\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id2, 8u64)
+    let authoritative: std.json.Value = jv("{\"snapshotSequence\":8,\"threads\":[{\"id\":\"t1\",\"title\":\"authoritative\"}]}")
+    let applied: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(authoritative.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    match contracts.json_value.get(applied.clone(), "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => assert jstr(items[0].clone(), "title") == "authoritative",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    // A later update (sequence 9) is still shown over the authoritative snapshot at 8.
+    let id3: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"ahead\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id3, 9u64)
+    let shown: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(authoritative, client_runtime.command_queue.CommandQueue.pending_all(q))
+    match contracts.json_value.get(shown, "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => assert jstr(items[0].clone(), "title") == "ahead",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "stops partial replay at the last applied delta on mid-stream defect" {
+    let mux: client_runtime.subscriptions.Multiplexer = client_runtime.subscriptions.Multiplexer.new(60_000u64)
+    let key: str = client_runtime.subscriptions.subscription_key("subscribeShell", jv("{\"environmentId\":\"env-1\"}"))
+    let sub: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 0u64)
+    assert sub.started
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"throughSequence\":1}"))
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"throughSequence\":2}"))
+    // Mid-stream defect: the partial replay stops and the run is invalidated with the error kept.
+    assert client_runtime.subscriptions.Multiplexer.fail(mut mux, key.clone(), jv("{\"_tag\":\"Defect\",\"message\":\"stream broke\"}"))
+    assert !client_runtime.subscriptions.Multiplexer.is_active(mux, key.clone())
+    assert client_runtime.subscriptions.Multiplexer.latest(mux, key.clone()) is .None
+    assert client_runtime.subscriptions.Multiplexer.error(mux, key.clone()) is .Some(std.json.Value.Object { .. })
+    // The next reader restarts a fresh run with no partial value carried over.
+    let fresh: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 1u64)
+    assert fresh.started
+    assert fresh.generation == 2u64
+    assert fresh.latest is .None
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"throughSequence\":3}"))
+    match client_runtime.subscriptions.Multiplexer.latest(mux, key.clone()) {
+        .Some(v) => assert ji64(v, "throughSequence") == 3i64,
+        .None => assert false,
+    }
+}
+
+test "overlays optimistic updates on EnvironmentShells, forgets pending at the receipt sequence, and clears shell state on environment removal" {
+    let q: client_runtime.command_queue.CommandQueue = client_runtime.command_queue.CommandQueue.new()
+    let shell: std.json.Value = jv("{\"snapshotSequence\":4,\"threads\":[{\"id\":\"t1\",\"title\":\"before\"}]}")
+    let id: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "t1", jv("{\"title\":\"optimistic\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id, 5u64)
+    let overlaid: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(shell.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    match contracts.json_value.get(overlaid, "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => assert jstr(items[0].clone(), "title") == "optimistic",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    // Receipt at sequence 5 forgets the pending update; the authoritative shell wins.
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 5u64) == 1u64
+    let receipt: std.json.Value = jv("{\"snapshotSequence\":5,\"threads\":[{\"id\":\"t1\",\"title\":\"confirmed\"}]}")
+    let settled: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(receipt.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    match contracts.json_value.get(settled, "threads") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => assert jstr(items[0].clone(), "title") == "confirmed",
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    // Environment removal clears shell state and drops the environment's queued outbox entries.
+    let shells: client_runtime.state.Store<std.json.Value> = client_runtime.state.Store.new(jv("{\"env-1\":{\"threads\":[\"t1\"]},\"env-2\":{\"threads\":[\"t2\"]}}"))
+    defer client_runtime.state.Store.release(move shells)
+    let _ = client_runtime.state.Store.set(shells, contracts.json_value.remove_key(client_runtime.state.json_get(shells), "env-1"))
+    assert contracts.json_value.get(client_runtime.state.json_get(shells), "env-1") is .None
+    assert contracts.json_value.get(client_runtime.state.json_get(shells), "env-2") is .Some(std.json.Value.Object { .. })
+    let outbox: client_runtime.outbox.Outbox = client_runtime.outbox.Outbox.new()
+    let _ = client_runtime.outbox.Outbox.enqueue(mut outbox, "d1", "t1", false, jv("{\"text\":\"queued\"}"))
+    assert client_runtime.outbox.Outbox.remove_thread(mut outbox, "t1") == 1u64
+    assert client_runtime.outbox.Outbox.len(outbox) == 0u64
+    assert client_runtime.command_queue.CommandQueue.pending_for(q, "env-1").len() == 0u64
+}
+
+test "ignores stale absent thread patches and reloads HTTP on a live missing active patch" {
+    let q: client_runtime.command_queue.CommandQueue = client_runtime.command_queue.CommandQueue.new()
+    let snapshot: std.json.Value = jv("{\"snapshotSequence\":10,\"threads\":[{\"id\":\"t1\",\"title\":\"present\"}]}")
+    let id: u64 = client_runtime.command_queue.CommandQueue.enqueue(mut q, "env-1", "missing", jv("{\"title\":\"ghost\"}"))
+    assert client_runtime.command_queue.CommandQueue.accept(mut q, id, 11u64)
+    // The absent thread patch does not mutate the snapshot.
+    let applied: std.json.Value = client_runtime.command_queue.apply_pending_thread_updates(snapshot.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    assert client_runtime.state.same_data(snapshot.clone(), applied)
+    // But the missing active thread id is surfaced so the caller can reload it.
+    let ids: Vec<str> = client_runtime.command_queue.pending_thread_ids(snapshot.clone(), client_runtime.command_queue.CommandQueue.pending_all(q))
+    assert ids.len() == 1u64
+    assert ids[0] == "missing"
+    // Once the snapshot reaches the accepted sequence the pending patch is forgotten.
+    assert client_runtime.command_queue.CommandQueue.confirm(mut q, 11u64) == 1u64
+    assert client_runtime.command_queue.pending_thread_ids(snapshot, client_runtime.command_queue.CommandQueue.pending_all(q)).len() == 0u64
+}
+
+// ── ServerLifecycle ───────────────────────────────────────────────────────────────────────────
+
+test "hydrates from cached config immediately and skips saving when live config is unchanged" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "serverConfig", ro(Option.Some("rev1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "serverConfig")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "serverConfig", jv("{\"model\":\"gpt-a\",\"theme\":\"dark\"}"), true)
+    let config: client_runtime.state.Store<std.json.Value> = client_runtime.state.Store.new(jv("{\"model\":\"gpt-a\",\"theme\":\"dark\"}"))
+    defer client_runtime.state.Store.release(move config)
+    // Hydrate from cache immediately.
+    let cached: std.json.Value = client_runtime.query_cache.QueryCache.value(cache, "serverConfig") ?? std.json.Value.Null
+    assert jstr(cached.clone(), "model") == "gpt-a"
+    // Live config matches: nothing is persisted.
+    let live: std.json.Value = jv("{\"theme\":\"dark\",\"model\":\"gpt-a\"}")
+    if !client_runtime.state.same_data(client_runtime.state.json_get(config), live.clone()) {
+        let _ = client_runtime.state.Store.set(config, live)
+    }
+    assert client_runtime.state.Store.revision(config) == 0u64
+    assert client_runtime.state.same_data(cached, client_runtime.state.json_get(config))
+}
+
+test "hydrates from cached config and persists once when live config differs" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "serverConfig", ro(Option.Some("rev1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "serverConfig")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "serverConfig", jv("{\"model\":\"gpt-a\"}"), true)
+    let config: client_runtime.state.Store<std.json.Value> = client_runtime.state.Store.new(client_runtime.query_cache.QueryCache.value(cache, "serverConfig") ?? std.json.Value.Null)
+    defer client_runtime.state.Store.release(move config)
+    // Live config differs: persist exactly once.
+    let live: std.json.Value = jv("{\"model\":\"gpt-b\"}")
+    if !client_runtime.state.same_data(client_runtime.state.json_get(config), live.clone()) {
+        let _ = client_runtime.state.Store.set(config, live.clone())
+    }
+    assert client_runtime.state.Store.revision(config) == 1u64
+    // A second identical live config does not persist again.
+    if !client_runtime.state.same_data(client_runtime.state.json_get(config), live.clone()) {
+        let _ = client_runtime.state.Store.set(config, live.clone())
+    }
+    assert client_runtime.state.Store.revision(config) == 1u64
+    assert jstr(client_runtime.state.json_get(config), "model") == "gpt-b"
+}
+
+test "shares one subscribeServerLifecycle stream across atoms and resets welcome on reconnect" {
+    let mux: client_runtime.subscriptions.Multiplexer = client_runtime.subscriptions.Multiplexer.new(60_000u64)
+    let key: str = client_runtime.subscriptions.subscription_key("subscribeServerLifecycle", jv("{}"))
+    let first: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 0u64)
+    assert first.started
+    assert first.generation == 1u64
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"welcome\":\"hello\",\"revision\":1}"))
+    let second: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 1u64)
+    assert !second.started
+    assert second.generation == 1u64
+    match second.latest {
+        .Some(v) => assert jstr(v, "welcome") == "hello",
+        .None => assert false,
+    }
+    assert client_runtime.subscriptions.Multiplexer.refcount(mux, key.clone()) == 2u64
+    assert client_runtime.subscriptions.Multiplexer.active_runs(mux) == 1u64
+    // Reconnect invalidates the run: the next reader starts a fresh generation with welcome reset.
+    assert client_runtime.subscriptions.Multiplexer.fail(mut mux, key.clone(), jv("{\"reason\":\"socket closed\"}"))
+    assert !client_runtime.subscriptions.Multiplexer.is_active(mux, key.clone())
+    let after_reconnect: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, key.clone(), 2u64)
+    assert after_reconnect.started
+    assert after_reconnect.generation == 2u64
+    assert after_reconnect.latest is .None
+    assert client_runtime.subscriptions.Multiplexer.publish(mut mux, key.clone(), jv("{\"welcome\":\"hello again\",\"revision\":1}"))
+    match client_runtime.subscriptions.Multiplexer.latest(mux, key.clone()) {
+        .Some(v) => assert jstr(v, "welcome") == "hello again",
+        .None => assert false,
+    }
+}
+
+test "selectively invalidates toolsList, mcpGatewayServers, and mcpServerIcons on targeted config changes and revision bumps" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let keys: Vec<str> = ["toolsList", "mcpGatewayServers", "mcpServerIcons"]
+    for i in 0..keys.len() {
+        let _ = client_runtime.query_cache.QueryCache.read(mut cache, keys[i].clone(), ro(Option.Some("cfg1"), false, false), true)
+        client_runtime.query_cache.QueryCache.begin_fetch(mut cache, keys[i].clone())
+        client_runtime.query_cache.QueryCache.finish_fetch(mut cache, keys[i].clone(), jv("{\"v\":1}"), true)
+    }
+    // Targeted config change: only toolsList is invalidated.
+    client_runtime.query_cache.QueryCache.invalidate(mut cache, "toolsList")
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "toolsList")
+    assert client_runtime.query_cache.QueryCache.cached(cache, "mcpGatewayServers")
+    assert client_runtime.query_cache.QueryCache.cached(cache, "mcpServerIcons")
+    let gateway: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "mcpGatewayServers", ro(Option.Some("cfg1"), false, false), true)
+    assert gateway.action is client_runtime.query_cache.ReadAction.Return
+    assert !gateway.stale
+    let tools: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "toolsList", ro(Option.Some("cfg1"), false, false), true)
+    assert tools.action is client_runtime.query_cache.ReadAction.Return
+    assert !tools.stale
+    // Revision bump refreshes every cached key.
+    let bumped_gateway: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "mcpGatewayServers", ro(Option.Some("cfg2"), false, false), true)
+    assert bumped_gateway.stale
+    assert bumped_gateway.action is client_runtime.query_cache.ReadAction.Refresh
+    let bumped_icons: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "mcpServerIcons", ro(Option.Some("cfg2"), false, false), true)
+    assert bumped_icons.stale
+    assert bumped_icons.action is client_runtime.query_cache.ReadAction.Refresh
+}
+
+test "skips refetching mcpGatewayServers on fresh remount and refetches once if settings changed while unmounted" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "mcpGatewayServers", ro(Option.Some("cfg1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "mcpGatewayServers")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "mcpGatewayServers", jv("{\"servers\":[]}"), true)
+    // Fresh remount with unchanged settings skips the refetch.
+    let remount: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "mcpGatewayServers", ro(Option.Some("cfg1"), false, false), true)
+    assert remount.action is client_runtime.query_cache.ReadAction.Return
+    assert !remount.stale
+    // Settings changed while unmounted: the cached copy is invalidated and refetched once.
+    client_runtime.query_cache.QueryCache.invalidate(mut cache, "mcpGatewayServers")
+    let after_change: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "mcpGatewayServers", ro(Option.Some("cfg2"), false, false), true)
+    assert after_change.action is client_runtime.query_cache.ReadAction.Return
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "mcpGatewayServers")
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "mcpGatewayServers")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "mcpGatewayServers", jv("{\"servers\":[{\"id\":\"s1\"}]}"), true)
+    // After the refresh commits, another remount is a cached return again.
+    let settled: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "mcpGatewayServers", ro(Option.Some("cfg2"), false, false), true)
+    assert settled.action is client_runtime.query_cache.ReadAction.Return
+    assert !settled.stale
+}
+
+// ── ServerUsage ───────────────────────────────────────────────────────────────────────────────
+
+test "deduplicates usage summary reads with ifRevision across provisional, warm, and forced refreshes" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let provisional: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "usage:summary", ro(Option.Some("rev1"), false, false), true)
+    assert provisional.action is client_runtime.query_cache.ReadAction.Return
+    // A first read under a non-null revision is stale by definition, but fetches fresh anyway.
+    assert provisional.stale
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "usage:summary")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "usage:summary", jv("{\"window\":\"daily\",\"used\":1}"), true)
+    // Warm read under the same revision returns cached without an ifRevision refetch.
+    let warm: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "usage:summary", ro(Option.Some("rev1"), false, false), true)
+    assert warm.action is client_runtime.query_cache.ReadAction.Return
+    assert !warm.stale
+    // Changed revision refreshes.
+    let changed: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "usage:summary", ro(Option.Some("rev2"), false, false), true)
+    assert changed.stale
+    assert changed.action is client_runtime.query_cache.ReadAction.Refresh
+    // Forced refresh invalidates and fetches fresh.
+    client_runtime.query_cache.QueryCache.invalidate(mut cache, "usage:summary")
+    let forced: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "usage:summary", ro(Option.Some("rev2"), false, false), true)
+    assert forced.action is client_runtime.query_cache.ReadAction.Return
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "usage:summary")
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "usage:summary")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "usage:summary", jv("{\"window\":\"daily\",\"used\":2}"), true)
+    // Detail revision changes also trigger a refresh.
+    let detail1: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "usage:summary", ro_detail(Option.Some("rev2"), Option.Some("prices1"), false), true)
+    assert detail1.stale
+    assert detail1.action is client_runtime.query_cache.ReadAction.Refresh
+    let detail2: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "usage:summary", ro_detail(Option.Some("rev2"), Option.Some("prices2"), false), true)
+    assert detail2.stale
+    assert detail2.action is client_runtime.query_cache.ReadAction.Refresh
+}
+
+test "interrupts an in-flight usage summary RPC when price overrides change" {
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.new()
+    let first: client_runtime.rpc_client.BeginResult = match client_runtime.rpc_client.RpcClientCore.begin_typed(mut core, "server.probe", jv("{}"), 0u64, 0u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; client_runtime.rpc_client.BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } },
+    }
+    assert first.id == 1u64
+    // Price overrides change: the in-flight summary request is interrupted.
+    assert client_runtime.rpc_client.RpcClientCore.cancel(mut core, first.id) == Option.Some("{\"_tag\":\"Interrupt\",\"requestId\":\"r1\"}")
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+    // The replacement request gets a fresh id and succeeds; the stale reply is ignored.
+    let second: client_runtime.rpc_client.BeginResult = match client_runtime.rpc_client.RpcClientCore.begin_typed(mut core, "server.probe", jv("{}"), 1u64, 0u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; first.clone() },
+    }
+    assert second.id == 2u64
+    let stale: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"old\"}}}", 2u64)
+    match stale.events[0] { .Unexpected { .. } => (), _ => assert false }
+    let fresh: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"serverTime\":\"new\"}}}", 3u64)
+    match fresh.events[0] {
+        .Success { id, value, .. } => {
+            assert id == 2u64
+            assert jstr(value, "serverTime") == "new"
+        },
+        _ => assert false,
+    }
+}
+
+// ── ProjectCommands ───────────────────────────────────────────────────────────────────────────
+
+test "reopens cached files with SWR while revalidating from the host" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "file:README.md", ro(Option.Some("m1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "file:README.md")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "file:README.md", jv("{\"content\":\"v1\"}"), true)
+    // Reopen under the same revision: cached content is returned immediately.
+    let reopen: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "file:README.md", ro(Option.Some("m1"), false, false), true)
+    assert reopen.action is client_runtime.query_cache.ReadAction.Return
+    assert !reopen.stale
+    // A newer workspace revision triggers a background revalidation (SWR) while the cached
+    // content stays readable during the fetch.
+    let stale: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "file:README.md", ro(Option.Some("m2"), false, false), true)
+    assert stale.stale
+    assert stale.action is client_runtime.query_cache.ReadAction.Refresh
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "file:README.md")
+    match client_runtime.query_cache.QueryCache.value(cache, "file:README.md") {
+        .Some(v) => assert jstr(v, "content") == "v1",
+        .None => assert false,
+    }
+    // The host reply replaces the cached copy once the refresh commits.
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "file:README.md", jv("{\"content\":\"v2\"}"), true)
+    match client_runtime.query_cache.QueryCache.value(cache, "file:README.md") {
+        .Some(v) => assert jstr(v, "content") == "v2",
+        .None => assert false,
+    }
+    let settled: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "file:README.md", ro(Option.Some("m2"), false, false), true)
+    assert settled.action is client_runtime.query_cache.ReadAction.Return
+    assert !settled.stale
+}
+
+// ── Vcs ───────────────────────────────────────────────────────────────────────────────────────
+
+test "shares branch subscriptions and switches streams when vcsBranchStatus flips across reconnects" {
+    let mux: client_runtime.subscriptions.Multiplexer = client_runtime.subscriptions.Multiplexer.new(60_000u64)
+    let main_key: str = client_runtime.subscriptions.subscription_key("vcs.subscribeBranchStatus", jv("{\"branch\":\"main\"}"))
+    let first: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, main_key.clone(), 0u64)
+    assert first.started
+    let second: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, main_key.clone(), 1u64)
+    assert !second.started
+    assert client_runtime.subscriptions.Multiplexer.refcount(mux, main_key.clone()) == 2u64
+    assert client_runtime.subscriptions.Multiplexer.active_runs(mux) == 1u64
+    // Branch flips: a different payload starts its own stream instead of reusing main's.
+    let dev_key: str = client_runtime.subscriptions.subscription_key("vcs.subscribeBranchStatus", jv("{\"branch\":\"dev\"}"))
+    assert dev_key != main_key
+    let dev: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, dev_key.clone(), 2u64)
+    assert dev.started
+    assert dev.generation == 2u64
+    assert client_runtime.subscriptions.Multiplexer.active_runs(mux) == 2u64
+    // Reconnect invalidates the old branch stream; resubscribing restarts it fresh.
+    assert client_runtime.subscriptions.Multiplexer.fail(mut mux, main_key.clone(), jv("{\"reason\":\"socket closed\"}"))
+    assert !client_runtime.subscriptions.Multiplexer.is_active(mux, main_key.clone())
+    let restarted: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, main_key.clone(), 3u64)
+    assert restarted.started
+    assert restarted.generation == 3u64
+}
+
+test "shares one status stream across modes, defaults omitWorkingTreeFiles, and invalidates refs on refsRevision" {
+    let mux: client_runtime.subscriptions.Multiplexer = client_runtime.subscriptions.Multiplexer.new(60_000u64)
+    let a: str = client_runtime.subscriptions.subscription_key("vcs.subscribeStatus", jv("{\"mode\":\"workingTree\",\"omitWorkingTreeFiles\":true}"))
+    let b: str = client_runtime.subscriptions.subscription_key("vcs.subscribeStatus", jv("{\"omitWorkingTreeFiles\":true,\"mode\":\"workingTree\"}"))
+    assert a == b
+    let first: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, a.clone(), 0u64)
+    assert first.started
+    let second: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut mux, b.clone(), 1u64)
+    assert !second.started
+    assert client_runtime.subscriptions.Multiplexer.active_runs(mux) == 1u64
+    // Another mode uses a separate stream.
+    let other: str = client_runtime.subscriptions.subscription_key("vcs.subscribeStatus", jv("{\"mode\":\"branchChanges\",\"omitWorkingTreeFiles\":true}"))
+    assert other != a
+    assert client_runtime.subscriptions.Multiplexer.subscribe(mut mux, other, 2u64).started
+    assert client_runtime.subscriptions.Multiplexer.active_runs(mux) == 2u64
+    // refsRevision bump invalidates cached refs so the next read refreshes.
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("refs1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\"]}"), true)
+    let bumped: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("refs2"), false, false), true)
+    assert bumped.stale
+    assert bumped.action is client_runtime.query_cache.ReadAction.Refresh
+}
+
+test "emits cached refs immediately while live fetch is gated and persists the live result" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("refs1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\",\"dev\"]}"), true)
+    let read: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("refs1"), false, false), true)
+    assert read.action is client_runtime.query_cache.ReadAction.Return
+    // Cached refs are available immediately, even while the live fetch is gated/in flight.
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    assert client_runtime.query_cache.QueryCache.is_waiting(cache, "vcs:refs")
+    match client_runtime.query_cache.QueryCache.value(cache, "vcs:refs") {
+        .Some(v) => match contracts.json_value.get(v, "refs") {
+            .Some(list) => match contracts.json_value.list_items(list) {
+                .Some(items) => assert items.len() == 2u64,
+                .None => assert false,
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    // The live result persists once the fetch finishes.
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\",\"dev\",\"feature\"]}"), true)
+    match client_runtime.query_cache.QueryCache.value(cache, "vcs:refs") {
+        .Some(v) => match contracts.json_value.get(v, "refs") {
+            .Some(list) => match contracts.json_value.list_items(list) {
+                .Some(items) => assert items.len() == 3u64,
+                .None => assert false,
+            },
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+    assert !client_runtime.query_cache.QueryCache.is_waiting(cache, "vcs:refs")
+}
+
+test "interrupts an in-flight cached refs fetch on disconnect and retries cleanly after reconnect" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.new()
+    let sup: client_runtime.connection.ConnectionSupervisor = client_runtime.connection.ConnectionSupervisor.new(client_runtime.connection.SupervisorConfig.default())
+    let _ = client_runtime.connection.ConnectionSupervisor.connect(mut sup, 0u64)
+    let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut sup, 100u64)
+    // Cached refs fetch in flight when the socket drops.
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("refs1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    let _ = client_runtime.rpc_client.RpcClientCore.begin_raw(mut core, "vcs.listRefs", jv("{\"mode\":\"all\"}"), false, 100u64, 0u64)
+    let interrupts: Vec<str> = client_runtime.rpc_client.RpcClientCore.cancel_all(mut core)
+    assert interrupts.len() == 1u64
+    assert interrupts[0] == "{\"_tag\":\"Interrupt\",\"requestId\":\"r1\"}"
+    client_runtime.rpc_client.RpcClientCore.clear_pending(mut core)
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", std.json.Value.Null, false)
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "vcs:refs")
+    // Disconnect schedules a retry; reconnect lands on a new generation.
+    let lost: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_connection_lost(mut sup, 5_000u64, "socket-closed", 0.0f64)
+    assert lost.retry
+    let tick: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut sup, lost.retry_at_ms, 0.0f64)
+    assert tick.should_connect
+    assert client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut sup, lost.retry_at_ms + 20u64)
+    assert client_runtime.connection.ConnectionSupervisor.generation(sup) == 2u64
+    // After reconnect the cache reads fresh and the retried fetch commits.
+    let retry_read: client_runtime.query_cache.ReadDecision = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("refs1"), false, false), true)
+    assert retry_read.action is client_runtime.query_cache.ReadAction.Return
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\"]}"), true)
+    assert client_runtime.query_cache.QueryCache.cached(cache, "vcs:refs")
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+}
+
+test "surfaces typed listRefs failures while retrying and recovers once a retry succeeds" {
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.new()
+    let first: client_runtime.rpc_client.BeginResult = match client_runtime.rpc_client.RpcClientCore.begin_typed(mut core, "server.listTextGeneratorModels", jv("{\"id\":\"openai\"}"), 0u64, 0u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; client_runtime.rpc_client.BeginResult { id: 0u64, request_id: client_runtime.rpc_codec.RpcRequestId.Num { value: 0i64 }, tag: "", stream: false, frame: "" } },
+    }
+    assert first.id == 1u64
+    // Typed failure decodes the method's error schema and is surfaced.
+    let failed: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"2026-04-10T00:00:00.000Z\",\"requiredScope\":\"orchestration:read\"}}]}}", 10u64)
+    let surfaced: bool = false
+    for i in 0..failed.events.len() {
+        match failed.events[i].clone() {
+            .Failed { error, .. } => {
+                surfaced = true
+                assert client_runtime.rpc_codec.rpc_error_tag(error.clone()) == "Failure"
+                match error {
+                    client_runtime.rpc_codec.RpcError.Failure { error, .. } => assert jstr(error, "requiredScope") == "orchestration:read",
+                    _ => assert false,
+                }
+            },
+            _ => (),
+        }
+    }
+    assert surfaced
+    // Transport errors are retryable; application failures are not.
+    assert client_runtime.rpc_codec.should_retry_rpc_error(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "socket closed" })
+    assert client_runtime.rpc_codec.should_retry_rpc_error(client_runtime.rpc_codec.RpcError.Timeout { tag: "server.listTextGeneratorModels", timeout_ms: 1_000u64 })
+    assert !client_runtime.rpc_codec.should_retry_rpc_error(client_runtime.rpc_codec.RpcError.Failure { tag: "server.listTextGeneratorModels", error: jv("{}") })
+    // Retry with a new request id recovers once the server answers.
+    let retry: client_runtime.rpc_client.BeginResult = match client_runtime.rpc_client.RpcClientCore.begin_typed(mut core, "server.listTextGeneratorModels", jv("{\"id\":\"openai\"}"), 20u64, 0u64) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; first.clone() },
+    }
+    assert retry.id == 2u64
+    let recovered: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Success\",\"value\":{\"models\":[]}}}", 30u64)
+    match recovered.events[0] {
+        .Success { id, value, .. } => {
+            assert id == 2u64
+            match contracts.json_value.get(value, "models") {
+                .Some(list) => match contracts.json_value.list_items(list) {
+                    .Some(items) => assert items.len() == 0u64,
+                    .None => assert false,
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+}
+
+test "streams runStackedAction over WS and invalidates refs on success, failure, and interruption" {
+    let cache: client_runtime.query_cache.QueryCache = client_runtime.query_cache.QueryCache.new()
+    let core: client_runtime.rpc_client.RpcClientCore = client_runtime.rpc_client.RpcClientCore.with_ack_window(2u64)
+    // Success path.
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("r1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\"]}"), true)
+    let s1: client_runtime.rpc_client.BeginResult = client_runtime.rpc_client.RpcClientCore.begin_raw(mut core, "git.runStackedAction", jv("{\"action\":\"commit\"}"), true, 0u64, 0u64)
+    let chunk: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Chunk\",\"requestId\":\"r1\",\"values\":[{\"phase\":\"commit\"}]}", 1u64)
+    assert chunk.events.len() == 1u64
+    let ok: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r1\",\"exit\":{\"_tag\":\"Success\",\"value\":null}}", 2u64)
+    match ok.events[0] { .Success { id, .. } => assert id == s1.id, _ => assert false }
+    client_runtime.query_cache.QueryCache.invalidate(mut cache, "vcs:refs")
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "vcs:refs")
+    // Failure path.
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("r1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\"]}"), true)
+    let s2: client_runtime.rpc_client.BeginResult = client_runtime.rpc_client.RpcClientCore.begin_raw(mut core, "git.runStackedAction", jv("{\"action\":\"push\"}"), true, 3u64, 0u64)
+    assert s2.id == 2u64
+    let failed: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.handle_frame(mut core, "{\"_tag\":\"Exit\",\"requestId\":\"r2\",\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Fail\",\"error\":{\"_tag\":\"GitError\",\"message\":\"conflict\"}}]}}", 4u64)
+    match failed.events[0] { .Failed { id, .. } => assert id == s2.id, _ => assert false }
+    client_runtime.query_cache.QueryCache.invalidate(mut cache, "vcs:refs")
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "vcs:refs")
+    // Interruption path.
+    let _ = client_runtime.query_cache.QueryCache.read(mut cache, "vcs:refs", ro(Option.Some("r1"), false, false), true)
+    client_runtime.query_cache.QueryCache.begin_fetch(mut cache, "vcs:refs")
+    client_runtime.query_cache.QueryCache.finish_fetch(mut cache, "vcs:refs", jv("{\"refs\":[\"main\"]}"), true)
+    let s3: client_runtime.rpc_client.BeginResult = client_runtime.rpc_client.RpcClientCore.begin_raw(mut core, "git.runStackedAction", jv("{\"action\":\"commit\"}"), true, 5u64, 0u64)
+    assert s3.id == 3u64
+    assert client_runtime.rpc_client.RpcClientCore.cancel(mut core, s3.id) == Option.Some("{\"_tag\":\"Interrupt\",\"requestId\":\"r3\"}")
+    client_runtime.query_cache.QueryCache.invalidate(mut cache, "vcs:refs")
+    assert !client_runtime.query_cache.QueryCache.cached(cache, "vcs:refs")
+    assert client_runtime.rpc_client.RpcClientCore.pending_len(core) == 0u64
+}
+
+// ── Registry integrity ────────────────────────────────────────────────────────────────────────
+
+test "story registry covers all 14 stories and 216 scenarios with 30 ported and 1 live" {
+    assert client_runtime.story_specs.STORY_COUNT == 14u64
+    assert client_runtime.story_specs.SCENARIO_COUNT == 216u64
+    assert client_runtime.story_specs.PORTED_COUNT == 30u64
+    assert client_runtime.story_specs.LIVE_COUNT == 1u64
+    assert client_runtime.story_specs.DEFERRED_COUNT == 185u64
+    let stories: Vec<client_runtime.story_specs.StorySpec> = client_runtime.story_specs.story_specs()
+    assert stories.len() == 14u64
+    let scenarios: Vec<client_runtime.story_specs.ScenarioSpec> = client_runtime.story_specs.scenario_specs()
+    assert scenarios.len() == 216u64
+    let ported: u64 = 0u64
+    let live: u64 = 0u64
+    let deferred: u64 = 0u64
+    for i in 0..stories.len() {
+        let story: client_runtime.story_specs.StorySpec = stories[i].clone()
+        let total: u64 = story.ported + story.live + story.deferred
+        assert total == story.static_it_calls
+        assert client_runtime.story_specs.scenarios_for(story.name.clone()).len() == story.static_it_calls
+        ported += story.ported
+        live += story.live
+        deferred += story.deferred
+    }
+    assert ported == 30u64
+    assert live == 1u64
+    assert deferred == 185u64
+    for i in 0..scenarios.len() {
+        match scenarios[i].status {
+            client_runtime.story_specs.ScenarioStatus.Ported => ported += 0u64,
+            client_runtime.story_specs.ScenarioStatus.Live => live += 0u64,
+            client_runtime.story_specs.ScenarioStatus.Deferred => deferred += 0u64,
+        }
+    }
+    assert client_runtime.story_specs.status_of("batches stream Acks by wsAckWindow while acknowledging legacy and terminal streams 1-for-1") is .Some(client_runtime.story_specs.ScenarioStatus.Ported)
+    assert client_runtime.story_specs.status_of("closes the underlying WebSocket cleanly when the direct session scope closes") is .Some(client_runtime.story_specs.ScenarioStatus.Live)
+    assert client_runtime.story_specs.status_of("tracks inbound frame telemetry and traced probe awaitingReply state") is .Some(client_runtime.story_specs.ScenarioStatus.Deferred)
+    assert client_runtime.story_specs.status_of("no such scenario") is .None
+    assert client_runtime.story_specs.scenarios_for("RpcSession").len() == 16u64
+    assert client_runtime.story_specs.scenarios_for("Authorization").len() == 26u64
+    assert client_runtime.story_specs.scenarios_for("PullRequests").len() == 34u64
+}

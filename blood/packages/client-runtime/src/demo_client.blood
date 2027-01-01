@@ -1,0 +1,164 @@
+/// Runnable demo client for the C0 slice 3 client runtime against the `ws` demo server.
+///
+/// Start the server: `PORT=17878 blood run ws.main`
+/// Run the client:   `CLIENT_RUNTIME_URL=ws://127.0.0.1:17878/ws blood run client_runtime.main`
+///
+/// Exercises the live WebSocket supervisor: typed `server.probe`, raw `demo.echo` / `demo.fail`,
+/// the multiplexed `subscribeAuthAccess` stream (ack window 4), and a `demo.subscribeRoom`
+/// broadcast round-trip with `demo.say`.
+namespace client_runtime
+
+priv fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { v } else { default },
+        .None => default,
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${text}\n")?; true } catch { _ => false }
+}
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn demo_flow(base_url: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.sys.Stdio } {
+    let cfg: client_runtime.live_connection.LiveConfig = client_runtime.live_connection.LiveConfig.new(base_url)
+    let lc: client_runtime.live_connection.LiveConnection = client_runtime.live_connection.LiveConnection.new(cfg)
+    defer client_runtime.live_connection.LiveConnection.close(move lc)
+    match client_runtime.live_connection.LiveConnection.open(mut lc, client_runtime.live_connection.now_ms()) {
+        .Ok(gen) => say("connected: generation=${gen}"),
+        .Err(err) => {
+            say("connect failed: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+            return false
+        },
+    }
+    // Typed unary call validated through the parity method bridge.
+    match client_runtime.live_connection.LiveConnection.call(mut lc, "server.probe", jv("{}"), 3_000u64) {
+        .Ok(v) => say("server.probe: serverTime=${jstr(v, "serverTime")}"),
+        .Err(err) => {
+            say("server.probe failed: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+            return false
+        },
+    }
+    // Raw demo methods outside the parity table.
+    match client_runtime.live_connection.LiveConnection.call_raw(mut lc, "demo.echo", jv("{\"message\":\"hello from blood\"}"), 3_000u64) {
+        .Ok(v) => say("demo.echo: message=${jstr(v, "message")}"),
+        .Err(err) => {
+            say("demo.echo failed: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+            return false
+        },
+    }
+    match client_runtime.live_connection.LiveConnection.call_raw(mut lc, "demo.fail", jv("{\"message\":\"expected failure\"}"), 3_000u64) {
+        .Ok(_) => {
+            say("demo.fail unexpectedly succeeded")
+            return false
+        },
+        .Err(err) => {
+            say("demo.fail mapped to error tag=${client_runtime.rpc_codec.rpc_error_tag(err.clone())}: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+        },
+    }
+    // Typed stream: subscribeAuthAccess sends a snapshot, then clientRemoved events while acked.
+    let sub: client_runtime.live_connection.SubscribeHandle = match client_runtime.live_connection.LiveConnection.subscribe(mut lc, "subscribeAuthAccess", jv("{}")) {
+        .Ok(h) => h,
+        .Err(err) => {
+            say("subscribeAuthAccess failed: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+            return false
+        },
+    }
+    let chunks: u64 = 0u64
+    let deadline: u64 = client_runtime.live_connection.now_ms() + 3_000u64
+    while client_runtime.live_connection.now_ms() < deadline && chunks < 3u64 {
+        let events: Vec<client_runtime.live_connection.LiveEvent> = client_runtime.live_connection.LiveConnection.pump(mut lc, 20u64)
+        for i in 0..events.len() {
+            match events[i].clone() {
+                .Chunk { value, .. } => {
+                    chunks += 1u64
+                    say("subscribeAuthAccess chunk ${chunks}: type=${jstr(value.clone(), "type")} revision=${contracts.json_value.as_i64(contracts.json_value.get(value, "revision") ?? std.json.Value.Null) ?? 0i64}")
+                },
+                .HeartbeatTimeout => {
+                    say("heartbeat timeout")
+                    return false
+                },
+                _ => (),
+            }
+        }
+    }
+    if chunks < 3u64 {
+        say("subscribeAuthAccess: expected at least 3 chunks, saw ${chunks}")
+        return false
+    }
+    let _ = client_runtime.live_connection.LiveConnection.unsubscribe(mut lc, sub)
+    // Raw room subscription + broadcast round trip.
+    let room: client_runtime.live_connection.SubscribeHandle = match client_runtime.live_connection.LiveConnection.subscribe_raw(mut lc, "demo.subscribeRoom", jv("{\"room\":\"demo\"}")) {
+        .Ok(h) => h,
+        .Err(err) => {
+            say("demo.subscribeRoom failed: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+            return false
+        },
+    }
+    let joined: bool = false
+    let join_deadline: u64 = client_runtime.live_connection.now_ms() + 3_000u64
+    while client_runtime.live_connection.now_ms() < join_deadline && !joined {
+        let events: Vec<client_runtime.live_connection.LiveEvent> = client_runtime.live_connection.LiveConnection.pump(mut lc, 20u64)
+        for i in 0..events.len() {
+            match events[i].clone() {
+                .Chunk { value, .. } => if jstr(value, "type") == "joined" { joined = true },
+                _ => (),
+            }
+        }
+    }
+    if !joined {
+        say("demo.subscribeRoom: no joined event")
+        return false
+    }
+    match client_runtime.live_connection.LiveConnection.call_raw(mut lc, "demo.say", jv("{\"room\":\"demo\",\"message\":\"hi from blood\",\"from\":\"client_runtime.main\"}"), 3_000u64) {
+        .Ok(v) => say("demo.say: delivered=${contracts.json_value.as_i64(contracts.json_value.get(v, "delivered") ?? std.json.Value.Null) ?? 0i64}"),
+        .Err(err) => {
+            say("demo.say failed: ${client_runtime.rpc_codec.rpc_error_message(err)}")
+            return false
+        },
+    }
+    let echoed: bool = false
+    let say_deadline: u64 = client_runtime.live_connection.now_ms() + 3_000u64
+    while client_runtime.live_connection.now_ms() < say_deadline && !echoed {
+        let events: Vec<client_runtime.live_connection.LiveEvent> = client_runtime.live_connection.LiveConnection.pump(mut lc, 20u64)
+        for i in 0..events.len() {
+            match events[i].clone() {
+                .Chunk { value, .. } => if jstr(value.clone(), "type") == "message" && jstr(value.clone(), "message") == "hi from blood" {
+                    echoed = true
+                    say("demo.subscribeRoom broadcast: from=${jstr(value.clone(), "from")} seq=${contracts.json_value.as_i64(contracts.json_value.get(value, "seq") ?? std.json.Value.Null) ?? 0i64}")
+                },
+                _ => (),
+            }
+        }
+    }
+    if !echoed {
+        say("demo.subscribeRoom: no broadcast message")
+        return false
+    }
+    let _ = client_runtime.live_connection.LiveConnection.unsubscribe(mut lc, room)
+    say("client_runtime demo complete")
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let url: str = env_or("CLIENT_RUNTIME_URL", "ws://127.0.0.1:7878/ws")
+    provide { tls.Unaudited } {
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+    } {
+        if demo_flow(url) { 0u8 } else { 1u8 }
+    }
+    }
+}

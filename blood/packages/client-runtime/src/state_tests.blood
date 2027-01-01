@@ -1,0 +1,97 @@
+/// State primitive tests: Shared<Mutex<S>> store, structural equality (sameData.test.ts) and
+/// revision detail helpers (revisionedQuery.test.ts).
+namespace client_runtime.state
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "store shared mutex get set revision" {
+    let s: Store<u64> = Store.new<u64>(7u64)
+    defer Store.release<u64>(move s)
+    assert Store.revision<u64>(s) == 0u64
+    let v: u64 = std.sync.Shared.with_mutex<StoreState<u64>, u64>(s.inner, |mut st: StoreState<u64>| st.value)
+    assert v == 7u64
+    assert Store.set<u64>(s, 9u64) == 1u64
+    assert Store.set<u64>(s, 11u64) == 2u64
+    let v2: u64 = std.sync.Shared.with_mutex<StoreState<u64>, u64>(s.inner, |mut st: StoreState<u64>| st.value)
+    assert v2 == 11u64
+    assert Store.revision<u64>(s) == 2u64
+}
+
+test "json store specialization" {
+    let s: Store<std.json.Value> = Store.new<std.json.Value>(jv("{\"count\":1}"))
+    defer Store.release<std.json.Value>(move s)
+    assert contracts.json_value.get(json_get(s), "count") is .Some(std.json.Value.Number { .. })
+    let pair: (std.json.Value, u64) = json_snapshot(s)
+    assert pair.1 == 0u64
+    let rev: u64 = std.sync.Shared.with_mutex<StoreState<std.json.Value>, u64>(s.inner, |mut st: StoreState<std.json.Value>| {
+        st.value = jv("{\"count\":2}")
+        st.revision += 1u64
+        st.revision
+    })
+    assert rev == 1u64
+    match contracts.json_value.get(json_get(s), "count") {
+        .Some(v) => assert (contracts.json_value.as_i64(v) ?? 0i64) == 2i64,
+        .None => assert false,
+    }
+}
+
+test "same_data mirrors sameData.test.ts" {
+    assert same_data(jv("{\"a\":[1,{\"b\":\"x\"}],\"c\":null}"), jv("{\"a\":[1,{\"b\":\"x\"}],\"c\":null}"))
+    assert !same_data(jv("{\"a\":[1,{\"b\":\"x\"}]}"), jv("{\"a\":[1,{\"b\":\"y\"}]}"))
+    assert same_data(jv("{\"a\":1,\"b\":null}"), jv("{\"a\":1,\"b\":null}"))
+    assert !same_data(jv("{\"a\":1}"), jv("{\"a\":1,\"b\":2}"))
+    assert !same_data(jv("{\"a\":[]}"), jv("{\"a\":{}}"))
+    assert !same_data(jv("{\"a\":null}"), jv("{\"a\":{}}"))
+    assert same_data(jv("{\"a\":1,\"b\":\"x\"}"), jv("{\"b\":\"x\",\"a\":1}"))
+    assert same_data(jv("{\"n\":1}"), jv("{\"n\":1.0}"))
+    assert !same_data(jv("[1,2]"), jv("[2,1]"))
+    assert same_data(jv("null"), jv("null"))
+    assert !same_data(jv("null"), jv("{}"))
+}
+
+test "same_data_ignoring skips only top-level ignored keys" {
+    let ignored: [str] = ["updatedAt", "cursor"]
+    assert same_data_ignoring(jv("{\"a\":1,\"updatedAt\":\"x\"}"), jv("{\"a\":1,\"updatedAt\":\"y\"}"), ignored)
+    assert same_data_ignoring(jv("{\"a\":1,\"cursor\":1}"), jv("{\"a\":1}"), ignored)
+    assert !same_data_ignoring(jv("{\"a\":1,\"nested\":{\"updatedAt\":\"x\"}}"), jv("{\"a\":1,\"nested\":{\"updatedAt\":\"y\"}}"), ignored)
+    assert !same_data_ignoring(jv("{\"a\":1}"), jv("{\"a\":2}"), ignored)
+}
+
+priv fn status_json(insertions: i64, head_sha: str) -> std.json.Value {
+    let files: str = if insertions > 0i64 { "[{\"path\":\"a.txt\",\"insertions\":${insertions},\"deletions\":0}]" } else { "[]" }
+    jv("{\"isRepo\":true,\"hasPrimaryRemote\":true,\"isDefaultRef\":false,\"refName\":\"dev\",\"headSha\":\"${head_sha}\",\"hasWorkingTreeChanges\":${insertions > 0i64},\"workingTree\":{\"rootPath\":\"/repo\",\"files\":${files},\"insertions\":${insertions},\"deletions\":0},\"hasUpstream\":true,\"aheadCount\":0,\"behindCount\":0,\"pr\":null}")
+}
+
+priv fn omitted_status(digest: Option<str>) -> std.json.Value {
+    let digest_part: str = match digest {
+        .Some(d) => "\"filesDigest\":\"${d}\",",
+        .None => "",
+    }
+    jv("{\"isRepo\":true,\"refName\":\"dev\",\"headSha\":\"sha-a\",\"hasWorkingTreeChanges\":true,\"workingTree\":{\"rootPath\":\"/repo\",\"files\":[],\"filesOmitted\":true,\"fileCount\":1,${digest_part}\"insertions\":1,\"deletions\":0}}")
+}
+
+test "working_tree_status_revision matches JS JSON.stringify layout" {
+    let d1: Option<str> = working_tree_status_revision(status_json(1i64, "sha-a"))
+    assert d1 == Option.Some("[\"dev\",\"sha-a\",1,0,[[\"a.txt\",1,0]]]")
+    let d0: Option<str> = working_tree_status_revision(status_json(0i64, "sha-b"))
+    assert d0 == Option.Some("[\"dev\",\"sha-b\",0,0,[]]")
+    assert d1 != d0
+    let omitted_a: Option<str> = working_tree_status_revision(omitted_status(Option.Some("digest-a")))
+    assert omitted_a == Option.Some("[\"dev\",\"sha-a\",1,0,\"digest-a\"]")
+    let omitted_b: Option<str> = working_tree_status_revision(omitted_status(Option.Some("digest-b")))
+    assert omitted_a != omitted_b
+    let omitted_count: Option<str> = working_tree_status_revision(omitted_status(Option.None))
+    assert omitted_count == Option.Some("[\"dev\",\"sha-a\",1,0,1]")
+    assert working_tree_status_revision(std.json.Value.Null) == Option.None
+}
+
+test "branch_changes_status_revision includes working tree revision and branch changes" {
+    let s: std.json.Value = jv("{\"refName\":\"dev\",\"headSha\":\"sha-a\",\"workingTree\":{\"files\":[{\"path\":\"a.txt\",\"insertions\":1,\"deletions\":0}],\"insertions\":1,\"deletions\":0},\"branchChanges\":{\"baseRef\":\"main\",\"insertions\":5,\"deletions\":2}}")
+    let d: Option<str> = branch_changes_status_revision(s.clone())
+    assert d == Option.Some("[\"[\\\"dev\\\",\\\"sha-a\\\",1,0,[[\\\"a.txt\\\",1,0]]]\",\"main\",5,2]")
+    let s2: std.json.Value = jv("{\"refName\":\"dev\",\"headSha\":\"sha-a\",\"workingTree\":{\"files\":[{\"path\":\"a.txt\",\"insertions\":1,\"deletions\":0}],\"insertions\":1,\"deletions\":0},\"branchChanges\":{\"baseRef\":\"main\",\"insertions\":6,\"deletions\":2}}")
+    assert branch_changes_status_revision(s2) != d
+    assert branch_changes_status_revision(std.json.Value.Null) == Option.None
+}

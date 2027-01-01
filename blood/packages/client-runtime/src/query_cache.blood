@@ -1,0 +1,235 @@
+/// Revisioned query cache: Blood-native model of `state/revisionedQuery.ts`.
+///
+/// A cached query is refetched when a reader mounts under a workspace revision (or a detail
+/// revision) different from the one it was last read under. A read overtaken while in flight is
+/// restarted once; later changes are owed until that read ends and trigger a single follow-up
+/// read. Subscription reads never wait: every change restarts them.
+namespace client_runtime.query_cache
+
+@derive(Eq, Show, Copy)
+pub enum Overtaken {
+    None,
+    Owed,
+    Restarted,
+}
+
+@derive(Eq, Show, Copy)
+pub enum ReadAction {
+    /// Return the cached value (or start the first fetch when nothing is cached).
+    Return,
+    /// A stale cached query must be refreshed (deferred by the caller to avoid re-entrant renders).
+    Refresh,
+    /// A running read was overtaken; remember to refresh once it ends.
+    RefreshAfterEnd,
+}
+
+pub struct QueryEntry {
+    pub cached: bool,
+    pub value: std.json.Value,
+    pub waiting: bool,
+    pub has_revision: bool,
+    pub revision: Option<str>,
+    pub has_detail: bool,
+    pub detail: Option<str>,
+    pub overtaken: Overtaken,
+}
+
+pub struct QueryCache {
+    entries: Map<str, QueryEntry>,
+}
+
+/// A reader's revision inputs. `has_revision == false` is TS `revision: undefined` (takes no
+/// part); `has_revision == true` with `revision: None` is TS `revision: null` (explicit no
+/// workspace mutation id); `Some(s)` is a workspace mutation id.
+pub struct ReadOptions {
+    pub has_revision: bool,
+    pub revision: Option<str>,
+    pub started_under: Option<str>,
+    pub detail: Option<str>,
+    pub subscription: bool,
+    pub waiting: bool,
+}
+
+pub struct ReadDecision {
+    pub stale: bool,
+    pub action: ReadAction,
+    pub recorded_revision: bool,
+}
+
+pub fn QueryCache.new() -> QueryCache {
+    QueryCache { entries: Map.new<str, QueryEntry>() }
+}
+
+priv fn empty_entry() -> QueryEntry {
+    QueryEntry {
+        cached: false,
+        value: std.json.Value.Null,
+        waiting: false,
+        has_revision: false,
+        revision: Option.None,
+        has_detail: false,
+        detail: Option.None,
+        overtaken: Overtaken.None,
+    }
+}
+
+priv fn opt_str_same(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn QueryCache.entry(c: QueryCache, key: str) -> QueryEntry {
+    c.entries.lookup_str(key) ?? empty_entry()
+}
+
+priv fn put_entry(mut c: QueryCache, key: str, move e: QueryEntry) {
+    c.entries.insert(key.clone(), move e)
+}
+
+/// Records a reader mount under `opts` and decides whether the query must be refetched.
+/// `first_build` is false for rebuilds of an already mounted node (they only clear a completed
+/// restart marker and never refetch).
+pub fn QueryCache.read(mut c: QueryCache, key: str, opts: ReadOptions, first_build: bool) -> ReadDecision {
+    let entry: QueryEntry = QueryCache.entry(c, key)
+    if !first_build {
+        if !opts.waiting && entry.overtaken is Overtaken.Restarted {
+            entry.overtaken = Overtaken.None
+            put_entry(mut c, key, move entry)
+        }
+        return ReadDecision { stale: false, action: ReadAction.Return, recorded_revision: false }
+    }
+    if !entry.cached {
+        entry.overtaken = Overtaken.None
+    }
+    if !opts.has_revision {
+        if !entry.cached {
+            match opts.started_under {
+                .Some(su) => {
+                    entry.has_revision = true
+                    entry.revision = Option.Some(su.clone())
+                },
+                .None => (),
+            }
+        }
+        put_entry(mut c, key, move entry)
+        return ReadDecision { stale: false, action: ReadAction.Return, recorded_revision: false }
+    }
+    let was_revisioned: bool = entry.has_revision
+    let revision_changed: bool = if was_revisioned {
+        !opt_str_same(entry.revision, opts.revision)
+    } else {
+        opts.revision.is_some() || opts.detail.is_some()
+    }
+    let detail_changed: bool = match opts.detail {
+        .Some(d) => entry.has_detail && !opt_str_same(entry.detail, Option.Some(d.clone())),
+        .None => false,
+    }
+    let stale: bool = revision_changed || detail_changed
+    entry.has_revision = true
+    entry.revision = opts.revision.clone()
+    match opts.detail {
+        .Some(d) => {
+            entry.has_detail = true
+            entry.detail = Option.Some(d.clone())
+        },
+        .None => if !entry.has_detail {
+            entry.has_detail = true
+            entry.detail = Option.None
+        },
+    }
+    let was_cached: bool = entry.cached
+    let action: ReadAction = ReadAction.Return
+    if stale && was_cached {
+        if opts.waiting && !opts.subscription && !(entry.overtaken is Overtaken.None) {
+            entry.overtaken = Overtaken.Owed
+            action = ReadAction.RefreshAfterEnd
+        } else {
+            if opts.waiting && was_revisioned {
+                entry.overtaken = Overtaken.Restarted
+            }
+            action = ReadAction.Refresh
+        }
+    }
+    put_entry(mut c, key, move entry)
+    ReadDecision { stale, action, recorded_revision: true }
+}
+
+/// Marks the query's read as in flight. The query atom is now live/cached (its node exists in
+/// the registry, matching Effect Atom's `registry.has(query)` for a keep-alive query).
+pub fn QueryCache.begin_fetch(mut c: QueryCache, key: str) {
+    let entry: QueryEntry = QueryCache.entry(c, key)
+    entry.waiting = true
+    entry.cached = true
+    put_entry(mut c, key, move entry)
+}
+
+/// Completes the in-flight read: successful values are cached, failures are not cached.
+pub fn QueryCache.finish_fetch(mut c: QueryCache, key: str, value: std.json.Value, ok: bool) {
+    let entry: QueryEntry = QueryCache.entry(c, key)
+    entry.waiting = false
+    if ok {
+        entry.cached = true
+        entry.value = value.clone()
+    } else {
+        entry.cached = false
+    }
+    put_entry(mut c, key, move entry)
+}
+
+/// Called when a read ends: returns true when an overtaken change was owed a follow-up read
+/// (the read is marked restarted and the caller refreshes once).
+pub fn QueryCache.read_ended(mut c: QueryCache, key: str) -> bool {
+    let entry: QueryEntry = QueryCache.entry(c, key)
+    if entry.overtaken is Overtaken.Owed {
+        entry.overtaken = Overtaken.Restarted
+        put_entry(mut c, key, move entry)
+        return true
+    }
+    false
+}
+
+/// A mounted node rebuilt after its read ended clears the restart marker.
+pub fn QueryCache.rebuild(mut c: QueryCache, key: str) {
+    let entry: QueryEntry = QueryCache.entry(c, key)
+    if entry.overtaken is Overtaken.Restarted {
+        entry.overtaken = Overtaken.None
+        put_entry(mut c, key, move entry)
+    }
+}
+
+pub fn QueryCache.invalidate(mut c: QueryCache, key: str) {
+    let entry: QueryEntry = QueryCache.entry(c, key)
+    entry.cached = false
+    entry.overtaken = Overtaken.None
+    put_entry(mut c, key, move entry)
+}
+
+pub fn QueryCache.cached(c: QueryCache, key: str) -> bool {
+    QueryCache.entry(c, key).cached
+}
+
+pub fn QueryCache.value(c: QueryCache, key: str) -> Option<std.json.Value> {
+    let e: QueryEntry = QueryCache.entry(c, key)
+    if e.cached { Option.Some(e.value) } else { Option.None }
+}
+
+pub fn QueryCache.overtaken(c: QueryCache, key: str) -> Overtaken {
+    QueryCache.entry(c, key).overtaken
+}
+
+pub fn QueryCache.is_waiting(c: QueryCache, key: str) -> bool {
+    QueryCache.entry(c, key).waiting
+}
+
+pub fn QueryCache.last_revision(c: QueryCache, key: str) -> Option<Option<str>> {
+    let e: QueryEntry = QueryCache.entry(c, key)
+    if e.has_revision { Option.Some(e.revision) } else { Option.None }
+}
+
+pub fn QueryCache.last_detail(c: QueryCache, key: str) -> Option<Option<str>> {
+    let e: QueryEntry = QueryCache.entry(c, key)
+    if e.has_detail { Option.Some(e.detail) } else { Option.None }
+}
