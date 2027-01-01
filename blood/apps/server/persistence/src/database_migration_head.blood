@@ -1,0 +1,154 @@
+namespace persistence.database_migration_head
+
+/// Read-only startup inspection: the migration history a database already holds.
+pub enum RecordedMigrations {
+    Rows { rows: Vec<persistence.migration_history.HistoryRow> }
+    Unreadable
+    Failed { error: persistence.migration_runner.MigrationError }
+}
+
+fn missing_error(message: str) -> persistence.migration_runner.MigrationError {
+    persistence.migration_runner.MigrationError.Startup { message: message.clone() }
+}
+
+fn lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st.kind),
+        .Err(e) => match e.kind {
+            .NotFound => .None,
+            _ => .Some(.Other),
+        },
+    }
+}
+
+fn wal_exists_nonempty(database_path: str) -> bool needs { std.sys.Fs } {
+    let wal_path = "${database_path}-wal"
+    match (try std.sys.Fs.stat(wal_path)) {
+        .Ok(st) => st.len > 0,
+        .Err(e) => match e.kind {
+            .NotFound => false,
+            _ => true,
+        },
+    }
+}
+
+/// Port of `missingDatabaseError` in databaseMigrationHead.ts.
+pub fn missing_database_error(database_path: str) -> Option<persistence.migration_runner.MigrationError> needs { std.sys.Fs } {
+    let kind = lstat_kind(database_path.clone())
+    match kind {
+        .Some(.Symlink) => .Some(missing_error("The database link at ${database_path} points to a missing file. Quit T3 Code and preserve the -wal and -shm files beside the target. Restore the matching database or repair the link before restarting.")),
+        _ => {
+            if !persistence.database_migration_head.wal_exists_nonempty(database_path.clone()) {
+                .None
+            } else {
+                .Some(missing_error("The database at ${database_path} is missing. Its write-ahead log may contain committed changes. Quit T3 Code and preserve the -wal and -shm files. Restore the matching database file or a complete backup before restarting."))
+            }
+        },
+    }
+}
+
+fn basename(path: str) -> str {
+    match (try std.path.file_name(path)) {
+        .Ok(name) => name,
+        .Err(_) => "".clone(),
+    }
+}
+
+fn dirname(path: str) -> str {
+    match (try std.path.parent(path)) {
+        .Ok(parent) => parent,
+        .Err(_) => "".clone(),
+    }
+}
+
+/// Port of `recordedMigrations` in databaseMigrationHead.ts. An unreadable history is unknown.
+pub fn recorded_migrations(database_path: str) -> RecordedMigrations needs { std.sys.Fs } {
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(database_path.clone())
+    match opened {
+        .Err(e) => {
+            let exists: bool = std.sys.Fs.exists(database_path.clone()) ?? false
+            if exists {
+                return RecordedMigrations.Unreadable
+            }
+            match persistence.database_migration_head.missing_database_error(database_path.clone()) {
+                .Some(error) => return RecordedMigrations.Failed { error },
+                .None => (),
+            }
+            if persistence.database_migration_head.basename(database_path.clone()) == "statev2.sqlite" {
+                let legacy = std.path.join(persistence.database_migration_head.dirname(database_path.clone()), "state.sqlite")
+                return persistence.database_migration_head.recorded_migrations(legacy)
+            }
+            RecordedMigrations.Rows { rows: [] }
+        },
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            let has_table: Option<bool> = match (try persistence.sql_util.history_table_exists(mut db)) {
+                .Ok(value) => .Some(value),
+                .Err(_) => .None,
+            }
+            match has_table {
+                .None => RecordedMigrations.Unreadable,
+                .Some(false) => RecordedMigrations.Rows { rows: [] },
+                .Some(true) => match (try persistence.sql_util.recorded_migrations(mut db)) {
+                    .Ok(rows) => RecordedMigrations.Rows { rows },
+                    .Err(_) => RecordedMigrations.Unreadable,
+                },
+            }
+        },
+    }
+}
+
+/// Highest migration the database holds once this build's startup migrations have run.
+pub fn database_migration_head(database_path: str) -> Option<u64> needs { std.sys.Fs } {
+    match persistence.database_migration_head.recorded_migrations(database_path.clone()) {
+        .Rows { rows } => {
+            let head: u64 = persistence.migrations_data.MIGRATION_HEAD
+            for row in rows {
+                if row.id > head {
+                    head = row.id
+                }
+            }
+            .Some(head)
+        },
+        _ => .None,
+    }
+}
+
+/// Bytes in pages SQLite uses, without the freelist. Undefined when the database cannot be read.
+pub fn database_live_bytes(database_path: str) -> Option<u64> needs { std.sys.Fs } {
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(database_path.clone())
+    match opened {
+        .Err(_) => .None,
+        .Ok(db) => {
+            defer bsqlite.Database.close(move db)
+            let page_count: Option<u64> = match (try db.query("PRAGMA page_count")) {
+                .Ok(rows) => match persistence.sql_util.cell_i64(rows, 0, 0) {
+                    .Some(n) => if n < 0 { .None } else { .Some(n.to_u64()) },
+                    .None => .None,
+                },
+                .Err(_) => .None,
+            }
+            let freelist_count: Option<u64> = match (try db.query("PRAGMA freelist_count")) {
+                .Ok(rows) => match persistence.sql_util.cell_i64(rows, 0, 0) {
+                    .Some(n) => if n < 0 { .None } else { .Some(n.to_u64()) },
+                    .None => .None,
+                },
+                .Err(_) => .None,
+            }
+            let page_size: Option<u64> = match (try db.query("PRAGMA page_size")) {
+                .Ok(rows) => match persistence.sql_util.cell_i64(rows, 0, 0) {
+                    .Some(n) => if n < 0 { .None } else { .Some(n.to_u64()) },
+                    .None => .None,
+                },
+                .Err(_) => .None,
+            }
+            match (page_count, freelist_count, page_size) {
+                (.Some(pages), .Some(free), .Some(size)) => {
+                    let live: u64 = if pages > free { pages - free } else { 0 }
+                    .Some(live * size)
+                },
+                _ => .None,
+            }
+        },
+    }
+}

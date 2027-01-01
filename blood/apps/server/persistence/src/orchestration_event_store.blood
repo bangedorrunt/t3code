@@ -1,0 +1,1254 @@
+namespace persistence.orchestration_event_store
+
+pub const EVENT_LOG_PRUNED_THROUGH: str = "event-log-pruned-through"
+pub const EVENT_LOG_PRUNE_MARK: str = "event-log-prune-mark"
+pub const EVENT_LOG_RUN_PREFIX: str = "event-log-run:"
+pub const RETAINED_EVENT_LOG_RUNS: u64 = 1000u64
+pub const READ_PAGE_SIZE: i64 = 500i64
+pub const MAX_SAFE_INTEGER: i64 = 9007199254740991i64
+pub const LIVE_STREAM_MAX_ITEMS: u64 = 1000u64
+pub const LIVE_STREAM_MAX_SERIALIZED_BYTES: i64 = 8388608i64
+
+pub struct RunEnd {
+    pub id: str
+    pub started_after: i64
+    pub end_after: Option<i64>
+}
+
+pub struct PromptHint {
+    pub key: str
+    pub sequence: i64
+}
+
+pub struct EventLogState {
+    pub event_log_id: str
+    pub run_ends: Vec<RunEnd>
+    pub prompt_hints: Vec<PromptHint>
+    pub committed: Vec<std.json.Value>
+    pub live_bytes: i64
+    pub live_overflow: bool
+}
+
+pub struct ReadAgentEventsInput {
+    pub after_sequence: i64 = 0
+    pub through_sequence: Option<i64> = .None
+    pub thread_id: Option<str> = .None
+    pub command_id: Option<str> = .None
+    pub event_type: Option<str> = .None
+    pub limit: Option<i64> = .None
+    pub skip_unknown_event_types: bool = false
+}
+
+pub struct ReadApplicationEventsInput {
+    pub after_sequence: i64
+    pub through_sequence: i64
+    pub skip_unknown_event_types: bool = false
+}
+
+pub struct AgentReplayStatsInput {
+    pub thread_id: str
+    pub after_sequence: i64
+    pub through_sequence: i64
+    pub max_events: i64
+}
+
+pub struct ReplayStatsInput {
+    pub after_sequence: i64
+    pub through_sequence: i64
+}
+
+pub struct AgentReplayStats {
+    pub event_count: i64
+    pub raw_payload_bytes: i64
+    pub has_create_event: bool
+}
+
+pub struct ReplayStats {
+    pub event_count: i64
+    pub raw_payload_bytes: i64
+}
+
+fn decode_err(operation: str, issue: str) -> persistence.errors.StoreError {
+    persistence.errors.store_decode_error(operation, issue, .None)
+}
+
+fn sql_err(operation: str, e: bsqlite.Error, db: bsqlite.Database) -> persistence.errors.StoreError {
+    persistence.errors.store_sql_error(operation, e, db.last_constraint_kind(), .None)
+}
+
+fn json_null() -> std.json.Value {
+    std.json.Value.Null
+}
+
+fn obj_new() -> contracts.json_value.Obj {
+    contracts.json_value.Obj.new()
+}
+
+fn json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = contracts.json_value.Obj.new()
+    for pair in entries {
+        contracts.json_value.Obj.set(mut o, pair.0.clone(), pair.1.clone())
+    }
+    contracts.json_value.Obj.to_value(o)
+}
+
+fn is_trimmed_nonempty(s: str) -> bool {
+    s.trim().len > 0u64
+}
+
+fn required_str_field(v: std.json.Value, key: str) -> Option<str> {
+    persistence.db_util.json_get_str(v, key)
+}
+
+fn nonempty_str_field(v: std.json.Value, key: str) -> Option<str> {
+    match persistence.db_util.json_get_str(v, key) {
+        .Some(s) => if persistence.orchestration_event_store.is_trimmed_nonempty(s.clone()) { .Some(s) } else { .None },
+        .None => .None,
+    }
+}
+
+fn nullable_str_field(v: std.json.Value, key: str) -> Result<Option<str>, ()> {
+    match persistence.db_util.json_get(v, key) {
+        .None => .Err(()),
+        .Some(inner) => match inner {
+            .Null => .Ok(.None),
+            .Str { value } => if persistence.orchestration_event_store.is_trimmed_nonempty(value.clone()) {
+                .Ok(.Some(value))
+            } else {
+                .Err(())
+            },
+            _ => .Err(()),
+        },
+    }
+}
+
+fn is_project_event_type(event_type: str) -> bool {
+    event_type == "project.created" || event_type == "project.meta-updated" || event_type == "project.deleted"
+}
+
+fn validate_project_payload(event_type: str, payload: std.json.Value) -> bool {
+    if !persistence.db_util.is_json_object(payload.clone()) {
+        return false
+    }
+    if event_type == "project.created" {
+        if persistence.orchestration_event_store.nonempty_str_field(payload.clone(), "projectId") is .None { return false }
+        if persistence.orchestration_event_store.nonempty_str_field(payload.clone(), "title") is .None { return false }
+        if persistence.orchestration_event_store.nonempty_str_field(payload.clone(), "workspaceRoot") is .None { return false }
+        match persistence.db_util.json_get(payload.clone(), "defaultModelSelection") {
+            .Some(v) => if !persistence.db_util.is_json_null(v.clone()) && !persistence.db_util.is_json_object(v) { return false },
+            .None => return false,
+        }
+        match persistence.db_util.json_get(payload.clone(), "scripts") {
+            .Some(v) => if !persistence.db_util.is_json_list(v) { return false },
+            .None => return false,
+        }
+        if persistence.db_util.json_get_str(payload.clone(), "createdAt") is .None { return false }
+        if persistence.db_util.json_get_str(payload.clone(), "updatedAt") is .None { return false }
+        match persistence.db_util.json_get(payload.clone(), "projectIcon") {
+            .Some(v) => if !persistence.db_util.is_json_null(v.clone()) && !persistence.db_util.is_json_object(v) { return false },
+            .None => (),
+        }
+        true
+    } else if event_type == "project.meta-updated" {
+        if persistence.orchestration_event_store.nonempty_str_field(payload.clone(), "projectId") is .None { return false }
+        if persistence.db_util.json_get_str(payload.clone(), "updatedAt") is .None { return false }
+        match persistence.db_util.json_get(payload.clone(), "title") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !persistence.orchestration_event_store.is_trimmed_nonempty(s) { return false },
+                .None => return false,
+            },
+            .None => (),
+        }
+        match persistence.db_util.json_get(payload.clone(), "workspaceRoot") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !persistence.orchestration_event_store.is_trimmed_nonempty(s) { return false },
+                .None => return false,
+            },
+            .None => (),
+        }
+        match persistence.db_util.json_get(payload.clone(), "defaultModelSelection") {
+            .Some(v) => if !persistence.db_util.is_json_null(v.clone()) && !persistence.db_util.is_json_object(v) { return false },
+            .None => (),
+        }
+        match persistence.db_util.json_get(payload.clone(), "scripts") {
+            .Some(v) => if !persistence.db_util.is_json_list(v) { return false },
+            .None => (),
+        }
+        match persistence.db_util.json_get(payload.clone(), "projectIcon") {
+            .Some(v) => if !persistence.db_util.is_json_null(v.clone()) && !persistence.db_util.is_json_object(v) { return false },
+            .None => (),
+        }
+        true
+    } else if event_type == "project.deleted" {
+        persistence.orchestration_event_store.nonempty_str_field(payload.clone(), "projectId") is .Some && persistence.db_util.json_get_str(payload, "deletedAt") is .Some
+    } else {
+        false
+    }
+}
+
+fn validate_metadata(metadata: std.json.Value) -> bool {
+    if !persistence.db_util.is_json_object(metadata.clone()) {
+        return false
+    }
+    match persistence.db_util.json_get(metadata.clone(), "deferredTurn") {
+        .Some(v) => match v {
+            .Bool { .. } => (),
+            _ => return false,
+        },
+        .None => (),
+    }
+    let trimmed_fields: Vec<str> = ["providerTurnId".clone(), "providerItemId".clone(), "adapterKey".clone(), "requestId".clone()]
+    for key in trimmed_fields {
+        match persistence.db_util.json_get(metadata.clone(), key.clone()) {
+            .Some(v) => match v.as_str() {
+                .Some(s) => if !persistence.orchestration_event_store.is_trimmed_nonempty(s) { return false },
+                .None => return false,
+            },
+            .None => (),
+        }
+    }
+    match persistence.db_util.json_get(metadata.clone(), "ingestedAt") {
+        .Some(v) => if v.as_str() is .None { return false },
+        .None => (),
+    }
+    match persistence.db_util.json_get(metadata.clone(), "origin") {
+        .Some(v) => {
+            if !persistence.db_util.is_json_object(v.clone()) { return false }
+            match persistence.db_util.json_get(v.clone(), "surface") {
+                .Some(s) => match s.as_str() {
+                    .Some(x) => if x != "web" && x != "desktop" && x != "mobile" && x != "cli" { return false },
+                    .None => return false,
+                },
+                .None => (),
+            }
+            match persistence.db_util.json_get(v, "appVersion") {
+                .Some(a) => match a.as_str() {
+                    .Some(x) => if !persistence.orchestration_event_store.is_trimmed_nonempty(x) { return false },
+                    .None => return false,
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    true
+}
+
+pub fn open_state(
+    mut db: bsqlite.Database,
+) -> persistence.orchestration_event_store.EventLogState needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let max_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query("SELECT MAX(sequence) FROM orchestration_events")
+    let max_rows = match max_result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.errors.store_sql_detail("OrchestrationEventStore.open:runs", .None, .None),
+    }
+    let max_sequence: i64 = persistence.sql_util.cell_i64(max_rows, 0u64, 0u64) ?? 0i64
+    let run_id = match (try persistence.db_util.random_hex(8u64)) {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.errors.store_sql_detail("OrchestrationEventStore.open:runs", .None, .None),
+    }
+    let name = "${persistence.orchestration_event_store.EVENT_LOG_RUN_PREFIX}${run_id}"
+    let now = persistence.db_util.now_iso()
+    let insert_result: Result<(), bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES (?, 1, ?, ?)",
+            [persistence.db_util.text(name.clone()), persistence.db_util.int(max_sequence), persistence.db_util.text(now.clone())],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match insert_result {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_detail("OrchestrationEventStore.open:runs", .None, .None),
+    }
+    let runs_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query(
+        "SELECT projection_name, last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name LIKE 'event-log-run:%' ORDER BY rowid",
+    )
+    let runs_rows = match runs_result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.errors.store_sql_detail("OrchestrationEventStore.open:runs", .None, .None),
+    }
+    let prefix_len: u64 = persistence.orchestration_event_store.EVENT_LOG_RUN_PREFIX.len
+    let run_ids: Vec<str> = []
+    let started: Vec<i64> = []
+    for i in 0..runs_rows.len() {
+        let projection_name = match persistence.db_util.row_text(runs_rows, i, 0u64) {
+            .Some(v) => v,
+            .None => fail persistence.errors.store_decode_error("OrchestrationEventStore.open:runs", "InvalidType", .None),
+        }
+        let id = if projection_name.len > prefix_len {
+            projection_name[prefix_len..projection_name.len].clone()
+        } else {
+            "".clone()
+        }
+        let seq = match persistence.db_util.row_i64(runs_rows, i, 1u64) {
+            .Some(v) => v,
+            .None => fail persistence.errors.store_decode_error("OrchestrationEventStore.open:runs", "InvalidType", .None),
+        }
+        run_ids.push(id)
+        started.push(seq)
+    }
+    if run_ids.len() == 0u64 {
+        fail persistence.errors.store_decode_error("OrchestrationEventStore.open:runs", "InvalidType", .None)
+    }
+    let run_ends: Vec<persistence.orchestration_event_store.RunEnd> = []
+    for i in 0..run_ids.len() {
+        let end_after: Option<i64> = if i + 1u64 < run_ids.len() { .Some(started[i + 1u64]) } else { .None }
+        run_ends.push(RunEnd { id: run_ids[i].clone(), started_after: started[i], end_after })
+    }
+    let event_log_id = run_ids[run_ids.len() - 1u64].clone()
+    if run_ids.len() > persistence.orchestration_event_store.RETAINED_EVENT_LOG_RUNS {
+        let oldest_name = "${persistence.orchestration_event_store.EVENT_LOG_RUN_PREFIX}${run_ids[0].clone()}"
+        let delete_result: Result<(), bsqlite.Error> = try {
+            let _ = db.exec_params(
+                "DELETE FROM orchestration_v2_projection_metadata WHERE projection_name = ?",
+                [persistence.db_util.text(oldest_name.clone())],
+            )?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match delete_result {
+            .Ok(_) => (),
+            .Err(e) => fail persistence.errors.store_sql_detail("OrchestrationEventStore.open:runs", .None, .None),
+        }
+    }
+    EventLogState {
+        event_log_id,
+        run_ends,
+        prompt_hints: [],
+        committed: [],
+        live_bytes: 0i64,
+        live_overflow: false,
+    }
+}
+
+pub fn holds_cursor(state: persistence.orchestration_event_store.EventLogState, sequence: i64, event_log_id: Option<str>) -> bool {
+    match event_log_id {
+        .None => true,
+        .Some(id) => {
+            for run in state.run_ends {
+                if run.id == id {
+                    match run.end_after {
+                        .Some(end) => return sequence <= end,
+                        .None => return true,
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+pub fn pruned_through_sequence(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = ?",
+        [persistence.db_util.text(persistence.orchestration_event_store.EVENT_LOG_PRUNED_THROUGH.clone())],
+    )
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.prunedThroughSequence:query", e, db),
+    }
+    persistence.sql_util.cell_i64(rows, 0u64, 0u64) ?? 0i64
+}
+
+pub fn latest_agent_sequence(mut db: bsqlite.Database, thread_id: Option<str>) -> i64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = match thread_id {
+        .None => try db.query("SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread'"),
+        .Some(id) => try db.query_params(
+            "SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?",
+            [persistence.db_util.text(id.clone())],
+        ),
+    }
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.latestAgentSequence:query", e, db),
+    }
+    persistence.sql_util.cell_i64(rows, 0u64, 0u64) ?? 0i64
+}
+
+pub fn latest_application_sequence(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query(
+        "SELECT MAX(sequence) FROM orchestration_events WHERE aggregate_kind = 'project' OR (application_event_version = 2 AND aggregate_kind = 'thread')",
+    )
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.latestApplicationSequence:query", e, db),
+    }
+    persistence.sql_util.cell_i64(rows, 0u64, 0u64) ?? 0i64
+}
+
+pub fn publish_committed(mut state: persistence.orchestration_event_store.EventLogState, events: Vec<std.json.Value>) -> () {
+    for event in events {
+        let seq = persistence.orchestration_event_store.event_sequence(event.clone()) ?? 0i64
+        let _ = seq
+        state.committed.push(event.clone())
+        state.live_bytes = state.live_bytes + persistence.db_util.encode_json(event.clone()).len.to_i64()
+        if state.committed.len() > persistence.orchestration_event_store.LIVE_STREAM_MAX_ITEMS || state.live_bytes > persistence.orchestration_event_store.LIVE_STREAM_MAX_SERIALIZED_BYTES {
+            state.live_overflow = true
+        }
+    }
+}
+
+fn event_sequence(event: std.json.Value) -> Option<i64> {
+    persistence.db_util.json_get_i64(event, "sequence")
+}
+
+pub fn committed_events_after(state: persistence.orchestration_event_store.EventLogState, after_sequence: i64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for event in state.committed {
+        match persistence.orchestration_event_store.event_sequence(event.clone()) {
+            .Some(seq) => if seq > after_sequence {
+                out.push(event.clone())
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+fn encode_v2_event(event: std.json.Value, operation: str) -> Result<std.json.Value, persistence.errors.StoreError> {
+    match (try contracts.schema_runtime.encode_named("orchestrationV2.OrchestrationV2DomainEventJson", event.clone())) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(persistence.orchestration_event_store.decode_err(operation.clone(), persistence.errors.codec_error_tag(e))),
+    }
+}
+
+fn decode_v2_event(event: std.json.Value, operation: str) -> Result<std.json.Value, persistence.errors.StoreError> {
+    match (try contracts.schema_runtime.decode_named("orchestrationV2.OrchestrationV2DomainEventJson", event.clone())) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(persistence.orchestration_event_store.decode_err(operation.clone(), persistence.errors.codec_error_tag(e))),
+    }
+}
+
+fn metadata_for_v2_event(encoded_event: std.json.Value) -> std.json.Value {
+    let o = persistence.orchestration_event_store.obj_new()
+    let keys: Vec<str> = ["runId".clone(), "nodeId".clone(), "driver".clone(), "providerInstanceId".clone(), "rawEventId".clone(), "cleanup".clone()]
+    for key in keys {
+        match persistence.db_util.json_get(encoded_event.clone(), key.clone()) {
+            .Some(v) => contracts.json_value.Obj.set(mut o, key.clone(), v),
+            .None => (),
+        }
+    }
+    contracts.json_value.Obj.to_value(o)
+}
+
+fn prompt_key_for_event(event_type: str, thread_id: str, payload: std.json.Value) -> Option<(str, str)> {
+    if !persistence.db_util.is_json_object(payload.clone()) {
+        return .None
+    }
+    let is_subagent = event_type == "subagent.updated" || (event_type == "turn-item.updated" && persistence.db_util.json_get_str(payload.clone(), "type") == .Some("subagent"))
+    if !is_subagent {
+        return .None
+    }
+    let id = persistence.db_util.json_get_str(payload.clone(), "id") ?? return .None
+    let prompt = persistence.db_util.json_get_str(payload, "prompt") ?? return .None
+    .Some(("${thread_id}:${event_type}:${id}", prompt))
+}
+
+fn lookup_prompt_hint(state: persistence.orchestration_event_store.EventLogState, key: str) -> Option<i64> {
+    for hint in state.prompt_hints {
+        if hint.key == key {
+            return .Some(hint.sequence)
+        }
+    }
+    .None
+}
+
+fn remember_prompt_hint(mut state: persistence.orchestration_event_store.EventLogState, key: str, sequence: i64) {
+    let next: Vec<persistence.orchestration_event_store.PromptHint> = []
+    for hint in state.prompt_hints {
+        if hint.key != key {
+            next.push(hint.clone())
+        }
+    }
+    next.push(PromptHint { key: key.clone(), sequence })
+    if next.len() > 4096u64 {
+        let trimmed: Vec<persistence.orchestration_event_store.PromptHint> = []
+        for i in 1u64..next.len() {
+            trimmed.push(next[i].clone())
+        }
+        state.prompt_hints = trimmed
+    } else {
+        state.prompt_hints = next
+    }
+}
+
+fn prompt_anchor_valid(
+    mut db: bsqlite.Database,
+    hint: i64,
+    thread_id: str,
+    prompt: str,
+    operation: str,
+) -> Result<bool, persistence.errors.StoreError> needs { std.sys.Fs } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT aggregate_kind, stream_id, payload_json FROM orchestration_events WHERE sequence = ?",
+        [persistence.db_util.int(hint)],
+    )
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => return .Err(persistence.orchestration_event_store.sql_err(operation.clone(), e, db)),
+    }
+    if rows.len() == 0u64 {
+        return .Ok(false)
+    }
+    let kind = persistence.db_util.row_text(rows, 0u64, 0u64) ?? ""
+    let stream = persistence.db_util.row_text(rows, 0u64, 1u64) ?? ""
+    if kind != "thread" || stream != thread_id {
+        return .Ok(false)
+    }
+    let raw = match persistence.db_util.row_text(rows, 0u64, 2u64) {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
+    let payload = match persistence.db_util.parse_json(raw) {
+        .Some(v) => v,
+        .None => return .Ok(false),
+    }
+    if !persistence.db_util.is_json_object(payload.clone()) {
+        return .Ok(false)
+    }
+    if persistence.db_util.json_get(payload.clone(), "promptSequence") is .Some {
+        return .Ok(false)
+    }
+    match persistence.db_util.json_get_str(payload, "prompt") {
+        .Some(p) => .Ok(p == prompt),
+        .None => .Ok(false),
+    }
+}
+
+fn append_one_agent_event(
+    mut db: bsqlite.Database,
+    mut state: persistence.orchestration_event_store.EventLogState,
+    command_id: Option<str>,
+    event_input: std.json.Value,
+    ordinal: Option<i64>,
+    skip_unchanged_node: bool,
+) -> Result<Option<std.json.Value>, persistence.errors.StoreError> needs { std.sys.Fs } {
+    let insert_op = "OrchestrationEventStore.appendAgentEvents:insert"
+    let decode_op = "OrchestrationEventStore.appendAgentEvents:decode"
+    let encoded = persistence.orchestration_event_store.encode_v2_event(event_input.clone(), decode_op.clone())?
+    let event_id = persistence.orchestration_event_store.required_str_field(encoded.clone(), "id") ?? return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone()))
+    let thread_id = persistence.orchestration_event_store.required_str_field(encoded.clone(), "threadId") ?? return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone()))
+    let event_type = persistence.orchestration_event_store.required_str_field(encoded.clone(), "type") ?? return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone()))
+    let occurred_at = persistence.orchestration_event_store.required_str_field(encoded.clone(), "occurredAt") ?? return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone()))
+    let payload = persistence.db_util.json_get(encoded.clone(), "payload") ?? return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone()))
+    let metadata = persistence.orchestration_event_store.metadata_for_v2_event(encoded.clone())
+    let metadata_json = persistence.db_util.encode_json(metadata)
+    let prompt_info = persistence.orchestration_event_store.prompt_key_for_event(event_type.clone(), thread_id.clone(), payload.clone())
+    let prompt_key: Option<str> = match prompt_info {
+        .Some(pair) => .Some(pair.0.clone()),
+        .None => .None,
+    }
+    let prompt_text: Option<str> = match prompt_info {
+        .Some(pair) => .Some(pair.1.clone()),
+        .None => .None,
+    }
+    let hint: Option<i64> = match prompt_key {
+        .Some(key) => persistence.orchestration_event_store.lookup_prompt_hint(state, key.clone()),
+        .None => .None,
+    }
+    let deduped = match hint {
+        .Some(h) => match prompt_text {
+            .Some(p) => {
+                let valid = persistence.orchestration_event_store.prompt_anchor_valid(mut db, h, thread_id.clone(), p.clone(), insert_op.clone())?
+                valid
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+    let stored_payload_value: std.json.Value = if deduped {
+        let hint_value = hint ?? 0i64
+        let with_prompt = contracts.json_value.set_key(payload.clone(), "prompt", persistence.db_util.json_str_value("".clone()))
+        contracts.json_value.set_key(with_prompt, "promptSequence", persistence.db_util.json_i64_value(hint_value))
+    } else {
+        payload.clone()
+    }
+    let mut_payload = stored_payload_value
+    if skip_unchanged_node && event_type == "node.updated" {
+        let node_id = persistence.db_util.json_get_str(payload.clone(), "id") ?? ""
+        let existing: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+            "SELECT payload_json FROM orchestration_v2_projection_nodes WHERE node_id = ?",
+            [persistence.db_util.text(node_id.clone())],
+        )
+        let node_rows = match existing {
+            .Ok(v) => v,
+            .Err(e) => return .Err(persistence.orchestration_event_store.sql_err(insert_op.clone(), e, db)),
+        }
+        if node_rows.len() > 0u64 {
+            match persistence.db_util.row_text(node_rows, 0u64, 0u64) {
+                .Some(raw) => match persistence.db_util.parse_json(raw) {
+                    .Some(node_payload) => if contracts.schema_runtime.same_json_value(node_payload, mut_payload.clone()) {
+                        return .Ok(.None)
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    let final_payload: std.json.Value = match ordinal {
+        .Some(n) => contracts.json_value.set_key(mut_payload, "ordinal", persistence.db_util.json_i64_value(n)),
+        .None => mut_payload,
+    }
+    let payload_json = persistence.db_util.encode_json(final_payload.clone())
+    let version_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT MAX(stream_version) FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ?",
+        [persistence.db_util.text(thread_id.clone())],
+    )
+    let version_rows = match version_result {
+        .Ok(v) => v,
+        .Err(e) => return .Err(persistence.orchestration_event_store.sql_err(insert_op.clone(), e, db)),
+    }
+    let next_version: i64 = match persistence.sql_util.cell_i64(version_rows, 0u64, 0u64) {
+        .Some(v) => v + 1i64,
+        .None => 0i64,
+    }
+    let actor_kind = match persistence.db_util.json_get(encoded.clone(), "rawEventId") {
+        .Some(_) => "provider".clone(),
+        .None => "server".clone(),
+    }
+    let insert_sql = "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?, 'thread', ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 2) RETURNING sequence"
+    let insert_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.returning_params(insert_sql, [
+        persistence.db_util.text(event_id.clone()),
+        persistence.db_util.text(thread_id.clone()),
+        persistence.db_util.int(next_version),
+        persistence.db_util.text(event_type.clone()),
+        persistence.db_util.text(occurred_at.clone()),
+        persistence.db_util.opt_text(command_id.clone()),
+        persistence.db_util.opt_text(command_id.clone()),
+        persistence.db_util.text(actor_kind.clone()),
+        persistence.db_util.text(payload_json.clone()),
+        persistence.db_util.text(metadata_json.clone()),
+    ])
+    let insert_rows = match insert_result {
+        .Ok(v) => v,
+        .Err(e) => return .Err(persistence.orchestration_event_store.sql_err(insert_op.clone(), e, db)),
+    }
+    let sequence = match persistence.db_util.row_i64(insert_rows, 0u64, 0u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    match prompt_key {
+        .Some(key) => {
+            let new_hint = match hint {
+                .None => sequence,
+                .Some(previous) => if deduped { previous } else { sequence },
+            }
+            persistence.orchestration_event_store.remember_prompt_hint(mut state, key, new_hint)
+        },
+        .None => (),
+    }
+    let returned_event = match ordinal {
+        .Some(n) => if event_type == "turn-item.updated" {
+            let payload_with_ordinal = contracts.json_value.set_key(payload.clone(), "ordinal", persistence.db_util.json_i64_value(n))
+            contracts.json_value.set_key(encoded.clone(), "payload", payload_with_ordinal)
+        } else {
+            encoded.clone()
+        },
+        .None => encoded.clone(),
+    }
+    let stored = persistence.orchestration_event_store.json_object([
+        ("sequence".clone(), persistence.db_util.json_i64_value(sequence)),
+        ("commandId".clone(), match command_id {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("event".clone(), returned_event),
+    ])
+    .Ok(.Some(stored))
+}
+
+pub fn append_agent_events(
+    mut db: bsqlite.Database,
+    mut state: persistence.orchestration_event_store.EventLogState,
+    command_id: Option<str>,
+    events: Vec<std.json.Value>,
+) -> Vec<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let ordinals: Vec<Option<i64>> = []
+    persistence.orchestration_event_store.append_agent_events_with_options(mut db, mut state, command_id, events, ordinals, false)?
+}
+
+pub fn append_agent_events_with_options(
+    mut db: bsqlite.Database,
+    mut state: persistence.orchestration_event_store.EventLogState,
+    command_id: Option<str>,
+    events: Vec<std.json.Value>,
+    ordinals: Vec<Option<i64>>,
+    skip_unchanged_node: bool,
+) -> Vec<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let out: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let ordinal: Option<i64> = if i < ordinals.len() { ordinals[i].clone() } else { .None }
+        let appended: Option<std.json.Value> = persistence.orchestration_event_store.append_one_agent_event(mut db, mut state, command_id.clone(), events[i].clone(), ordinal, skip_unchanged_node)?
+        match appended {
+            .Some(stored) => out.push(stored),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn infer_actor_kind(command_id: Option<str>, metadata: std.json.Value) -> str {
+    match command_id {
+        .Some(id) => {
+            if std.text.starts_with(id.clone(), "provider:") {
+                return "provider".clone()
+            }
+            if std.text.starts_with(id.clone(), "server:") {
+                return "server".clone()
+            }
+        },
+        .None => (),
+    }
+    if persistence.db_util.json_get(metadata.clone(), "providerTurnId") is .Some || persistence.db_util.json_get(metadata.clone(), "providerItemId") is .Some || persistence.db_util.json_get(metadata.clone(), "adapterKey") is .Some {
+        return "provider".clone()
+    }
+    match command_id {
+        .None => "server".clone(),
+        .Some(_) => "client".clone(),
+    }
+}
+
+pub fn append_project_event(
+    mut db: bsqlite.Database,
+    event: std.json.Value,
+) -> std.json.Value needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let insert_op = "OrchestrationEventStore.appendProjectEvent:insert"
+    let decode_op = "OrchestrationEventStore.appendProjectEvent:decode"
+    if !persistence.db_util.is_json_object(event.clone()) {
+        fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())
+    }
+    let event_id = persistence.orchestration_event_store.nonempty_str_field(event.clone(), "eventId") ?? fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone())
+    let aggregate_id = persistence.orchestration_event_store.nonempty_str_field(event.clone(), "aggregateId") ?? fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone())
+    let event_type = persistence.orchestration_event_store.required_str_field(event.clone(), "type") ?? fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone())
+    if !persistence.orchestration_event_store.is_project_event_type(event_type.clone()) {
+        fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidLiteral".clone())
+    }
+    let occurred_at = persistence.orchestration_event_store.required_str_field(event.clone(), "occurredAt") ?? fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone())
+    let command_id: Option<str> = match persistence.orchestration_event_store.nullable_str_field(event.clone(), "commandId") {
+        .Ok(v) => v,
+        .Err(_) => fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone()),
+    }
+    let causation: Option<str> = match persistence.orchestration_event_store.nullable_str_field(event.clone(), "causationEventId") {
+        .Ok(v) => v,
+        .Err(_) => fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone()),
+    }
+    let correlation: Option<str> = match persistence.orchestration_event_store.nullable_str_field(event.clone(), "correlationId") {
+        .Ok(v) => v,
+        .Err(_) => fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone()),
+    }
+    let payload = persistence.db_util.json_get(event.clone(), "payload") ?? fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone())
+    if !persistence.orchestration_event_store.validate_project_payload(event_type.clone(), payload.clone()) {
+        fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())
+    }
+    let metadata = persistence.db_util.json_get(event.clone(), "metadata") ?? fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "MissingField".clone())
+    if !persistence.orchestration_event_store.validate_metadata(metadata.clone()) {
+        fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())
+    }
+    let actor_kind = persistence.orchestration_event_store.infer_actor_kind(command_id.clone(), metadata.clone())
+    let payload_json = persistence.db_util.encode_json(payload.clone())
+    let metadata_json = persistence.db_util.encode_json(metadata.clone())
+    let version_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT stream_version FROM orchestration_events WHERE aggregate_kind = 'project' AND stream_id = ? ORDER BY stream_version DESC LIMIT 1",
+        [persistence.db_util.text(aggregate_id.clone())],
+    )
+    let version_rows = match version_result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err(insert_op.clone(), e, db),
+    }
+    let next_version: i64 = match persistence.db_util.row_i64(version_rows, 0u64, 0u64) {
+        .Some(v) => v + 1i64,
+        .None => 0i64,
+    }
+    let insert_sql = "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?, 'project', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2) RETURNING sequence"
+    let insert_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.returning_params(insert_sql, [
+        persistence.db_util.text(event_id.clone()),
+        persistence.db_util.text(aggregate_id.clone()),
+        persistence.db_util.int(next_version),
+        persistence.db_util.text(event_type.clone()),
+        persistence.db_util.text(occurred_at.clone()),
+        persistence.db_util.opt_text(command_id.clone()),
+        persistence.db_util.opt_text(causation.clone()),
+        persistence.db_util.opt_text(correlation.clone()),
+        persistence.db_util.text(actor_kind.clone()),
+        persistence.db_util.text(payload_json.clone()),
+        persistence.db_util.text(metadata_json.clone()),
+    ])
+    let insert_rows = match insert_result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err(insert_op.clone(), e, db),
+    }
+    let sequence = match persistence.db_util.row_i64(insert_rows, 0u64, 0u64) {
+        .Some(v) => v,
+        .None => fail persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone()),
+    }
+    persistence.orchestration_event_store.json_object([
+        ("sequence".clone(), persistence.db_util.json_i64_value(sequence)),
+        ("eventId".clone(), persistence.db_util.json_str_value(event_id.clone())),
+        ("type".clone(), persistence.db_util.json_str_value(event_type.clone())),
+        ("aggregateKind".clone(), persistence.db_util.json_str_value("project".clone())),
+        ("aggregateId".clone(), persistence.db_util.json_str_value(aggregate_id.clone())),
+        ("occurredAt".clone(), persistence.db_util.json_str_value(occurred_at.clone())),
+        ("commandId".clone(), match command_id {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("causationEventId".clone(), match causation {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("correlationId".clone(), match correlation {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("payload".clone(), payload.clone()),
+        ("metadata".clone(), metadata.clone()),
+    ])
+}
+
+fn restore_payload_value(
+    mut db: bsqlite.Database,
+    event_type: str,
+    raw_payload: str,
+    decode_op: str,
+    query_op: str,
+) -> Result<std.json.Value, persistence.errors.StoreError> needs { std.sys.Fs } {
+    let value = match persistence.db_util.parse_json(raw_payload.clone()) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    if event_type != "subagent.updated" && event_type != "turn-item.updated" {
+        return .Ok(value)
+    }
+    if !persistence.db_util.is_json_object(value.clone()) {
+        return .Ok(value)
+    }
+    let prompt_seq: Option<i64> = match persistence.db_util.json_get(value.clone(), "promptSequence") {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+    let hint = match prompt_seq {
+        .Some(v) => v,
+        .None => return .Ok(value),
+    }
+    let anchor_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT payload_json FROM orchestration_events WHERE sequence = ?",
+        [persistence.db_util.int(hint)],
+    )
+    let anchor_rows = match anchor_result {
+        .Ok(v) => v,
+        .Err(e) => return .Err(persistence.orchestration_event_store.sql_err(query_op.clone(), e, db)),
+    }
+    let anchor_prompt: std.json.Value = if anchor_rows.len() == 0u64 {
+        persistence.orchestration_event_store.json_null()
+    } else {
+        match persistence.db_util.row_text(anchor_rows, 0u64, 0u64) {
+            .Some(raw_anchor) => match persistence.db_util.parse_json(raw_anchor) {
+                .Some(anchor_value) => match persistence.db_util.json_get(anchor_value, "prompt") {
+                    .Some(v) => v,
+                    .None => persistence.orchestration_event_store.json_null(),
+                },
+                .None => return .Err(persistence.errors.store_sql_detail(query_op.clone(), .None, .None)),
+            },
+            .None => persistence.orchestration_event_store.json_null(),
+        }
+    }
+    let without = contracts.json_value.remove_key(value, "promptSequence")
+    let restored = contracts.json_value.set_key(without, "prompt", anchor_prompt)
+    .Ok(restored)
+}
+
+fn decode_v2_row(
+    mut db: bsqlite.Database,
+    rows: bsqlite.RowSet,
+    row: u64,
+    decode_op: str,
+    query_op: str,
+) -> Result<std.json.Value, persistence.errors.StoreError> needs { std.sys.Fs } {
+    let sequence = match persistence.db_util.row_i64(rows, row, 0u64) {
+        .Some(v) => if v >= 0i64 { v } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let event_id = match persistence.db_util.row_text(rows, row, 1u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let command_id: Option<str> = if persistence.db_util.row_is_null(rows, row, 2u64) {
+        .None
+    } else {
+        match persistence.db_util.row_text(rows, row, 2u64) {
+            .Some(v) => if persistence.orchestration_event_store.is_trimmed_nonempty(v.clone()) { .Some(v) } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+            .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+        }
+    }
+    let aggregate_kind = persistence.db_util.row_text(rows, row, 3u64) ?? ""
+    if aggregate_kind != "thread" {
+        return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidLiteral".clone()))
+    }
+    let stream_id = match persistence.db_util.row_text(rows, row, 4u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let event_type = match persistence.db_util.row_text(rows, row, 5u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let occurred_at = match persistence.db_util.row_text(rows, row, 6u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let raw_payload = match persistence.db_util.row_text(rows, row, 7u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let raw_metadata = match persistence.db_util.row_text(rows, row, 8u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let payload = persistence.orchestration_event_store.restore_payload_value(mut db, event_type.clone(), raw_payload, decode_op.clone(), query_op)?
+    let metadata_value = match persistence.db_util.parse_json(raw_metadata) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let event_obj = persistence.orchestration_event_store.obj_new()
+    contracts.json_value.Obj.set(mut event_obj, "id", persistence.db_util.json_str_value(event_id.clone()))
+    contracts.json_value.Obj.set(mut event_obj, "threadId", persistence.db_util.json_str_value(stream_id.clone()))
+    contracts.json_value.Obj.set(mut event_obj, "type", persistence.db_util.json_str_value(event_type.clone()))
+    contracts.json_value.Obj.set(mut event_obj, "occurredAt", persistence.db_util.json_str_value(occurred_at.clone()))
+    contracts.json_value.Obj.set(mut event_obj, "payload", payload)
+    if persistence.db_util.is_json_object(metadata_value.clone()) {
+        let keys: Vec<str> = ["runId".clone(), "nodeId".clone(), "driver".clone(), "providerInstanceId".clone(), "rawEventId".clone(), "cleanup".clone()]
+        for key in keys {
+            match persistence.db_util.json_get(metadata_value.clone(), key.clone()) {
+                .Some(v) => contracts.json_value.Obj.set(mut event_obj, key.clone(), v),
+                .None => (),
+            }
+        }
+    }
+    let decoded = persistence.orchestration_event_store.decode_v2_event(contracts.json_value.Obj.to_value(event_obj), decode_op.clone())?
+    let command_value: std.json.Value = match command_id {
+        .Some(id) => persistence.db_util.json_str_value(id.clone()),
+        .None => persistence.orchestration_event_store.json_null(),
+    }
+    .Ok(persistence.orchestration_event_store.json_object([
+        ("sequence".clone(), persistence.db_util.json_i64_value(sequence)),
+        ("commandId".clone(), command_value),
+        ("event".clone(), decoded),
+    ]))
+}
+
+fn decode_project_row(
+    rows: bsqlite.RowSet,
+    row: u64,
+    decode_op: str,
+) -> Result<std.json.Value, persistence.errors.StoreError> {
+    let sequence = match persistence.db_util.row_i64(rows, row, 0u64) {
+        .Some(v) => if v >= 0i64 { v } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let event_id = match persistence.db_util.row_text(rows, row, 1u64) {
+        .Some(v) => if persistence.orchestration_event_store.is_trimmed_nonempty(v.clone()) { v } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let command_id: Option<str> = if persistence.db_util.row_is_null(rows, row, 2u64) {
+        .None
+    } else {
+        match persistence.db_util.row_text(rows, row, 2u64) {
+            .Some(v) => if persistence.orchestration_event_store.is_trimmed_nonempty(v.clone()) { .Some(v) } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+            .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+        }
+    }
+    let aggregate_kind = persistence.db_util.row_text(rows, row, 3u64) ?? ""
+    if aggregate_kind != "project" {
+        return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidLiteral".clone()))
+    }
+    let aggregate_id = match persistence.db_util.row_text(rows, row, 4u64) {
+        .Some(v) => if persistence.orchestration_event_store.is_trimmed_nonempty(v.clone()) { v } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let event_type = match persistence.db_util.row_text(rows, row, 5u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    if !persistence.orchestration_event_store.is_project_event_type(event_type.clone()) {
+        return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidLiteral".clone()))
+    }
+    let occurred_at = match persistence.db_util.row_text(rows, row, 6u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let raw_payload = match persistence.db_util.row_text(rows, row, 7u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let payload = match persistence.db_util.parse_json(raw_payload) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    if !persistence.orchestration_event_store.validate_project_payload(event_type.clone(), payload.clone()) {
+        return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone()))
+    }
+    let raw_metadata = match persistence.db_util.row_text(rows, row, 8u64) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    let metadata = match persistence.db_util.parse_json(raw_metadata) {
+        .Some(v) => v,
+        .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+    }
+    if !persistence.orchestration_event_store.validate_metadata(metadata.clone()) {
+        return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone()))
+    }
+    let causation: Option<str> = if persistence.db_util.row_is_null(rows, row, 10u64) {
+        .None
+    } else {
+        match persistence.db_util.row_text(rows, row, 10u64) {
+            .Some(v) => if persistence.orchestration_event_store.is_trimmed_nonempty(v.clone()) { .Some(v) } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+            .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+        }
+    }
+    let correlation: Option<str> = if persistence.db_util.row_is_null(rows, row, 11u64) {
+        .None
+    } else {
+        match persistence.db_util.row_text(rows, row, 11u64) {
+            .Some(v) => if persistence.orchestration_event_store.is_trimmed_nonempty(v.clone()) { .Some(v) } else { return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidValue".clone())) },
+            .None => return .Err(persistence.orchestration_event_store.decode_err(decode_op.clone(), "InvalidType".clone())),
+        }
+    }
+    .Ok(persistence.orchestration_event_store.json_object([
+        ("sequence".clone(), persistence.db_util.json_i64_value(sequence)),
+        ("eventId".clone(), persistence.db_util.json_str_value(event_id.clone())),
+        ("type".clone(), persistence.db_util.json_str_value(event_type.clone())),
+        ("aggregateKind".clone(), persistence.db_util.json_str_value("project".clone())),
+        ("aggregateId".clone(), persistence.db_util.json_str_value(aggregate_id.clone())),
+        ("occurredAt".clone(), persistence.db_util.json_str_value(occurred_at.clone())),
+        ("commandId".clone(), match command_id {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("causationEventId".clone(), match causation {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("correlationId".clone(), match correlation {
+            .Some(id) => persistence.db_util.json_str_value(id.clone()),
+            .None => persistence.orchestration_event_store.json_null(),
+        }),
+        ("payload".clone(), payload.clone()),
+        ("metadata".clone(), metadata.clone()),
+    ]))
+}
+
+pub fn read_agent_events(
+    mut db: bsqlite.Database,
+    input: persistence.orchestration_event_store.ReadAgentEventsInput,
+) -> Vec<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let total_limit: i64 = match input.limit {
+        .None => persistence.orchestration_event_store.MAX_SAFE_INTEGER,
+        .Some(v) => if v < 0i64 { 0i64 } else { v },
+    }
+    if total_limit == 0i64 {
+        return []
+    }
+    let through: i64 = match input.through_sequence {
+        .Some(v) => v,
+        .None => persistence.orchestration_event_store.MAX_SAFE_INTEGER,
+    }
+    let out: Vec<std.json.Value> = []
+    let cursor = input.after_sequence
+    let remaining = total_limit
+    while remaining > 0i64 {
+        let page_limit = if remaining < persistence.orchestration_event_store.READ_PAGE_SIZE { remaining } else { persistence.orchestration_event_store.READ_PAGE_SIZE }
+        let query = "SELECT sequence, event_id, command_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json, metadata_json, application_event_version, causation_event_id, correlation_id FROM orchestration_events WHERE sequence > ? AND sequence <= ? AND application_event_version = 2 AND aggregate_kind = 'thread' AND (? IS NULL OR stream_id = ?) AND (? IS NULL OR command_id = ?) AND (? IS NULL OR event_type = ?) ORDER BY sequence ASC LIMIT ?"
+        let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(query, [
+            persistence.db_util.int(cursor),
+            persistence.db_util.int(through),
+            persistence.db_util.opt_text(input.thread_id.clone()),
+            persistence.db_util.opt_text(input.thread_id.clone()),
+            persistence.db_util.opt_text(input.command_id.clone()),
+            persistence.db_util.opt_text(input.command_id.clone()),
+            persistence.db_util.opt_text(input.event_type.clone()),
+            persistence.db_util.opt_text(input.event_type.clone()),
+            persistence.db_util.int(page_limit),
+        ])
+        let rows = match result {
+            .Ok(v) => v,
+            .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.readAgentEvents:query", e, db),
+        }
+        let count = rows.len()
+        if count == 0u64 {
+            break
+        }
+        for i in 0..count {
+            let event_type = persistence.db_util.row_text(rows, i, 5u64) ?? ""
+            if input.skip_unknown_event_types && !contracts.orchestration_v2_pure.is_known_orchestration_v2_event_type(event_type.clone()) {
+                continue
+            }
+            let stored = persistence.orchestration_event_store.decode_v2_row(mut db, rows, i, "OrchestrationEventStore.readAgentEvents:decode".clone(), "OrchestrationEventStore.readAgentEvents:query".clone())?
+            out.push(stored)
+        }
+        let last_seq = persistence.db_util.row_i64(rows, count - 1u64, 0u64) ?? 0i64
+        remaining = remaining - count.to_i64()
+        if count < page_limit.to_u64() || remaining <= 0i64 || last_seq >= through {
+            break
+        }
+        cursor = last_seq
+    }
+    out
+}
+
+pub fn read_application_events(
+    mut db: bsqlite.Database,
+    input: persistence.orchestration_event_store.ReadApplicationEventsInput,
+) -> Vec<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let out: Vec<std.json.Value> = []
+    let cursor = input.after_sequence
+    while true {
+        let query = "SELECT sequence, event_id, command_id, aggregate_kind, stream_id, event_type, occurred_at, payload_json, metadata_json, application_event_version, causation_event_id, correlation_id FROM orchestration_events WHERE sequence > ? AND sequence <= ? AND (aggregate_kind = 'project' OR (application_event_version = 2 AND aggregate_kind = 'thread')) ORDER BY sequence ASC LIMIT ?"
+        let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(query, [
+            persistence.db_util.int(cursor),
+            persistence.db_util.int(input.through_sequence),
+            persistence.db_util.int(persistence.orchestration_event_store.READ_PAGE_SIZE),
+        ])
+        let rows = match result {
+            .Ok(v) => v,
+            .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.readApplicationEvents:query", e, db),
+        }
+        let count = rows.len()
+        if count == 0u64 {
+            break
+        }
+        for i in 0..count {
+            let aggregate_kind = persistence.db_util.row_text(rows, i, 3u64) ?? ""
+            let event_type = persistence.db_util.row_text(rows, i, 5u64) ?? ""
+            if aggregate_kind == "project" {
+                if input.skip_unknown_event_types && !persistence.orchestration_event_store.is_project_event_type(event_type.clone()) {
+                    continue
+                }
+                let decoded = persistence.orchestration_event_store.decode_project_row(rows, i, "OrchestrationEventStore.readApplicationEvents:decode".clone())?
+                out.push(decoded)
+            } else {
+                if input.skip_unknown_event_types && !contracts.orchestration_v2_pure.is_known_orchestration_v2_event_type(event_type.clone()) {
+                    continue
+                }
+                let decoded = persistence.orchestration_event_store.decode_v2_row(mut db, rows, i, "OrchestrationEventStore.readApplicationEvents:decode".clone(), "OrchestrationEventStore.readApplicationEvents:query".clone())?
+                out.push(decoded)
+            }
+        }
+        let last_seq = persistence.db_util.row_i64(rows, count - 1u64, 0u64) ?? 0i64
+        if count < persistence.orchestration_event_store.READ_PAGE_SIZE.to_u64() || last_seq >= input.through_sequence {
+            break
+        }
+        cursor = last_seq
+    }
+    out
+}
+
+fn restored_payload_len(
+    mut db: bsqlite.Database,
+    event_type: str,
+    raw_payload: str,
+    operation: str,
+) -> Result<i64, persistence.errors.StoreError> needs { std.sys.Fs } {
+    if event_type != "subagent.updated" && event_type != "turn-item.updated" {
+        return .Ok(raw_payload.len.to_i64())
+    }
+    let value = match persistence.db_util.parse_json(raw_payload.clone()) {
+        .Some(v) => v,
+        .None => return .Err(persistence.errors.store_sql_detail(operation.clone(), .None, .None)),
+    }
+    if !persistence.db_util.is_json_object(value.clone()) {
+        return .Ok(raw_payload.len.to_i64())
+    }
+    let prompt_seq: Option<i64> = match persistence.db_util.json_get(value.clone(), "promptSequence") {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+    let hint = match prompt_seq {
+        .Some(v) => v,
+        .None => return .Ok(raw_payload.len.to_i64()),
+    }
+    let anchor_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT payload_json FROM orchestration_events WHERE sequence = ?",
+        [persistence.db_util.int(hint)],
+    )
+    let anchor_rows = match anchor_result {
+        .Ok(v) => v,
+        .Err(e) => return .Err(persistence.orchestration_event_store.sql_err(operation.clone(), e, db)),
+    }
+    let anchor_prompt: std.json.Value = if anchor_rows.len() == 0u64 {
+        persistence.orchestration_event_store.json_null()
+    } else {
+        match persistence.db_util.row_text(anchor_rows, 0u64, 0u64) {
+            .Some(raw_anchor) => match persistence.db_util.parse_json(raw_anchor) {
+                .Some(anchor_value) => match persistence.db_util.json_get(anchor_value, "prompt") {
+                    .Some(v) => v,
+                    .None => persistence.orchestration_event_store.json_null(),
+                },
+                .None => return .Err(persistence.errors.store_sql_detail(operation.clone(), .None, .None)),
+            },
+            .None => persistence.orchestration_event_store.json_null(),
+        }
+    }
+    let without = contracts.json_value.remove_key(value, "promptSequence")
+    let restored = contracts.json_value.set_key(without, "prompt", anchor_prompt)
+    let encoded = persistence.db_util.encode_json(restored)
+    .Ok(encoded.len.to_i64())
+}
+
+pub fn get_agent_replay_stats(
+    mut db: bsqlite.Database,
+    input: persistence.orchestration_event_store.AgentReplayStatsInput,
+) -> persistence.orchestration_event_store.AgentReplayStats needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let max_events = if input.max_events < 0i64 { 0i64 } else { input.max_events }
+    let limit = if max_events >= persistence.orchestration_event_store.MAX_SAFE_INTEGER { persistence.orchestration_event_store.MAX_SAFE_INTEGER } else { max_events + 1i64 }
+    let query = "SELECT event_type, payload_json FROM orchestration_events WHERE aggregate_kind = 'thread' AND stream_id = ? AND application_event_version = 2 AND sequence > ? AND sequence <= ? ORDER BY sequence ASC LIMIT ?"
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(query, [
+        persistence.db_util.text(input.thread_id.clone()),
+        persistence.db_util.int(input.after_sequence),
+        persistence.db_util.int(input.through_sequence),
+        persistence.db_util.int(limit),
+    ])
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.getAgentReplayStats:query", e, db),
+    }
+    let count: i64 = 0i64
+    let bytes: i64 = 0i64
+    let has_create = false
+    for i in 0..rows.len() {
+        let event_type = persistence.db_util.row_text(rows, i, 0u64) ?? ""
+        let raw_payload = persistence.db_util.row_text(rows, i, 1u64) ?? ""
+        if event_type == "thread.created" {
+            has_create = true
+        }
+        let len = persistence.orchestration_event_store.restored_payload_len(mut db, event_type.clone(), raw_payload.clone(), "OrchestrationEventStore.getAgentReplayStats:query".clone())?
+        count = count + 1i64
+        bytes = bytes + len
+    }
+    AgentReplayStats { event_count: count, raw_payload_bytes: bytes, has_create_event: has_create }
+}
+
+pub fn get_replay_stats(
+    mut db: bsqlite.Database,
+    input: persistence.orchestration_event_store.ReplayStatsInput,
+) -> persistence.orchestration_event_store.ReplayStats needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let query = "SELECT event_type, payload_json FROM orchestration_events WHERE sequence > ? AND sequence <= ? AND (aggregate_kind = 'project' OR (application_event_version = 2 AND aggregate_kind = 'thread'))"
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(query, [
+        persistence.db_util.int(input.after_sequence),
+        persistence.db_util.int(input.through_sequence),
+    ])
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.orchestration_event_store.sql_err("OrchestrationEventStore.getReplayStats:query", e, db),
+    }
+    let count: i64 = 0i64
+    let bytes: i64 = 0i64
+    for i in 0..rows.len() {
+        let event_type = persistence.db_util.row_text(rows, i, 0u64) ?? ""
+        let raw_payload = persistence.db_util.row_text(rows, i, 1u64) ?? ""
+        let len = persistence.orchestration_event_store.restored_payload_len(mut db, event_type.clone(), raw_payload.clone(), "OrchestrationEventStore.getReplayStats:query".clone())?
+        count = count + 1i64
+        bytes = bytes + len
+    }
+    ReplayStats { event_count: count, raw_payload_bytes: bytes }
+}

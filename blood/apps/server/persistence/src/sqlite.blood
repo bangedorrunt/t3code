@@ -1,0 +1,342 @@
+namespace persistence.sqlite
+
+/// Matches Sqlite.ts WAL_SIZE_LIMIT_BYTES (128 MiB).
+pub const WAL_SIZE_LIMIT_BYTES: u64 = 128 * 1024 * 1024
+
+@derive(std.Show)
+pub enum SqliteError {
+    ServerOwnsDatabase { state_dir: str }
+    Migration { error: persistence.migration_runner.MigrationError }
+    Database { operation: str, error: bsqlite.Error }
+    Damaged { db_path: str }
+    Missing { error: persistence.migration_runner.MigrationError }
+    Io { message: str }
+}
+
+pub fn server_owns_message(state_dir: str) -> str {
+    "Another T3 Code process, usually a running server, owns ${state_dir}, and this CLI would change its database schema. Use the `t3` that matches the running server, or stop that server, then retry. The database was not changed."
+}
+
+pub fn damaged_message(db_path: str) -> str {
+    "The T3 Code database at ${db_path} is damaged or is not a SQLite database, so T3 Code cannot start. To recover, quit T3 Code, then move that file and any -wal and -shm files next to it out of the folder, or replace them with a backup. T3 Code creates a new database on the next start."
+}
+
+pub fn error_message(e: SqliteError) -> str {
+    match e {
+        .ServerOwnsDatabase { state_dir } => persistence.sqlite.server_owns_message(state_dir),
+        .Migration { error } => persistence.migration_runner.error_message(error),
+        .Database { operation, error } => "SQL error in ${operation}: ${error}",
+        .Damaged { db_path } => persistence.sqlite.damaged_message(db_path),
+        .Missing { error } => persistence.migration_runner.error_message(error),
+        .Io { message } => message.clone(),
+    }
+}
+
+/// PRAGMA statements t3code sets that bsqlite 0.0.28 cannot execute (or that are no-ops on
+/// bsqlite's engine). Kept explicit so callers and reports can see the compatibility gap.
+pub fn setup_gaps() -> Vec<str> {
+    let gaps: Vec<str> = []
+    gaps.push("PRAGMA auto_vacuum = INCREMENTAL (bsqlite writes require no auto-vacuum)".clone())
+    gaps.push("PRAGMA checkpoint_fullfsync = ON (bsqlite manages sync policy internally)".clone())
+    gaps.push("PRAGMA journal_size_limit (unsupported)".clone())
+    gaps.push("PRAGMA temp_store = MEMORY (bsqlite refuses MEMORY temp store)".clone())
+    gaps.push("DELETE FROM sqlite_stat1 / ANALYZE sqlite_schema (ANALYZE unsupported)".clone())
+    gaps
+}
+
+fn is_damaged(e: bsqlite.Error) -> bool {
+    e is .InvalidHeader || e is .Corrupt || e is .Truncated
+}
+
+fn map_open_error(db_path: str, e: bsqlite.Error) -> SqliteError {
+    if persistence.sqlite.is_damaged(e) {
+        SqliteError.Damaged { db_path: db_path.clone() }
+    } else {
+        SqliteError.Database { operation: "open", error: e }
+    }
+}
+
+fn exec_pragma(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { SqliteError } {
+    match (try db.exec(sql)) {
+        .Ok(_) => (),
+        .Err(e) => fail SqliteError.Database { operation: "setup:${sql}", error: e },
+    }
+}
+
+fn table_count(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { SqliteError } {
+    match (try db.query("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table'")) {
+        .Ok(rows) => match persistence.sql_util.cell_i64(rows, 0, 0) {
+            .Some(n) => if n < 0 { 0 } else { n.to_u64() },
+            .None => 0,
+        },
+        .Err(e) => fail SqliteError.Database { operation: "setup:tables", error: e },
+    }
+}
+
+fn check_latest(mut db: bsqlite.Database) -> persistence.migration_runner.CheckResult needs { std.sys.Fs } fails { SqliteError } {
+    match (try persistence.migration_runner.check_migrations(mut db, .None)) {
+        .Ok(check) => check,
+        .Err(error) => fail SqliteError.Migration { error },
+    }
+}
+
+/// Shared connection setup from Sqlite.ts `makeLayerSetup`. `cli` skips writer-only PRAGMAs.
+pub fn setup_database(mut db: bsqlite.Database, cli: bool) -> u64 needs { std.sys.Fs } fails { SqliteError } {
+    exec_pragma(mut db, "PRAGMA busy_timeout = 5000")?
+    let check = persistence.sqlite.check_latest(mut db)?
+    exec_pragma(mut db, "PRAGMA foreign_keys = ON")?
+    exec_pragma(mut db, "PRAGMA synchronous = NORMAL")?
+    if cli {
+        if check.latest < persistence.migrations_data.MIGRATION_HEAD {
+            exec_pragma(mut db, "PRAGMA temp_store = FILE")?
+        } else {
+            exec_pragma(mut db, "PRAGMA wal_autocheckpoint = 0")?
+        }
+        return check.latest
+    }
+    if persistence.sqlite.table_count(mut db)? == 0 {
+        // bsqlite cannot enable incremental auto_vacuum; recorded in setup_gaps().
+    }
+    exec_pragma(mut db, "PRAGMA journal_mode = WAL")?
+    if check.latest < persistence.migrations_data.MIGRATION_HEAD {
+        exec_pragma(mut db, "PRAGMA temp_store = FILE")?
+        match (try persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions {})) {
+            .Ok(_) => (),
+            .Err(error) => fail SqliteError.Migration { error },
+        }
+    }
+    match (try db.query("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'")) {
+        .Ok(rows) => {
+            if rows.len() > 0 {
+                match (try db.exec("DELETE FROM sqlite_stat1")) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                // ANALYZE sqlite_schema is unsupported by bsqlite; recorded in setup_gaps().
+            }
+        },
+        .Err(_) => (),
+    }
+    check.latest
+}
+
+/// Fresh in-memory database at migration head, with foreign keys enabled (Sqlite.layerMemory).
+pub fn open_memory_database() -> bsqlite.Database needs { std.sys.Fs } fails { SqliteError } {
+    let db = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(value) => value,
+        .Err(e) => fail SqliteError.Database { operation: "open_memory", error: e },
+    }
+    let result: Result<(), SqliteError> = try {
+        let _ = persistence.sqlite.setup_database(mut db, false)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match result {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+/// Verifies the file's migration history on a read-only connection (Migrations.checkDatabaseFile).
+pub fn check_database_file(db_path: str) -> () needs { std.sys.Fs } fails { SqliteError } {
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open(db_path.clone())
+    let db = match opened {
+        .Ok(value) => value,
+        .Err(e) => fail persistence.sqlite.map_open_error(db_path.clone(), e),
+    }
+    defer bsqlite.Database.close(move db)
+    match (try persistence.migration_runner.check_migrations(mut db, .None)) {
+        .Ok(_) => (),
+        .Err(error) => fail SqliteError.Migration { error },
+    }
+}
+
+fn ensure_parent(db_path: str) -> () needs { std.sys.Fs } fails { SqliteError } {
+    match (try std.path.parent(db_path.clone())) {
+        .Ok(parent) => {
+            if parent.len() == 0 || parent == "." || parent == "/" {
+                return
+            }
+            match (try std.sys.Fs.make_dir_all(parent)) {
+                .Ok(_) => (),
+                .Err(e) => fail SqliteError.Io { message: "Could not create database directory: ${e}" },
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Server-style open: create directory, verify history, open read-write, pragmas, migrate to head.
+pub fn open_database(db_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { SqliteError } {
+    persistence.sqlite.ensure_parent(db_path.clone())?
+    let exists: bool = match (try std.sys.Fs.exists(db_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => fail SqliteError.Io { message: "${e}" },
+    }
+    if !exists {
+        match persistence.database_migration_head.missing_database_error(db_path.clone()) {
+            .Some(error) => fail SqliteError.Missing { error },
+            .None => (),
+        }
+    } else {
+        persistence.sqlite.check_database_file(db_path.clone())?
+    }
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw(db_path.clone())
+    let db = match opened {
+        .Ok(value) => value,
+        .Err(e) => fail persistence.sqlite.map_open_error(db_path.clone(), e),
+    }
+    let result: Result<(), SqliteError> = try {
+        let _ = persistence.sqlite.setup_database(mut db, false)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match result {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+/// Holds the server-owner.sqlite exclusive transaction for the lifetime of the value.
+pub linear struct OwnershipLock {
+    priv db: bsqlite.Database
+}
+
+pub fn release(move lock: OwnershipLock) needs { std.sys.Fs } {
+    let OwnershipLock { db } = move lock
+    match (try db.exec("COMMIT")) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    bsqlite.Database.close(move db)
+}
+
+fn state_dir_of(state_path: str) -> str {
+    match (try std.path.parent(state_path.clone())) {
+        .Ok(parent) => {
+            if parent.len() == 0 { ".".clone() } else { parent }
+        },
+        .Err(_) => ".".clone(),
+    }
+}
+
+/// Port of ServerOwnership.holdServerOwnershipLock: an exclusive transaction on
+/// `<stateDir>/server-owner.sqlite`, released when the process or lock closes.
+pub fn acquire_ownership_lock(state_path: str) -> OwnershipLock needs { std.sys.Fs } fails { SqliteError } {
+    let state_dir = persistence.sqlite.state_dir_of(state_path.clone())
+    match (try std.sys.Fs.make_dir_all(state_dir.clone())) {
+        .Ok(_) => (),
+        .Err(e) => fail SqliteError.Io { message: "${e}" },
+    }
+    let lock_path = std.path.join(state_dir.clone(), "server-owner.sqlite")
+    // bsqlite defers creating a database file until its first write, but the ownership lock
+    // needs a real file to hold its fcntl lease. Create the empty lock file first.
+    let lock_exists: bool = match (try std.sys.Fs.exists(lock_path.clone())) {
+        .Ok(v) => v,
+        .Err(e) => fail SqliteError.Io { message: "${e}" },
+    }
+    if !lock_exists {
+        match (try std.sys.Fs.write(lock_path.clone(), [])) {
+            .Ok(_) => (),
+            .Err(e) => fail SqliteError.Io { message: "${e}" },
+        }
+    }
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw(lock_path.clone())
+    let db = match opened {
+        .Ok(value) => value,
+        .Err(e) => {
+            if e is .Busy {
+                fail SqliteError.ServerOwnsDatabase { state_dir: state_dir.clone() }
+            }
+            fail persistence.sqlite.map_open_error(lock_path.clone(), e)
+        },
+    }
+    let acquired: Result<(), SqliteError> = try {
+        let _ = persistence.sqlite.exec_pragma(mut db, "PRAGMA busy_timeout = 250")?
+        let _ = match (try db.exec("BEGIN EXCLUSIVE")) {
+            .Ok(_) => (),
+            .Err(e) => {
+                if e is .Busy {
+                    fail SqliteError.ServerOwnsDatabase { state_dir: state_dir.clone() }
+                }
+                fail SqliteError.Database { operation: "ownership:lock", error: e }
+            },
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    match acquired {
+        .Ok(_) => OwnershipLock { db },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+/// CLI-style open (`layerCliConfig`): pending migrations run only while no server owns the
+/// T3 home; a current database opens even while a server owns it. A newer recorded schema is
+/// rejected before any write.
+pub fn open_cli_database(db_path: str, runtime_state_path: str) -> bsqlite.Database needs { std.sys.Fs } fails { SqliteError } {
+    persistence.sqlite.ensure_parent(db_path.clone())?
+    let exists: bool = match (try std.sys.Fs.exists(db_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => fail SqliteError.Io { message: "${e}" },
+    }
+    if exists {
+        // Read-only inspection first: a newer schema must fail without changing journal mode
+        // or checkpointing a WAL.
+        persistence.sqlite.check_database_file(db_path.clone())?
+    } else {
+        match persistence.database_migration_head.missing_database_error(db_path.clone()) {
+            .Some(error) => fail SqliteError.Missing { error },
+            .None => (),
+        }
+    }
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try bsqlite.Database.open_rw(db_path.clone())
+    let db = match opened {
+        .Ok(value) => value,
+        .Err(e) => fail persistence.sqlite.map_open_error(db_path.clone(), e),
+    }
+    let setup_result: Result<u64, SqliteError> = try {
+        let latest = persistence.sqlite.setup_database(mut db, true)?
+        .Ok(latest)
+    } catch { e => .Err(e) }
+    let latest = match setup_result {
+        .Ok(v) => v,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+    if latest >= persistence.migrations_data.MIGRATION_HEAD {
+        return db
+    }
+    // Pending migrations need the ownership lock, which a running server holds.
+    let lock = match (try persistence.sqlite.acquire_ownership_lock(runtime_state_path.clone())) {
+        .Ok(l) => l,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+    let result: Result<(), SqliteError> = try {
+        let _ = persistence.sqlite.exec_pragma(mut db, "PRAGMA journal_mode = WAL")?
+        match (try persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions {})) {
+            .Ok(_) => (),
+            .Err(error) => fail SqliteError.Migration { error },
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    persistence.sqlite.release(move lock)
+    match result {
+        .Ok(_) => db,
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}

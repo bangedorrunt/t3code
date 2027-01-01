@@ -1,0 +1,102 @@
+namespace persistence.orchestration_command_receipts_tests
+
+fn receipt(command_id: str, status: str, result_sequence: i64) -> persistence.orchestration_command_receipts.OrchestrationCommandReceipt {
+    persistence.orchestration_command_receipts.OrchestrationCommandReceipt {
+        command_id: command_id.clone(),
+        aggregate_kind: "thread".clone(),
+        aggregate_id: "thread-1".clone(),
+        command_type: "thread.create".clone(),
+        accepted_at: "2026-06-20T00:00:00.000Z".clone(),
+        result_sequence,
+        status: status.clone(),
+        error: if status == "rejected" { .Some("bad command".clone()) } else { .None },
+    }
+}
+
+test "command receipts upsert, insertIfAbsent, and get" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        persistence.orchestration_command_receipts.upsert(mut db, receipt("cmd-1", "accepted", 1))?
+        match persistence.orchestration_command_receipts.get_by_command_id(mut db, "cmd-1")? {
+            .Some(r) => {
+                assert r.command_id == "cmd-1"
+                assert r.aggregate_kind == "thread"
+                assert r.aggregate_id == "thread-1"
+                assert r.command_type == "thread.create"
+                assert r.accepted_at == "2026-06-20T00:00:00.000Z"
+                assert r.result_sequence == 1
+                assert r.status == "accepted"
+                assert r.error is .None
+            },
+            .None => assert false,
+        }
+        assert persistence.orchestration_command_receipts.get_by_command_id(mut db, "missing")? is .None
+
+        assert persistence.orchestration_command_receipts.insert_if_absent(mut db, receipt("cmd-2", "accepted", 2))?
+        assert !persistence.orchestration_command_receipts.insert_if_absent(mut db, receipt("cmd-2", "rejected", 9))?
+        match persistence.orchestration_command_receipts.get_by_command_id(mut db, "cmd-2")? {
+            .Some(r) => {
+                assert r.status == "accepted"
+                assert r.result_sequence == 2
+            },
+            .None => assert false,
+        }
+        persistence.orchestration_command_receipts.upsert(mut db, receipt("cmd-2", "rejected", 3))?
+        match persistence.orchestration_command_receipts.get_by_command_id(mut db, "cmd-2")? {
+            .Some(r) => {
+                assert r.status == "rejected"
+                assert r.result_sequence == 3
+                assert r.error == .Some("bad command")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "reserve rejects duplicate ids and settle stores the newest event sequence" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES ('e1', 'thread', 'thread-1', 0, 'thread.created', '2026-06-20T00:00:00.000Z', 'client', '{}', '{}', 2)")?
+        let seq_rows = db.query("SELECT sequence FROM orchestration_events")?
+        let seq = persistence.sql_util.cell_i64(seq_rows, 0, 0) ?? 0
+        assert seq > 0
+        persistence.orchestration_command_receipts.reserve(mut db, receipt("cmd-3", "accepted", 0))?
+        let duplicate: Option<persistence.errors.StoreError> = match (try persistence.orchestration_command_receipts.reserve(mut db, receipt("cmd-3", "accepted", 0))) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(e),
+        }
+        match duplicate {
+            .Some(.Sql { error }) => {
+                assert error.detail == .Some("SQLITE(1555) constraint failed")
+                assert std.text.contains(persistence.errors.sql_message(error), "OrchestrationCommandReceiptRepository.prepareCommit:reserve")
+            },
+            _ => assert false,
+        }
+        persistence.orchestration_command_receipts.settle(mut db, "cmd-3")?
+        match persistence.orchestration_command_receipts.get_by_command_id(mut db, "cmd-3")? {
+            .Some(r) => assert r.result_sequence == seq,
+            .None => assert false,
+        }
+    }
+}
+
+test "malformed receipt rows report decode errors without payload data" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params("INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [persistence.db_util.text("bad-1"), persistence.db_util.text("bogus"), persistence.db_util.text("thread-1"), persistence.db_util.text("t"), persistence.db_util.text("2026-01-01T00:00:00.000Z"), persistence.db_util.int(0), persistence.db_util.text("accepted"), persistence.db_util.null()])?
+        let result: Option<persistence.errors.StoreError> = match (try persistence.orchestration_command_receipts.get_by_command_id(mut db, "bad-1")) {
+            .Ok(_) => .None,
+            .Err(e) => .Some(e),
+        }
+        match result {
+            .Some(.Decode { error }) => {
+                assert error.issue == "InvalidLiteral"
+                assert error.operation == "OrchestrationCommandReceiptRepository.getByCommandId:decodeRow"
+            },
+            _ => assert false,
+        }
+    }
+}

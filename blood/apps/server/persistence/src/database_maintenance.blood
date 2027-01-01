@@ -1,0 +1,546 @@
+namespace persistence.database_maintenance
+
+/// Matches DatabaseMaintenance.ts offline repair pragmas.
+pub const OFFLINE_CACHE_MIN_KIB: u64 = 64 * 1024
+pub const OFFLINE_CACHE_MAX_KIB: u64 = 512 * 1024
+pub const REPAIR_EXPIRY_MS: i64 = 5 * 60 * 1000
+
+@derive(std.Show)
+pub enum MaintenanceError {
+    Missing { path: str }
+    InUse { path: str, pid: Option<i64>, service_managed: bool }
+    Inspect { path: str, detail: str }
+    Compact { path: str, detail: str }
+    RepairChanged { path: str }
+    RepairExpired { path: str }
+    LegacyRemove { path: str, detail: str }
+    LegacyUnmigrated { projects: i64, threads: i64 }
+    DiskSpaceCheck { path: str, detail: str }
+    InsufficientSpace { path: str, directory: str, needed_bytes: i64, free_bytes: i64 }
+    Migration { error: persistence.migration_runner.MigrationError }
+}
+
+pub fn error_message(e: MaintenanceError) -> str {
+    match e {
+        .Missing { .. } => "No existing T3 Code database was found in this data directory.".clone(),
+        .InUse { pid, service_managed, .. } => match pid {
+            .Some(value) => if service_managed {
+                "Stop T3 Code server process ${value} before repairing the database.".clone()
+            } else {
+                "Stop T3 Code server process ${value}, which the background service did not start, before repairing the database.".clone()
+            },
+            .None => "Stop the T3 Code server and desktop app, including any version before 0.1.0, before repairing the database.".clone(),
+        },
+        .Inspect { .. } => "Could not read the database. Check that this user can open it.".clone(),
+        .Compact { .. } => "Database compaction failed. Check that no other process has the database open and enough disk space is available.".clone(),
+        .RepairChanged { .. } => "The database changed. Check storage and try again.".clone(),
+        .RepairExpired { .. } => "The repair request expired. Request a new repair in Settings.".clone(),
+        .LegacyRemove { .. } => "Could not delete the database from before 0.1.0. Check that both databases are readable and the data directory is writable.".clone(),
+        .LegacyUnmigrated { projects, threads } => "The current database is missing legacy records. Projects missing: ${projects}. Threads missing: ${threads}. Keep the old database for recovery.".clone(),
+        .DiskSpaceCheck { path, .. } => "Could not check free disk space at ${path}. Check access and try again.".clone(),
+        .InsufficientSpace { directory, needed_bytes, free_bytes, .. } => "Reclaiming needs ${format_database_bytes(needed_bytes.to_f64())} of free disk space in ${directory}. ${format_database_bytes(free_bytes.to_f64())} is free.".clone(),
+        .Migration { error } => persistence.migration_runner.error_message(error),
+    }
+}
+
+/// Pick the unit after rounding, so a size just under 1 GiB reads "1.00 GiB", not
+/// "1024.0 MiB" (DatabaseMaintenance.ts `formatDatabaseBytes`).
+pub fn format_database_bytes(bytes: f64) -> str {
+    let mebibytes: f64 = bytes / 1048576.0
+    let kibibytes: f64 = std.f64.ceil(bytes / 1024.0)
+    if mebibytes >= 1023.95 {
+        "${std.text.fmt_f64_fixed(bytes / 1073741824.0, 2u64)} GiB"
+    } else if kibibytes >= 1024.0 {
+        "${std.text.fmt_f64_fixed(mebibytes, 1u64)} MiB"
+    } else {
+        "${kibibytes.to_u64()} KiB"
+    }
+}
+
+pub struct StorageInfo {
+    database_bytes: i64,
+    reclaimable_bytes: i64,
+    auto_vacuum: i64,
+}
+
+pub struct LegacyOnlyRecords {
+    projects: i64,
+    threads: i64,
+}
+
+pub struct InspectResult {
+    database_bytes: i64,
+    reclaimable_bytes: i64,
+    auto_vacuum: i64,
+    file: std.sys.Stat,
+    legacy_database_bytes: Option<u64>,
+    legacy_only_records: Option<LegacyOnlyRecords>,
+}
+
+pub struct CompactTarget {
+    file: std.sys.Stat,
+    auto_vacuum: i64,
+}
+
+pub struct CompactResult {
+    before_bytes: u64,
+    after_bytes: u64,
+    deleted_event_count: i64,
+    deleted_receipt_count: i64,
+}
+
+pub fn offline_cache_kib(total_memory_bytes: u64) -> u64 {
+    let eighth: u64 = total_memory_bytes / 1024u64 / 8u64
+    if eighth < OFFLINE_CACHE_MIN_KIB {
+        OFFLINE_CACHE_MIN_KIB
+    } else if eighth > OFFLINE_CACHE_MAX_KIB {
+        OFFLINE_CACHE_MAX_KIB
+    } else {
+        eighth
+    }
+}
+
+/// Node reports uid and treats a replaced file as a different database; Blood 0.0.28's
+/// Stat exposes kind/dev/inode/inode_hi but no uid, so the identity is dev+inode.
+pub fn same_database(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    if !(a.kind is .File) || !(b.kind is .File) {
+        return false
+    }
+    match (std.sys.Stat.file_id(a), std.sys.Stat.file_id(b)) {
+        (.Some(left), .Some(right)) => left.dev == right.dev && left.low == right.low && left.high == right.high,
+        _ => false,
+    }
+}
+
+pub fn reclaim_failure_path(database_path: str) -> str {
+    match (try std.path.parent(database_path.clone())) {
+        .Ok(parent) => std.path.join(parent, "reclaim-failed"),
+        .Err(_) => "reclaim-failed".clone(),
+    }
+}
+
+fn legacy_path(database_path: str) -> str {
+    match (try std.path.parent(database_path.clone())) {
+        .Ok(parent) => std.path.join(parent, "state.sqlite"),
+        .Err(_) => "state.sqlite".clone(),
+    }
+}
+
+fn read_auto_vacuum_header(path: str) -> Result<i64, str> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path.clone(), std.sys.OpenHow.Read)
+    let fd = match opened {
+        .Ok(value) => value,
+        .Err(e) => return .Err("Could not open database header: ${e}"),
+    }
+    defer match (try std.sys.Fs.close(move fd)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(100u64)
+    let got = try std.sys.Fs.read_at(fd, 0u64, 100u64, mut buf)
+    let landed = match got {
+        .Ok(value) => value,
+        .Err(e) => return .Err("Could not read database header: ${e}"),
+    }
+    if landed <= 64u64 {
+        return .Ok(0i64)
+    }
+    .Ok(buf.byte(64u64).to_i64())
+}
+
+/// Reads page accounting from the connection and the auto_vacuum mode from the file
+/// header (bsqlite 0.0.28 rejects `PRAGMA auto_vacuum` queries). Pass an empty path for
+/// an in-memory database, whose auto_vacuum is always 0.
+pub fn read_storage_at(mut db: bsqlite.Database, db_path: str) -> Result<StorageInfo, MaintenanceError> needs { std.sys.Fs } {
+    let pages = match (try db.query("PRAGMA page_count")) {
+        .Ok(rows) => rows,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail: "SQL error in readStorage:page_count: ${e}" }),
+    }
+    let free = match (try db.query("PRAGMA freelist_count")) {
+        .Ok(rows) => rows,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail: "SQL error in readStorage:freelist_count: ${e}" }),
+    }
+    let size = match (try db.query("PRAGMA page_size")) {
+        .Ok(rows) => rows,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail: "SQL error in readStorage:page_size: ${e}" }),
+    }
+    let page_count: i64 = match persistence.sql_util.cell_i64(pages, 0u64, 0u64) {
+        .Some(value) => value,
+        .None => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail: "Missing SQLite storage information".clone() }),
+    }
+    let free_count: i64 = match persistence.sql_util.cell_i64(free, 0u64, 0u64) {
+        .Some(value) => value,
+        .None => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail: "Missing SQLite storage information".clone() }),
+    }
+    let page_size: i64 = match persistence.sql_util.cell_i64(size, 0u64, 0u64) {
+        .Some(value) => value,
+        .None => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail: "Missing SQLite storage information".clone() }),
+    }
+    let auto_vacuum: i64 = if db_path.len == 0 {
+        0i64
+    } else {
+        match persistence.database_maintenance.read_auto_vacuum_header(db_path.clone()) {
+            .Ok(value) => value,
+            .Err(detail) => return .Err(MaintenanceError.Inspect { path: db_path.clone(), detail }),
+        }
+    }
+    .Ok(StorageInfo {
+        database_bytes: page_count * page_size,
+        reclaimable_bytes: free_count * page_size,
+        auto_vacuum,
+    })
+}
+
+pub fn read_storage_memory(mut db: bsqlite.Database) -> Result<StorageInfo, MaintenanceError> needs { std.sys.Fs } {
+    persistence.database_maintenance.read_storage_at(mut db, "")
+}
+
+fn locate(database_path: str) -> Result<(str, std.sys.Stat), MaintenanceError> needs { std.sys.Fs } {
+    let exists = match (try std.sys.Fs.exists(database_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not inspect database path: ${e}" }),
+    }
+    if !exists {
+        return .Err(MaintenanceError.Missing { path: database_path.clone() })
+    }
+    let resolved = match (try std.sys.Fs.resolve(database_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not resolve database path: ${e}" }),
+    }
+    let file = match (try std.sys.Fs.stat(resolved.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not stat database: ${e}" }),
+    }
+    .Ok((resolved, file))
+}
+
+fn legacy_only_records_raw(database_path: str, legacy: str) -> Result<LegacyOnlyRecords, MaintenanceError> needs { std.sys.Fs } {
+    let legacy_db = match (try bsqlite.Database.open(legacy.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: legacy.clone(), detail: "Could not open legacy database: ${e}" }),
+    }
+    defer bsqlite.Database.close(move legacy_db)
+    let current_db = match (try bsqlite.Database.open(database_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not open current database: ${e}" }),
+    }
+    defer bsqlite.Database.close(move current_db)
+    let legacy_projects = match (try legacy_db.query("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL")) {
+        .Ok(rows) => rows,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: legacy.clone(), detail: "Could not read legacy projects: ${e}" }),
+    }
+    let projects: i64 = 0i64
+    for i in 0..legacy_projects.len() {
+        let project_id = persistence.db_util.row_text(legacy_projects.clone(), i, 0u64) ?? "".clone()
+        let check_sql = "SELECT COUNT(*) FROM projection_projects WHERE project_id = ${persistence.test_support.quote_sql_text(project_id)}"
+        let current_rows = match (try current_db.query(check_sql.clone())) {
+            .Ok(rows) => rows,
+            .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not read current projects: ${e}" }),
+        }
+        if (persistence.sql_util.cell_i64(current_rows, 0u64, 0u64) ?? 0i64) == 0i64 {
+            projects = projects + 1i64
+        }
+    }
+    let legacy_threads = match (try legacy_db.query("SELECT thread_id FROM projection_threads WHERE deleted_at IS NULL")) {
+        .Ok(rows) => rows,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: legacy.clone(), detail: "Could not read legacy threads: ${e}" }),
+    }
+    let threads: i64 = 0i64
+    for i in 0..legacy_threads.len() {
+        let thread_id = persistence.db_util.row_text(legacy_threads.clone(), i, 0u64) ?? "".clone()
+        let check_sql = "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = ${persistence.test_support.quote_sql_text(thread_id)}"
+        let current_rows = match (try current_db.query(check_sql.clone())) {
+            .Ok(rows) => rows,
+            .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not read current threads: ${e}" }),
+        }
+        if (persistence.sql_util.cell_i64(current_rows, 0u64, 0u64) ?? 0i64) == 0i64 {
+            threads = threads + 1i64
+        }
+    }
+    .Ok(LegacyOnlyRecords { projects: projects, threads: threads })
+}
+
+pub fn inspect(database_path: str) -> Result<InspectResult, MaintenanceError> needs { std.sys.Fs } {
+    let (resolved, file) = match persistence.database_maintenance.locate(database_path.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    let db = match (try bsqlite.Database.open(resolved.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Inspect { path: database_path.clone(), detail: "Could not open database: ${e}" }),
+    }
+    defer bsqlite.Database.close(move db)
+    let storage = match persistence.database_maintenance.read_storage_at(mut db, resolved.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(match e {
+            .Inspect { detail, .. } => MaintenanceError.Inspect { path: database_path.clone(), detail: detail.clone() },
+            _ => MaintenanceError.Inspect { path: database_path.clone(), detail: persistence.database_maintenance.error_message(e) },
+        }),
+    }
+    let legacy = persistence.database_maintenance.legacy_path(database_path.clone())
+    let legacy_exists = match (try std.sys.Fs.exists(legacy.clone())) {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+    let legacy_database_bytes: Option<u64> = if legacy_exists {
+        match (try std.sys.Fs.stat(legacy.clone())) {
+            .Ok(stat) => .Some(stat.len),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    let legacy_only_records: Option<LegacyOnlyRecords> = match legacy_database_bytes {
+        .None => .None,
+        .Some(_) => match persistence.database_maintenance.legacy_only_records_raw(database_path.clone(), legacy.clone()) {
+            .Ok(value) => .Some(value),
+            .Err(_) => .None,
+        },
+    }
+    .Ok(InspectResult {
+        database_bytes: storage.database_bytes,
+        reclaimable_bytes: storage.reclaimable_bytes,
+        auto_vacuum: storage.auto_vacuum,
+        file: file,
+        legacy_database_bytes: legacy_database_bytes,
+        legacy_only_records: legacy_only_records,
+    })
+}
+
+fn check_database_for_maintenance(path: str) -> Result<(), MaintenanceError> needs { std.sys.Fs } {
+    match (try persistence.sqlite.check_database_file(path.clone())) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => match e {
+            .Database { error, .. } => if error is .Busy {
+                .Err(MaintenanceError.InUse { path: path.clone(), pid: .None, service_managed: false })
+            } else {
+                .Err(MaintenanceError.Inspect { path: path.clone(), detail: persistence.sqlite.error_message(e) })
+            },
+            .Migration { error } => .Err(MaintenanceError.Migration { error: error.clone() }),
+            _ => .Err(MaintenanceError.Inspect { path: path.clone(), detail: persistence.sqlite.error_message(e) }),
+        },
+    }
+}
+
+fn remap_compact(e: MaintenanceError, database_path: str) -> MaintenanceError {
+    match e {
+        .Inspect { detail, .. } => MaintenanceError.Compact { path: database_path.clone(), detail: detail.clone() },
+        _ => e,
+    }
+}
+
+fn remap_legacy_remove(e: MaintenanceError, legacy: str) -> MaintenanceError {
+    match e {
+        .Inspect { detail, .. } => MaintenanceError.LegacyRemove { path: legacy.clone(), detail: detail.clone() },
+        _ => e,
+    }
+}
+
+fn lock_exclusively(mut db: bsqlite.Database, database_path: str) -> Result<(), MaintenanceError> needs { std.sys.Fs } {
+    match (try db.exec("PRAGMA busy_timeout = 0")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not set busy timeout: ${e}" }),
+    }
+    match (try db.exec("BEGIN EXCLUSIVE")) {
+        .Ok(_) => (),
+        .Err(e) => if e is .Busy {
+            return .Err(MaintenanceError.InUse { path: database_path.clone(), pid: .None, service_managed: false })
+        } else {
+            return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not lock database: ${e}" })
+        },
+    }
+    match (try db.exec("COMMIT")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not release lock: ${e}" }),
+    }
+    match (try persistence.migration_runner.check_migrations(mut db, .None)) {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(MaintenanceError.Migration { error: error.clone() }),
+    }
+}
+
+/// Offline repair. Prune and search rebuild depend on orchestration-v2 modules that are not
+/// ported yet, so they are documented no-ops; VACUUM and checkpoint still run and shrink the
+/// file. bsqlite 0.0.28 cannot write auto_vacuum = INCREMENTAL, so the header stays at 0.
+pub fn compact(
+    database_path: str,
+    target: CompactTarget,
+    requested_at_ms: Option<i64>,
+    now_ms: i64,
+) -> Result<CompactResult, MaintenanceError> needs { std.sys.Fs } {
+    let (resolved, file) = match persistence.database_maintenance.locate(database_path.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(e),
+    }
+    if !persistence.database_maintenance.same_database(target.file, file) {
+        return .Err(MaintenanceError.RepairChanged { path: database_path.clone() })
+    }
+    match persistence.database_maintenance.check_database_for_maintenance(resolved.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(persistence.database_maintenance.remap_compact(e, database_path.clone())),
+    }
+    let db = match (try bsqlite.Database.open_rw(resolved.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not open database: ${e}" }),
+    }
+    defer bsqlite.Database.close(move db)
+    match persistence.database_maintenance.lock_exclusively(mut db, database_path.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    let storage = match persistence.database_maintenance.read_storage_at(mut db, resolved.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(persistence.database_maintenance.remap_compact(e, database_path.clone())),
+    }
+    if storage.auto_vacuum != target.auto_vacuum {
+        return .Err(MaintenanceError.RepairChanged { path: database_path.clone() })
+    }
+    let after_lock_stat = match (try std.sys.Fs.stat(database_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not stat database: ${e}" }),
+    }
+    if !persistence.database_maintenance.same_database(target.file, after_lock_stat) {
+        return .Err(MaintenanceError.RepairChanged { path: database_path.clone() })
+    }
+    match requested_at_ms {
+        .Some(requested_at) => {
+            let age: i64 = now_ms - requested_at
+            if age < 0i64 || age > REPAIR_EXPIRY_MS {
+                return .Err(MaintenanceError.RepairExpired { path: database_path.clone() })
+            }
+        },
+        .None => (),
+    }
+    match (try db.exec("PRAGMA synchronous = NORMAL")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not set synchronous: ${e}" }),
+    }
+    match (try db.exec("VACUUM")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "VACUUM failed: ${e}" }),
+    }
+    match (try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Checkpoint failed: ${e}" }),
+    }
+    let after_stat = match (try std.sys.Fs.stat(database_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.Compact { path: database_path.clone(), detail: "Could not stat database: ${e}" }),
+    }
+    .Ok(CompactResult {
+        before_bytes: target.file.len,
+        after_bytes: after_stat.len,
+        deleted_event_count: 0i64,
+        deleted_receipt_count: 0i64,
+    })
+}
+
+fn probe_exclusive_lock(legacy: str) -> Result<(), MaintenanceError> needs { std.sys.Fs } {
+    let legacy_db = match (try bsqlite.Database.open_rw(legacy.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not open legacy database: ${e}" }),
+    }
+    defer bsqlite.Database.close(move legacy_db)
+    match (try legacy_db.exec("PRAGMA busy_timeout = 0")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not set busy timeout: ${e}" }),
+    }
+    match (try legacy_db.exec("BEGIN EXCLUSIVE")) {
+        .Ok(_) => (),
+        .Err(e) => if e is .Busy {
+            return .Err(MaintenanceError.InUse { path: legacy.clone(), pid: .None, service_managed: false })
+        } else {
+            return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not lock legacy database: ${e}" })
+        },
+    }
+    match (try legacy_db.exec("COMMIT")) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not release legacy lock: ${e}" }),
+    }
+    .Ok(())
+}
+
+pub fn remove_legacy_database(database_path: str) -> Result<(), MaintenanceError> needs { std.sys.Fs } {
+    let legacy = persistence.database_maintenance.legacy_path(database_path.clone())
+    let legacy_exists = match (try std.sys.Fs.exists(legacy.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not check legacy database: ${e}" }),
+    }
+    if !legacy_exists {
+        return .Ok(())
+    }
+    match persistence.database_maintenance.check_database_for_maintenance(database_path.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(persistence.database_maintenance.remap_legacy_remove(e, legacy.clone())),
+    }
+    match persistence.database_maintenance.check_database_for_maintenance(legacy.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(persistence.database_maintenance.remap_legacy_remove(e, legacy.clone())),
+    }
+    let counts = match persistence.database_maintenance.legacy_only_records_raw(database_path.clone(), legacy.clone()) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(persistence.database_maintenance.remap_legacy_remove(e, legacy.clone())),
+    }
+    if counts.projects > 0i64 || counts.threads > 0i64 {
+        return .Err(MaintenanceError.LegacyUnmigrated { projects: counts.projects, threads: counts.threads })
+    }
+    match persistence.database_maintenance.probe_exclusive_lock(legacy.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    // Delete the database before its WAL and SHM sidecars to preserve commits if unlink fails.
+    let suffixes: Vec<str> = ["".clone(), "-wal".clone(), "-shm".clone()]
+    for suffix in suffixes {
+        let target = "${legacy}${suffix}"
+        let present = match (try std.sys.Fs.exists(target.clone())) {
+            .Ok(value) => value,
+            .Err(e) => return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not check ${target}: ${e}" }),
+        }
+        if present {
+            match (try std.sys.Fs.remove(target.clone())) {
+                .Ok(_) => (),
+                .Err(e) => return .Err(MaintenanceError.LegacyRemove { path: legacy.clone(), detail: "Could not remove ${target}: ${e}" }),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Pure space decision used by reclaim: Blood 0.0.28 std has no statfs, so callers supply the
+/// free bytes and device identity for the database and SQLite temp directories.
+pub fn check_reclaim_space(
+    database_path: str,
+    live_bytes: u64,
+    database_free_bytes: u64,
+    temp_free_bytes: u64,
+    same_device: bool,
+    temp_directory: str,
+) -> Result<(), MaintenanceError> needs { std.sys.Fs } {
+    let resolved = match (try std.sys.Fs.resolve(database_path.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.DiskSpaceCheck { path: database_path.clone(), detail: "Could not resolve database path: ${e}" }),
+    }
+    let database_directory = match (try std.path.parent(resolved.clone())) {
+        .Ok(value) => value,
+        .Err(e) => return .Err(MaintenanceError.DiskSpaceCheck { path: database_path.clone(), detail: "Could not find database directory: ${e}" }),
+    }
+    let copy_bytes: u64 = std.f64.ceil(live_bytes.to_f64() * 1.1).to_u64()
+    let needed_bytes: u64 = if same_device { 2u64 * copy_bytes } else { copy_bytes }
+    if database_free_bytes < needed_bytes {
+        return .Err(MaintenanceError.InsufficientSpace {
+            path: database_path.clone(),
+            directory: database_directory,
+            needed_bytes: needed_bytes.to_i64(),
+            free_bytes: database_free_bytes.to_i64(),
+        })
+    }
+    if !same_device && temp_free_bytes < copy_bytes {
+        return .Err(MaintenanceError.InsufficientSpace {
+            path: database_path.clone(),
+            directory: temp_directory.clone(),
+            needed_bytes: copy_bytes.to_i64(),
+            free_bytes: temp_free_bytes.to_i64(),
+        })
+    }
+    .Ok(())
+}

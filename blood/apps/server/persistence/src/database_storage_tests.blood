@@ -1,0 +1,155 @@
+namespace persistence.database_storage_tests
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-storage-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "pacing constants decide reclaim limits, batch growth, rest and WAL cap" {
+    assert persistence.database_storage.COMPACTION_INTERVAL_MS == 21600000i64
+    assert persistence.database_storage.MIN_BYTES_TO_PRUNE_STEPS == 1073741824u64
+    assert persistence.database_storage.next_reclaim_interval_minutes(1i64, true) == 2i64
+    assert persistence.database_storage.next_reclaim_interval_minutes(2i64, true) == 4i64
+    assert persistence.database_storage.next_reclaim_interval_minutes(4i64, true) == 4i64
+    assert persistence.database_storage.next_reclaim_interval_minutes(4i64, false) == 1i64
+
+    assert persistence.database_storage.is_backlog(262144u64, 4096u64)
+    assert !persistence.database_storage.is_backlog(262143u64, 4096u64)
+    assert persistence.database_storage.reclaim_limit_pages(5000u64, false) == 1024u64
+    assert persistence.database_storage.reclaim_limit_pages(500u64, false) == 500u64
+    assert persistence.database_storage.reclaim_limit_pages(5000u64, true) == 5000u64
+
+    assert persistence.database_storage.next_batch_size(4u64, 1.0, false) == 8u64
+    assert persistence.database_storage.next_batch_size(32u64, 1.5, false) == 64u64
+    assert persistence.database_storage.next_batch_size(64u64, 1.0, false) == 64u64
+    assert persistence.database_storage.next_batch_size(8u64, 5.0, false) == 4u64
+    assert persistence.database_storage.next_batch_size(64u64, 4.1, false) == 32u64
+    assert persistence.database_storage.next_batch_size(4u64, 5.0, false) == 4u64
+    assert persistence.database_storage.next_batch_size(16u64, 2.0, false) == 16u64
+    assert persistence.database_storage.next_batch_size(4u64, 1.0, true) == 4u64
+
+    assert persistence.database_storage.reclaim_rest_ms(0.0) == 2.0
+    assert persistence.database_storage.reclaim_rest_ms(1.0) == 3.0
+    assert persistence.database_storage.reclaim_rest_ms(10.0) == 30.0
+
+    assert !persistence.database_storage.wal_over_limit(persistence.sqlite.WAL_SIZE_LIMIT_BYTES)
+    assert persistence.database_storage.wal_over_limit(persistence.sqlite.WAL_SIZE_LIMIT_BYTES + 1u64)
+    assert persistence.database_storage.format_gib(0.0) == "0.0 GiB"
+    assert persistence.database_storage.format_gib(1073741824.0) == "1.0 GiB"
+    assert persistence.database_storage.format_gib(1610612736.0) == "1.5 GiB"
+}
+
+test "status JSON matches contracts helpers and reclaim refusals explain why" {
+    let status = persistence.database_storage.DatabaseStorageStatus {
+        database_bytes: 2147483648u64,
+        reclaimable_bytes: 1073741824u64,
+        incremental_vacuum_enabled: false,
+        compact_command: "t3 doctor --base-dir /data".clone(),
+        can_reclaim: .Some(true),
+        can_reclaim_incremental: .Some(false),
+        reclaim_failure: .None,
+    }
+    let json = persistence.database_storage.status_to_json(status)
+    assert contracts.settings.should_recommend_database_compaction(json.clone())
+    assert contracts.settings.can_reclaim_database(json.clone())
+    assert contracts.settings.database_reclaim_minutes(json.clone()) == 1i64
+    assert contracts.json_value.get(json.clone(), "reclaimFailure") is .None
+    assert contracts.json_value.get_str(json, "compactCommand") == .Some("t3 doctor --base-dir /data")
+
+    let incremental = persistence.database_storage.DatabaseStorageStatus {
+        database_bytes: 2147483648u64,
+        reclaimable_bytes: 1073741824u64,
+        incremental_vacuum_enabled: true,
+        compact_command: "t3 doctor".clone(),
+        can_reclaim: .Some(false),
+        can_reclaim_incremental: .Some(true),
+        reclaim_failure: .Some("an earlier failure".clone()),
+    }
+    let incremental_json = persistence.database_storage.status_to_json(incremental)
+    assert contracts.settings.can_reclaim_database(incremental_json.clone())
+    assert contracts.json_value.get_str(incremental_json, "reclaimFailure") == .Some("an earlier failure")
+
+    let unsupervised = persistence.database_storage.request_reclaim_refusal(false, true, true, 0i64, 0u64, 1073741824u64, "t3 doctor --base-dir /data".clone())
+    match unsupervised {
+        .Some(e) => assert persistence.database_storage.error_message(e) == "Stop T3 Code on this machine, then run: t3 doctor --base-dir /data",
+        .None => assert false,
+    }
+    let no_pending = persistence.database_storage.request_reclaim_refusal(true, false, true, 0i64, 0u64, 1073741824u64, "cmd".clone())
+    assert no_pending is .Some { .. }
+    let no_file = persistence.database_storage.request_reclaim_refusal(true, true, false, 0i64, 0u64, 1073741824u64, "cmd".clone())
+    assert no_file is .Some { .. }
+
+    for mode in [1i64, 2i64] {
+        let shrinks = persistence.database_storage.request_reclaim_refusal(true, true, true, mode, 1073741823u64, 1073741824u64, "cmd".clone())
+        match shrinks {
+            .Some(e) => assert persistence.database_storage.error_message(e) == "Less than 1 GiB is left to reclaim. This database shrinks on its own.",
+            .None => assert false,
+        }
+        let backlog = persistence.database_storage.request_reclaim_refusal(true, true, true, mode, 1073741824u64, 1073741824u64, "cmd".clone())
+        assert backlog is .None
+    }
+    let none_mode = persistence.database_storage.request_reclaim_refusal(true, true, true, 0i64, 0u64, 1073741824u64, "cmd".clone())
+    assert none_mode is .None
+
+    let space_error = persistence.database_maintenance.MaintenanceError.InsufficientSpace {
+        path: "db".clone(),
+        directory: "/data".clone(),
+        needed_bytes: 2147483648i64,
+        free_bytes: 1073741824i64,
+    }
+    let mapped = persistence.database_storage.map_maintenance_error(space_error)
+    assert persistence.database_storage.error_message(mapped) == "Reclaiming needs 2.0 GiB of free disk space on this machine. 1.0 GiB is free."
+    let disk_check = persistence.database_maintenance.MaintenanceError.DiskSpaceCheck { path: "/data".clone(), detail: "denied".clone() }
+    let mapped_check = persistence.database_storage.map_maintenance_error(disk_check)
+    assert persistence.database_storage.error_message(mapped_check) == "Could not check free disk space at /data. Check access and try again."
+    let generic = persistence.database_maintenance.MaintenanceError.Compact { path: "db".clone(), detail: "boom".clone() }
+    let mapped_generic = persistence.database_storage.map_maintenance_error(generic)
+    assert persistence.database_storage.error_message(mapped_generic) == "Could not prepare the repair. Try again."
+}
+
+test "online reclaim uses VACUUM fallback when incremental vacuum is unsupported" {
+    provide { std.sys.Host } {
+        let dir = persistence.database_storage_tests.temp_dir("reclaim")?
+        defer persistence.database_storage_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "state.sqlite")
+        let db = bsqlite.Database.open_rw(db_path.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = (try db.exec("CREATE TABLE retained_data (value TEXT)"))?
+        let _ = (try db.exec("INSERT INTO retained_data VALUES ('keep')"))?
+        let _ = (try db.exec("CREATE TABLE discarded_data (value BLOB)"))?
+        let big = persistence.orchestration_event_store_tests.repeat_char("x", 300000u64)
+        let _ = (try db.exec("INSERT INTO discarded_data VALUES ('${big}')"))?
+        let _ = (try db.exec("DROP TABLE discarded_data"))?
+        let free_rows = (try db.query("PRAGMA freelist_count"))?
+        let before = persistence.sql_util.cell_i64(free_rows, 0u64, 0u64) ?? 0i64
+        assert before > 0i64
+
+        let disabled = persistence.database_storage.reclaim_online(mut db, 0i64)?
+        assert disabled.freed_pages == 0u64
+        assert !disabled.used_vacuum
+        let still_free = (try db.query("PRAGMA freelist_count"))?
+        assert (persistence.sql_util.cell_i64(still_free, 0u64, 0u64) ?? 0i64) == before
+
+        let outcome = persistence.database_storage.reclaim_online(mut db, 2i64)?
+        assert outcome.used_vacuum
+        assert outcome.freed_pages == before.to_u64()
+        assert !outcome.stopped_at_limit
+        let after_rows = (try db.query("PRAGMA freelist_count"))?
+        assert persistence.sql_util.cell_i64(after_rows, 0u64, 0u64) == .Some(0i64)
+        let retained = (try db.query("SELECT value FROM retained_data"))?
+        assert persistence.db_util.row_text(retained, 0u64, 0u64) == .Some("keep")
+
+        let again = persistence.database_storage.reclaim_online(mut db, 2i64)?
+        assert again.freed_pages == 0u64
+        assert !again.used_vacuum
+    }
+}

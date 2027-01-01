@@ -1,0 +1,121 @@
+namespace persistence.initialize_v2_database_tests
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-init-v2-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "starts fresh without V1 and never imports over existing V2 state" {
+    provide { std.sys.Host } {
+        let dir = persistence.initialize_v2_database_tests.temp_dir("fresh")?
+        defer persistence.initialize_v2_database_tests.remove_dir_quiet(dir.clone())
+        let userdata = std.path.join(dir.clone(), "userdata")
+        let destination = std.path.join(userdata.clone(), "statev2.sqlite")
+        persistence.initialize_v2_database.initialize_v2_database(destination.clone())?
+        assert !(std.sys.Fs.exists(destination.clone()) ?? false)
+        let db = persistence.sqlite.open_database(destination.clone())?
+        defer bsqlite.Database.close(move db)
+        let _ = (try db.exec("CREATE TABLE v2_work (text TEXT)"))?
+        let _ = (try db.exec("INSERT INTO v2_work VALUES ('fresh V2 work')"))?
+        let source = std.path.join(userdata.clone(), "state.sqlite")
+        let _ = std.sys.Fs.write(source.clone(), std.text.into_bytes("This source must never be opened once V2 exists".clone()).into_vec())?
+        persistence.initialize_v2_database.initialize_v2_database(destination.clone())?
+        let reopened = bsqlite.Database.open(destination.clone())?
+        defer bsqlite.Database.close(move reopened)
+        let rows = (try reopened.query("SELECT text FROM v2_work"))?
+        assert persistence.db_util.row_text(rows, 0u64, 0u64) == .Some("fresh V2 work")
+    }
+}
+
+test "snapshots committed WAL data and ignores uncommitted rows" {
+    provide { std.sys.Host } {
+        let dir = persistence.initialize_v2_database_tests.temp_dir("wal")?
+        defer persistence.initialize_v2_database_tests.remove_dir_quiet(dir.clone())
+        let source_path = std.path.join(dir.clone(), "state.sqlite")
+        let destination_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let source = bsqlite.Database.open_rw(source_path.clone())?
+        defer bsqlite.Database.close(move source)
+        let _ = (try source.exec("PRAGMA journal_mode=WAL"))?
+        let _ = (try source.exec("CREATE TABLE messages (text TEXT)"))?
+        let _ = (try source.exec("INSERT INTO messages VALUES ('committed')"))?
+        let _ = (try source.exec("CREATE TABLE dropped (blob BLOB)"))?
+        let big = persistence.orchestration_event_store_tests.repeat_char("y", 65536u64)
+        let _ = (try source.exec("INSERT INTO dropped VALUES ('${big}')"))?
+        let _ = (try source.exec("DROP TABLE dropped"))?
+        let _ = (try source.exec("BEGIN"))?
+        let _ = (try source.exec("INSERT INTO messages VALUES ('uncommitted')"))?
+        persistence.initialize_v2_database.initialize_v2_database(destination_path.clone())?
+        let copy = bsqlite.Database.open(destination_path.clone())?
+        defer bsqlite.Database.close(move copy)
+        let rows = (try copy.query("SELECT text FROM messages"))?
+        assert rows.len() == 1u64
+        assert persistence.db_util.row_text(rows, 0u64, 0u64) == .Some("committed")
+        let free = (try copy.query("PRAGMA freelist_count"))?
+        assert persistence.sql_util.cell_i64(free, 0u64, 0u64) == .Some(0i64)
+        // bsqlite cannot write auto_vacuum = INCREMENTAL; the logical snapshot stays at 0 (header offset 64).
+        let header = std.sys.Fs.read_regular_bounded(destination_path.clone(), 100000000u64)?
+        assert header.byte(64u64) == 0u8
+        let _ = (try source.exec("ROLLBACK"))?
+    }
+}
+
+test "failed snapshots are not published and abandoned copies are removed" {
+    provide { std.sys.Host } {
+        let dir = persistence.initialize_v2_database_tests.temp_dir("failed")?
+        defer persistence.initialize_v2_database_tests.remove_dir_quiet(dir.clone())
+        let source_path = std.path.join(dir.clone(), "state.sqlite")
+        let destination_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let _ = std.sys.Fs.write(source_path.clone(), std.text.into_bytes("invalid SQLite".clone()).into_vec())?
+        let failure: Option<persistence.initialize_v2_database.InitError> = try {
+            persistence.initialize_v2_database.initialize_v2_database(destination_path.clone())?
+            .None
+        } catch { e => .Some(e) }
+        match failure {
+            .Some(.Import { .. }) => (),
+            _ => assert false,
+        }
+        match failure {
+            .Some(e) => assert std.text.contains(persistence.initialize_v2_database.error_message(e), "Could not copy the V1 database"),
+            .None => assert false,
+        }
+        assert !(std.sys.Fs.exists(destination_path.clone()) ?? false)
+        // Abandoned legacy import directories are cleaned on the next attempt.
+        let abandoned = std.path.join(dir.clone(), ".v2-import-abc123")
+        std.sys.Fs.make_dir_all(abandoned.clone())?
+        let _ = std.sys.Fs.write(std.path.join(abandoned.clone(), "snapshot.sqlite"), [1u8])?
+        let _ = std.sys.Fs.remove(source_path.clone())?
+        persistence.initialize_v2_database.initialize_v2_database(destination_path.clone())?
+        assert !(std.sys.Fs.exists(abandoned.clone()) ?? false)
+    }
+}
+
+test "refuses to snapshot a missing destination with a non-empty WAL" {
+    provide { std.sys.Host } {
+        let dir = persistence.initialize_v2_database_tests.temp_dir("wal-missing")?
+        defer persistence.initialize_v2_database_tests.remove_dir_quiet(dir.clone())
+        let source_path = std.path.join(dir.clone(), "state.sqlite")
+        let destination_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let _ = std.sys.Fs.write(source_path.clone(), [1u8, 2u8, 3u8])?
+        let _ = std.sys.Fs.write("${destination_path}-wal", [1u8, 2u8, 3u8])?
+        let failure: Option<persistence.initialize_v2_database.InitError> = try {
+            persistence.initialize_v2_database.initialize_v2_database(destination_path.clone())?
+            .None
+        } catch { e => .Some(e) }
+        match failure {
+            .Some(e) => {
+                assert std.text.contains(persistence.initialize_v2_database.error_message(e), "write-ahead log may contain committed changes")
+            },
+            .None => assert false,
+        }
+        assert !(std.sys.Fs.exists(destination_path.clone()) ?? false)
+    }
+}

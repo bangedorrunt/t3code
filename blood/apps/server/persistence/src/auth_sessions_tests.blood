@@ -1,0 +1,302 @@
+namespace persistence.auth_sessions_tests
+
+fn client() -> persistence.auth_sessions.ClientMetadataRecord {
+    persistence.auth_sessions.ClientMetadataRecord {
+        label: .Some("Laptop".clone()),
+        ip_address: .Some("127.0.0.1".clone()),
+        user_agent: .Some("ua".clone()),
+        device_type: "desktop".clone(),
+        os: .Some("macOS".clone()),
+        browser: .Some("Safari".clone()),
+    }
+}
+
+fn session_input(id: str, subject: str, method: str, issued: str, expires: str, proof: Option<str>) -> persistence.auth_sessions.CreateAuthSessionInput {
+    persistence.auth_sessions.CreateAuthSessionInput {
+        session_id: id.clone(),
+        subject: subject.clone(),
+        scopes: ["access:read".clone(), "orchestration:read".clone()],
+        method: method.clone(),
+        client: client(),
+        issued_at: issued.clone(),
+        expires_at: expires.clone(),
+        proof_key_thumbprint: proof.clone(),
+    }
+}
+
+test "create, get, list active with connected override, revoke, and proof key" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        persistence.auth_sessions.create(mut db, session_input("s1", "alice", "browser-session-cookie", "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z", .Some("thumb-1".clone())))?
+        persistence.auth_sessions.create(mut db, session_input("s2", "alice", "bearer-access-token", "2026-06-21T00:00:00.000Z", "2026-06-22T00:00:00.000Z", .Some("thumb-1".clone())))?
+        persistence.auth_sessions.create(mut db, session_input("s3", "bob", "dpop-access-token", "2026-06-19T00:00:00.000Z", "2026-07-01T00:00:00.000Z", .None))?
+        // Duplicate create fails with SQL error correlated to the session.
+        let dup: Option<persistence.errors.StoreError> = try {
+            persistence.auth_sessions.create(mut db, session_input("s1", "alice", "browser-session-cookie", "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z", .None))?
+            .None
+        } catch { e => .Some(e) }
+        match dup {
+            .Some(e) => {
+                assert persistence.errors.store_error_message(e) == "SQL error in AuthSessionRepository.create:query"
+                match e {
+                    .Sql { error } => match error.correlation {
+                        .Some(.Session { session_id }) => assert session_id == "s1",
+                        _ => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+        // createIfAbsent ignores the duplicate and inserts new rows.
+        persistence.auth_sessions.create_if_absent(mut db, session_input("s1", "changed", "browser-session-cookie", "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z", .None))?
+        persistence.auth_sessions.create_if_absent(mut db, session_input("s4", "carol", "bearer-access-token", "2026-06-18T00:00:00.000Z", "2026-06-19T00:00:00.000Z", .None))?
+        let loaded = persistence.auth_sessions.get_by_id(mut db, "s1")?
+        match loaded {
+            .Some(r) => {
+                assert r.subject == "alice"
+                assert r.scopes.len() == 2
+                assert r.scopes[0] == "access:read"
+                assert r.method == "browser-session-cookie"
+                assert r.client.label == .Some("Laptop")
+                assert r.client.device_type == "desktop"
+                assert r.issued_at == "2026-06-20T00:00:00.000Z"
+                assert r.expires_at == "2026-06-25T00:00:00.000Z"
+                assert r.last_connected_at is .None
+                assert r.revoked_at is .None
+                assert r.proof_key_thumbprint == .Some("thumb-1")
+            },
+            .None => assert false,
+        }
+        assert persistence.auth_sessions.get_by_id(mut db, "missing")? is .None
+        // At 2026-06-23 only s1 and s3 are live by expiry; s2 and s4 are expired.
+        let active = persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput {
+            now: "2026-06-23T00:00:00.000Z".clone(),
+            connected_session_ids: [],
+        })?
+        assert active.len() == 2
+        assert active[0].session_id == "s1"
+        assert active[1].session_id == "s3"
+        // Connected expired sessions are still listed, ordered by issued_at DESC then id DESC.
+        let with_connected = persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput {
+            now: "2026-06-23T00:00:00.000Z".clone(),
+            connected_session_ids: ["s2".clone(), "s4".clone()],
+        })?
+        assert with_connected.len() == 4
+        assert with_connected[0].session_id == "s2"
+        assert with_connected[1].session_id == "s1"
+        assert with_connected[2].session_id == "s3"
+        assert with_connected[3].session_id == "s4"
+        persistence.auth_sessions.set_last_connected_at(mut db, persistence.auth_sessions.SetLastConnectedAtInput {
+            session_id: "s1".clone(),
+            last_connected_at: "2026-06-23T01:00:00+02:00".clone(),
+        })?
+        match persistence.auth_sessions.get_by_id(mut db, "s1")? {
+            .Some(r) => assert r.last_connected_at == .Some("2026-06-22T23:00:00.000Z"),
+            .None => assert false,
+        }
+        assert persistence.auth_sessions.get_proof_key_thumbprint(mut db, "s1")? == .Some("thumb-1")
+        assert persistence.auth_sessions.get_proof_key_thumbprint(mut db, "s3")? is .None
+        assert persistence.auth_sessions.revoke(mut db, persistence.auth_sessions.RevokeInput { session_id: "s1".clone(), revoked_at: "2026-06-23T02:00:00.000Z".clone() })?
+        assert !persistence.auth_sessions.revoke(mut db, persistence.auth_sessions.RevokeInput { session_id: "s1".clone(), revoked_at: "2026-06-23T02:00:00.000Z".clone() })?
+        // Revoked sessions never list as active, even when connected.
+        let after_revoke = persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput {
+            now: "2026-06-23T00:00:00.000Z".clone(),
+            connected_session_ids: ["s1".clone()],
+        })?
+        assert after_revoke.len() == 1
+        assert after_revoke[0].session_id == "s3"
+        // setLastConnectedAt ignores revoked rows.
+        persistence.auth_sessions.set_last_connected_at(mut db, persistence.auth_sessions.SetLastConnectedAtInput {
+            session_id: "s1".clone(),
+            last_connected_at: "2026-06-24T00:00:00.000Z".clone(),
+        })?
+        match persistence.auth_sessions.get_by_id(mut db, "s1")? {
+            .Some(r) => assert r.last_connected_at == .Some("2026-06-22T23:00:00.000Z"),
+            .None => assert false,
+        }
+        // Revoking by proof key hits all remaining live sessions with that thumbprint.
+        let revoked_by_key = persistence.auth_sessions.revoke_by_proof_key(mut db, persistence.auth_sessions.RevokeByProofKeyInput {
+            proof_key_thumbprint: "thumb-1".clone(),
+            revoked_at: "2026-06-23T03:00:00.000Z".clone(),
+        })?
+        assert revoked_by_key.len() == 1
+        assert revoked_by_key[0] == "s2"
+        let none_left = persistence.auth_sessions.revoke_by_proof_key(mut db, persistence.auth_sessions.RevokeByProofKeyInput {
+            proof_key_thumbprint: "thumb-1".clone(),
+            revoked_at: "2026-06-23T03:00:00.000Z".clone(),
+        })?
+        assert none_left.len() == 0
+    }
+}
+
+test "extend guards, revokeAllExcept, and createReplacingActive transaction" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        persistence.auth_sessions.create(mut db, session_input("a1", "alice", "browser-session-cookie", "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z", .None))?
+        persistence.auth_sessions.create(mut db, session_input("a2", "alice", "browser-session-cookie", "2026-06-21T00:00:00.000Z", "2026-06-30T00:00:00.000Z", .None))?
+        persistence.auth_sessions.create(mut db, session_input("a3", "alice", "bearer-access-token", "2026-06-21T00:00:00.000Z", "2026-06-30T00:00:00.000Z", .None))?
+        // Expired sessions cannot be extended.
+        assert !persistence.auth_sessions.extend(mut db, persistence.auth_sessions.ExtendInput {
+            session_id: "a1".clone(),
+            expires_at: "2026-07-05T00:00:00.000Z".clone(),
+            now: "2026-06-26T00:00:00.000Z".clone(),
+            only_if_expires_by: .None,
+        })?
+        // onlyIfExpiresBy limits which live sessions move.
+        assert !persistence.auth_sessions.extend(mut db, persistence.auth_sessions.ExtendInput {
+            session_id: "a2".clone(),
+            expires_at: "2026-07-10T00:00:00.000Z".clone(),
+            now: "2026-06-22T00:00:00.000Z".clone(),
+            only_if_expires_by: .Some("2026-06-29T00:00:00.000Z".clone()),
+        })?
+        assert persistence.auth_sessions.extend(mut db, persistence.auth_sessions.ExtendInput {
+            session_id: "a2".clone(),
+            expires_at: "2026-07-10T00:00:00.000Z".clone(),
+            now: "2026-06-22T00:00:00.000Z".clone(),
+            only_if_expires_by: .Some("2026-06-30T00:00:00.000Z".clone()),
+        })?
+        match persistence.auth_sessions.get_by_id(mut db, "a2")? {
+            .Some(r) => assert r.expires_at == "2026-07-10T00:00:00.000Z",
+            .None => assert false,
+        }
+        // createReplacingActive revokes only active same-subject same-method sessions, then inserts.
+        let revoked = persistence.auth_sessions.create_replacing_active(mut db, persistence.auth_sessions.CreateReplacingActiveInput {
+            session: session_input("a4", "alice", "browser-session-cookie", "2026-06-22T00:00:00.000Z", "2026-07-01T00:00:00.000Z", .None),
+            revoked_at: "2026-06-22T00:00:00.000Z".clone(),
+            replace_session_id: .None,
+        })?
+        assert revoked.len() == 2
+        let saw_a1 = false
+        let saw_a2 = false
+        for id in revoked {
+            if id == "a1" { saw_a1 = true }
+            if id == "a2" { saw_a2 = true }
+        }
+        assert saw_a1 && saw_a2
+        match persistence.auth_sessions.get_by_id(mut db, "a4")? {
+            .Some(r) => assert r.revoked_at is .None,
+            .None => assert false,
+        }
+        match persistence.auth_sessions.get_by_id(mut db, "a3")? {
+            .Some(r) => assert r.revoked_at is .None,
+            .None => assert false,
+        }
+        // replaceSessionId targets one session regardless of subject.
+        let targeted = persistence.auth_sessions.create_replacing_active(mut db, persistence.auth_sessions.CreateReplacingActiveInput {
+            session: session_input("a5", "carol", "bearer-access-token", "2026-06-22T00:00:00.000Z", "2026-07-01T00:00:00.000Z", .None),
+            revoked_at: "2026-06-22T00:00:00.000Z".clone(),
+            replace_session_id: .Some("a3".clone()),
+        })?
+        assert targeted.len() == 1
+        assert targeted[0] == "a3"
+        // A duplicate new session id rolls back the revocation.
+        let failed: Option<persistence.errors.StoreError> = try {
+            persistence.auth_sessions.create_replacing_active(mut db, persistence.auth_sessions.CreateReplacingActiveInput {
+                session: session_input("a4", "alice", "browser-session-cookie", "2026-06-22T00:00:00.000Z", "2026-07-01T00:00:00.000Z", .None),
+                revoked_at: "2026-06-22T00:00:00.000Z".clone(),
+                replace_session_id: .None,
+            })?
+            .None
+        } catch { e => .Some(e) }
+        assert failed is .Some
+        match persistence.auth_sessions.get_by_id(mut db, "a4")? {
+            .Some(r) => assert r.revoked_at is .None,
+            .None => assert false,
+        }
+        // revokeAllExcept revokes every other live session.
+        let others = persistence.auth_sessions.revoke_all_except(mut db, persistence.auth_sessions.RevokeOtherInput {
+            current_session_id: "a4".clone(),
+            revoked_at: "2026-06-23T00:00:00.000Z".clone(),
+        })?
+        assert others.len() == 1
+        assert others[0] == "a5"
+        let active = persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput {
+            now: "2026-06-24T00:00:00.000Z".clone(),
+            connected_session_ids: [],
+        })?
+        assert active.len() == 1
+        assert active[0].session_id == "a4"
+    }
+}
+
+test "invalid inputs are rejected with decode errors" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let bad_scope = persistence.auth_sessions.CreateAuthSessionInput {
+            session_id: "bad-scope".clone(),
+            subject: "alice".clone(),
+            scopes: ["not-a-scope".clone()],
+            method: "browser-session-cookie".clone(),
+            client: client(),
+            issued_at: "2026-06-20T00:00:00.000Z".clone(),
+            expires_at: "2026-06-25T00:00:00.000Z".clone(),
+            proof_key_thumbprint: .None,
+        }
+        let e1: Option<persistence.errors.StoreError> = try {
+            persistence.auth_sessions.create(mut db, bad_scope)?
+            .None
+        } catch { e => .Some(e) }
+        match e1 {
+            .Some(.Decode { error }) => assert error.operation == "AuthSessionRepository.create:encodeRequest",
+            _ => assert false,
+        }
+        let bad_method = persistence.auth_sessions.CreateAuthSessionInput {
+            session_id: "bad-method".clone(),
+            subject: "alice".clone(),
+            scopes: [],
+            method: "cookie".clone(),
+            client: client(),
+            issued_at: "2026-06-20T00:00:00.000Z".clone(),
+            expires_at: "2026-06-25T00:00:00.000Z".clone(),
+            proof_key_thumbprint: .None,
+        }
+        let e2: Option<persistence.errors.StoreError> = try {
+            persistence.auth_sessions.create(mut db, bad_method)?
+            .None
+        } catch { e => .Some(e) }
+        assert e2 is .Some
+        let bad_date = persistence.auth_sessions.CreateAuthSessionInput {
+            session_id: "bad-date".clone(),
+            subject: "alice".clone(),
+            scopes: [],
+            method: "browser-session-cookie".clone(),
+            client: client(),
+            issued_at: "not-a-date".clone(),
+            expires_at: "2026-06-25T00:00:00.000Z".clone(),
+            proof_key_thumbprint: .None,
+        }
+        let e3: Option<persistence.errors.StoreError> = try {
+            persistence.auth_sessions.create(mut db, bad_date)?
+            .None
+        } catch { e => .Some(e) }
+        assert e3 is .Some
+        // Invalid stored rows fail decoding with the row's session id as correlation.
+        let _ = (try db.exec_params("INSERT INTO auth_sessions (session_id, subject, scopes, method, client_device_type, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            persistence.db_util.text("corrupt".clone()),
+            persistence.db_util.text("alice".clone()),
+            persistence.db_util.text("not-json".clone()),
+            persistence.db_util.text("browser-session-cookie".clone()),
+            persistence.db_util.text("desktop".clone()),
+            persistence.db_util.text("2026-06-20T00:00:00.000Z".clone()),
+            persistence.db_util.text("2026-06-25T00:00:00.000Z".clone()),
+        ]))?
+        let e4: Option<persistence.errors.StoreError> = try {
+            persistence.auth_sessions.get_by_id(mut db, "corrupt")?
+            .None
+        } catch { e => .Some(e) }
+        match e4 {
+            .Some(.Decode { error }) => {
+                assert error.operation == "AuthSessionRepository.getById:decodeRow"
+                match error.correlation {
+                    .Some(.Session { session_id }) => assert session_id == "corrupt",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}
