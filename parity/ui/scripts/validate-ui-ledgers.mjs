@@ -60,6 +60,8 @@ const strippedFeatureIds = new Set(ledger?.telemetryStripping?.strippedFeatureId
 // ── features.json ────────────────────────────────────────────────────────────
 const featuresDoc = readJson("parity/ui/features.json");
 const waiverIds = new Set();
+const cellWaiverRefs = [];
+const cellsWithWaivers = {};
 if (featuresDoc) {
   eq(featuresDoc.schemaVersion, 1, "features.json schemaVersion");
   eq(JSON.stringify(featuresDoc.surfaces), JSON.stringify(SURFACES), "features.json surfaces");
@@ -129,6 +131,16 @@ if (featuresDoc) {
       } else {
         eq(cell.waiver, null, `feature ${f.id} cell ${s} non-waived cell has null waiver`);
       }
+      if (Object.prototype.hasOwnProperty.call(cell, "waivers")) {
+        check(isStringArray(cell.waivers), `feature ${f.id} cell ${s} waivers array`);
+        const refs = Array.isArray(cell.waivers) ? cell.waivers : [];
+        check(new Set(refs).size === refs.length, `feature ${f.id} cell ${s} waivers unique`);
+        if (refs.length > 0) cellsWithWaivers[s] = (cellsWithWaivers[s] ?? 0) + 1;
+        for (const id of refs) {
+          check(typeof id === "string" && id.length > 0, `feature ${f.id} cell ${s} waiver ref non-empty string`);
+          cellWaiverRefs.push({ featureId: f.id, surface: s, waiverId: id });
+        }
+      }
       if (cell.status === "ported" || cell.status === "partial") {
         const evidence = cell.screens.length + cell.components.length + cell.tests.length + cell.goldens.length;
         check(evidence > 0, `feature ${f.id} cell ${s} ${cell.status} requires at least one screen/component/test/golden`);
@@ -191,6 +203,50 @@ if (waiversDoc) {
 }
 for (const id of waiverIds) {
   check(waiversById.has(id), `features.json references waiver ${id} present in waivers.json`);
+}
+for (const ref of cellWaiverRefs) {
+  check(waiversById.has(ref.waiverId), `features.json ${ref.featureId} ${ref.surface} references waiver ${ref.waiverId} present in waivers.json`);
+  if (waiversById.has(ref.waiverId)) {
+    const w = waiversById.get(ref.waiverId);
+    check(w.surface === "all" || w.surface === ref.surface, `waiver ${ref.waiverId} surface ${w.surface} matches cell surface ${ref.surface}`);
+    check(w.feature === null || w.feature === ref.featureId, `waiver ${ref.waiverId} feature ${w.feature} matches cell feature ${ref.featureId}`);
+    check(w.scope !== "browser-test", `cell waiver ${ref.waiverId} scope must not be browser-test`);
+  }
+}
+if (waiversDoc && featuresDoc) {
+  for (const w of waiversDoc.waivers ?? []) {
+    if (w.status === "approved" && w.scope === "surface" && SURFACES.includes(w.surface)) {
+      for (const f of featuresDoc.features ?? []) {
+        const up = upstreamById.get(f.id);
+        if (!up || strippedFeatureIds.has(f.id) || !up.surfaces.includes(w.surface)) continue;
+        const refs = Array.isArray(f.cells?.[w.surface]?.waivers) ? f.cells[w.surface].waivers : [];
+        check(refs.includes(w.id), `feature ${f.id} cell ${w.surface} must reference surface waiver ${w.id}`);
+      }
+    }
+    if (w.status === "approved" && ["surface", "cell", "feature"].includes(w.scope)) {
+      check(
+        cellWaiverRefs.some((r) => r.waiverId === w.id) || waiverIds.has(w.id),
+        `approved waiver ${w.id} is referenced by at least one cell`,
+      );
+    }
+    if (typeof w.createdAt !== "undefined") {
+      check(typeof w.createdAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(w.createdAt), `waiver ${w.id} createdAt YYYY-MM-DD`);
+    }
+  }
+  if (featuresDoc.androidWaiver) {
+    const aw = featuresDoc.androidWaiver;
+    check(typeof aw.note === "string" && aw.note.length > 0, "features.json androidWaiver note");
+    check(isStringArray(aw.waivers), "features.json androidWaiver waivers array");
+    check(isStringArray(aw.surfaces), "features.json androidWaiver surfaces array");
+    for (const id of aw.waivers ?? []) check(waiversById.has(id), `features.json androidWaiver references waiver ${id} present in waivers.json`);
+    for (const s of Object.keys(cellsWithWaivers)) {
+      check((aw.surfaces ?? []).includes(s), `features.json androidWaiver surfaces includes cell surface with waivers ${s}`);
+    }
+    const summaryAw = featuresDoc.summary?.androidWaivedCells;
+    eq(summaryAw?.mobile, cellsWithWaivers.mobile ?? 0, "features.json summary.androidWaivedCells.mobile");
+    eq(summaryAw?.["mobile-nitro"], cellsWithWaivers["mobile-nitro"] ?? 0, "features.json summary.androidWaivedCells.mobile-nitro");
+    eq(summaryAw?.total, (cellsWithWaivers.mobile ?? 0) + (cellsWithWaivers["mobile-nitro"] ?? 0), "features.json summary.androidWaivedCells.total");
+  }
 }
 
 // ── browser-tests.json ───────────────────────────────────────────────────────
