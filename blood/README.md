@@ -294,10 +294,10 @@ PORT=7878 blood run ws.main
 node packages/ws/interop/node_ws_interop.mjs
 ```
 
-The harness was verified against Node v26.15.1: 9/9 suites passed, and the benchmark completed
-10,000 `demo.echo` round trips (4 Node WebSocket clients × 2,500 sequential) in 145.8 ms
-(≈68,600 req/s on the Mikasa device; an earlier run measured 164.7 ms / ≈60,700 req/s). The
-Blood `WsConn` soak test also passed 10,000 echo round trips (4 clients × 2,500).
+The harness was verified against Node v26.15.1: 9/9 suites passed on 5 consecutive runs, and the
+benchmark completed 10,000 `demo.echo` round trips (4 Node WebSocket clients × 2,500 sequential)
+in 140.0 ms (≈71,400 req/s on the Mikasa device; repeated runs ranged ≈125–165 ms / ≈60–80k
+req/s). The Blood `WsConn` soak test also passed 10,000 echo round trips (4 clients × 2,500).
 
 ### WS slice limitations and decisions
 
@@ -336,6 +336,13 @@ Blood `WsConn` soak test also passed 10,000 echo round trips (4 clients × 2,500
   `eprintln` or `write_err_bytes`).
 - `http.Response` handler headers are sanitized on extraction: `Upgrade` and `Connection` are
   stripped, and `Content-Type` is emitted once.
+- `ws_decode_frame` returns `Malformed` after unmasking, but `Malformed` carries no reason; when
+  classifying a malformed frame for the Close code (`1007` invalid UTF-8 vs `1002` protocol
+  error), the raw receive buffer still holds masked payload bytes. Unmask the payload before
+  UTF-8 validation and mirror the decoder's header checks first (reserved bits, minimal length
+  encoding, extended-length header offset, control-frame constraints, Close code validity).
+  Random client masks in the Node interop harness caught this: masked bytes can themselves be
+  valid UTF-8, which made an invalid payload intermittently report `1002` instead of `1007`.
 
 ## Telemetry stripped
 

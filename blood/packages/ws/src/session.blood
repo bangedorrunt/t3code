@@ -453,13 +453,16 @@ priv fn parse_close_payload(payload: [u8]) -> (Option<u16>, str) {
 /// Classifies a `ws_decode_frame` `Malformed` result into the RFC 6455 close code: `1007` for
 /// invalid UTF-8 in an unfragmented text payload or Close reason, `1002` for every other
 /// malformed header (reserved bits/opcodes, non-minimal length, fragmented/oversized control,
-/// invalid Close status code).
+/// invalid Close status code). Mirrors the decoder's header checks and unmasks the payload
+/// before validating UTF-8, since the raw `rx` bytes still carry the client mask.
 priv fn malformed_close_code(rx: [u8]) -> u16 {
     if rx.len < 2u64 { return CLOSE_PROTOCOL_ERROR }
     let b0: u8 = rx[0]
     let b1: u8 = rx[1]
+    if (b0 & 0x70u8) != 0u8 { return CLOSE_PROTOCOL_ERROR }
     let fin: bool = (b0 & 0x80u8) != 0u8
     let opcode: u8 = b0 & 0x0fu8
+    if opcode > 0x0au8 || (opcode >= 0x03u8 && opcode <= 0x07u8) { return CLOSE_PROTOCOL_ERROR }
     let masked: bool = (b1 & 0x80u8) != 0u8
     let len7: u8 = b1 & 0x7fu8
     let at: u64 = 2u64
@@ -467,25 +470,40 @@ priv fn malformed_close_code(rx: [u8]) -> u16 {
         len7.to_u64()
     } else if len7 == 126u8 {
         if rx.len < 4u64 { return CLOSE_PROTOCOL_ERROR }
+        at = 4u64
         (rx[2].to_u64() << 8u64) | rx[3].to_u64()
     } else {
         if rx.len < 10u64 { return CLOSE_PROTOCOL_ERROR }
+        at = 10u64
         let v: u64 = std.bytes.load_u64_be(rx, 2u64)
         if (v >> 63u64) != 0u64 { return CLOSE_PROTOCOL_ERROR }
         v
     }
+    if len7 == 126u8 && plen < 126u64 { return CLOSE_PROTOCOL_ERROR }
+    if len7 == 127u8 && plen <= 0xffffu64 { return CLOSE_PROTOCOL_ERROR }
+    if opcode >= 0x08u8 && (!fin || plen > 125u64) { return CLOSE_PROTOCOL_ERROR }
+    if opcode == 0x08u8 && plen == 1u64 { return CLOSE_PROTOCOL_ERROR }
+    let key: [u8; 4] = [0u8; 4]
+    if masked {
+        if rx.len < at + 4u64 { return CLOSE_PROTOCOL_ERROR }
+        key = [rx[at], rx[at + 1u64], rx[at + 2u64], rx[at + 3u64]]
+    }
     let data_at: u64 = at + (if masked { 4u64 } else { 0u64 })
-    if data_at + plen > rx.len { return CLOSE_PROTOCOL_ERROR }
+    if data_at > rx.len || plen > rx.len - data_at { return CLOSE_PROTOCOL_ERROR }
     let payload: [u8] = rx[data_at..data_at + plen]
-    if opcode == http.WS_OPCODE_TEXT && fin {
-        if !std.bytes.is_valid_utf8(payload) { return CLOSE_INVALID_PAYLOAD }
+    let plain: Vec<u8> = Vec.with_capacity(plen)
+    if masked {
+        for i in 0..plen { plain.push(payload[i] ^ key[i & 3u64]) }
+    } else {
+        for i in 0..plen { plain.push(payload[i]) }
     }
-    if opcode == http.WS_OPCODE_CLOSE && plen >= 2u64 {
-        let code: u16 = (payload[0].to_u16() << 8u16) | payload[1].to_u16()
-        let code_ok: bool = http.WsClose.is_valid_send_code(code)
-        if !code_ok { return CLOSE_PROTOCOL_ERROR }
-        if plen > 2u64 && !std.bytes.is_valid_utf8(payload[2..plen]) { return CLOSE_INVALID_PAYLOAD }
+    let bytes: [u8] = plain.view_of()
+    if opcode == 0x08u8 && plen >= 2u64 {
+        let code: u16 = (bytes[0].to_u16() << 8u16) | bytes[1].to_u16()
+        if !http.WsClose.is_valid_send_code(code) { return CLOSE_PROTOCOL_ERROR }
+        if plen > 2u64 && !std.bytes.is_valid_utf8(bytes[2..plen]) { return CLOSE_INVALID_PAYLOAD }
     }
+    if opcode == 0x01u8 && fin && !std.bytes.is_valid_utf8(bytes) { return CLOSE_INVALID_PAYLOAD }
     CLOSE_PROTOCOL_ERROR
 }
 
