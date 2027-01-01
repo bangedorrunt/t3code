@@ -1,0 +1,86 @@
+namespace orchestration_v2.pending_settle_scripts_tests
+
+// Ported from apps/server/src/orchestration-v2/PendingSettleScripts.test.ts against the pure
+// mirror state machine; the SQLite table and SqlClient queries are deferred to the persistence
+// slice (TCOD-19).
+
+const OLDER: str = "2026-01-02T00:00:00.000Z"
+const NEWER: str = "2026-01-03T00:00:00.000Z"
+
+fn restart(rows: Vec<(str, str)>) -> orchestration_v2.pending_settle_scripts.PendingSettleScripts {
+    orchestration_v2.pending_settle_scripts.PendingSettleScripts.from_rows(rows)
+}
+
+test "continues protecting a worktree when the durable dequeue fails" {
+    let seed: Vec<(str, str)> = []
+    seed.push(("dequeue-failed".clone(), OLDER.clone()))
+    let pending = restart(seed)
+    assert pending.has("dequeue-failed")
+    // The DELETE fails (simulated trigger): the mirror keeps the worktree protected.
+    let failed = pending.settle("dequeue-failed", OLDER, false)
+    assert !failed
+    assert pending.is_persisted("dequeue-failed")
+    assert pending.is_queued("dequeue-failed", OLDER)
+    assert pending.has("dequeue-failed")
+    // Once the trigger is gone the dequeue succeeds and clears both the row and the mirror.
+    let settled = pending.settle("dequeue-failed", OLDER, true)
+    assert settled
+    assert !pending.is_persisted("dequeue-failed")
+    assert !pending.has("dequeue-failed")
+}
+
+test "keeps a queued settle script across restarts until it is settled" {
+    let empty: Vec<(str, str)> = []
+    let pending = restart(empty)
+    let threads: Vec<str> = []
+    threads.push("queued".clone())
+    threads.push("started".clone())
+    threads.push("resettled".clone())
+    for thread in threads.clone() {
+        pending.persist_settlement(thread.clone(), OLDER.clone())
+        assert pending.enqueue(thread.clone(), OLDER.clone())
+    }
+    pending.persist_settlement("resettled", NEWER.clone())
+    assert pending.enqueue("resettled", NEWER.clone())
+    // A move deleted the row before its settlement was handled: it must not be queued again.
+    assert !pending.enqueue("moved", OLDER.clone())
+    assert !pending.has("moved")
+    assert pending.settle("started", OLDER, true)
+    // A run for the older settlement must not clear the newer one.
+    assert pending.settle("resettled", OLDER, true)
+
+    let after_restart = restart(pending.rows.clone())
+    let unstarted = after_restart.unstarted()
+    assert unstarted.len() == 2u64
+    assert unstarted[0] == ("queued".clone(), OLDER.clone())
+    assert unstarted[1] == ("resettled".clone(), NEWER.clone())
+    assert after_restart.has("queued")
+    assert !after_restart.has("started")
+    assert after_restart.is_queued("resettled", NEWER)
+    assert !after_restart.is_queued("resettled", OLDER)
+
+    // A run that ends without starting the script keeps the worktree until a run settles it.
+    after_restart.track_begin("queued")
+    after_restart.track_end("queued")
+    assert after_restart.has("queued")
+    assert after_restart.settle("queued", OLDER, true)
+    assert !after_restart.has("queued")
+}
+
+test "tracks nested runs per thread and ignores unparseable persisted rows" {
+    let rows: Vec<(str, str)> = []
+    rows.push(("bad".clone(), "not-a-date".clone()))
+    rows.push(("good".clone(), "2026-01-02T00:00:00+00:00".clone()))
+    let pending = restart(rows)
+    assert pending.unstarted().len() == 1u64
+    assert pending.unstarted()[0] == ("good".clone(), OLDER.clone())
+    assert pending.has("good")
+    assert !pending.has("bad")
+    pending.track_begin("running")
+    pending.track_begin("running")
+    assert pending.has("running")
+    pending.track_end("running")
+    assert pending.has("running")
+    pending.track_end("running")
+    assert !pending.has("running")
+}

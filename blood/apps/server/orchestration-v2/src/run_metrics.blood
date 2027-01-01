@@ -1,0 +1,157 @@
+namespace orchestration_v2.run_metrics
+
+// Port of the pure outcome accounting in apps/server/src/orchestration-v2/RunMetrics.ts:
+// terminal status filtering, the clock-skew latency guard, per-thread subagent lineage, the
+// counted-run dedup set with oldest-first eviction, and the outcome labels. The Effect
+// Metric/OTLP export (`Metric.update`, `runsTotal`/`runQueueWait`/`runDuration`) is telemetry
+// and is stripped per the crew telemetry boundary; `record` returns the outcomes that would
+// have been emitted so callers and tests can assert exactly what counted.
+
+pub const REMEMBERED_RUNS: u64 = 4_096u64
+pub const ANTIGRAVITY_DEFAULT_MODEL: str = "antigravity-default"
+
+pub struct RunOutcome {
+    pub run_id: str,
+    pub provider: str,
+    pub model_family: Option<str>,
+    pub outcome: str,
+    pub delegated: bool,
+    pub queue_wait_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+}
+
+/// Terminal run statuses counted as outcomes. A rollback rewrites finished runs with the
+/// rollback time as completion, so only these four statuses count.
+pub fn is_outcome_status(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled" || status == "interrupted"
+}
+
+/// Provider and server timestamps can disagree. Keep the outcome, not an impossible latency.
+pub fn elapsed(start_ms: Option<i64>, end_ms: Option<i64>) -> Option<i64> {
+    match start_ms {
+        .None => .None,
+        .Some(start) => match end_ms {
+            .None => .None,
+            .Some(end) => {
+                if end < start {
+                    .None
+                } else {
+                    .Some(end - start)
+                }
+            },
+        },
+    }
+}
+
+fn ascii_lower(text: str) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            std.text.push_byte(mut out, b + 32u8)
+        } else {
+            std.text.push_byte(mut out, b)
+        }
+    }
+    out
+}
+
+/// Normalizes a model name to its metric family label (`gpt`, `claude`, `gemini`, `other`).
+pub fn model_family(model: Option<str>) -> Option<str> {
+    match model {
+        .None => .None,
+        .Some(raw) => {
+            let normalized: str = std.text.trim_start(std.text.trim_end(ascii_lower(raw.clone())))
+            if normalized.len() == 0u64 {
+                return .None
+            }
+            if std.text.contains(normalized.clone(), "gpt") {
+                return .Some("gpt".clone())
+            }
+            if std.text.contains(normalized.clone(), "claude") {
+                return .Some("claude".clone())
+            }
+            if std.text.contains(normalized.clone(), "gemini") || normalized == ANTIGRAVITY_DEFAULT_MODEL {
+                return .Some("gemini".clone())
+            }
+            .Some("other".clone())
+        },
+    }
+}
+
+/// Reads the outcomes from a committed batch's stored events. `subagent_thread_ids` stands in
+/// for the async lineage lookup; each thread is resolved once per batch, and a missing id is
+/// treated as not delegated.
+pub fn prepare_run_outcomes(events: Vec<std.json.Value>, subagent_thread_ids: Vec<str>) -> Vec<RunOutcome> {
+    let outcomes: Vec<RunOutcome> = []
+    let lineage: std.Map<str, bool> = std.Map.new<str, bool>()
+    for stored in events.clone() {
+        let event: std.json.Value = orchestration_v2.support.get(stored.clone(), "event") ?? orchestration_v2.support.empty_obj()
+        if orchestration_v2.support.get_str(event.clone(), "type") != .Some("run.updated") {
+            continue
+        }
+        let run: std.json.Value = orchestration_v2.support.get(event.clone(), "payload") ?? orchestration_v2.support.empty_obj()
+        let status: str = orchestration_v2.support.get_str(run.clone(), "status") ?? ""
+        if !is_outcome_status(status.clone()) {
+            continue
+        }
+        let thread_id: str = orchestration_v2.support.get_str(run.clone(), "threadId") ?? ""
+        let delegated: bool = false
+        if orchestration_v2.support.has_key(run.clone(), "delegatedTaskId") {
+            delegated = true
+        } else {
+            match lineage.lookup(thread_id.clone()) {
+                .Some(cached) => delegated = cached,
+                .None => {
+                    delegated = orchestration_v2.support.contains_str(subagent_thread_ids.clone(), thread_id.clone())
+                    lineage.insert(thread_id.clone(), delegated)
+                },
+            }
+        }
+        let provider: str = orchestration_v2.support.get_str(run.clone(), "providerInstanceId") ?? ""
+        let model: Option<str> = match orchestration_v2.support.get(run.clone(), "modelSelection") {
+            .Some(selection) => orchestration_v2.support.get_str(selection, "model"),
+            .None => .None,
+        }
+        outcomes.push(RunOutcome {
+            run_id: orchestration_v2.support.get_str(run.clone(), "id") ?? "",
+            provider: provider,
+            model_family: model_family(model),
+            outcome: status,
+            delegated: delegated,
+            queue_wait_ms: elapsed(orchestration_v2.support.parse_time_field(run.clone(), "requestedAt"), orchestration_v2.support.parse_time_field(run.clone(), "startedAt")),
+            duration_ms: elapsed(orchestration_v2.support.parse_time_field(run.clone(), "startedAt"), orchestration_v2.support.parse_time_field(run.clone(), "completedAt")),
+        })
+    }
+    outcomes
+}
+
+/// Deduplicates finished runs across commits; the first commit to record a run counts it.
+/// A failed lineage lookup never blocks here because it already resolved during prepare.
+pub struct RunOutcomeRecorder {
+    pub counted: Vec<str>,
+    pub capacity: u64,
+}
+
+pub fn RunOutcomeRecorder.new(capacity: u64) -> RunOutcomeRecorder {
+    RunOutcomeRecorder { counted: [], capacity: capacity }
+}
+
+pub fn RunOutcomeRecorder.record(mut this: RunOutcomeRecorder, outcomes: Vec<RunOutcome>) -> Vec<RunOutcome> {
+    let emitted: Vec<RunOutcome> = []
+    for outcome in outcomes.clone() {
+        if orchestration_v2.support.contains_str(this.counted.clone(), outcome.run_id.clone()) {
+            continue
+        }
+        this.counted.push(outcome.run_id.clone())
+        if this.counted.len() > this.capacity {
+            let dropped: Vec<str> = []
+            for i in 1..this.counted.len() {
+                dropped.push(this.counted[i].clone())
+            }
+            this.counted = dropped
+        }
+        emitted.push(outcome.clone())
+    }
+    emitted
+}

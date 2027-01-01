@@ -1,0 +1,147 @@
+namespace orchestration_v2.dispatch_mode_limit
+
+// Port of apps/server/src/orchestration-v2/DispatchModeLimit.ts: dispatch-mode ceilings and
+// per-caller limits. The Effect Context/Ref service is the caller's; the pure recheck and
+// event-scan helpers are ported here.
+
+pub struct DispatchModes {
+    pub runtime_mode: str,
+    pub interaction_mode: str,
+}
+
+pub struct RuntimeModeCeiling {
+    pub organization: str,
+    pub max_runtime_mode: str,
+}
+
+pub struct RuntimeModeCeilingRefusal {
+    pub thread_id: str,
+    pub runtime_mode: str,
+    pub refused: str,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+/// RUNTIME_MODE_RANK from packages/contracts/src/providerPolicy.ts.
+pub fn runtime_mode_rank(mode: str) -> i64 {
+    if mode == "approval-required" { return 0i64 }
+    if mode == "auto-accept-edits" { return 1i64 }
+    if mode == "auto" { return 2i64 }
+    if mode == "full-access" { return 3i64 }
+    -1i64
+}
+
+pub fn is_runtime_mode_above(mode: str, ceiling: Option<str>) -> bool {
+    match ceiling {
+        .Some(c) => runtime_mode_rank(mode) > runtime_mode_rank(c),
+        .None => false,
+    }
+}
+
+fn interaction_mode_rank(mode: str) -> i64 {
+    if mode == "plan" { return 1i64 }
+    0i64
+}
+
+/// Recheck target modes under the command lock; the user can raise them after preflight.
+pub fn exceeded_dispatch_mode_limit(limit: DispatchModes, modes: DispatchModes) -> Option<str> {
+    if is_runtime_mode_above(modes.runtime_mode.clone(), .Some(limit.runtime_mode.clone())) {
+        return .Some("runtime".clone())
+    }
+    if interaction_mode_rank(modes.interaction_mode.clone()) > interaction_mode_rank(limit.interaction_mode.clone()) {
+        return .Some("interaction".clone())
+    }
+    .None
+}
+
+/// A caller's limit, lowered to the ceiling when the caller may otherwise go above it.
+pub fn narrow_to_ceiling(
+    limit: Option<DispatchModes>,
+    ceiling: Option<RuntimeModeCeiling>,
+) -> Option<DispatchModes> {
+    let source = match limit {
+        .Some(l) => l.clone(),
+        .None => return .None,
+    }
+    let top = match ceiling {
+        .Some(c) => c.clone(),
+        .None => return .Some(source),
+    }
+    if !is_runtime_mode_above(source.runtime_mode.clone(), .Some(top.max_runtime_mode.clone())) {
+        return .Some(source)
+    }
+    .Some(DispatchModes {
+        runtime_mode: top.max_runtime_mode.clone(),
+        interaction_mode: source.interaction_mode.clone(),
+    })
+}
+
+/// What a planned command would do above the ceiling, judged by its events so every command
+/// that creates a thread, switches its mode, or starts or steers a turn is covered.
+pub fn runtime_mode_ceiling_refusal(
+    max_runtime_mode: str,
+    events: Vec<std.json.Value>,
+    runtime_modes: Vec<(str, str)>,
+) -> Option<RuntimeModeCeilingRefusal> {
+    let planned: std.Map<str, str> = std.Map.new<str, str>()
+    for i in 0..runtime_modes.len() {
+        planned.insert(runtime_modes[i].0.clone(), runtime_modes[i].1.clone())
+    }
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        let event_type = jstr(event.clone(), "type")
+        let thread_id = jstr(event.clone(), "threadId")
+        let payload = jget(event.clone(), "payload")
+        if event_type == "thread.created" || event_type == "thread.runtime-mode-updated" {
+            let runtime_mode = jstr(payload, "runtimeMode")
+            planned.insert(thread_id.clone(), runtime_mode.clone())
+            if is_runtime_mode_above(runtime_mode.clone(), .Some(max_runtime_mode.clone())) {
+                return .Some(RuntimeModeCeilingRefusal {
+                    thread_id: thread_id.clone(),
+                    runtime_mode: runtime_mode.clone(),
+                    refused: "mode".clone(),
+                })
+            }
+        } else if event_type == "run.created" || event_type == "run-attempt.created" {
+            match planned.lookup(thread_id.clone()) {
+                .Some(runtime_mode) => if is_runtime_mode_above(runtime_mode.clone(), .Some(max_runtime_mode.clone())) {
+                    return .Some(RuntimeModeCeilingRefusal {
+                        thread_id: thread_id.clone(),
+                        runtime_mode: runtime_mode.clone(),
+                        refused: "turn".clone(),
+                    })
+                },
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+/// Threads whose committed mode `runtimeModeCeilingRefusal` needs: those a planned run belongs to.
+pub fn threads_starting_work(events: Vec<std.json.Value>) -> Vec<str> {
+    let created: Vec<str> = []
+    let starting: Vec<str> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        let event_type = jstr(event.clone(), "type")
+        let thread_id = jstr(event, "threadId")
+        if event_type == "thread.created" {
+            if !created.contains(thread_id.clone()) { created.push(thread_id.clone()) }
+        } else if event_type == "run.created" || event_type == "run-attempt.created" {
+            if !created.contains(thread_id.clone()) && !starting.contains(thread_id.clone()) {
+                starting.push(thread_id.clone())
+            }
+        }
+    }
+    starting
+}

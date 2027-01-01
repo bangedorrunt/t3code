@@ -1,0 +1,242 @@
+namespace orchestration_v2.shell_change_log
+
+// Port of apps/server/src/orchestration-v2/ShellChangeLog.ts: the bounded last-change log per
+// project/thread that lets a shell resume from a cursor with one row per changed aggregate.
+
+pub const MAX_RETAINED_AGGREGATES: u64 = 2_048u64
+
+pub struct ShellChangeEntry {
+    pub key: str,
+    pub change: std.json.Value,
+}
+
+pub struct ShellChangeLog {
+    pub max_changes: u64,
+    pub entries: Vec<ShellChangeEntry>,
+    pub head: Option<u64>,
+    pub covered_after: i64,
+}
+
+pub fn ShellChangeLog.new(max_changes: u64) -> ShellChangeLog {
+    ShellChangeLog { max_changes: max_changes, entries: [], head: .None, covered_after: 0i64 }
+}
+
+pub fn make_shell_change_log(max_changes: u64) -> ShellChangeLog {
+    ShellChangeLog.new(max_changes)
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn intv(n: i64) -> std.json.Value {
+    orchestration_v2.support.int_val(n)
+}
+
+fn is_project_event(stored: std.json.Value) -> bool {
+    orchestration_v2.support.has_key(stored, "aggregateKind")
+}
+
+fn record_thread_change(stored: std.json.Value, previous: Option<std.json.Value>) -> std.json.Value {
+    let event = jget(stored.clone(), "event")
+    let sequence = orchestration_v2.support.get_i64(stored.clone(), "sequence") ?? 0i64
+    let prev_thread_sequence = match previous.clone() {
+        .Some(p) => orchestration_v2.support.get_i64(p.clone(), "threadSequence") ?? 0i64,
+        .None => 0i64,
+    }
+    let prev_subagent_sequence = match previous.clone() {
+        .Some(p) => orchestration_v2.support.get_i64(p.clone(), "subagentSequence") ?? 0i64,
+        .None => 0i64,
+    }
+    let prev_acknowledged = match previous.clone() {
+        .Some(p) => orchestration_v2.support.get_i64(p.clone(), "acknowledgedSequence") ?? 0i64,
+        .None => 0i64,
+    }
+    let prev_subagent_created = match previous {
+        .Some(p) => orchestration_v2.support.get_i64(p, "subagentCreatedSequence") ?? 0i64,
+        .None => 0i64,
+    }
+    let thread_sequence = if orchestration_v2.shell_stream.is_non_shell_thread_event(event.clone()) {
+        prev_thread_sequence
+    } else {
+        sequence
+    }
+    let subagent_sequence = if orchestration_v2.shell_stream.is_subagent_transcript_event(event.clone()) {
+        prev_subagent_sequence
+    } else {
+        sequence
+    }
+    let shell_event = orchestration_v2.shell_stream.to_shell_application_event(stored.clone())
+    let acknowledged_sequence = if orchestration_v2.support.get_bool(shell_event, "acknowledgesCommand") ?? false {
+        sequence
+    } else {
+        prev_acknowledged
+    }
+    let event_type = jstr(event.clone(), "type")
+    let lineage = jget(jget(event, "payload"), "lineage")
+    let subagent_created_sequence = if event_type == "thread.created" && jstr(lineage, "relationshipToParent") == "subagent" {
+        sequence
+    } else {
+        prev_subagent_created
+    }
+    let o = std.json.object()
+    o.push("threadId", strv(jstr(event, "threadId")))
+    o.push("sequence", intv(sequence))
+    o.push("threadSequence", intv(thread_sequence))
+    o.push("subagentSequence", intv(subagent_sequence))
+    o.push("acknowledgedSequence", intv(acknowledged_sequence))
+    o.push("subagentCreatedSequence", intv(subagent_created_sequence))
+    o.finish()
+}
+
+pub fn ShellChangeLog.record(mut this: ShellChangeLog, events: Vec<std.json.Value>) {
+    for i in 0..events.len() {
+        let stored = events[i].clone()
+        let sequence = orchestration_v2.support.get_i64(stored.clone(), "sequence") ?? 0i64
+        match this.head {
+            .None => this.covered_after = sequence - 1i64,
+            .Some(head) => {
+                let b = head.to_i64()
+                if sequence != b + 1i64 {
+                    let a = sequence - 1i64
+                    let c = if a > b { a } else { b }
+                    if c > this.covered_after { this.covered_after = c }
+                    if sequence <= b {
+                        continue
+                    }
+                }
+            },
+        }
+        this.head = .Some(sequence.to_u64())
+        let key = if is_project_event(stored.clone()) {
+            "project:${jstr(stored.clone(), "aggregateId")}"
+        } else {
+            "thread:${jstr(jget(stored.clone(), "event"), "threadId")}"
+        }
+        let previous: Option<std.json.Value> = .None
+        let kept: Vec<ShellChangeEntry> = []
+        for j in 0..this.entries.len() {
+            let entry = this.entries[j].clone()
+            if entry.key == key {
+                if !is_project_event(entry.change.clone()) {
+                    previous = .Some(entry.change.clone())
+                }
+            } else {
+                kept.push(entry)
+            }
+        }
+        let change = if is_project_event(stored.clone()) {
+            let o = std.json.object()
+            o.push("aggregateKind", strv(jstr(stored.clone(), "aggregateKind")))
+            o.push("aggregateId", strv(jstr(stored.clone(), "aggregateId")))
+            o.push("type", strv(jstr(stored.clone(), "type")))
+            o.push("sequence", intv(sequence))
+            o.finish()
+        } else {
+            record_thread_change(stored.clone(), previous)
+        }
+        kept.push(ShellChangeEntry { key: key.clone(), change: change })
+        if kept.len() > this.max_changes {
+            let oldest = kept[0].clone()
+            let rest: Vec<ShellChangeEntry> = []
+            for j in 1..kept.len() {
+                rest.push(kept[j].clone())
+            }
+            kept = rest
+            let oldest_sequence = orchestration_v2.support.get_i64(oldest.change, "sequence") ?? 0i64
+            if oldest_sequence > this.covered_after { this.covered_after = oldest_sequence }
+        }
+        this.entries = kept
+    }
+}
+
+/// The changes after a cursor, or None when the log cannot vouch for every one.
+pub fn ShellChangeLog.changes_after(this: ShellChangeLog, after_sequence: i64) -> Option<std.json.Value> {
+    let head = match this.head {
+        .Some(h) => h.to_i64(),
+        .None => return .None,
+    }
+    if after_sequence < this.covered_after || after_sequence > head {
+        return .None
+    }
+    let changes: Vec<std.json.Value> = []
+    for i in 0..this.entries.len() {
+        let change = this.entries[i].change.clone()
+        let sequence = orchestration_v2.support.get_i64(change.clone(), "sequence") ?? 0i64
+        if sequence > after_sequence {
+            changes.push(change)
+        }
+    }
+    let o = std.json.object()
+    o.push("throughSequence", intv(head))
+    o.push("changes", orchestration_v2.support.list_val(changes))
+    .Some(o.finish())
+}
+
+fn by_sequence(left: std.json.Value, right: std.json.Value) -> std.Ordering {
+    let a = orchestration_v2.support.get_i64(left.clone(), "sequence") ?? 0i64
+    let b = orchestration_v2.support.get_i64(right, "sequence") ?? 0i64
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// What replaying the events after `afterSequence` would coalesce to: each key's last event
+/// that the subagent filter keeps, marked when the range acknowledged a command.
+pub fn shell_replay_from_changes(
+    changes: Vec<std.json.Value>,
+    after_sequence: i64,
+    mut filter: orchestration_v2.shell_stream.ShellThreadFilter,
+) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..changes.len() {
+        let change = changes[i].clone()
+        if is_project_event(change.clone()) {
+            let o = std.json.object()
+            o.push("aggregateKind", strv(jstr(change.clone(), "aggregateKind")))
+            o.push("aggregateId", strv(jstr(change.clone(), "aggregateId")))
+            o.push("type", strv(jstr(change.clone(), "type")))
+            o.push("sequence", intv(orchestration_v2.support.get_i64(change, "sequence") ?? 0i64))
+            out.push(o.finish())
+            continue
+        }
+        let thread_id = jstr(change.clone(), "threadId")
+        let subagent_created = orchestration_v2.support.get_i64(change.clone(), "subagentCreatedSequence") ?? 0i64
+        if subagent_created > after_sequence {
+            filter.add(thread_id.clone())
+        }
+        let sequence = if filter.contains(thread_id.clone()) {
+            orchestration_v2.support.get_i64(change.clone(), "subagentSequence") ?? 0i64
+        } else {
+            orchestration_v2.support.get_i64(change.clone(), "threadSequence") ?? 0i64
+        }
+        if sequence <= after_sequence { continue }
+        let acknowledged = orchestration_v2.support.get_i64(change.clone(), "acknowledgedSequence") ?? 0i64
+        let event = std.json.object()
+        event.push("threadId", strv(thread_id))
+        let o = std.json.object()
+        o.push("sequence", intv(sequence))
+        o.push("event", event.finish())
+        if acknowledged > after_sequence {
+            o.push("acknowledgesCommand", std.json.Value.parse("true") ?? std.json.Value.Null)
+        }
+        out.push(o.finish())
+    }
+    out.sort_by { a, b => by_sequence(a, b) }
+    out
+}

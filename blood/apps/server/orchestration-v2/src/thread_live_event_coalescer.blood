@@ -1,0 +1,102 @@
+namespace orchestration_v2.thread_live_event_coalescer
+
+// Port of the pure parts of apps/server/src/orchestration-v2/ThreadLiveEventCoalescer.ts:
+// `coalescibleUpdateKey` and `coalesceLiveUpdatedEvents`. The fiber/queue/semaphore driven
+// `makeThreadLiveEventCoalescer` and `coalesceThreadLiveStream` are deferred with the effect
+// runtime slice.
+
+/// Coalescing identity of a thread live stream item, or None when the item is a boundary that
+/// must flush pending updates (synchronized markers, completed items, non-streaming messages).
+pub fn coalescible_update_key(input: std.json.Value) -> Option<str> {
+    if orchestration_v2.support.get_str(input.clone(), "kind") != .Some("event") {
+        return .None
+    }
+    match orchestration_v2.support.get(input.clone(), "event") {
+        .None => .None,
+        .Some(event) => {
+            let thread_id: str = orchestration_v2.support.get_str(event.clone(), "threadId") ?? ""
+            let run_id: str = orchestration_v2.support.get_str(event.clone(), "runId") ?? ""
+            let event_type: str = orchestration_v2.support.get_str(event.clone(), "type") ?? ""
+            let prefix: str = "${thread_id}\u{0}${run_id}\u{0}${event_type}"
+            let payload: std.json.Value = orchestration_v2.support.get(event.clone(), "payload") ?? orchestration_v2.support.empty_obj()
+            if event_type == "message.updated" {
+                let role: str = orchestration_v2.support.get_str(payload.clone(), "role") ?? ""
+                let streaming: bool = orchestration_v2.support.get_bool(payload.clone(), "streaming") ?? false
+                if role == "assistant" && streaming {
+                    let id: str = orchestration_v2.support.get_str(payload.clone(), "id") ?? ""
+                    return .Some("${prefix}\u{0}${id}")
+                }
+                return .None
+            }
+            if event_type != "turn-item.updated" {
+                return .None
+            }
+            if orchestration_v2.support.get_str(payload.clone(), "status") != .Some("running") {
+                return .None
+            }
+            let item_type: str = orchestration_v2.support.get_str(payload.clone(), "type") ?? ""
+            if item_type == "assistant_message" || item_type == "reasoning" {
+                let streaming: bool = orchestration_v2.support.get_bool(payload.clone(), "streaming") ?? false
+                if !streaming {
+                    return .None
+                }
+            } else if item_type == "command_execution" || item_type == "file_change" || item_type == "file_search" || item_type == "web_search" || item_type == "dynamic_tool" {
+                // Tool activity always coalesces while running.
+            } else {
+                return .None
+            }
+            let id: str = orchestration_v2.support.get_str(payload.clone(), "id") ?? ""
+            .Some("${prefix}\u{0}${item_type}\u{0}${id}")
+        },
+    }
+}
+
+/// Drops superseded coalescible updates while keeping each survivor at its original
+/// position/sequence so a resume cursor cannot skip an unrelated earlier update.
+pub fn coalesce_live_updated_events(events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let latest_updates: std.Map<str, u64> = std.Map.new<str, u64>()
+    let pending_keys: std.Map<str, str> = std.Map.new<str, str>()
+    let superseded: Vec<u64> = []
+    for i in 0..events.len() {
+        let event_value: std.json.Value = orchestration_v2.support.get(events[i].clone(), "event") ?? orchestration_v2.support.empty_obj()
+        let event_type: str = orchestration_v2.support.get_str(event_value.clone(), "type") ?? ""
+        match coalescible_update_key(events[i].clone()) {
+            .None => {
+                latest_updates = std.Map.new<str, u64>()
+                pending_keys = std.Map.new<str, str>()
+            },
+            .Some(key) => {
+                // Both entity families use insertion order; partial timelines also reject
+                // unseen items below their watermark. Keep identity switches within each
+                // family, while allowing paired message/item updates to coalesce.
+                match pending_keys.lookup(event_type.clone()) {
+                    .Some(pending) => {
+                        if pending != key {
+                            latest_updates = std.Map.new<str, u64>()
+                        }
+                    },
+                    .None => {},
+                }
+                pending_keys.insert(event_type.clone(), key.clone())
+                match latest_updates.lookup(key.clone()) {
+                    .Some(previous) => superseded.push(previous),
+                    .None => {},
+                }
+                latest_updates.insert(key, i)
+            },
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let dropped: bool = false
+        for index in superseded.clone() {
+            if index == i {
+                dropped = true
+            }
+        }
+        if !dropped {
+            kept.push(events[i].clone())
+        }
+    }
+    kept
+}

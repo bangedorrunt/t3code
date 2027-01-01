@@ -1,0 +1,386 @@
+namespace orchestration_v2.guest_share_decider
+
+// Port of apps/server/src/orchestration-v2/GuestShareDecider.ts: guest share link and guest
+// message decisions applied to the thread projection. Pure JSON in/out; failures carry the
+// message a guest may be told about.
+
+pub const GUEST_PENDING_MESSAGE_LIMIT: u64 = 3u64
+pub const GUEST_RESOLVED_MESSAGE_LIMIT: u64 = 20u64
+pub const GUEST_PENDING_ATTACHMENT_BYTES_LIMIT: i64 = 20_971_520i64
+
+pub const GUEST_FAILURE_INACTIVE: str = "This guest link is no longer active."
+pub const GUEST_FAILURE_USED: str = "This guest link was already used."
+pub const GUEST_FAILURE_BUSY: str = "Wait for the owner to answer your earlier messages."
+pub const GUEST_FAILURE_FILES_BUSY: str = "Wait for the owner to answer your earlier messages before you attach more files."
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null_or_missing(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => true,
+    }
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn null_share(thread: std.json.Value) -> Option<std.json.Value> {
+    match orchestration_v2.support.get(thread, "guestShare") {
+        .Some(share) => if orchestration_v2.support.is_null(share) { .None } else { .Some(share) },
+        .None => .None,
+    }
+}
+
+pub fn is_guest_share_expired(share: std.json.Value, now_ms: i64) -> bool {
+    let expires = orchestration_v2.support.parse_time_field(share, "expiresAt")
+    match expires {
+        .Some(at) => now_ms >= at,
+        .None => false,
+    }
+}
+
+fn pending_attachments(share: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match share {
+        .Some(s) => {
+            let messages = orchestration_v2.support.get_list(s, "messages")
+            for i in 0..messages.len() {
+                let message = messages[i].clone()
+                if jstr(message.clone(), "status") == "pending" {
+                    let attachments = orchestration_v2.support.get_list(message, "attachments")
+                    for j in 0..attachments.len() {
+                        out.push(attachments[j].clone())
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+/// Stored files a share change leaves behind: those of waiting messages that were dismissed or
+/// dropped with the share. A sent message keeps its files, which its thread message now holds.
+pub fn released_guest_attachment_ids(before: Option<std.json.Value>, after: Option<std.json.Value>) -> Vec<str> {
+    let kept: Vec<str> = []
+    match (before.clone(), after.clone()) {
+        (.Some(b), .Some(a)) => {
+            if jstr(b.clone(), "id") == jstr(a.clone(), "id") {
+                let messages = orchestration_v2.support.get_list(a, "messages")
+                for i in 0..messages.len() {
+                    let message = messages[i].clone()
+                    if jstr(message.clone(), "status") != "dismissed" {
+                        let attachments = orchestration_v2.support.get_list(message, "attachments")
+                        for j in 0..attachments.len() {
+                            kept.push(jstr(attachments[j].clone(), "id"))
+                        }
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    let out: Vec<str> = []
+    let pending = pending_attachments(before)
+    for i in 0..pending.len() {
+        let id = jstr(pending[i].clone(), "id")
+        if !kept.contains(id.clone()) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// Keeps every pending message and only the newest resolved ones.
+pub fn trim_resolved(messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let budget: u64 = GUEST_RESOLVED_MESSAGE_LIMIT
+    let kept: Vec<std.json.Value> = []
+    let i: u64 = messages.len()
+    while i > 0u64 {
+        i -= 1u64
+        let message = messages[i].clone()
+        if jstr(message.clone(), "status") != "pending" {
+            if budget == 0u64 { continue }
+            budget -= 1u64
+        }
+        kept.push(message)
+    }
+    let out: Vec<std.json.Value> = []
+    let j: u64 = kept.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(kept[j].clone())
+    }
+    out
+}
+
+fn resolve_message(
+    share: std.json.Value,
+    guest_message_id: str,
+    status: str,
+) -> Result<std.json.Value, str> {
+    let messages = orchestration_v2.support.get_list(share.clone(), "messages")
+    let found = false
+    for i in 0..messages.len() {
+        if jstr(messages[i].clone(), "id") == guest_message_id {
+            found = true
+            if jstr(messages[i].clone(), "status") != "pending" {
+                return .Err("Guest message ${guest_message_id} is not pending.".clone())
+            }
+        }
+    }
+    if !found {
+        return .Err("Guest message ${guest_message_id} is not pending.".clone())
+    }
+    let updated: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "id") == guest_message_id {
+            updated.push(set(message, "status", strv(status)))
+        } else {
+            updated.push(message)
+        }
+    }
+    .Ok(set(share, "messages", orchestration_v2.support.list_val(trim_resolved(updated))))
+}
+
+fn with_share(thread: std.json.Value, share: std.json.Value, now_ms: i64) -> std.json.Value {
+    let next = set(thread, "guestShare", share)
+    set(next, "updatedAt", strv(orchestration_v2.support.format_iso(now_ms)))
+}
+
+fn with_null_share(thread: std.json.Value, now_ms: i64) -> std.json.Value {
+    with_share(thread, std.json.Value.Null, now_ms)
+}
+
+/// Applies a guest share command to the thread. The orchestrator runs commands one at a time,
+/// so checking state here is what makes a link redeem once and a message send once.
+pub fn decide_guest_share_command(
+    thread: std.json.Value,
+    command: std.json.Value,
+    now_ms: i64,
+) -> Result<std.json.Value, str> {
+    let command_type = jstr(command.clone(), "type")
+    let share = null_share(thread.clone())
+
+    if command_type == "thread.guest-share.open" {
+        if !is_null_or_missing(thread.clone(), "archivedAt") {
+            return .Err("Archived threads cannot be shared.".clone())
+        }
+        match share.clone() {
+            .Some(s) => {
+                let messages = orchestration_v2.support.get_list(s, "messages")
+                for i in 0..messages.len() {
+                    if jstr(messages[i].clone(), "status") == "pending" {
+                        return .Err("Answer or dismiss waiting guest messages before replacing this link.".clone())
+                    }
+                }
+            },
+            .None => (),
+        }
+        let o = std.json.object()
+        o.push("id", strv(jstr(command.clone(), "shareId")))
+        o.push("host", strv(jstr(command.clone(), "host")))
+        o.push("createdAt", strv(orchestration_v2.support.format_iso(now_ms)))
+        o.push("expiresAt", strv(jstr(command.clone(), "expiresAt")))
+        o.push("guestName", std.json.Value.Null)
+        o.push("messages", orchestration_v2.support.list_val([]))
+        return .Ok(with_share(thread, o.finish(), now_ms))
+    }
+
+    if command_type == "thread.guest-share.close" {
+        let no_match = match share.clone() {
+            .None => true,
+            .Some(s) => match orchestration_v2.support.get(command.clone(), "shareId") {
+                .Some(v) => !orchestration_v2.support.is_null(v) && jstr(command.clone(), "shareId") != jstr(s, "id"),
+                .None => false,
+            },
+        }
+        if no_match {
+            return .Ok(thread.clone())
+        }
+        return .Ok(with_null_share(thread, now_ms))
+    }
+
+    if command_type == "thread.guest-share.redeem" {
+        let s = match share {
+            .Some(s) => s,
+            .None => return .Err(GUEST_FAILURE_INACTIVE.clone()),
+        }
+        if !is_null_or_missing(thread.clone(), "archivedAt")
+            || !is_null_or_missing(thread.clone(), "deletedAt")
+            || jstr(s.clone(), "id") != jstr(command.clone(), "shareId")
+            || is_guest_share_expired(s.clone(), now_ms) {
+            return .Err(GUEST_FAILURE_INACTIVE.clone())
+        }
+        if !is_null_or_missing(s.clone(), "guestName") {
+            return .Err(GUEST_FAILURE_USED.clone())
+        }
+        let next = set(s, "guestName", strv(jstr(command, "guestName")))
+        return .Ok(with_share(thread, next, now_ms))
+    }
+
+    if command_type == "thread.guest-message.submit" {
+        let s = match share {
+            .Some(s) => s,
+            .None => return .Err(GUEST_FAILURE_INACTIVE.clone()),
+        }
+        if !is_null_or_missing(thread.clone(), "archivedAt")
+            || !is_null_or_missing(thread.clone(), "deletedAt")
+            || jstr(s.clone(), "id") != jstr(command.clone(), "shareId")
+            || is_null_or_missing(s.clone(), "guestName")
+            || is_guest_share_expired(s.clone(), now_ms) {
+            return .Err(GUEST_FAILURE_INACTIVE.clone())
+        }
+        let messages = orchestration_v2.support.get_list(s.clone(), "messages")
+        let pending_count: u64 = 0u64
+        for i in 0..messages.len() {
+            if jstr(messages[i].clone(), "status") == "pending" { pending_count += 1u64 }
+        }
+        if pending_count >= GUEST_PENDING_MESSAGE_LIMIT {
+            return .Err(GUEST_FAILURE_BUSY.clone())
+        }
+        let attachments = orchestration_v2.support.get_list(command.clone(), "attachments")
+        let pending_bytes: i64 = 0i64
+        let existing = pending_attachments(.Some(s.clone()))
+        for i in 0..existing.len() {
+            pending_bytes += orchestration_v2.support.get_i64(existing[i].clone(), "sizeBytes") ?? 0i64
+        }
+        for i in 0..attachments.len() {
+            pending_bytes += orchestration_v2.support.get_i64(attachments[i].clone(), "sizeBytes") ?? 0i64
+        }
+        if attachments.len() > 0u64 && pending_bytes > GUEST_PENDING_ATTACHMENT_BYTES_LIMIT {
+            return .Err(GUEST_FAILURE_FILES_BUSY.clone())
+        }
+        let message = std.json.object()
+        message.push("id", strv(jstr(command.clone(), "guestMessageId")))
+        message.push("text", strv(jstr(command.clone(), "text")))
+        message.push("status", strv("pending"))
+        message.push("submittedAt", strv(orchestration_v2.support.format_iso(now_ms)))
+        if attachments.len() > 0u64 {
+            message.push("attachments", orchestration_v2.support.list_val(attachments.clone()))
+        }
+        let next_messages = messages.clone()
+        next_messages.push(message.finish())
+        let guest_share = set(s, "messages", orchestration_v2.support.list_val(trim_resolved(next_messages)))
+        if jstr(thread.clone(), "settledOverride") == "settled" {
+            let next = set(thread, "guestShare", guest_share)
+            let next = set(next, "settledOverride", std.json.Value.Null)
+            let next = set(next, "settledAt", std.json.Value.Null)
+            let next = set(next, "unsettledAt", strv(orchestration_v2.support.format_iso(now_ms)))
+            return .Ok(set(next, "updatedAt", strv(orchestration_v2.support.format_iso(now_ms))))
+        }
+        return .Ok(with_share(thread, guest_share, now_ms))
+    }
+
+    if command_type == "thread.guest-message.dismiss" {
+        let s = match share {
+            .Some(s) => s,
+            .None => return .Err("This thread has no guest link.".clone()),
+        }
+        match resolve_message(s, jstr(command.clone(), "guestMessageId"), "dismissed") {
+            .Ok(next) => .Ok(with_share(thread, next, now_ms)),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        .Err("Unknown guest share command.".clone())
+    }
+}
+
+/// Marks a guest message sent. `text` is what the agent receives; `guest` lets clients show the
+/// guest's own text with their name beside it.
+pub fn decide_guest_message_send(
+    thread: std.json.Value,
+    guest_message_id: str,
+    now_ms: i64,
+) -> Result<std.json.Value, str> {
+    let share = match null_share(thread.clone()) {
+        .Some(s) => s,
+        .None => return .Err("This thread has no guest link.".clone()),
+    }
+    let messages = orchestration_v2.support.get_list(share.clone(), "messages")
+    let guest_text = ""
+    for i in 0..messages.len() {
+        if jstr(messages[i].clone(), "id") == guest_message_id {
+            guest_text = jstr(messages[i].clone(), "text")
+        }
+    }
+    let name = if is_null_or_missing(share.clone(), "guestName") { "Guest".clone() } else { jstr(share.clone(), "guestName") }
+    let next_share = match resolve_message(share.clone(), guest_message_id.clone(), "sent") {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let next_thread = with_share(thread, next_share, now_ms)
+    let guest = std.json.object()
+    guest.push("guestMessageId", strv(guest_message_id.clone()))
+    guest.push("name", strv(name.clone()))
+    guest.push("text", strv(guest_text.clone()))
+    guest.push("shareId", strv(jstr(share, "id")))
+    let o = std.json.object()
+    o.push("thread", next_thread)
+    o.push("text", strv("Message from guest ${name}, sent by the owner:\n\n${guest_text}"))
+    o.push("guest", guest.finish())
+    .Ok(o.finish())
+}
+
+/// The owner cancelled a queued send, so the agent never got the message. It shows as dismissed,
+/// which the guest can see, instead of sent with no reply ever coming. A share that changed since
+/// the send is left alone.
+pub fn guest_share_after_cancelled_send(
+    thread: std.json.Value,
+    guest_message_id: str,
+    share_id: str,
+    now_ms: i64,
+) -> std.json.Value {
+    let share = match null_share(thread.clone()) {
+        .Some(s) => s,
+        .None => return thread.clone(),
+    }
+    if jstr(share.clone(), "id") != share_id { return thread.clone() }
+    let messages = orchestration_v2.support.get_list(share.clone(), "messages")
+    let found_sent = false
+    for i in 0..messages.len() {
+        if jstr(messages[i].clone(), "id") == guest_message_id {
+            if jstr(messages[i].clone(), "status") == "sent" { found_sent = true }
+        }
+    }
+    if !found_sent { return thread.clone() }
+    let updated: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "id") == guest_message_id {
+            updated.push(set(message, "status", strv("dismissed")))
+        } else {
+            updated.push(message)
+        }
+    }
+    let next_share = set(share, "messages", orchestration_v2.support.list_val(updated))
+    with_share(thread, next_share, now_ms)
+}
+
+/// Guest attribution comes only from `decideGuestMessageSend`; a client cannot claim it.
+pub fn without_guest_attribution(command: std.json.Value) -> std.json.Value {
+    let context = match orchestration_v2.support.get(command.clone(), "context") {
+        .Some(c) => c,
+        .None => return command.clone(),
+    }
+    if orchestration_v2.support.is_null(context.clone()) { return command.clone() }
+    if is_null_or_missing(context.clone(), "guest") { return command.clone() }
+    let next_context = orchestration_v2.support.remove_key(context, "guest")
+    set(command, "context", next_context)
+}

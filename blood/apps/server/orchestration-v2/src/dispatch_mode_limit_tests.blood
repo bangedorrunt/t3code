@@ -1,0 +1,146 @@
+namespace orchestration_v2.dispatch_mode_limit_tests
+
+// Ported from apps/server/src/orchestration-v2/DispatchModeLimit.test.ts: the Orchestrator
+// dispatch cases are reduced to the pure limit/ceiling helpers they exercise.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn modes(runtime: str, interaction: str) -> orchestration_v2.dispatch_mode_limit.DispatchModes {
+    orchestration_v2.dispatch_mode_limit.DispatchModes { runtime_mode: runtime.clone(), interaction_mode: interaction.clone() }
+}
+
+fn ceiling(mode: str) -> orchestration_v2.dispatch_mode_limit.RuntimeModeCeiling {
+    orchestration_v2.dispatch_mode_limit.RuntimeModeCeiling { organization: "Example Corp".clone(), max_runtime_mode: mode.clone() }
+}
+
+test "refuses a limited command on a thread its user raised, and allows it after lowering" {
+    let supervised = modes("approval-required", "default")
+    let raised = modes("full-access", "default")
+    assert orchestration_v2.dispatch_mode_limit.exceeded_dispatch_mode_limit(supervised.clone(), raised.clone()) == .Some("runtime".clone())
+    let lowered = modes("approval-required", "default")
+    assert orchestration_v2.dispatch_mode_limit.exceeded_dispatch_mode_limit(supervised.clone(), lowered).is_none()
+    // Interaction mode above the limit is reported separately.
+    assert orchestration_v2.dispatch_mode_limit.exceeded_dispatch_mode_limit(supervised.clone(), modes("approval-required", "plan")) == .Some("interaction".clone())
+    assert orchestration_v2.dispatch_mode_limit.exceeded_dispatch_mode_limit(modes("full-access", "plan"), modes("full-access", "plan")).is_none()
+}
+
+test "narrows an MCP caller's limit to the ceiling and leaves lower limits unchanged" {
+    let full = modes("full-access", "default")
+    let narrowed = orchestration_v2.dispatch_mode_limit.narrow_to_ceiling(.Some(full.clone()), .Some(ceiling("auto-accept-edits")))
+    match narrowed {
+        .Some(m) => {
+            assert m.runtime_mode == "auto-accept-edits"
+            assert m.interaction_mode == "default"
+        },
+        .None => assert false,
+    }
+    let supervised = modes("approval-required", "plan")
+    match orchestration_v2.dispatch_mode_limit.narrow_to_ceiling(.Some(supervised.clone()), .Some(ceiling("auto-accept-edits"))) {
+        .Some(m) => {
+            assert m.runtime_mode == "approval-required"
+            assert m.interaction_mode == "plan"
+        },
+        .None => assert false,
+    }
+    assert orchestration_v2.dispatch_mode_limit.narrow_to_ceiling(.None, .Some(ceiling("auto-accept-edits"))).is_none()
+    match orchestration_v2.dispatch_mode_limit.narrow_to_ceiling(.Some(full.clone()), .None) {
+        .Some(m) => assert m.runtime_mode == "full-access",
+        .None => assert false,
+    }
+    // A narrowed caller still above the ceiling is refused by the ceiling.
+    let narrowed_limit = match narrowed {
+        .Some(m) => m,
+        .None => full.clone(),
+    }
+    assert orchestration_v2.dispatch_mode_limit.exceeded_dispatch_mode_limit(narrowed_limit, modes("full-access", "default")) == .Some("runtime".clone())
+}
+
+test "refuses the user's own thread and mode changes above the ceiling" {
+    let create_full = parse("{\"type\":\"thread.created\",\"threadId\":\"thread:ceiling-user\",\"payload\":{\"runtimeMode\":\"full-access\"}}")
+    let events: Vec<std.json.Value> = []
+    events.push(create_full)
+    let no_modes: Vec<(str, str)> = []
+    let refusal = orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", events, no_modes)
+    match refusal {
+        .Some(r) => {
+            assert r.thread_id == "thread:ceiling-user"
+            assert r.runtime_mode == "full-access"
+            assert r.refused == "mode"
+        },
+        .None => assert false,
+    }
+    let raise = parse("{\"type\":\"thread.runtime-mode-updated\",\"threadId\":\"thread:ceiling-user\",\"payload\":{\"runtimeMode\":\"auto\"}}")
+    let raise_events: Vec<std.json.Value> = []
+    raise_events.push(raise)
+    let modes_list: Vec<(str, str)> = []
+    modes_list.push(("thread:ceiling-user".clone(), "approval-required".clone()))
+    match orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", raise_events, modes_list.clone()) {
+        .Some(r) => assert r.refused == "mode",
+        .None => assert false,
+    }
+    let raise_to_ceiling = parse("{\"type\":\"thread.runtime-mode-updated\",\"threadId\":\"thread:ceiling-user\",\"payload\":{\"runtimeMode\":\"auto-accept-edits\"}}")
+    let ceiling_events: Vec<std.json.Value> = []
+    ceiling_events.push(raise_to_ceiling)
+    assert orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", ceiling_events, modes_list).is_none()
+}
+
+test "refuses turns on a thread above the ceiling until its mode is lowered" {
+    let raised: Vec<(str, str)> = []
+    raised.push(("thread:ceiling-raised".clone(), "full-access".clone()))
+    let send = parse("{\"type\":\"run.created\",\"threadId\":\"thread:ceiling-raised\",\"payload\":{\"id\":\"run:first\"}}")
+    let send_events: Vec<std.json.Value> = []
+    send_events.push(send.clone())
+    match orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", send_events.clone(), raised.clone()) {
+        .Some(r) => {
+            assert r.refused == "turn"
+            assert r.runtime_mode == "full-access"
+        },
+        .None => assert false,
+    }
+    // Housekeeping commands start no work and stay open.
+    let rename = parse("{\"type\":\"thread.metadata-updated\",\"threadId\":\"thread:ceiling-raised\",\"payload\":{\"title\":\"After\"}}")
+    let rename_events: Vec<std.json.Value> = []
+    rename_events.push(rename.clone())
+    assert orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", rename_events.clone(), raised.clone()).is_none()
+    // Lowering the mode is the way back under the ceiling.
+    let lower = parse("{\"type\":\"thread.runtime-mode-updated\",\"threadId\":\"thread:ceiling-raised\",\"payload\":{\"runtimeMode\":\"approval-required\"}}")
+    let lower_events: Vec<std.json.Value> = []
+    lower_events.push(lower.clone())
+    let lower_then_send: Vec<std.json.Value> = []
+    lower_then_send.push(lower.clone())
+    lower_then_send.push(send.clone())
+    assert orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", lower_events.clone(), raised.clone()).is_none()
+    assert orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", lower_then_send.clone(), raised.clone()).is_none()
+    // A run-attempt event on a thread above the ceiling also counts as a turn.
+    let attempt = parse("{\"type\":\"run-attempt.created\",\"threadId\":\"thread:ceiling-raised\",\"payload\":{\"id\":\"attempt:first\"}}")
+    let attempt_events: Vec<std.json.Value> = []
+    attempt_events.push(attempt)
+    match orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", attempt_events.clone(), raised.clone()) {
+        .Some(r) => assert r.refused == "turn",
+        .None => assert false,
+    }
+    // A thread created in the same batch is judged by its create event, not as an existing thread.
+    let create_supervised = parse("{\"type\":\"thread.created\",\"threadId\":\"thread:new\",\"payload\":{\"runtimeMode\":\"approval-required\"}}")
+    let run_new = parse("{\"type\":\"run.created\",\"threadId\":\"thread:new\",\"payload\":{\"id\":\"run:new\"}}")
+    let create_then_run: Vec<std.json.Value> = []
+    create_then_run.push(create_supervised.clone())
+    create_then_run.push(run_new.clone())
+    let no_modes: Vec<(str, str)> = []
+    assert orchestration_v2.dispatch_mode_limit.runtime_mode_ceiling_refusal("auto-accept-edits", create_then_run.clone(), no_modes.clone()).is_none()
+}
+
+test "threadsStartingWork names only existing threads a planned run belongs to" {
+    let events: Vec<std.json.Value> = []
+    events.push(parse("{\"type\":\"thread.created\",\"threadId\":\"thread:new\",\"payload\":{}}"))
+    events.push(parse("{\"type\":\"run.created\",\"threadId\":\"thread:new\",\"payload\":{}}"))
+    events.push(parse("{\"type\":\"run.created\",\"threadId\":\"thread:existing\",\"payload\":{}}"))
+    events.push(parse("{\"type\":\"run-attempt.created\",\"threadId\":\"thread:existing\",\"payload\":{}}"))
+    events.push(parse("{\"type\":\"run-attempt.created\",\"threadId\":\"thread:other\",\"payload\":{}}"))
+    let starting = orchestration_v2.dispatch_mode_limit.threads_starting_work(events)
+    assert starting.len() == 2u64
+    assert starting.contains("thread:existing".clone())
+    assert starting.contains("thread:other".clone())
+    assert !starting.contains("thread:new".clone())
+}

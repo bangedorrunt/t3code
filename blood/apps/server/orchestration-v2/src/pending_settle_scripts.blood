@@ -1,0 +1,174 @@
+namespace orchestration_v2.pending_settle_scripts
+
+// Port of the in-memory mirror in apps/server/src/orchestration-v2/PendingSettleScripts.ts.
+// The SQLite table, `SqlClient` queries, retry policy, and `Effect.acquireUseRelease` tracking
+// stay with the persistence/effect-runtime slices; this module models the rows as data so the
+// queue/restart semantics (enqueue only when persisted, settle only the matching settlement,
+// keep protecting the worktree while a dequeue fails, track counts) are testable without SQL.
+
+pub struct PendingSettleScripts {
+    pub rows: Vec<(str, str)>,
+    pub queued: std.Map<str, str>,
+    pub counts: std.Map<str, u64>,
+}
+
+/// Loads the mirror as the server does at startup: every persisted row with a parseable
+/// `settled_at` becomes a queued script, ordered by settlement time.
+pub fn PendingSettleScripts.from_rows(rows: Vec<(str, str)>) -> PendingSettleScripts {
+    let normalized: Vec<(str, str)> = []
+    for row in rows.clone() {
+        match orchestration_v2.support.parse_iso(row.1.clone()) {
+            .Some(ms) => normalized.push((row.0.clone(), orchestration_v2.support.format_iso(ms))),
+            .None => {},
+        }
+    }
+    let queued: std.Map<str, str> = std.Map.new<str, str>()
+    for row in normalized.clone() {
+        queued.insert(row.0.clone(), row.1.clone())
+    }
+    PendingSettleScripts {
+        rows: rows.clone(),
+        queued: queued,
+        counts: std.Map.new<str, u64>(),
+    }
+}
+
+pub fn PendingSettleScripts.has(this: PendingSettleScripts, thread_id: str) -> bool {
+    this.counts.contains(thread_id.clone()) || this.queued.contains(thread_id.clone())
+}
+
+/// Whether this settlement's script still waits: another thread's script may have covered it.
+pub fn PendingSettleScripts.is_queued(this: PendingSettleScripts, thread_id: str, settled_at_iso: str) -> bool {
+    match orchestration_v2.support.parse_iso(settled_at_iso.clone()) {
+        .Some(ms) => this.queued.lookup(thread_id.clone()) == .Some(orchestration_v2.support.format_iso(ms)),
+        .None => false,
+    }
+}
+
+pub fn PendingSettleScripts.track_begin(mut this: PendingSettleScripts, thread_id: str) -> () {
+    let current: u64 = match this.counts.lookup(thread_id.clone()) {
+        .Some(count) => count,
+        .None => 0u64,
+    }
+    this.counts.insert(thread_id.clone(), current + 1u64)
+}
+
+pub fn PendingSettleScripts.track_end(mut this: PendingSettleScripts, thread_id: str) -> () {
+    let current: u64 = match this.counts.lookup(thread_id.clone()) {
+        .Some(count) => count,
+        .None => 1u64,
+    }
+    let next: u64 = current - 1u64
+    if next == 0u64 {
+        this.counts.remove(thread_id.clone())
+        return ()
+    }
+    this.counts.insert(thread_id.clone(), next)
+}
+
+/// The settlement's projection write upserted its row.
+pub fn PendingSettleScripts.persist_settlement(mut this: PendingSettleScripts, thread_id: str, settled_at_iso: str) -> () {
+    match orchestration_v2.support.parse_iso(settled_at_iso.clone()) {
+        .None => {},
+        .Some(ms) => {
+            let iso: str = orchestration_v2.support.format_iso(ms)
+            let next: Vec<(str, str)> = []
+            for row in this.rows.clone() {
+                if row.0 == thread_id {
+                    next.push((row.0.clone(), iso.clone()))
+                } else {
+                    next.push(row.clone())
+                }
+            }
+            let found: bool = false
+            for row in next.clone() {
+                if row.0 == thread_id {
+                    found = true
+                }
+            }
+            if !found {
+                next.push((thread_id.clone(), iso.clone()))
+            }
+            this.rows = next
+        },
+    }
+}
+
+/// Unstarted settle scripts ordered by settlement time, mirroring the startup SELECT.
+pub fn PendingSettleScripts.unstarted(this: PendingSettleScripts) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for row in this.rows.clone() {
+        match orchestration_v2.support.parse_iso(row.1.clone()) {
+            .Some(ms) => out.push((row.0.clone(), orchestration_v2.support.format_iso(ms))),
+            .None => {},
+        }
+    }
+    out.sort_by { a, b => {
+        let am: i64 = orchestration_v2.support.parse_iso(a.1.clone()) ?? 0i64
+        let bm: i64 = orchestration_v2.support.parse_iso(b.1.clone()) ?? 0i64
+        if am < bm { return .Less }
+        if am > bm { return .Greater }
+        .Equal
+    } }
+    out
+}
+
+/// Marks the settlement's script queued only if its row is still persisted; a workspace move
+/// deletes the row first, and re-inserting it here would run the script in the folder it moved to.
+pub fn PendingSettleScripts.enqueue(mut this: PendingSettleScripts, thread_id: str, settled_at_iso: str) -> bool {
+    match orchestration_v2.support.parse_iso(settled_at_iso.clone()) {
+        .None => false,
+        .Some(ms) => {
+            let iso: str = orchestration_v2.support.format_iso(ms)
+            let present: bool = false
+            for row in this.rows.clone() {
+                if row.0 == thread_id && row.1 == iso {
+                    present = true
+                }
+            }
+            if !present {
+                return false
+            }
+            this.queued.insert(thread_id.clone(), iso)
+            true
+        },
+    }
+}
+
+/// Clears the queued script once it started or has nothing left to run. `dequeue_ok` is false
+/// when the durable DELETE failed: the mirror keeps protecting the worktree until a later run
+/// settles it. Only the settlement it was queued for is cleared; a later one stays queued.
+pub fn PendingSettleScripts.settle(mut this: PendingSettleScripts, thread_id: str, settled_at_iso: str, dequeue_ok: bool) -> bool {
+    if !dequeue_ok {
+        return false
+    }
+    match orchestration_v2.support.parse_iso(settled_at_iso.clone()) {
+        .None => false,
+        .Some(ms) => {
+            let iso: str = orchestration_v2.support.format_iso(ms)
+            let next: Vec<(str, str)> = []
+            for row in this.rows.clone() {
+                if row.0 == thread_id && row.1 == iso {
+                    // deleted by the DELETE ... WHERE thread_id AND settled_at
+                } else {
+                    next.push(row.clone())
+                }
+            }
+            this.rows = next
+            if this.queued.lookup(thread_id.clone()) == .Some(iso.clone()) {
+                this.queued.remove(thread_id.clone())
+            }
+            true
+        },
+    }
+}
+
+/// Whether the table still queues the thread: a workspace move deletes the row in its own write.
+pub fn PendingSettleScripts.is_persisted(this: PendingSettleScripts, thread_id: str) -> bool {
+    for row in this.rows.clone() {
+        if row.0 == thread_id {
+            return true
+        }
+    }
+    false
+}
