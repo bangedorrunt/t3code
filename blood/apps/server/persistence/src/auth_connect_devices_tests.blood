@@ -1,0 +1,132 @@
+namespace persistence.auth_connect_devices_tests
+
+fn client(label: str) -> std.json.Value {
+    let o = contracts.json_value.Obj.new()
+    contracts.json_value.Obj.set(mut o, "label", contracts.json_value.str_value(label.clone()))
+    contracts.json_value.Obj.set(mut o, "deviceType", contracts.json_value.str_value("desktop"))
+    contracts.json_value.Obj.to_value(o)
+}
+
+fn link_sql(
+    id: str,
+    proof: Option<str>,
+    requires_approval: i64,
+    revoked: Option<str>,
+    consumed: Option<str>,
+    expires_at: str,
+    requested_client: Option<str>,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = ()
+}
+
+test "connect devices trust, refresh, list, remove, and removeAllExcept" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-a".clone(),
+            client: .Some(client("Laptop")),
+            approved_at: "2026-06-20T00:00:00.000Z".clone(),
+        })?
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-b".clone(),
+            client: .None,
+            approved_at: "2026-06-21T00:00:00.000Z".clone(),
+        })?
+        assert persistence.auth_connect_devices.is_trusted(mut db, "thumb-a")?
+        assert !persistence.auth_connect_devices.is_trusted(mut db, "thumb-c")?
+        let listed = persistence.auth_connect_devices.list(mut db)?
+        assert listed.len() == 2
+        assert listed[0].proof_key_thumbprint == "thumb-b"
+        assert listed[0].client is .None
+        assert listed[0].approved_at == "2026-06-21T00:00:00.000Z"
+        assert listed[1].proof_key_thumbprint == "thumb-a"
+        match listed[1].client {
+            .Some(v) => assert persistence.db_util.json_get_str(v, "label") == .Some("Laptop"),
+            .None => assert false,
+        }
+        // Refreshing without a client keeps the previous description.
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-a".clone(),
+            client: .None,
+            approved_at: "2026-06-22T00:00:00.000Z".clone(),
+        })?
+        let refreshed = persistence.auth_connect_devices.list(mut db)?
+        assert refreshed.len() == 2
+        assert refreshed[1].approved_at == "2026-06-20T00:00:00.000Z"
+        match refreshed[1].client {
+            .Some(v) => assert persistence.db_util.json_get_str(v, "label") == .Some("Laptop"),
+            .None => assert false,
+        }
+        assert persistence.auth_connect_devices.remove(mut db, "thumb-b")?
+        assert !persistence.auth_connect_devices.remove(mut db, "thumb-b")?
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-b".clone(),
+            client: .None,
+            approved_at: "2026-06-21T00:00:00.000Z".clone(),
+        })?
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-c".clone(),
+            client: .None,
+            approved_at: "2026-06-21T00:00:00.000Z".clone(),
+        })?
+        assert persistence.auth_connect_devices.remove_all_except(mut db, .Some("thumb-c"))? == 2
+        let remaining = persistence.auth_connect_devices.list(mut db)?
+        assert remaining.len() == 1
+        assert remaining[0].proof_key_thumbprint == "thumb-c"
+        assert persistence.auth_connect_devices.remove_all_except(mut db, .None)? == 1
+        assert persistence.auth_connect_devices.list(mut db)?.len() == 0
+    }
+}
+
+fn insert_link(
+    mut db: bsqlite.Database,
+    id: str,
+    proof: Option<str>,
+    requires_approval: i64,
+    revoked: Option<str>,
+    consumed: Option<str>,
+    expires_at: str,
+    requested_client: Option<str>,
+) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let sql = "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, proof_key_thumbprint, requires_connect_approval, created_at, expires_at, consumed_at, revoked_at, requested_client_json) VALUES (?, ?, 'one-time-token', '[]', 'subject', NULL, ?, ?, '2026-06-01T00:00:00.000Z', ?, ?, ?, ?)"
+    let _ = db.exec_params(sql, [
+        persistence.db_util.text(id.clone()),
+        persistence.db_util.text("cred-${id}"),
+        persistence.db_util.opt_text(proof.clone()),
+        persistence.db_util.int(requires_approval),
+        persistence.db_util.text(expires_at.clone()),
+        persistence.db_util.opt_text(consumed.clone()),
+        persistence.db_util.opt_text(revoked.clone()),
+        persistence.db_util.opt_text(requested_client.clone()),
+    ])?
+}
+
+test "trustFromActiveConnectRequest only trusts live approval-waiting links" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let client_json = persistence.db_util.encode_json(client("Phone"))
+        persistence.auth_connect_devices_tests.insert_link(mut db, "active", .Some("thumb-active"), 1, .None, .None, "2027-01-01T00:00:00.000Z", .Some(client_json.clone()))?
+        persistence.auth_connect_devices_tests.insert_link(mut db, "revoked", .Some("thumb-revoked"), 1, .Some("2026-06-01T00:00:00.000Z"), .None, "2027-01-01T00:00:00.000Z", .Some(client_json.clone()))?
+        persistence.auth_connect_devices_tests.insert_link(mut db, "consumed", .Some("thumb-consumed"), 1, .None, .Some("2026-06-01T00:00:00.000Z"), "2027-01-01T00:00:00.000Z", .Some(client_json.clone()))?
+        persistence.auth_connect_devices_tests.insert_link(mut db, "expired", .Some("thumb-expired"), 1, .None, .None, "2026-06-01T00:00:00.000Z", .Some(client_json.clone()))?
+        persistence.auth_connect_devices_tests.insert_link(mut db, "plain", .Some("thumb-plain"), 0, .None, .None, "2027-01-01T00:00:00.000Z", .Some(client_json.clone()))?
+        persistence.auth_connect_devices_tests.insert_link(mut db, "noproof", .None, 1, .None, .None, "2027-01-01T00:00:00.000Z", .Some(client_json.clone()))?
+        let approved_at = "2026-06-21T00:00:00.000Z"
+        assert persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput { pairing_link_id: "active".clone(), approved_at: approved_at.clone() })?
+        assert persistence.auth_connect_devices.is_trusted(mut db, "thumb-active")?
+        let listed = persistence.auth_connect_devices.list(mut db)?
+        assert listed.len() == 1
+        assert listed[0].approved_at == approved_at
+        match listed[0].client {
+            .Some(v) => assert persistence.db_util.json_get_str(v, "label") == .Some("Phone"),
+            .None => assert false,
+        }
+        assert !persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput { pairing_link_id: "revoked".clone(), approved_at: approved_at.clone() })?
+        assert !persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput { pairing_link_id: "consumed".clone(), approved_at: approved_at.clone() })?
+        assert !persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput { pairing_link_id: "expired".clone(), approved_at: approved_at.clone() })?
+        assert !persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput { pairing_link_id: "plain".clone(), approved_at: approved_at.clone() })?
+        assert !persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput { pairing_link_id: "noproof".clone(), approved_at: approved_at.clone() })?
+    }
+}

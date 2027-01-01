@@ -1,0 +1,274 @@
+namespace persistence.database_maintenance_tests
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-maint-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn seed_legacy(path: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("CREATE TABLE v1_data (value TEXT)")?
+    let _ = db.exec("INSERT INTO v1_data VALUES ('rollback')")?
+    let _ = db.exec("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, deleted_at TEXT)")?
+    let _ = db.exec("CREATE TABLE projection_threads (thread_id TEXT PRIMARY KEY, deleted_at TEXT)")?
+    let _ = db.exec("INSERT INTO projection_projects VALUES ('legacy-project', NULL)")?
+    let _ = db.exec("INSERT INTO projection_threads VALUES ('legacy-thread', NULL), ('deleted-thread', '2026-10-01')")?
+}
+
+fn seed_compact(path: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path.clone())?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("CREATE TABLE retained_data (value TEXT)")?
+    let _ = db.exec("INSERT INTO retained_data VALUES ('keep')")?
+    let _ = db.exec("CREATE TABLE discarded_data (value BLOB)")?
+    let big = persistence.orchestration_event_store_tests.repeat_char("x", 300000u64)
+    let _ = db.exec("INSERT INTO discarded_data VALUES ('${big}')")?
+    let _ = db.exec("DROP TABLE discarded_data")?
+}
+
+test "formats database bytes and clamps offline cache" {
+    assert persistence.database_maintenance.format_database_bytes(0.0) == "0 KiB"
+    assert persistence.database_maintenance.format_database_bytes(512.0) == "1 KiB"
+    assert persistence.database_maintenance.format_database_bytes(1024.0) == "1 KiB"
+    assert persistence.database_maintenance.format_database_bytes(1536.0) == "2 KiB"
+    assert persistence.database_maintenance.format_database_bytes(1048576.0) == "1.0 MiB"
+    assert persistence.database_maintenance.format_database_bytes(1572864.0) == "1.5 MiB"
+    assert persistence.database_maintenance.format_database_bytes(1073741824.0) == "1.00 GiB"
+    // A size just under 1 GiB rounds to 1024.0 MiB, so the GiB unit wins.
+    assert persistence.database_maintenance.format_database_bytes(1073741823.0) == "1.00 GiB"
+    assert persistence.database_maintenance.format_database_bytes(2147483648.0) == "2.00 GiB"
+
+    assert persistence.database_maintenance.offline_cache_kib(0u64) == 65536u64
+    assert persistence.database_maintenance.offline_cache_kib(1073741824u64) == 131072u64
+    assert persistence.database_maintenance.offline_cache_kib(8589934592u64) == 524288u64
+    assert persistence.database_maintenance.offline_cache_kib(1000000000000u64) == 524288u64
+
+    let space = persistence.database_maintenance.MaintenanceError.InsufficientSpace {
+        path: "db.sqlite".clone(),
+        directory: "/data".clone(),
+        needed_bytes: 2147483648i64,
+        free_bytes: 1073741824i64,
+    }
+    assert persistence.database_maintenance.error_message(space) == "Reclaiming needs 2.00 GiB of free disk space in /data. 1.00 GiB is free."
+    let missing_records = persistence.database_maintenance.MaintenanceError.LegacyUnmigrated { projects: 2i64, threads: 3i64 }
+    assert persistence.database_maintenance.error_message(missing_records) == "The current database is missing legacy records. Projects missing: 2. Threads missing: 3. Keep the old database for recovery."
+    let expired = persistence.database_maintenance.MaintenanceError.RepairExpired { path: "db.sqlite".clone() }
+    assert persistence.database_maintenance.error_message(expired) == "The repair request expired. Request a new repair in Settings."
+}
+
+test "inspects and deletes only the database from before 0.1.0" {
+    provide { std.sys.Host } {
+        let dir = persistence.database_maintenance_tests.temp_dir("legacy")?
+        defer persistence.database_maintenance_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let legacy = std.path.join(dir.clone(), "state.sqlite")
+        let current = bsqlite.Database.open_rw(db_path.clone())?
+        defer bsqlite.Database.close(move current)
+        let _ = (try current.exec("CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY)"))?
+        let _ = (try current.exec("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY)"))?
+        let _ = (try current.exec("CREATE TABLE retained_data (value TEXT)"))?
+        let _ = (try current.exec("INSERT INTO retained_data VALUES ('keep')"))?
+
+        let initial = persistence.database_maintenance.inspect(db_path.clone())?
+        assert initial.legacy_database_bytes is .None
+        assert initial.legacy_only_records is .None
+        assert initial.auto_vacuum == 0i64
+        assert initial.database_bytes > 0i64
+
+        persistence.database_maintenance_tests.seed_legacy(legacy.clone())?
+
+        let with_legacy = persistence.database_maintenance.inspect(db_path.clone())?
+        match with_legacy.legacy_database_bytes {
+            .Some(bytes) => assert bytes > 0u64,
+            .None => assert false,
+        }
+        match with_legacy.legacy_only_records {
+            .Some(counts) => {
+                assert counts.projects == 1i64
+                assert counts.threads == 1i64
+            },
+            .None => assert false,
+        }
+
+        let refused: Result<(), persistence.database_maintenance.MaintenanceError> = try {
+            let _ = persistence.database_maintenance.remove_legacy_database(db_path.clone())?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match refused {
+            .Err(.LegacyUnmigrated { projects, threads }) => {
+                assert projects == 1i64
+                assert threads == 1i64
+            },
+            _ => assert false,
+        }
+        assert std.sys.Fs.exists(legacy.clone())?
+
+        let migrated = bsqlite.Database.open_rw(db_path.clone())?
+        defer bsqlite.Database.close(move migrated)
+        let _ = (try migrated.exec("INSERT INTO projection_projects VALUES ('legacy-project')"))?
+        let _ = (try migrated.exec("INSERT INTO orchestration_v2_projection_threads VALUES ('legacy-thread')"))?
+        let after_migrate = persistence.database_maintenance.inspect(db_path.clone())?
+        match after_migrate.legacy_only_records {
+            .Some(counts) => {
+                assert counts.projects == 0i64
+                assert counts.threads == 0i64
+            },
+            .None => assert false,
+        }
+
+        // Same identity follows the resolved file; a byte copy and a directory are different.
+        let original_stat = std.sys.Fs.stat(db_path.clone())?
+        let resolved_path = std.sys.Fs.resolve(db_path.clone())?
+        let resolved_stat = std.sys.Fs.stat(resolved_path.clone())?
+        assert persistence.database_maintenance.same_database(original_stat, resolved_stat)
+        assert !persistence.database_maintenance.same_database(original_stat, std.sys.Fs.stat(dir.clone())?)
+        let copy_path = std.path.join(dir.clone(), "copy.sqlite")
+        let bytes = std.sys.Fs.read(db_path.clone())?
+        let _ = std.sys.Fs.write(copy_path.clone(), bytes)?
+        assert !persistence.database_maintenance.same_database(original_stat, std.sys.Fs.stat(copy_path.clone())?)
+
+        let _ = std.sys.Fs.write("${legacy}-wal", [1u8, 2u8])?
+        let _ = std.sys.Fs.write("${legacy}-shm", [3u8, 4u8])?
+        persistence.database_maintenance.remove_legacy_database(db_path.clone())?
+        assert !(std.sys.Fs.exists(legacy.clone()) ?? false)
+        assert !(std.sys.Fs.exists("${legacy}-wal") ?? false)
+        assert !(std.sys.Fs.exists("${legacy}-shm") ?? false)
+        assert std.sys.Fs.exists(db_path.clone())?
+
+        let retained = bsqlite.Database.open(db_path.clone())?
+        defer bsqlite.Database.close(move retained)
+        let rows = (try retained.query("SELECT value FROM retained_data"))?
+        assert persistence.db_util.row_text(rows, 0u64, 0u64) == .Some("keep")
+        let final = persistence.database_maintenance.inspect(db_path.clone())?
+        assert final.legacy_database_bytes is .None
+    }
+}
+
+test "compacts offline, refuses expired or changed targets, and reports missing paths" {
+    provide { std.sys.Host } {
+        let dir = persistence.database_maintenance_tests.temp_dir("compact")?
+        defer persistence.database_maintenance_tests.remove_dir_quiet(dir.clone())
+        let db_path = std.path.join(dir.clone(), "statev2.sqlite")
+        let missing: Result<persistence.database_maintenance.InspectResult, persistence.database_maintenance.MaintenanceError> = try {
+            let value = persistence.database_maintenance.inspect(std.path.join(dir.clone(), "absent.sqlite"))?
+            .Ok(value)
+        } catch { e => .Err(e) }
+        match missing {
+            .Err(.Missing { .. }) => (),
+            _ => assert false,
+        }
+
+        persistence.database_maintenance_tests.seed_compact(db_path.clone())?
+
+        let target = persistence.database_maintenance.inspect(db_path.clone())?
+        let compact_target = persistence.database_maintenance.CompactTarget { file: target.file, auto_vacuum: target.auto_vacuum }
+        let result = persistence.database_maintenance.compact(db_path.clone(), compact_target, .None, 1000i64)?
+        assert result.after_bytes < result.before_bytes
+        assert result.deleted_event_count == 0i64
+        assert result.deleted_receipt_count == 0i64
+
+        let reopened = bsqlite.Database.open(db_path.clone())?
+        defer bsqlite.Database.close(move reopened)
+        let rows = (try reopened.query("SELECT value FROM retained_data"))?
+        assert persistence.db_util.row_text(rows, 0u64, 0u64) == .Some("keep")
+        let free = (try reopened.query("PRAGMA freelist_count"))?
+        assert persistence.sql_util.cell_i64(free, 0u64, 0u64) == .Some(0i64)
+
+        let fresh = persistence.database_maintenance.inspect(db_path.clone())?
+        let fresh_target = persistence.database_maintenance.CompactTarget { file: fresh.file, auto_vacuum: fresh.auto_vacuum }
+        let expired: Result<persistence.database_maintenance.CompactResult, persistence.database_maintenance.MaintenanceError> = try {
+            let value = persistence.database_maintenance.compact(db_path.clone(), fresh_target, .Some(1000i64), 1000i64 + 5i64 * 60i64 * 1000i64 + 1i64)?
+            .Ok(value)
+        } catch { e => .Err(e) }
+        match expired {
+            .Err(.RepairExpired { .. }) => (),
+            _ => assert false,
+        }
+        let future: Result<persistence.database_maintenance.CompactResult, persistence.database_maintenance.MaintenanceError> = try {
+            let value = persistence.database_maintenance.compact(db_path.clone(), fresh_target, .Some(2000i64), 1000i64)?
+            .Ok(value)
+        } catch { e => .Err(e) }
+        match future {
+            .Err(.RepairExpired { .. }) => (),
+            _ => assert false,
+        }
+        let wrong_mode_target = persistence.database_maintenance.CompactTarget { file: fresh.file, auto_vacuum: 2i64 }
+        let wrong_mode: Result<persistence.database_maintenance.CompactResult, persistence.database_maintenance.MaintenanceError> = try {
+            let value = persistence.database_maintenance.compact(db_path.clone(), wrong_mode_target, .None, 1000i64)?
+            .Ok(value)
+        } catch { e => .Err(e) }
+        match wrong_mode {
+            .Err(.RepairChanged { .. }) => (),
+            _ => assert false,
+        }
+
+        let old_path = "${db_path}.old"
+        std.sys.Fs.rename(db_path.clone(), old_path.clone())?
+        let original_bytes = std.sys.Fs.read(old_path.clone())?
+        let _ = std.sys.Fs.write(db_path.clone(), original_bytes)?
+        let changed: Result<persistence.database_maintenance.CompactResult, persistence.database_maintenance.MaintenanceError> = try {
+            let value = persistence.database_maintenance.compact(db_path.clone(), fresh_target, .None, 1000i64)?
+            .Ok(value)
+        } catch { e => .Err(e) }
+        match changed {
+            .Err(.RepairChanged { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "checks reclaim space where a symlinked database really lives" {
+    provide { std.sys.Host } {
+        let home = persistence.database_maintenance_tests.temp_dir("space-home")?
+        defer persistence.database_maintenance_tests.remove_dir_quiet(home.clone())
+        let data = persistence.database_maintenance_tests.temp_dir("space-data")?
+        defer persistence.database_maintenance_tests.remove_dir_quiet(data.clone())
+        let real_db = std.path.join(data.clone(), "statev2.sqlite")
+        let _ = std.sys.Fs.write(real_db.clone(), [1u8])?
+        let linked = std.path.join(home.clone(), "statev2.sqlite")
+        std.sys.Fs.symlink(real_db.clone(), linked.clone())?
+
+        let live_bytes: u64 = 4503599627370496u64
+        let shortfall: Result<(), persistence.database_maintenance.MaintenanceError> = try {
+            let _ = persistence.database_maintenance.check_reclaim_space(linked.clone(), live_bytes, 0u64, 100000000000000000u64, true, "/tmp".clone())?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match shortfall {
+            .Err(.InsufficientSpace { directory, needed_bytes, free_bytes, .. }) => {
+                assert directory == std.sys.Fs.resolve(data.clone())?
+                assert free_bytes == 0i64
+                assert needed_bytes > 0i64
+            },
+            _ => assert false,
+        }
+        let message = match shortfall {
+            .Err(e) => persistence.database_maintenance.error_message(e),
+            .Ok(_) => "".clone(),
+        }
+        assert std.text.contains(message, std.sys.Fs.resolve(data.clone())?)
+        assert std.text.contains(message, "of free disk space in")
+
+        // Enough room on the database volume, but the separate temp volume is full.
+        let temp_full: Result<(), persistence.database_maintenance.MaintenanceError> = try {
+            let _ = persistence.database_maintenance.check_reclaim_space(linked.clone(), live_bytes, 10000000000000000u64, 0u64, false, "/tmp".clone())?
+            .Ok(())
+        } catch { e => .Err(e) }
+        match temp_full {
+            .Err(.InsufficientSpace { directory, .. }) => assert directory == "/tmp",
+            _ => assert false,
+        }
+        persistence.database_maintenance.check_reclaim_space(linked.clone(), live_bytes, 10000000000000000u64, 0u64, true, "/tmp".clone())?
+    }
+}

@@ -1,0 +1,206 @@
+namespace persistence.provider_session_runtime_tests
+
+fn runtime(thread_id: str, mode: str, status: str, last_seen: str) -> persistence.provider_session_runtime.Runtime {
+    persistence.provider_session_runtime.Runtime {
+        thread_id: thread_id.clone(),
+        provider_name: "codex".clone(),
+        provider_instance_id: .None,
+        adapter_key: "codex".clone(),
+        runtime_mode: mode.clone(),
+        status: status.clone(),
+        last_seen_at: last_seen.clone(),
+        resume_cursor: .None,
+        runtime_payload: .None,
+    }
+}
+
+fn source(instance: str, path: str, size: i64) -> std.json.Value {
+    let o = contracts.json_value.Obj.new()
+    contracts.json_value.Obj.set(mut o, "provider", contracts.json_value.str_value("codex".clone()))
+    contracts.json_value.Obj.set(mut o, "providerInstanceId", contracts.json_value.str_value(instance))
+    contracts.json_value.Obj.set(mut o, "providerSessionId", contracts.json_value.str_value("session-1".clone()))
+    contracts.json_value.Obj.set(mut o, "filePath", contracts.json_value.str_value(path))
+    contracts.json_value.Obj.set(mut o, "size", persistence.db_util.json_i64_value(size))
+    contracts.json_value.Obj.set(mut o, "mtimeMs", std.json.Value.Null)
+    contracts.json_value.Obj.set(mut o, "device", persistence.db_util.json_i64_value(1i64))
+    contracts.json_value.Obj.set(mut o, "inode", contracts.json_value.str_value("123".clone()))
+    contracts.json_value.Obj.set(mut o, "birthtimeMs", std.json.Value.Null)
+    contracts.json_value.Obj.to_value(o)
+}
+
+test "upsert keeps existing row, strips importedTranscripts, and lists ordered" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let payload = contracts.json_value.Obj.new()
+        contracts.json_value.Obj.set(mut payload, "status", contracts.json_value.str_value("ready".clone()))
+        contracts.json_value.Obj.set(mut payload, "importedTranscripts", contracts.json_value.list_from([contracts.json_value.str_value("stale".clone())]))
+        let payload_value = contracts.json_value.Obj.to_value(payload)
+        let first = persistence.provider_session_runtime.Runtime {
+            thread_id: "thread-a".clone(),
+            provider_name: "codex".clone(),
+            provider_instance_id: .Some("instance-1".clone()),
+            adapter_key: "codex".clone(),
+            runtime_mode: "full-access".clone(),
+            status: "running".clone(),
+            last_seen_at: "2026-06-21T00:00:00.000Z".clone(),
+            resume_cursor: .Some(contracts.json_value.str_value("cursor-1".clone())),
+            runtime_payload: .Some(payload_value.clone()),
+        }
+        persistence.provider_session_runtime.upsert(mut db, first)?
+        // A second upsert with the same thread id keeps the original row.
+        let second = persistence.provider_session_runtime.Runtime {
+            thread_id: "thread-a".clone(),
+            provider_name: "claude".clone(),
+            provider_instance_id: .None,
+            adapter_key: "claude".clone(),
+            runtime_mode: "auto".clone(),
+            status: "stopped".clone(),
+            last_seen_at: "2026-06-22T00:00:00.000Z".clone(),
+            resume_cursor: .None,
+            runtime_payload: .None,
+        }
+        persistence.provider_session_runtime.upsert(mut db, second)?
+        persistence.provider_session_runtime.upsert(mut db, runtime("thread-b", "approval-required", "starting", "2026-06-20T00:00:00.000Z"))?
+        let listed = persistence.provider_session_runtime.list(mut db)?
+        assert listed.len() == 2
+        assert listed[0].thread_id == "thread-b"
+        assert listed[1].thread_id == "thread-a"
+        assert listed[1].provider_name == "codex"
+        assert listed[1].runtime_mode == "full-access"
+        assert listed[1].status == "running"
+        assert listed[1].provider_instance_id == .Some("instance-1")
+        match listed[1].resume_cursor {
+            .Some(v) => assert v.as_str() == .Some("cursor-1"),
+            .None => assert false,
+        }
+        match listed[1].runtime_payload {
+            .Some(v) => {
+                assert persistence.db_util.json_get_str(v.clone(), "status") == .Some("ready")
+                assert persistence.db_util.json_get(v, "importedTranscripts") is .None
+            },
+            .None => assert false,
+        }
+        assert listed[0].resume_cursor is .None
+        assert listed[0].runtime_payload is .None
+    }
+}
+
+test "recordImportedTranscript dedupes, appends, and normalizes payloads" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        // Missing row is a no-op.
+        persistence.provider_session_runtime.record_imported_transcript(mut db, persistence.provider_session_runtime.RecordImportedTranscriptInput {
+            thread_id: "missing".clone(),
+            source: source("instance-1", "/tmp/a.jsonl", 10i64),
+        })?
+        persistence.provider_session_runtime.upsert(mut db, runtime("thread-a", "full-access", "running", "2026-06-21T00:00:00.000Z"))?
+        let first = source("instance-1", "/tmp/a.jsonl", 10i64)
+        persistence.provider_session_runtime.record_imported_transcript(mut db, persistence.provider_session_runtime.RecordImportedTranscriptInput {
+            thread_id: "thread-a".clone(),
+            source: first.clone(),
+        })?
+        let second = source("instance-1", "/tmp/b.jsonl", 20i64)
+        persistence.provider_session_runtime.record_imported_transcript(mut db, persistence.provider_session_runtime.RecordImportedTranscriptInput {
+            thread_id: "thread-a".clone(),
+            source: second.clone(),
+        })?
+        // Same providerInstanceId and filePath replaces the earlier record.
+        let updated = source("instance-1", "/tmp/a.jsonl", 30i64)
+        persistence.provider_session_runtime.record_imported_transcript(mut db, persistence.provider_session_runtime.RecordImportedTranscriptInput {
+            thread_id: "thread-a".clone(),
+            source: updated.clone(),
+        })?
+        let listed = persistence.provider_session_runtime.list(mut db)?
+        match listed[0].runtime_payload {
+            .Some(v) => match persistence.db_util.json_get(v, "importedTranscripts") {
+                .Some(arr) => match persistence.db_util.json_list_items(arr) {
+                    .Some(items) => {
+                        assert items.len() == 2
+                        assert persistence.db_util.json_get_i64(items[0].clone(), "size") == .Some(20i64)
+                        assert persistence.db_util.json_get_i64(items[1].clone(), "size") == .Some(30i64)
+                    },
+                    .None => assert false,
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        // A non-object payload is replaced with a fresh object carrying the transcript.
+        let _ = (try db.exec_params("UPDATE provider_session_runtime SET runtime_payload_json = ? WHERE thread_id = ?", [
+            persistence.db_util.text("not-json".clone()),
+            persistence.db_util.text("thread-a".clone()),
+        ]))?
+        persistence.provider_session_runtime.record_imported_transcript(mut db, persistence.provider_session_runtime.RecordImportedTranscriptInput {
+            thread_id: "thread-a".clone(),
+            source: first.clone(),
+        })?
+        let listed_again = persistence.provider_session_runtime.list(mut db)?
+        match listed_again[0].runtime_payload {
+            .Some(v) => match persistence.db_util.json_get(v, "importedTranscripts") {
+                .Some(arr) => {
+                    let items = persistence.db_util.json_list_items(arr) ?? []
+                    assert items.len() == 1
+                },
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        // Invalid sources fail before touching the row.
+        let rejected = try {
+            persistence.provider_session_runtime.record_imported_transcript(mut db, persistence.provider_session_runtime.RecordImportedTranscriptInput {
+                thread_id: "thread-a".clone(),
+                source: contracts.json_value.str_value("bad".clone()),
+            })?
+            false
+        } catch { e => true }
+        assert rejected
+    }
+}
+
+test "list skips undecodable rows and SQL errors correlate by thread" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let _ = (try db.exec_params(
+            "INSERT INTO provider_session_runtime (thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                persistence.db_util.text("thread-invalid".clone()),
+                persistence.db_util.text("codex".clone()),
+                persistence.db_util.null(),
+                persistence.db_util.text("codex".clone()),
+                persistence.db_util.text("invalid-runtime-mode".clone()),
+                persistence.db_util.text("running".clone()),
+                persistence.db_util.text("2026-06-20T00:00:00.000Z".clone()),
+                persistence.db_util.null(),
+                persistence.db_util.text("{\"secret\":\"runtime-payload-secret-sentinel\"}".clone()),
+            ],
+        ))?
+        persistence.provider_session_runtime.upsert(mut db, runtime("thread-valid", "full-access", "running", "2026-06-20T00:00:00.000Z"))?
+        let listed = persistence.provider_session_runtime.list(mut db)?
+        assert listed.len() == 1
+        assert listed[0].thread_id == "thread-valid"
+        let _ = (try db.exec("DROP TABLE provider_session_runtime"))?
+        let failure: Option<persistence.errors.StoreError> = try {
+            persistence.provider_session_runtime.upsert(mut db, runtime("thread-valid", "full-access", "running", "2026-06-20T00:00:00.000Z"))?
+            .None
+        } catch { e => .Some(e) }
+        match failure {
+            .Some(e) => {
+                assert persistence.errors.store_error_message(e) == "SQL error in ProviderSessionRuntimeRepository.upsert:query"
+                match e {
+                    .Sql { error } => match error.correlation {
+                        .Some(c) => match c {
+                            .Thread { thread_id } => assert thread_id == "thread-valid",
+                            _ => assert false,
+                        },
+                        .None => assert false,
+                    },
+                    _ => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}

@@ -1,0 +1,346 @@
+namespace persistence.provider_session_runtime
+
+pub struct Runtime {
+    pub thread_id: str
+    pub provider_name: str
+    pub provider_instance_id: Option<str>
+    pub adapter_key: str
+    pub runtime_mode: str
+    pub status: str
+    pub last_seen_at: str
+    pub resume_cursor: Option<std.json.Value>
+    pub runtime_payload: Option<std.json.Value>
+}
+
+pub struct RecordImportedTranscriptInput {
+    pub thread_id: str
+    pub source: std.json.Value
+}
+
+fn is_runtime_mode(value: str) -> bool {
+    value == "approval-required" || value == "auto-accept-edits" || value == "auto" || value == "full-access"
+}
+
+fn is_status(value: str) -> bool {
+    value == "starting" || value == "running" || value == "stopped" || value == "error"
+}
+
+fn decode_error(operation: str, issue: str, correlation: Option<persistence.errors.Correlation>) -> persistence.errors.StoreError {
+    persistence.errors.store_decode_error(operation, issue, correlation)
+}
+
+fn validate_runtime(runtime: persistence.provider_session_runtime.Runtime) -> Result<(), persistence.errors.StoreError> {
+    let op = "ProviderSessionRuntimeRepository.upsert:encodeRequest"
+    let correlation = persistence.errors.Correlation.Thread { thread_id: runtime.thread_id.clone() }
+    if runtime.thread_id.trim().len == 0u64 {
+        return .Err(persistence.provider_session_runtime.decode_error(op.clone(), "InvalidValue".clone(), .Some(correlation)))
+    }
+    match runtime.provider_instance_id {
+        .Some(v) => if v.trim().len == 0u64 {
+            return .Err(persistence.provider_session_runtime.decode_error(op.clone(), "InvalidValue".clone(), .Some(correlation)))
+        },
+        .None => (),
+    }
+    if !persistence.provider_session_runtime.is_runtime_mode(runtime.runtime_mode.clone()) {
+        return .Err(persistence.provider_session_runtime.decode_error(op.clone(), "InvalidLiteral".clone(), .Some(correlation)))
+    }
+    if !persistence.provider_session_runtime.is_status(runtime.status.clone()) {
+        return .Err(persistence.provider_session_runtime.decode_error(op.clone(), "InvalidLiteral".clone(), .Some(correlation)))
+    }
+    .Ok(())
+}
+
+fn encode_optional_json(value: Option<std.json.Value>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(persistence.db_util.encode_json(v)),
+        .None => .None,
+    }
+}
+
+fn decode_optional_json(raw: Option<str>) -> Option<Option<std.json.Value>> {
+    match raw {
+        .None => .Some(.None),
+        .Some(text) => match persistence.db_util.parse_json(text) {
+            .Some(v) => .Some(.Some(v)),
+            .None => .None,
+        },
+    }
+}
+
+fn is_json_number(v: std.json.Value) -> bool {
+    match v {
+        .Number { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_nullable_number(v: Option<std.json.Value>) -> bool {
+    match v {
+        .None => false,
+        .Some(inner) => match inner {
+            .Null => true,
+            .Number { .. } => true,
+            _ => false,
+        },
+    }
+}
+
+fn is_nullable_inode(v: Option<std.json.Value>) -> bool {
+    match v {
+        .None => false,
+        .Some(inner) => match inner {
+            .Null => true,
+            .Str { .. } => true,
+            .Number { .. } => true,
+            _ => false,
+        },
+    }
+}
+
+fn validate_source(source: std.json.Value) -> bool {
+    if !persistence.db_util.is_json_object(source) {
+        return false
+    }
+    let provider = persistence.db_util.json_get_str(source.clone(), "provider") ?? ""
+    if provider != "claudeAgent" && provider != "codex" && provider != "pi" {
+        return false
+    }
+    let instance_id = persistence.db_util.json_get_str(source.clone(), "providerInstanceId") ?? ""
+    if instance_id.trim().len == 0u64 {
+        return false
+    }
+    let session_id = persistence.db_util.json_get_str(source.clone(), "providerSessionId") ?? ""
+    if session_id.trim().len == 0u64 {
+        return false
+    }
+    let file_path = persistence.db_util.json_get_str(source.clone(), "filePath") ?? ""
+    if file_path.trim().len == 0u64 {
+        return false
+    }
+    match persistence.db_util.json_get(source.clone(), "size") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => if n < 0i64 { return false },
+            .None => return false,
+        },
+        .None => return false,
+    }
+    if !persistence.provider_session_runtime.is_nullable_number(persistence.db_util.json_get(source.clone(), "mtimeMs")) {
+        return false
+    }
+    match persistence.db_util.json_get(source.clone(), "device") {
+        .Some(v) => if !persistence.provider_session_runtime.is_json_number(v) { return false },
+        .None => return false,
+    }
+    if !persistence.provider_session_runtime.is_nullable_inode(persistence.db_util.json_get(source.clone(), "inode")) {
+        return false
+    }
+    if !persistence.provider_session_runtime.is_nullable_number(persistence.db_util.json_get(source.clone(), "birthtimeMs")) {
+        return false
+    }
+    true
+}
+
+fn field_value(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match persistence.db_util.json_get(obj, key) {
+        .Some(v) => match v {
+            .Null => .None,
+            _ => .Some(v),
+        },
+        .None => .None,
+    }
+}
+
+fn field_equals(left: std.json.Value, right: std.json.Value, key: str) -> bool {
+    match persistence.provider_session_runtime.field_value(left, key) {
+        .None => match persistence.provider_session_runtime.field_value(right, key) {
+            .None => true,
+            .Some(_) => false,
+        },
+        .Some(a) => match persistence.provider_session_runtime.field_value(right, key) {
+            .None => false,
+            .Some(b) => contracts.schema_runtime.same_json_value(a, b),
+        },
+    }
+}
+
+pub fn upsert(
+    mut db: bsqlite.Database,
+    runtime: persistence.provider_session_runtime.Runtime,
+) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    persistence.provider_session_runtime.validate_runtime(runtime.clone())?
+    let correlation = persistence.errors.Correlation.Thread { thread_id: runtime.thread_id.clone() }
+    let cursor_text = persistence.provider_session_runtime.encode_optional_json(runtime.resume_cursor.clone())
+    let payload_text: Option<str> = match runtime.runtime_payload.clone() {
+        .Some(v) => match v {
+            .Object { .. } => .Some(persistence.db_util.encode_json(contracts.json_value.remove_key(v, "importedTranscripts"))),
+            _ => .Some(persistence.db_util.encode_json(v)),
+        },
+        .None => .None,
+    }
+    let sql = "INSERT INTO provider_session_runtime (thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (thread_id) DO NOTHING"
+    let result: Result<(), bsqlite.Error> = try {
+        let _ = db.exec_params(sql, [
+            persistence.db_util.text(runtime.thread_id.clone()),
+            persistence.db_util.text(runtime.provider_name.clone()),
+            persistence.db_util.opt_text(runtime.provider_instance_id.clone()),
+            persistence.db_util.text(runtime.adapter_key.clone()),
+            persistence.db_util.text(runtime.runtime_mode.clone()),
+            persistence.db_util.text(runtime.status.clone()),
+            persistence.db_util.text(runtime.last_seen_at.clone()),
+            persistence.db_util.opt_text(cursor_text.clone()),
+            persistence.db_util.opt_text(payload_text.clone()),
+        ])?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match result {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_detail("ProviderSessionRuntimeRepository.upsert:query", .None, .Some(correlation)),
+    }
+}
+
+pub fn record_imported_transcript(
+    mut db: bsqlite.Database,
+    input: persistence.provider_session_runtime.RecordImportedTranscriptInput,
+) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let encode_op = "ProviderSessionRuntimeRepository.recordImportedTranscript:encodeRequest"
+    let query_op = "ProviderSessionRuntimeRepository.recordImportedTranscript:query"
+    let correlation = persistence.errors.Correlation.Thread { thread_id: input.thread_id.clone() }
+    if input.thread_id.trim().len == 0u64 {
+        fail persistence.errors.store_decode_error(encode_op, "InvalidValue", .Some(correlation))
+    }
+    if !persistence.provider_session_runtime.validate_source(input.source.clone()) {
+        fail persistence.errors.store_decode_error(encode_op, "InvalidType", .Some(correlation))
+    }
+    let select_result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(
+        "SELECT runtime_payload_json FROM provider_session_runtime WHERE thread_id = ?",
+        [persistence.db_util.text(input.thread_id.clone())],
+    )
+    let rows = match select_result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.errors.store_sql_detail(query_op, .None, .Some(correlation.clone())),
+    }
+    if rows.len() == 0u64 {
+        return ()
+    }
+    let raw_payload: Option<str> = if persistence.db_util.row_is_null(rows, 0u64, 0u64) {
+        .None
+    } else {
+        persistence.db_util.row_text(rows, 0u64, 0u64)
+    }
+    let payload: std.json.Value = match raw_payload {
+        .Some(text) => match persistence.db_util.parse_json(text) {
+            .Some(v) => if persistence.db_util.is_json_object(v.clone()) { v } else { contracts.json_value.Obj.to_value(contracts.json_value.Obj.new()) },
+            .None => contracts.json_value.Obj.to_value(contracts.json_value.Obj.new()),
+        },
+        .None => contracts.json_value.Obj.to_value(contracts.json_value.Obj.new()),
+    }
+    let existing: Vec<std.json.Value> = match persistence.db_util.json_get(payload.clone(), "importedTranscripts") {
+        .Some(v) => persistence.db_util.json_list_items(v) ?? [],
+        .None => [],
+    }
+    let next: Vec<std.json.Value> = []
+    for item in existing {
+        if persistence.db_util.is_json_object(item.clone()) {
+            let same_instance = persistence.provider_session_runtime.field_equals(item.clone(), input.source.clone(), "providerInstanceId")
+            let same_file = persistence.provider_session_runtime.field_equals(item.clone(), input.source.clone(), "filePath")
+            if !(same_instance && same_file) {
+                next.push(item.clone())
+            }
+        }
+    }
+    next.push(input.source.clone())
+    let updated = contracts.json_value.set_key(payload, "importedTranscripts", contracts.json_value.list_from(next))
+    let updated_text = persistence.db_util.encode_json(updated)
+    let update_result: Result<(), bsqlite.Error> = try {
+        let _ = db.exec_params(
+            "UPDATE provider_session_runtime SET runtime_payload_json = ? WHERE thread_id = ?",
+            [persistence.db_util.text(updated_text.clone()), persistence.db_util.text(input.thread_id.clone())],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match update_result {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_detail(query_op, .None, .Some(correlation)),
+    }
+}
+
+fn decode_row(rows: bsqlite.RowSet, row: u64) -> Option<persistence.provider_session_runtime.Runtime> {
+    let thread_id = match persistence.db_util.row_text(rows, row, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if thread_id.trim().len == 0u64 {
+        return .None
+    }
+    let provider_name = match persistence.db_util.row_text(rows, row, 1u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let provider_instance_id: Option<str> = if persistence.db_util.row_is_null(rows, row, 2u64) {
+        .None
+    } else {
+        match persistence.db_util.row_text(rows, row, 2u64) {
+            .Some(v) => if v.trim().len == 0u64 { return .None } else { .Some(v) },
+            .None => return .None,
+        }
+    }
+    let adapter_key = match persistence.db_util.row_text(rows, row, 3u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let runtime_mode = match persistence.db_util.row_text(rows, row, 4u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !persistence.provider_session_runtime.is_runtime_mode(runtime_mode.clone()) {
+        return .None
+    }
+    let status = match persistence.db_util.row_text(rows, row, 5u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !persistence.provider_session_runtime.is_status(status.clone()) {
+        return .None
+    }
+    let last_seen_at = match persistence.db_util.row_text(rows, row, 6u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let raw_cursor: Option<str> = if persistence.db_util.row_is_null(rows, row, 7u64) { .None } else { persistence.db_util.row_text(rows, row, 7u64) }
+    let resume_cursor = match persistence.provider_session_runtime.decode_optional_json(raw_cursor) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let raw_payload: Option<str> = if persistence.db_util.row_is_null(rows, row, 8u64) { .None } else { persistence.db_util.row_text(rows, row, 8u64) }
+    let runtime_payload = match persistence.provider_session_runtime.decode_optional_json(raw_payload) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(Runtime {
+        thread_id,
+        provider_name,
+        provider_instance_id,
+        adapter_key,
+        runtime_mode,
+        status,
+        last_seen_at,
+        resume_cursor,
+        runtime_payload,
+    })
+}
+
+pub fn list(mut db: bsqlite.Database) -> Vec<persistence.provider_session_runtime.Runtime> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query("SELECT thread_id, provider_name, provider_instance_id, adapter_key, runtime_mode, status, last_seen_at, resume_cursor_json, runtime_payload_json FROM provider_session_runtime ORDER BY last_seen_at ASC, thread_id ASC")
+    let rows = match result {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.errors.store_sql_detail("ProviderSessionRuntimeRepository.list:query", .None, .None),
+    }
+    let out: Vec<persistence.provider_session_runtime.Runtime> = []
+    for i in 0..rows.len() {
+        match persistence.provider_session_runtime.decode_row(rows, i) {
+            .Some(runtime) => out.push(runtime),
+            .None => (),
+        }
+    }
+    out
+}

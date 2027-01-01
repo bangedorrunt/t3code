@@ -1,0 +1,136 @@
+namespace persistence.auth_connect_devices
+
+pub struct AuthConnectDeviceRecord {
+    pub proof_key_thumbprint: str
+    pub client: Option<std.json.Value>
+    pub approved_at: str
+}
+
+pub struct TrustInput {
+    pub proof_key_thumbprint: str
+    pub client: Option<std.json.Value>
+    pub approved_at: str
+}
+
+pub struct TrustFromActiveConnectRequestInput {
+    pub pairing_link_id: str
+    pub approved_at: str
+}
+
+fn op_error(operation: str, e: bsqlite.Error, db: bsqlite.Database) -> persistence.errors.StoreError {
+    persistence.errors.store_sql_detail(operation, .None, .None)
+}
+
+fn encode_client(client: Option<std.json.Value>) -> Result<Option<str>, persistence.errors.StoreError> {
+    match client {
+        .None => .Ok(.None),
+        .Some(value) => {
+            let decoded = match (try contracts.schema_runtime.decode_named("auth.AuthClientMetadata", value)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(persistence.errors.store_sql_detail("AuthConnectDeviceRepository.encodeClient", .None, .None)),
+            }
+            let encoded = match (try contracts.schema_runtime.encode_named("auth.AuthClientMetadata", decoded)) {
+                .Ok(v) => v,
+                .Err(_) => return .Err(persistence.errors.store_sql_detail("AuthConnectDeviceRepository.encodeClient", .None, .None)),
+            }
+            .Ok(.Some(persistence.db_util.encode_json(encoded)))
+        },
+    }
+}
+
+/// Adds the key, or refreshes how an already trusted key describes itself.
+pub fn trust(mut db: bsqlite.Database, input: TrustInput) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let client_json = match persistence.auth_connect_devices.encode_client(input.client.clone())? {
+        .Some(v) => persistence.db_util.text(v),
+        .None => persistence.db_util.null(),
+    }
+    match (try db.exec_params(
+        "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at) VALUES (?, ?, ?) ON CONFLICT (proof_key_thumbprint) DO UPDATE SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json)",
+        [persistence.db_util.text(input.proof_key_thumbprint.clone()), client_json, persistence.db_util.text(input.approved_at.clone())],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.auth_connect_devices.op_error("AuthConnectDeviceRepository.trust", e, db),
+    }
+}
+
+/// Atomically trusts the device key only if its approval-waiting pairing link is still active.
+pub fn trust_from_active_connect_request(mut db: bsqlite.Database, input: TrustFromActiveConnectRequestInput) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let sql = "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at) SELECT proof_key_thumbprint, requested_client_json, ? FROM auth_pairing_links WHERE id = ? AND requires_connect_approval = 1 AND proof_key_thumbprint IS NOT NULL AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? ON CONFLICT (proof_key_thumbprint) DO UPDATE SET client_json = COALESCE(excluded.client_json, auth_connect_devices.client_json) RETURNING proof_key_thumbprint"
+    match (try db.returning_params(sql, [persistence.db_util.text(input.approved_at.clone()), persistence.db_util.text(input.pairing_link_id.clone()), persistence.db_util.text(input.approved_at.clone())])) {
+        .Ok(rows) => rows.len() > 0,
+        .Err(e) => fail persistence.auth_connect_devices.op_error("AuthConnectDeviceRepository.trustFromActiveConnectRequest", e, db),
+    }
+}
+
+pub fn is_trusted(mut db: bsqlite.Database, proof_key_thumbprint: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.query_params(
+        "SELECT proof_key_thumbprint FROM auth_connect_devices WHERE proof_key_thumbprint = ?",
+        [persistence.db_util.text(proof_key_thumbprint.clone())],
+    )) {
+        .Ok(rows) => rows.len() > 0,
+        .Err(e) => fail persistence.auth_connect_devices.op_error("AuthConnectDeviceRepository.isTrusted", e, db),
+    }
+}
+
+fn decode_client(text: Option<str>) -> Result<Option<std.json.Value>, persistence.errors.StoreError> {
+    match text {
+        .None => .Ok(.None),
+        .Some(raw) => {
+            let parsed = match persistence.db_util.parse_json(raw) {
+                .Some(v) => v,
+                .None => return .Err(persistence.errors.store_sql_detail("AuthConnectDeviceRepository.list", .None, .None)),
+            }
+            match (try contracts.schema_runtime.decode_named("auth.AuthClientMetadata", parsed)) {
+                .Ok(v) => .Ok(.Some(v)),
+                .Err(_) => .Err(persistence.errors.store_sql_detail("AuthConnectDeviceRepository.list", .None, .None)),
+            }
+        },
+    }
+}
+
+pub fn list(mut db: bsqlite.Database) -> Vec<AuthConnectDeviceRecord> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows: Result<bsqlite.RowSet, bsqlite.Error> = try db.query("SELECT proof_key_thumbprint, client_json, approved_at FROM auth_connect_devices ORDER BY approved_at DESC, proof_key_thumbprint")
+    let set = match rows {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.auth_connect_devices.op_error("AuthConnectDeviceRepository.list", e, db),
+    }
+    let out: Vec<AuthConnectDeviceRecord> = []
+    for i in 0..set.len() {
+        let proof = match persistence.db_util.row_text(set, i, 0) {
+            .Some(v) => v,
+            .None => fail persistence.errors.store_sql_detail("AuthConnectDeviceRepository.list", .None, .None),
+        }
+        let client_text: Option<str> = if persistence.db_util.row_is_null(set, i, 1) {
+            .None
+        } else {
+            persistence.db_util.row_text(set, i, 1)
+        }
+        let client = persistence.auth_connect_devices.decode_client(client_text)?
+        let approved_at = match persistence.db_util.row_text(set, i, 2) {
+            .Some(v) => v,
+            .None => fail persistence.errors.store_sql_detail("AuthConnectDeviceRepository.list", .None, .None),
+        }
+        out.push(AuthConnectDeviceRecord { proof_key_thumbprint: proof, client, approved_at })
+    }
+    out
+}
+
+pub fn remove(mut db: bsqlite.Database, proof_key_thumbprint: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.returning_params(
+        "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ? RETURNING proof_key_thumbprint",
+        [persistence.db_util.text(proof_key_thumbprint.clone())],
+    )) {
+        .Ok(rows) => rows.len() > 0,
+        .Err(e) => fail persistence.auth_connect_devices.op_error("AuthConnectDeviceRepository.remove", e, db),
+    }
+}
+
+pub fn remove_all_except(mut db: bsqlite.Database, keep_proof_key_thumbprint: Option<str>) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.returning_params(
+        "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint IS NOT ? RETURNING proof_key_thumbprint",
+        [persistence.db_util.opt_text(keep_proof_key_thumbprint.clone())],
+    )) {
+        .Ok(rows) => rows.len(),
+        .Err(e) => fail persistence.auth_connect_devices.op_error("AuthConnectDeviceRepository.removeAllExcept", e, db),
+    }
+}
