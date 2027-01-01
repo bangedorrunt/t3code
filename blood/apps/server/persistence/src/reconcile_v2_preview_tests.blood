@@ -1,0 +1,97 @@
+namespace persistence.reconcile_v2_preview_tests
+
+fn exec(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(sql)?
+}
+
+test "upgrades a published preview without replaying V2 or losing import progress" {
+    provide { std.sys.Host } {
+        let db = match (try bsqlite.Database.open_memory_rw()) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        defer bsqlite.Database.close(move db)
+        // Seed a published preview: V1 head 52, OrchestrationV2 ran as migration 53.
+        let _ = persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions { to_migration_inclusive: .Some(52u64) })?
+        persistence.migration_runner.apply_migration(mut db, 55u64)?
+        let _ = (try db.exec_params(
+            "INSERT INTO orchestration_v2_legacy_imports (thread_id, source_updated_at, shell_imported_at, transcript_imported_at, imported_message_count) VALUES (?, ?, ?, ?, ?)",
+            [
+                persistence.db_util.text("preview-thread".clone()),
+                persistence.db_util.text("2026-09-15".clone()),
+                persistence.db_util.text("2026-09-15".clone()),
+                persistence.db_util.text("2026-09-16".clone()),
+                persistence.db_util.int(42i64),
+            ],
+        ))?
+        let _ = (try db.exec("UPDATE effect_sql_migrations SET migration_id = 53, name = 'OrchestrationV2', created_at = '2026-09-15 00:00:00' WHERE migration_id = 55"))?
+        let outcome = persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions {})?
+        let expected_ids: Vec<u64> = []
+        for entry in persistence.migrations_data.MIGRATION_MANIFEST {
+            if entry.id >= 53u64 && entry.id != 55u64 {
+                expected_ids.push(entry.id)
+            }
+        }
+        assert outcome.executed.len() == expected_ids.len()
+        for i in 0..expected_ids.len() {
+            assert outcome.executed[i].id == expected_ids[i]
+        }
+        let second = persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions {})?
+        assert second.executed.len() == 0
+        let imports = (try db.query("SELECT thread_id, imported_message_count FROM orchestration_v2_legacy_imports"))?
+        assert imports.len() == 1u64
+        assert persistence.db_util.row_text(imports, 0u64, 0u64) == .Some("preview-thread")
+        assert persistence.db_util.row_i64(imports, 0u64, 1u64) == .Some(42i64)
+        let history = (try db.query("SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id"))?
+        assert history.len() == persistence.migrations_data.MIGRATION_MANIFEST.len()
+        for i in 0..history.len() {
+            let id = persistence.db_util.row_i64(history, i, 0u64) ?? 0i64
+            let name = persistence.db_util.row_text(history, i, 1u64) ?? ""
+            let entry = persistence.migrations_data.MIGRATION_MANIFEST[i]
+            assert id.to_u64() == entry.id
+            assert name == entry.name
+        }
+        let created = (try db.query("SELECT created_at FROM effect_sql_migrations WHERE migration_id = 55"))?
+        assert persistence.db_util.row_text(created, 0u64, 0u64) == .Some("2026-09-15 00:00:00")
+        let _ = (try db.exec("INSERT INTO pull_request_files_viewed (provider, host, repository, number, viewer, path, revision, viewed_at) VALUES ('github', 'github.com', 'owner/repo', 1, 'viewer', 'file.ts', 'revision', '2026-09-17')"))?
+        let viewed = (try db.query("SELECT COUNT(*) FROM pull_request_files_viewed"))?
+        assert persistence.sql_util.cell_i64(viewed, 0u64, 0u64) == .Some(1i64)
+    }
+}
+
+test "upgrades preview migration 54 with index cleanup" {
+    provide { std.sys.Host } {
+        let db = match (try bsqlite.Database.open_memory_rw()) {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        defer bsqlite.Database.close(move db)
+        let _ = persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions { to_migration_inclusive: .Some(52u64) })?
+        persistence.migration_runner.apply_migration(mut db, 53u64)?
+        persistence.migration_runner.apply_migration(mut db, 55u64)?
+        persistence.migration_runner.apply_migration(mut db, 56u64)?
+        let _ = (try db.exec("UPDATE effect_sql_migrations SET migration_id = 54 WHERE migration_id = 55 AND name = 'OrchestrationV2'"))?
+        let _ = (try db.exec("UPDATE effect_sql_migrations SET migration_id = 55 WHERE migration_id = 56 AND name = 'RemoveRedundantProjectionIndexes'"))?
+        let outcome = persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions {})?
+        assert outcome.executed.len() > 0u64
+        let second = persistence.migration_runner.run_migrations(mut db, persistence.migration_runner.RunOptions {})?
+        assert second.executed.len() == 0
+        let history = (try db.query("SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id"))?
+        assert history.len() == persistence.migrations_data.MIGRATION_MANIFEST.len()
+        for i in 0..history.len() {
+            let id = persistence.db_util.row_i64(history, i, 0u64) ?? 0i64
+            let name = persistence.db_util.row_text(history, i, 1u64) ?? ""
+            let entry = persistence.migrations_data.MIGRATION_MANIFEST[i]
+            assert id.to_u64() == entry.id
+            assert name == entry.name
+        }
+        let columns = (try db.query("PRAGMA table_info(projection_threads)"))?
+        let found = false
+        for i in 0..columns.len() {
+            if persistence.db_util.row_text(columns, i, 1u64) == .Some("auto_settle_disabled_at") {
+                found = true
+            }
+        }
+        assert found
+    }
+}

@@ -1,0 +1,372 @@
+namespace persistence.auth_pairing_links_tests
+
+fn link(
+    id: str,
+    credential: str,
+    scopes: Vec<str>,
+    subject: str,
+    proof: Option<str>,
+    requires_approval: bool,
+    created: str,
+    expires: str,
+) -> persistence.auth_pairing_links.CreateAuthPairingLinkInput {
+    persistence.auth_pairing_links.CreateAuthPairingLinkInput {
+        id: id.clone(),
+        credential: credential.clone(),
+        method: "one-time-token".clone(),
+        scopes: scopes.clone(),
+        subject: subject.clone(),
+        label: .None,
+        proof_key_thumbprint: proof.clone(),
+        requires_connect_approval: requires_approval,
+        created_at: created.clone(),
+        expires_at: expires.clone(),
+    }
+}
+
+fn client(label: str) -> std.json.Value {
+    let o = contracts.json_value.Obj.new()
+    contracts.json_value.Obj.set(mut o, "label", contracts.json_value.str_value(label.clone()))
+    contracts.json_value.Obj.set(mut o, "deviceType", contracts.json_value.str_value("desktop".clone()))
+    contracts.json_value.Obj.to_value(o)
+}
+
+test "create, list, get, pending connect, record client, revoke, and unspent" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        persistence.auth_pairing_links.create(mut db, link("l1", "c1", ["access:read".clone()], "user", .None, false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("l2", "c2", ["access:read".clone()], "device", .Some("thumb-x".clone()), true, "2026-06-21T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("l3", "c3", ["access:read".clone()], "mcp-approval:abc", .None, false, "2026-06-22T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("l4", "c4", ["access:read".clone()], "device2", .Some("thumb-y".clone()), true, "2026-06-23T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        let active = persistence.auth_pairing_links.list_active(mut db, persistence.auth_pairing_links.ListActiveAuthPairingLinksInput { now: "2026-06-24T00:00:00.000Z".clone() })?
+        assert active.len() == 4
+        assert active[0].id == "l4"
+        assert active[1].id == "l3"
+        assert active[2].id == "l2"
+        assert active[3].id == "l1"
+        assert active[0].connect_approved == 0i64
+        assert active[2].requires_connect_approval == 1i64
+        let loaded = persistence.auth_pairing_links.get_by_credential(mut db, "c2")?
+        match loaded {
+            .Some(r) => {
+                assert r.id == "l2"
+                assert r.proof_key_thumbprint == .Some("thumb-x")
+                assert r.requires_connect_approval == 1i64
+                assert r.connect_approved == 0i64
+                assert r.requested_client is .None
+            },
+            .None => assert false,
+        }
+        assert persistence.auth_pairing_links.get_by_credential(mut db, "missing")? is .None
+        // Pending connect appears before trust and records its client once.
+        match persistence.auth_pairing_links.find_pending_connect(mut db, persistence.auth_pairing_links.FindPendingConnectPairingLinkInput { proof_key_thumbprint: "thumb-x".clone(), now: "2026-06-24T00:00:00.000Z".clone() })?
+        {
+            .Some(r) => assert r.id == "l2",
+            .None => assert false,
+        }
+        assert persistence.auth_pairing_links.record_connect_request_client(mut db, persistence.auth_pairing_links.RecordConnectRequestClientInput { id: "l2".clone(), client: client("Laptop") })?
+        assert !persistence.auth_pairing_links.record_connect_request_client(mut db, persistence.auth_pairing_links.RecordConnectRequestClientInput { id: "l2".clone(), client: client("Other") })?
+        assert !persistence.auth_pairing_links.record_connect_request_client(mut db, persistence.auth_pairing_links.RecordConnectRequestClientInput { id: "l1".clone(), client: client("Laptop") })?
+        match persistence.auth_pairing_links.find_pending_connect(mut db, persistence.auth_pairing_links.FindPendingConnectPairingLinkInput { proof_key_thumbprint: "thumb-x".clone(), now: "2026-06-24T00:00:00.000Z".clone() })?
+        {
+            .Some(r) => match r.requested_client {
+                .Some(v) => assert persistence.db_util.json_get_str(v, "label") == .Some("Laptop"),
+                .None => assert false,
+            },
+            .None => assert false,
+        }
+        // Trusting the key flips connectApproved; approved pending requests cannot be revoked.
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-x".clone(),
+            client: .Some(client("Laptop")),
+            approved_at: "2026-06-24T01:00:00.000Z".clone(),
+        })?
+        match persistence.auth_pairing_links.get_by_credential(mut db, "c2")? {
+            .Some(r) => assert r.connect_approved == 1i64,
+            .None => assert false,
+        }
+        assert !persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput { id: "l2".clone(), revoked_at: "2026-06-24T02:00:00.000Z".clone() })?
+        // Revoking an untrusted approval request denies it; findPendingConnect still returns it.
+        assert persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput { id: "l4".clone(), revoked_at: "2026-06-24T02:00:00.000Z".clone() })?
+        assert !persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput { id: "l4".clone(), revoked_at: "2026-06-24T02:00:00.000Z".clone() })?
+        match persistence.auth_pairing_links.find_pending_connect(mut db, persistence.auth_pairing_links.FindPendingConnectPairingLinkInput { proof_key_thumbprint: "thumb-y".clone(), now: "2026-06-24T00:00:00.000Z".clone() })?
+        {
+            .Some(r) => assert r.id == "l4",
+            .None => assert false,
+        }
+        assert persistence.auth_pairing_links.get_active_by_id(mut db, persistence.auth_pairing_links.GetActiveAuthPairingLinkByIdInput { id: "l4".clone(), now: "2026-06-24T00:00:00.000Z".clone() })? is .None
+        assert persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput { id: "l1".clone(), revoked_at: "2026-06-24T02:00:00.000Z".clone() })?
+        assert !persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput { id: "l1".clone(), revoked_at: "2026-06-24T02:00:00.000Z".clone() })?
+        match persistence.auth_pairing_links.get_active_by_id(mut db, persistence.auth_pairing_links.GetActiveAuthPairingLinkByIdInput { id: "l3".clone(), now: "2026-06-24T00:00:00.000Z".clone() })?
+        {
+            .Some(r) => assert r.id == "l3",
+            .None => assert false,
+        }
+        // Unspent revocation: bound links for a key, keeping one key, optionally unbound.
+        persistence.auth_pairing_links.create(mut db, link("l5", "c5", [], "u5", .Some("thumb-z".clone()), false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("l6", "c6", [], "u6", .Some("thumb-w".clone()), false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("l7", "c7", [], "u7", .None, false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("l8", "c8", [], "u8", .Some("thumb-k".clone()), false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        let only_z = persistence.auth_pairing_links.revoke_unspent_by_proof_key(mut db, persistence.auth_pairing_links.RevokeUnspentByProofKeyInput {
+            proof_key_thumbprint: .Some("thumb-z".clone()),
+            keep_proof_key_thumbprint: .None,
+            include_unbound: false,
+            revoked_at: "2026-06-24T03:00:00.000Z".clone(),
+        })?
+        assert only_z.len() == 1
+        assert only_z[0] == "l5"
+        let rest = persistence.auth_pairing_links.revoke_unspent_by_proof_key(mut db, persistence.auth_pairing_links.RevokeUnspentByProofKeyInput {
+            proof_key_thumbprint: .None,
+            keep_proof_key_thumbprint: .Some("thumb-k".clone()),
+            include_unbound: true,
+            revoked_at: "2026-06-24T04:00:00.000Z".clone(),
+        })?
+        // Remaining unspent: l2 (thumb-x), l3 (unbound), l6 (thumb-w), l7 (unbound); l8 kept.
+        assert rest.len() == 4
+        assert persistence.auth_pairing_links.get_active_by_id(mut db, persistence.auth_pairing_links.GetActiveAuthPairingLinkByIdInput { id: "l8".clone(), now: "2026-06-24T00:00:00.000Z".clone() })? is .Some
+    }
+}
+
+test "consumeAvailable checks scope, subject, proof key, approval, and expiry" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        persistence.auth_pairing_links.create(mut db, link("p1", "c-plain", ["access:read".clone(), "orchestration:read".clone()], "user", .None, false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("p2", "c-approval", ["access:read".clone()], "mcp-approval:code", .None, false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("p3", "c-bound", ["access:read".clone()], "device", .Some("thumb-p".clone()), false, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("p4", "c-needs-trust", ["access:read".clone()], "device", .Some("thumb-r".clone()), true, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        persistence.auth_pairing_links.create(mut db, link("p5", "c-null-proof-approval", ["access:read".clone()], "device", .None, true, "2026-06-20T00:00:00.000Z", "2026-06-25T00:00:00.000Z"))?
+        let base = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-plain".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        // Expired or missing credentials do not consume.
+        assert persistence.auth_pairing_links.consume_available(mut db, persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-plain".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-26T00:00:00.000Z".clone(),
+            now: "2026-06-26T00:00:00.000Z".clone(),
+        })? is .None
+        // Scope checks reject before consuming.
+        let mismatch = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-plain".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .Some(["settings:write".clone()]),
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, mismatch)? is .None
+        let empty_requested = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-plain".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .Some([]),
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, empty_requested)? is .None
+        let missing_required = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-plain".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .None,
+            required_scopes: .Some(["access:read".clone(), "settings:write".clone()]),
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, missing_required)? is .None
+        // A matching requested/required scope set consumes the link once.
+        let matching = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-plain".clone(),
+            proof_key_thumbprint: .Some("any-key".clone()),
+            requested_scopes: .Some(["access:read".clone()]),
+            required_scopes: .Some(["access:read".clone(), "orchestration:read".clone()]),
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        match persistence.auth_pairing_links.consume_available(mut db, matching.clone())? {
+            .Some(r) => {
+                assert r.id == "p1"
+                assert r.consumed_at == .Some("2026-06-23T00:00:00.000Z")
+                assert r.connect_approved == 0i64
+            },
+            .None => assert false,
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, matching)? is .None
+        // Approval subjects require an explicit allowedSubject.
+        let approval = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-approval".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, approval)? is .None
+        let approval_ok = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-approval".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .Some("mcp-approval:code".clone()),
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        match persistence.auth_pairing_links.consume_available(mut db, approval_ok)? {
+            .Some(r) => assert r.id == "p2",
+            .None => assert false,
+        }
+        // Proof-bound links require the same proof key.
+        let bound_wrong = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-bound".clone(),
+            proof_key_thumbprint: .Some("thumb-other".clone()),
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, bound_wrong)? is .None
+        let bound_none = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-bound".clone(),
+            proof_key_thumbprint: .None,
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, bound_none)? is .None
+        let bound_ok = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-bound".clone(),
+            proof_key_thumbprint: .Some("thumb-p".clone()),
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        match persistence.auth_pairing_links.consume_available(mut db, bound_ok)? {
+            .Some(r) => assert r.id == "p3",
+            .None => assert false,
+        }
+        // Approval-required links need a trusted proof key; null proof keys never satisfy IN.
+        let trust_needed = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-needs-trust".clone(),
+            proof_key_thumbprint: .Some("thumb-r".clone()),
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, trust_needed.clone())? is .None
+        persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: "thumb-r".clone(),
+            client: .None,
+            approved_at: "2026-06-23T00:30:00.000Z".clone(),
+        })?
+        match persistence.auth_pairing_links.consume_available(mut db, trust_needed)? {
+            .Some(r) => {
+                assert r.id == "p4"
+                assert r.connect_approved == 1i64
+            },
+            .None => assert false,
+        }
+        let null_proof_approval = persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: "c-null-proof-approval".clone(),
+            proof_key_thumbprint: .Some("thumb-r".clone()),
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: "2026-06-23T00:00:00.000Z".clone(),
+            now: "2026-06-23T00:00:00.000Z".clone(),
+        }
+        assert persistence.auth_pairing_links.consume_available(mut db, null_proof_approval)? is .None
+        assert base.credential == "c-plain"
+    }
+}
+
+test "decode and SQL errors correlate by pairing link id without leaking payloads" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let _ = (try db.exec_params(
+            "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, proof_key_thumbprint, created_at, expires_at, consumed_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+            [
+                persistence.db_util.text("pairing-link-correlation".clone()),
+                persistence.db_util.text("pairing-credential-secret-sentinel".clone()),
+                persistence.db_util.text("one-time-token".clone()),
+                persistence.db_util.text("pairing-scopes-secret-sentinel".clone()),
+                persistence.db_util.text("pairing-subject-secret-sentinel".clone()),
+                persistence.db_util.null(),
+                persistence.db_util.null(),
+                persistence.db_util.text("2026-06-20T00:00:00.000Z".clone()),
+                persistence.db_util.text("2027-06-20T00:00:00.000Z".clone()),
+            ],
+        ))?
+        let decode_failure: Option<persistence.errors.StoreError> = try {
+            persistence.auth_pairing_links.get_by_credential(mut db, "pairing-credential-secret-sentinel".clone())?
+            .None
+        } catch { e => .Some(e) }
+        match decode_failure {
+            .Some(.Decode { error }) => {
+                assert error.operation == "AuthPairingLinkRepository.getByCredential:decodeRow"
+                match error.correlation {
+                    .Some(.PairingLink { pairing_link_id }) => assert pairing_link_id == "pairing-link-correlation",
+                    _ => assert false,
+                }
+                let message = persistence.errors.decode_message(error.clone())
+                assert message == "Decode error in AuthPairingLinkRepository.getByCredential:decodeRow: ${error.issue}"
+                assert !std.text.contains(error.issue.clone(), "pairing-credential-secret-sentinel")
+                assert !std.text.contains(error.issue.clone(), "pairing-subject-secret-sentinel")
+                assert !std.text.contains(error.issue.clone(), "pairing-scopes-secret-sentinel")
+                assert !std.text.contains(message.clone(), "2026-06-20T00:00:00.000Z")
+            },
+            _ => assert false,
+        }
+        let _ = (try db.exec("DROP TABLE auth_pairing_links"))?
+        let create_failure: Option<persistence.errors.StoreError> = try {
+            persistence.auth_pairing_links.create(mut db, link("pairing-link-correlation", "pairing-credential-secret-sentinel", ["access:read".clone()], "pairing-subject-secret-sentinel", .None, false, "2026-06-20T00:00:00.000Z", "2027-06-20T00:00:00.000Z"))?
+            .None
+        } catch { e => .Some(e) }
+        match create_failure {
+            .Some(.Sql { error }) => {
+                assert persistence.errors.sql_message(error.clone()) == "SQL error in AuthPairingLinkRepository.create:query"
+                match error.correlation {
+                    .Some(.PairingLink { pairing_link_id }) => assert pairing_link_id == "pairing-link-correlation",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        let revoke_failure: Option<persistence.errors.StoreError> = try {
+            persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput { id: "pairing-link-correlation".clone(), revoked_at: "2026-06-21T00:00:00.000Z".clone() })?
+            .None
+        } catch { e => .Some(e) }
+        match revoke_failure {
+            .Some(.Sql { error }) => {
+                assert persistence.errors.sql_message(error.clone()) == "SQL error in AuthPairingLinkRepository.revoke:query"
+                match error.correlation {
+                    .Some(.PairingLink { pairing_link_id }) => assert pairing_link_id == "pairing-link-correlation",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+    }
+}

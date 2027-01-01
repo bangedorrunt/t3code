@@ -355,14 +355,68 @@ Migrations 108 (`AgentFeedback`) and 121 (`AgentFeedbackErrorCode`) stay in the 
 record history rows for compatibility, but emit no steps; the `agent_feedback` table is stripped
 and excluded from the L5 parity comparison. No telemetry code is ported.
 
-### Remaining persistence work (not in slice 1)
+## Persistence slice 2 (`apps/server/persistence`, `t3.server.persistence`)
 
-The L5 persistence test surface outside `Migrations.test.ts` is still unported:
-`Sqlite.test.ts`, `initializeV2Database.test.ts`, `reconcileV2PreviewMigration.test.ts` (integration),
-`DatabaseStorage.test.ts`, `DatabaseMaintenance.test.ts`, `Errors.test.ts`,
-`RepositoryErrorCorrelation.test.ts`, `OrchestrationEventStore.test.ts`,
-`OrchestrationEventStore.sequence.test.ts`, the typed auth/session/pairing stores, projection store,
-command receipts, and the JS row-transform migrations listed above.
+Ports the Phase 2 persistence stores and maintenance surface from `apps/server/src/persistence/`
+to Blood 0.0.28 on top of slice 1. The persistence suite now has **75** tests (56 added in this
+slice) covering the event store, command receipts, auth/session/pairing stores, provider session
+runtime, issue-tracker/PR stores, SQLite open/upgrade/ownership paths, V1→V2 initialization,
+offline maintenance, storage pacing, and errors/correlation.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `OrchestrationEventStore.ts`, `orchestration-v2/{EventStore,LiveStreamBudget}.ts` | `src/orchestration_event_store.blood` | `EventLogState` / `open_state`, V2 event encode/decode through `orchestrationV2.OrchestrationV2DomainEventJson`, prompt dedup hints and anchors (`promptSequence` restore), `append_agent_events`, paged `read_agent_events`/`read_application_events` with `skip_unknown_event_types`, bounded replay stats, application/agent high-water marks separate from legacy rows, committed live buffering (`publish_committed`, 1000 items / 8 MiB budget). |
+| `OrchestrationCommandReceipts.ts` | `src/orchestration_command_receipts.blood` | Receipt acceptance/list/prune with typed command payload validation and store error correlation. |
+| `AuthSessions.ts` | `src/auth_sessions.blood` | Scope/method/device validation, UTC date normalization, create/create-if-absent/get/list-active/extend/revoke/revoke-all-except/revoke-by-proof-key/set-last-connected-at/create-replacing-active, connected-session expiry override and ordering. |
+| `AuthPairingLinks.ts` | `src/auth_pairing_links.blood` | MCP-approval and peer-link subject prefixes, create/list-active/get-by-credential/find-pending-connect/record-connect-request-client/revoke/revoke-unspent-by-proof-key/consume-available with connect-device approval and trust checks. |
+| `AuthConnectDevices.ts` | `src/auth_connect_devices.blood` | Device registration, trust updates, list/get, revocation and approval gating used by pairing links. |
+| `ProviderSessionRuntime.ts` | `src/provider_session_runtime.blood` | Runtime mode/status validation, upsert (strips `importedTranscripts` from payload), imported transcript dedup/append/cap and ordered listing. |
+| `IssueTrackerBindings.ts`, `PullRequestFilesViewed.ts`, `PullRequestReviewGuides.ts` | `src/issue_tracker_bindings.blood`, `src/pull_request_files_viewed.blood`, `src/pull_request_review_guides.blood` | Project bindings/accounts, 500-row viewed-file cap with truncation, transaction replace/delete, and generic JSON review-guide put/get. |
+| `Errors.ts`, `RepositoryErrorCorrelation.test.ts` | `src/errors.blood`, `src/db_util.blood` | `StoreError` SQL/decode mapping with `Correlation` (Session/CurrentSession/PairingLink/Thread), exact TS SQL error messages, constraint mapping, JSON/row helpers. |
+| `Sqlite.ts` | `src/sqlite.blood` | Memory DB at head with foreign keys, server open/migrate, CLI open with ownership lock, damaged/missing/future-schema checks, WAL-only future rejection without checkpointing, `state/server-owner.sqlite` lock lifecycle. |
+| `initializeV2Database.ts` | `src/initialize_v2_database.blood` | Fresh V2 initialization, V1 logical snapshot (`sqlite_master` + row copy + indexes/triggers/views + `VACUUM`), WAL committed-only copy, abandoned `.v2-import-*` cleanup, never replaces existing V2, exact import error message. |
+| `reconcileV2PreviewMigration.ts` | `src/migration_runner.blood` (`apply_migration`), `src/reconcile_v2_preview_tests.blood` | Preview 53/54 upgrade integration on raw memory databases without replaying V2 or losing import progress; pure reconciliation remains in `migration_history.blood` and the `persistence_migrations` parity unit. |
+| `DatabaseMaintenance.ts` | `src/database_maintenance.blood` | Missing/InUse/Inspect/Compact/RepairChanged/RepairExpired/LegacyRemove/LegacyUnmigrated/DiskSpace/InsufficientSpace/Migration errors, `format_database_bytes`, `same_database`, header-based `auto_vacuum` read, legacy-only record inspection via two read-only connections, offline `VACUUM` + `wal_checkpoint(TRUNCATE)` compaction, legacy database + `-wal`/`-shm` deletion, pure reclaim-space decision. |
+| `DatabaseStorage.ts` | `src/database_storage.blood` | Reclaim pacing constants, backlog/limit/batch/rest decisions, WAL cap check, status JSON compatible with `contracts.settings` helpers, request refusal rules, maintenance-error mapping, and `reclaim_online` VACUUM fallback. |
+| `DatabaseMaintenance.ts` (`formatDatabaseBytes`) | agnogad `parity/database_maintenance` | Pure function unit with 21 recorded cases, 16/16 differential held-out inputs, and 100/100 fuzz inputs; gate PASS. |
+| `Sqlite.test.ts`, `initializeV2Database.test.ts`, `DatabaseMaintenance.test.ts`, `DatabaseStorage.test.ts`, store tests | `src/*_tests.blood` | 56 new tests across the persistence suite; total 75 tests in `apps/server/persistence`. |
+
+### bsqlite 0.0.28 gaps in slice 2
+
+- **`auto_vacuum` / `incremental_vacuum`**: bsqlite rejects `PRAGMA auto_vacuum` queries and writes
+  (the query surfaces as `Error.InvalidHeader`) and cannot execute `PRAGMA incremental_vacuum`.
+  `read_storage_at` reads byte 64 of the SQLite header instead; V1 snapshots and offline compaction
+  stay at `auto_vacuum = 0`; `reclaim_online` uses a single `VACUUM` fallback when incremental mode
+  is requested. TS assertions that require `auto_vacuum = 2` or 8-page incremental batches are
+  replaced by header/pacing/fallback tests.
+- **`ATTACH` / `VACUUM INTO`**: unsupported. Legacy-only record counts open the legacy and current
+  databases on separate read-only connections; V1 snapshots build a logical copy from
+  `sqlite_master`, rows, indexes, triggers and views, then `VACUUM`.
+- **Process locks**: bsqlite uses per-process `fcntl` locks, so a second in-process connection is
+  not refused the way Node SQLite refuses it. Ownership tests assert lock-file creation and
+  release/reacquire; `BEGIN EXCLUSIVE` busy errors map to `DatabaseInUse` across processes.
+- **Filesystem metadata**: Blood 0.0.28 `Stat` exposes kind/dev/inode/inode_hi but no uid or
+  process-liveness probe; `same_database` compares kind + file id, and PID-tagged `.v2-import-*`
+  copies are left alone. `std` has no `statfs`, so `check_reclaim_space` takes caller-supplied free
+  bytes and device identity; `DatabaseStorage` uses it for pure refusal/space decisions.
+- **Unwired orchestration-v2 dependencies**: the SQLite projection-maintenance hooks
+  (`ProjectionMaintenance.pruneEventStore` over the persistence event store,
+  `rebuildMessageSearch`), `ServerSettings`, `ServerRestart` and `forkParked` are not wired; the
+  merged orchestration-v2 slice 1 package provides in-memory fakes. `compact` runs offline
+  `VACUUM` + checkpoint and returns zero deleted event/receipt counts; `DatabaseStorage` ports
+  constants, pacing, status, refusal and fallback logic rather than the background service loop.
+- **Contracts slice 5**: project-event, review-guide and issue-tracker descriptors are not ported
+  yet; project event payload validation is minimal/local and review guides are stored as generic
+  JSON, to be tightened when those descriptors land.
+
+### Remaining persistence work (not in slice 2)
+
+Still unported after slices 1–2: the persistence-backed projection stores and SQLite
+`ProjectionMaintenance` prune/rebuild (the orchestration-v2 slice 1 package provides in-memory
+fakes), `ServerSettings`-driven background maintenance loops, the JS row-transform migrations
+listed above, and the contracts slice 5 descriptors noted above.
 
 ## Orchestration-v2 core slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
 
@@ -448,9 +502,9 @@ blood check
 blood test
 ```
 
-`blood test` runs **324** tests across the workspace (34 in `packages/contracts`, 19 in
+`blood test` runs **380** tests across the workspace (34 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
-5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 19 in
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 75 in
 `apps/server/persistence`, and 121 in `apps/server/orchestration-v2`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
@@ -464,11 +518,16 @@ environment, keybindings, providerPolicy, managedPolicy, settings, clientRpcPerm
 orchestrationV2. The `packages/shared` suite adds 12 fixture-driven tests asserting all **5,580**
 TS-generated cases (path 894, string 822, array/struct 32, schemaJson 45, feature flags 37,
 semver 1,094, helpers 256, git 700, terminal output 642, markdown/HTML 1,058). The `packages/ws`
-suite adds 11 pure sans-I/O tests and 8 live loopback tests (see the WebSocket section below). The persistence suite (19 tests) covers manifest/L5 parity,
+suite adds 11 pure sans-I/O tests and 8 live loopback tests (see the WebSocket section below). The persistence suite (75 tests) covers manifest/L5 parity,
 fresh head schema parity, V1 schema dumps at 52/54, preview history reconciliation,
 check/upgrade/rollback/read-only behavior, seeded migrations 026/044/046 and 85/102/161 count
-backfill plus anchor and CJK search trigger maintenance, and the desktop-launch fixture
-reconstruction at 69 plus upgrade to 192. The orchestration-v2 suite (121 tests: 48 from slice 1 + 73 from slice 2) covers the
+backfill plus anchor and CJK search trigger maintenance, the desktop-launch fixture
+reconstruction at 69 plus upgrade to 192, the event store and command receipts, auth sessions,
+pairing links and connect devices, provider session runtime, issue-tracker/PR stores, SQLite
+open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
+errors/correlation, offline maintenance and storage pacing/fallback.
+
+The orchestration-v2 suite (121 tests: 48 from slice 1 + 73 from slice 2) covers the
 effect outbox/worker, event sink/receipts, projection store/settlement, maintenance pruning,
 startup recovery, queued-run ordering, dispatch-mode limits, command policy, project commands,
 guest-share decisions, thread fork/deletion planning, shell change logs/stream filters,
@@ -1079,9 +1138,12 @@ with `provide { std.sys.Host }`.
   `INDEXED BY`, and `WITH` on DML are unsupported; `ON CONFLICT ... DO UPDATE` and correlated
   subqueries inside `CREATE TRIGGER` bodies are rejected (only `NEW`/`OLD` references are
   allowed); `PRAGMA foreign_key_list`/`PRAGMA query_only` are unsupported on read-only
-  connections. `sqlite_master.sql` is stored trimmed compared with `node:sqlite`, and SQLite
+  connections; `PRAGMA auto_vacuum` queries/writes, `PRAGMA incremental_vacuum`, `ATTACH`,
+  `VACUUM INTO`, `PRAGMA temp_store = MEMORY`, `ANALYZE` and `PRAGMA main.locking_mode` are
+  unsupported. Locks are per-process `fcntl`, so a second in-process connection is not refused.
+  `sqlite_master.sql` is stored trimmed compared with `node:sqlite`, and SQLite
   normalizes declared column types to uppercase in `PRAGMA table_info`. See the persistence
-  section above for the generator rewrites and test normalizations.
+  sections above for the generator rewrites, compatibility rewrites and test normalizations.
 - Raw Blood string literals (`r#"..."#`) do **not** interpolate `$`; normal strings do (write
   `$$` for a literal dollar). The shared markdown regex tables embed `$`-containing PCRE patterns
   as raw strings.
