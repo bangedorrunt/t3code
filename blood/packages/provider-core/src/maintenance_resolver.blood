@@ -1,0 +1,635 @@
+namespace provider_core.maintenance_resolver
+
+// Port of the pure surface of packages/provider-core/src/server/maintenanceResolver.ts:
+// capability construction, command quoting, installer ownership detection, latest-version
+// cache keys and version advisories. Filesystem/process probing stays in the TS host layer.
+
+pub const HOMEBREW_UPDATE_LOCK_KEY: str = "homebrew"
+const PROVIDER_UPDATE_ACTION_TOAST_MESSAGE: str = "Install the update now or review provider settings."
+const CHOCOLATEY_CLAUDE_PACKAGE_ID: str = "claude-code"
+
+pub struct ProviderMaintenanceCommandAction {
+    pub command: str,
+    pub executable: str,
+    pub args: Vec<str> = [],
+    pub lock_key: str,
+    pub env: Option<Vec<(str, str)>> = Option.None,
+}
+
+pub struct ProviderMaintenanceCapabilities {
+    pub provider: str,
+    pub package_name: Option<str> = Option.None,
+    pub update: Option<ProviderMaintenanceCommandAction> = Option.None,
+    /// `None` absent (falls back to npm), `.Some(.None)` explicit null, `.Some(.Some(v))` known.
+    pub latest_version: Option<Option<str>> = Option.None,
+    pub lookup_latest_version: bool = false,
+    pub latest_version_cache_key: Option<str> = Option.None,
+    pub require_verified_latest_version: bool = false,
+    pub install_path: Option<str> = Option.None,
+    pub command_path: Option<str> = Option.None,
+    pub manual_command: Option<str> = Option.None,
+    pub has_managed_update: bool = false,
+}
+
+pub struct ProviderMaintenanceCapabilitiesInput {
+    pub provider: str,
+    pub package_name: Option<str> = Option.None,
+    pub update_executable: Option<str> = Option.None,
+    pub update_args: Vec<str> = [],
+    pub update_lock_key: Option<str> = Option.None,
+    pub update_command: Option<str> = Option.None,
+    pub platform: str = "linux",
+    pub env: Option<Vec<(str, str)>> = Option.None,
+    pub latest_version: Option<Option<str>> = Option.None,
+    pub lookup_latest_version: bool = false,
+}
+
+pub struct ManualCapabilitiesInput {
+    pub provider: str,
+    pub package_name: Option<str> = Option.None,
+    pub install_path: Option<str> = Option.None,
+    pub lookup_latest_version: bool = false,
+    pub manual_command: Option<str> = Option.None,
+}
+
+pub struct HomebrewOwnership {
+    pub kind: str,
+    pub name: str,
+    pub prefix: str,
+}
+
+pub struct VersionAdvisoryInput {
+    pub driver: str,
+    pub current_version: Option<str> = Option.None,
+    pub latest_version: Option<str> = Option.None,
+    pub check_failed: bool = false,
+    pub checked_at: Option<str> = Option.None,
+    pub maintenance_capabilities: Option<ProviderMaintenanceCapabilities> = Option.None,
+}
+
+fn has_sub(text: str, needle: str) -> bool {
+    provider_core.support.find_sub(text, needle, 0u64).is_some()
+}
+
+fn re_matches(pattern: str, text: str) -> bool {
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn non_empty_string(value: Option<str>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed: str = provider_core.support.js_trim(raw)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { .None }
+        },
+    }
+}
+
+fn quote_shell_word(word: str, platform: str) -> str {
+    let safe: bool = if platform == "win32" {
+        re_matches(r"^[A-Za-z0-9_./:\\@=-]+$", word)
+    } else {
+        re_matches(r"^[A-Za-z0-9_./:@=-]+$", word)
+    }
+    if safe { return word.clone() }
+    if platform == "win32" {
+        let out: str = "'"
+        let i: u64 = 0u64
+        while i < word.len {
+            let len: u64 = shared.text.scalar_len_at(word, i)
+            let cp: u32 = shared.text.scalar_at(word, i)
+            let chunk: str = word[i..i + len].clone()
+            if cp == 0x27u32 || (cp >= 0x2018u32 && cp <= 0x201bu32) {
+                std.text.push(mut out, chunk.clone())
+                std.text.push(mut out, chunk)
+            } else {
+                std.text.push(mut out, chunk)
+            }
+            i = i + len
+        }
+        std.text.push(mut out, "'")
+        return out
+    }
+    "'${provider_core.support.replace_all(word, "'", "'\\''")}'"
+}
+
+fn quote_update_executable(executable: str, platform: str) -> str {
+    let quoted: str = quote_shell_word(executable.clone(), platform.clone())
+    if platform == "win32" && quoted != executable {
+        "& ${quoted}"
+    } else {
+        quoted
+    }
+}
+
+pub fn make_provider_maintenance_capabilities(input: ProviderMaintenanceCapabilitiesInput) -> ProviderMaintenanceCapabilities {
+    let update: Option<ProviderMaintenanceCommandAction> = match input.update_executable.clone() {
+        .None => .None,
+        .Some(executable) => match input.update_lock_key.clone() {
+            .None => .None,
+            .Some(lock_key) => {
+                let command: str = match input.update_command.clone() {
+                    .Some(c) => c,
+                    .None => {
+                        let parts: Vec<str> = [quote_update_executable(executable.clone(), input.platform.clone())]
+                        for i in 0..input.update_args.len() {
+                            parts.push(quote_shell_word(input.update_args[i].clone(), input.platform.clone()))
+                        }
+                        shared.text.join_str(parts, " ")
+                    },
+                }
+                .Some(ProviderMaintenanceCommandAction {
+                    command: command,
+                    executable: executable.clone(),
+                    args: input.update_args.clone(),
+                    lock_key: lock_key.clone(),
+                    env: input.env.clone(),
+                })
+            },
+        },
+    }
+    ProviderMaintenanceCapabilities {
+        provider: input.provider.clone(),
+        package_name: input.package_name.clone(),
+        update: update,
+        latest_version: input.latest_version.clone(),
+        lookup_latest_version: input.lookup_latest_version,
+        latest_version_cache_key: .None,
+        require_verified_latest_version: false,
+        install_path: .None,
+        command_path: .None,
+        manual_command: .None,
+        has_managed_update: false,
+    }
+}
+
+pub fn make_targeted_provider_update_action(
+    capabilities: ProviderMaintenanceCapabilities,
+    version: str,
+) -> Option<ProviderMaintenanceCommandAction> {
+    if !re_matches(r"^\d+\.\d+\.\d+$", version.clone()) { return .None }
+    let update: ProviderMaintenanceCommandAction = match capabilities.update.clone() {
+        .None => return .None,
+        .Some(u) => u,
+    }
+    let package_name: str = match capabilities.package_name.clone() {
+        .None => return .None,
+        .Some(p) => p,
+    }
+    if !re_matches(r"^(?:npm-global:|bun-global$|pnpm-global$|vite-plus-global$|yarn-global$|volta$)", update.lock_key.clone()) {
+        return .None
+    }
+    let latest_spec: str = "${package_name}@latest"
+    let package_index: Option<u64> = .None
+    for i in 0..update.args.len() {
+        if update.args[i] == latest_spec || update.args[i] == package_name {
+            package_index = .Some(i)
+            break
+        }
+    }
+    let idx: u64 = match package_index {
+        .None => return .None,
+        .Some(i) => i,
+    }
+    let new_spec: str = "${package_name}@${version}"
+    let args: Vec<str> = []
+    for i in 0..update.args.len() {
+        if i == idx { args.push(new_spec.clone()) } else { args.push(update.args[i].clone()) }
+    }
+    let previous: str = update.args[idx].clone()
+    let command: str = match provider_core.support.last_find_sub(update.command.clone(), previous.clone()) {
+        .None => update.command.clone(),
+        .Some(ci) => "${update.command[0u64..ci].clone()}${new_spec}${update.command[ci + previous.len..update.command.len].clone()}",
+    }
+    .Some(ProviderMaintenanceCommandAction {
+        command: command,
+        executable: update.executable.clone(),
+        args: args,
+        lock_key: update.lock_key.clone(),
+        env: update.env.clone(),
+    })
+}
+
+pub fn resolve_latest_provider_update_action(
+    capabilities: ProviderMaintenanceCapabilities,
+    latest_version: Option<str>,
+) -> Option<ProviderMaintenanceCommandAction> {
+    let update: Option<ProviderMaintenanceCommandAction> = capabilities.update.clone()
+    match update.clone() {
+        .None => .None,
+        .Some(u) => {
+            if u.lock_key != "pnpm-global" { return .Some(u) }
+            match latest_version {
+                .None => .Some(u),
+                .Some(version) => match make_targeted_provider_update_action(capabilities.clone(), version) {
+                    .Some(targeted) => .Some(targeted),
+                    .None => .Some(u),
+                },
+            }
+        },
+    }
+}
+
+pub fn make_manual_only_provider_maintenance_capabilities(input: ManualCapabilitiesInput) -> ProviderMaintenanceCapabilities {
+    let caps: ProviderMaintenanceCapabilities = make_provider_maintenance_capabilities(ProviderMaintenanceCapabilitiesInput {
+        provider: input.provider.clone(),
+        package_name: input.package_name.clone(),
+        update_executable: .None,
+        update_args: [],
+        update_lock_key: .None,
+        latest_version: if input.lookup_latest_version { .Some(.None) } else { .None },
+        lookup_latest_version: input.lookup_latest_version,
+    })
+    ProviderMaintenanceCapabilities {
+        provider: caps.provider.clone(),
+        package_name: caps.package_name.clone(),
+        update: caps.update.clone(),
+        latest_version: caps.latest_version.clone(),
+        lookup_latest_version: caps.lookup_latest_version,
+        latest_version_cache_key: caps.latest_version_cache_key.clone(),
+        require_verified_latest_version: caps.require_verified_latest_version,
+        install_path: input.install_path.clone(),
+        command_path: caps.command_path.clone(),
+        manual_command: input.manual_command.clone(),
+        has_managed_update: caps.has_managed_update,
+    }
+}
+
+pub fn normalize_command_path(command_path: str) -> str {
+    provider_core.support.js_lowercase(provider_core.support.replace_all(command_path, "\\", "/"))
+}
+
+fn is_vite_plus_global_command_path(command_path: str) -> bool {
+    re_matches(
+        r"/(?:\.vite-plus|\.local/share/vite-plus|appdata/local/vite-plus)/bin/",
+        normalize_command_path(command_path),
+    )
+}
+
+fn is_bun_global_command_path(command_path: str) -> bool {
+    re_matches(r"/\.bun/bin/[^/]+$", normalize_command_path(command_path))
+}
+
+fn is_yarn_global_command_path(command_path: str) -> bool {
+    re_matches(r"/yarn/(?:data/)?global/node_modules/", normalize_command_path(command_path))
+}
+
+fn mise_dir(root: Option<str>, segments: Vec<str>) -> Option<str> {
+    match root {
+        .None => .None,
+        .Some(raw) => {
+            if raw.len == 0u64 { return .None }
+            let base: str = normalize_command_path(raw)
+            while base.ends_with("/") {
+                base = base[0u64..base.len - 1u64].clone()
+            }
+            let parts: Vec<str> = [base.clone()]
+            for i in 0..segments.len() {
+                parts.push(segments[i].clone())
+            }
+            .Some(shared.text.join_str(parts, "/"))
+        },
+    }
+}
+
+fn is_mise_command_path(command_path: str, env: Vec<(str, str)>) -> bool {
+    let normalized: str = normalize_command_path(command_path)
+    let data_dir: Option<str> = provider_core.support.env_get(env.clone(), "MISE_DATA_DIR")
+    let system_data_dir: Option<str> = provider_core.support.env_get(env.clone(), "MISE_SYSTEM_DATA_DIR")
+    let install_roots: Vec<Option<str>> = [
+        mise_dir(data_dir.clone(), ["installs".clone()]),
+        mise_dir(data_dir.clone(), ["i".clone()]),
+        mise_dir(system_data_dir.clone(), ["installs".clone()]),
+        mise_dir(provider_core.support.env_get(env.clone(), "MISE_INSTALLS_DIR"), []),
+        mise_dir(provider_core.support.env_get(env.clone(), "MISE_INSTALL_STORE_DIR"), []),
+        mise_dir(provider_core.support.env_get(env.clone(), "MISE_SYSTEM_INSTALLS_DIR"), []),
+    ]
+    let other_roots: Vec<Option<str>> = [
+        mise_dir(data_dir.clone(), ["shims".clone()]),
+        mise_dir(data_dir.clone(), ["command-wrappers".clone()]),
+        mise_dir(system_data_dir.clone(), ["shims".clone()]),
+    ]
+    if has_sub(normalized, "/mise/installs/") && !has_sub(normalized, "/mise/installs/node/") {
+        return true
+    }
+    if has_sub(normalized, "/mise/shims/") || has_sub(normalized, "/mise/command-wrappers/") {
+        return true
+    }
+    for i in 0..install_roots.len() {
+        match install_roots[i].clone() {
+            .Some(root) => {
+                if normalized.starts_with("${root}/") {
+                    let node_root: Option<str> = mise_dir(.Some(root.clone()), ["node".clone()])
+                    let under_node: bool = match node_root {
+                        .Some(n) => normalized.starts_with("${n}/"),
+                        .None => false,
+                    }
+                    if !under_node { return true }
+                }
+            },
+            .None => (),
+        }
+    }
+    for i in 0..other_roots.len() {
+        match other_roots[i].clone() {
+            .Some(root) => {
+                if normalized.starts_with("${root}/") { return true }
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn is_mise_executable_path(command_path: str) -> bool {
+    re_matches(r"(?:^|/)mise(?:\.exe)?$", normalize_command_path(command_path))
+}
+
+pub fn is_nix_store_command_path(command_path: str) -> bool {
+    normalize_command_path(command_path).starts_with("/nix/store/")
+}
+
+fn is_win_get_claude_command_path(command_path: str) -> bool {
+    re_matches(
+        r"^[a-z]:/(?:users/[^/]+/appdata/local/microsoft|program files(?: \(x86\))?)/winget/(?:links|packages/anthropic\.claudecode_[^/]+)/claude\.exe$",
+        normalize_command_path(command_path),
+    )
+}
+
+fn is_chocolatey_claude_command_path(command_path: str, env: Vec<(str, str)>) -> bool {
+    let normalized: str = normalize_command_path(command_path)
+    if re_matches(r"/chocolatey/(?:bin|lib/claude-code/tools)/claude\.exe$", normalized.clone()) {
+        return true
+    }
+    match non_empty_string(provider_core.support.env_get(env, "ChocolateyInstall")) {
+        .None => false,
+        .Some(raw) => {
+            let stripped: str = raw.clone()
+            while stripped.ends_with("/") || stripped.ends_with("\\") {
+                stripped = stripped[0u64..stripped.len - 1u64].clone()
+            }
+            let prefix: str = normalize_command_path(stripped)
+            normalized == "${prefix}/bin/claude.exe"
+                || normalized == "${prefix}/lib/claude-code/tools/claude.exe"
+        },
+    }
+}
+
+pub fn parse_chocolatey_latest_version(output: str, package_id: str) -> Option<str> {
+    let lines: Vec<str> = provider_core.support.split_lines(output)
+    for i in 0..lines.len() {
+        let line: str = provider_core.support.js_trim(lines[i].clone())
+        match provider_core.support.find_sub(line.clone(), "|", 0u64) {
+            .None => (),
+            .Some(pipe) => {
+                let id: str = line[0u64..pipe].clone()
+                let version: str = line[pipe + 1u64..line.len].clone()
+                if provider_core.support.js_lowercase(id) == provider_core.support.js_lowercase(package_id.clone()) {
+                    return non_empty_string(.Some(version))
+                }
+            },
+        }
+    }
+    .None
+}
+
+fn is_pnpm_global_command_path(command_path: str) -> bool {
+    let normalized: str = normalize_command_path(command_path)
+    has_sub(normalized, "/.local/share/pnpm/")
+        || has_sub(normalized, "/library/pnpm/")
+        || has_sub(normalized, "/local/share/pnpm/")
+        || has_sub(normalized, "/appdata/local/pnpm/")
+        || has_sub(normalized, "/pnpm/global/")
+}
+
+pub fn npm_global_prefix_from_command_path(real_command_path: str, package_name: str) -> Option<str> {
+    let slash_path: str = provider_core.support.replace_all(real_command_path, "\\", "/")
+    let normalized: str = provider_core.support.js_lowercase(slash_path.clone())
+    let package_segment: str = "/lib/node_modules/${provider_core.support.js_lowercase(package_name)}/"
+    let package_index: u64 = match provider_core.support.last_find_sub(normalized.clone(), package_segment) {
+        .None => return .None,
+        .Some(i) => i,
+    }
+    let before: str = normalized[0u64..package_index].clone()
+    if has_sub(before, "/node_modules/") { return .None }
+    let mise_pattern: str = r"/mise/installs/([^/]+)/[^/]+$"
+    let mise_re = try { regex.compile_pcre(mise_pattern)? } catch { regex.Refused { .. } => return .None }
+    match mise_re.captures_at(before.clone(), 0u64) {
+        .Some(caps) => {
+            if caps.len() >= 2u64 {
+                match caps[1] {
+                    .Some(span) => {
+                        let tool: str = before[span.lo..span.hi].clone()
+                        if tool != "node" { return .None }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    if package_index == 0u64 { .Some("/".clone()) } else { .Some(slash_path[0u64..package_index].clone()) }
+}
+
+pub fn homebrew_ownership_from_command_path(real_command_path: str) -> Option<HomebrewOwnership> {
+    let slash_path: str = provider_core.support.replace_all(real_command_path, "\\", "/")
+    let pattern: str = r"(?i)^(.*)/(cellar|caskroom)/([^/]+)/[^/]+/"
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return .None }
+    match re.captures_at(slash_path.clone(), 0u64) {
+        .None => .None,
+        .Some(caps) => {
+            if caps.len() < 4u64 { return .None }
+            match (caps[1], caps[2], caps[3]) {
+                (.Some(prefix), .Some(kind), .Some(name)) => {
+                    let kind_text: str = slash_path[kind.lo..kind.hi].clone()
+                    .Some(HomebrewOwnership {
+                        kind: if provider_core.support.js_lowercase(kind_text) == "cellar" { "formula".clone() } else { "cask".clone() },
+                        name: slash_path[name.lo..name.hi].clone(),
+                        prefix: slash_path[prefix.lo..prefix.hi].clone(),
+                    })
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+pub fn parse_homebrew_latest_version(info_json: str, ownership: HomebrewOwnership) -> Option<str> {
+    let parsed: std.json.Value = std.json.Value.parse(info_json) ?? std.json.Value.Null
+    if !provider_core.support.is_object(parsed.clone()) { return .None }
+    let raw: Option<str> = if ownership.kind == "formula" {
+        let formulae: Vec<std.json.Value> = provider_core.support.get_list(parsed.clone(), "formulae")
+        if formulae.len() == 0u64 {
+            .None
+        } else {
+            let versions: std.json.Value = provider_core.support.get(formulae[0].clone(), "versions") ?? std.json.Value.Null
+            provider_core.support.get_str(versions, "stable")
+        }
+    } else {
+        let casks: Vec<std.json.Value> = provider_core.support.get_list(parsed.clone(), "casks")
+        if casks.len() == 0u64 {
+            .None
+        } else {
+            match provider_core.support.get_str(casks[0].clone(), "version") {
+                .None => .None,
+                .Some(version) => match provider_core.support.find_sub(version.clone(), ",", 0u64) {
+                    .Some(comma) => .Some(version[0u64..comma].clone()),
+                    .None => .Some(version.clone()),
+                },
+            }
+        }
+    }
+    match non_empty_string(raw) {
+        .None => .None,
+        .Some(version) => {
+            if version == "latest" { .None } else { .Some(version) }
+        },
+    }
+}
+
+fn mask_version_folders(command_path: str) -> str {
+    let parts: Vec<str> = shared.text.split_str(command_path, "/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if re_matches(r"\d+\.\d+", parts[i].clone()) {
+            out.push("*".clone())
+        } else {
+            out.push(parts[i].clone())
+        }
+    }
+    shared.text.join_str(out, "/")
+}
+
+pub fn environment_cache_key(env: Vec<(str, str)>) -> str {
+    let sorted: Vec<(str, str)> = env.clone()
+    let n: u64 = sorted.len()
+    let i: u64 = 1u64
+    while i < n {
+        let item: (str, str) = sorted[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let idx: u64 = j.to_u64()
+            if contracts.utf8.cmp_utf16(sorted[idx].0.clone(), item.0.clone()) != .Greater { break }
+            sorted[idx + 1u64] = sorted[idx].clone()
+            j = j - 1i64
+        }
+        let insert_at: u64 = if j < 0i64 { 0u64 } else { j.to_u64() + 1u64 }
+        sorted[insert_at] = item
+        i = i + 1u64
+    }
+    let pairs: Vec<std.json.Value> = []
+    for k in 0..sorted.len() {
+        pairs.push(provider_core.support.list_val([
+            provider_core.support.str_val(sorted[k].0.clone()),
+            provider_core.support.str_val(sorted[k].1.clone()),
+        ]))
+    }
+    let encoded: str = std.json.encode(provider_core.support.list_val(move pairs))
+    provider_core.support.sha256_hex(encoded)
+}
+
+fn installer_latest_version_key(capabilities: ProviderMaintenanceCapabilities) -> Option<str> {
+    if !capabilities.lookup_latest_version { return .None }
+    match capabilities.latest_version_cache_key.clone() {
+        .Some(key) => return .Some(key),
+        .None => (),
+    }
+    match capabilities.update.clone() {
+        .Some(update) => {
+            let parts: Vec<str> = [update.lock_key.clone(), update.executable.clone()]
+            for i in 0..update.args.len() {
+                parts.push(update.args[i].clone())
+            }
+            return .Some(shared.text.join_str(parts, "\0"))
+        },
+        .None => (),
+    }
+    match capabilities.install_path.clone() {
+        .Some(path) => return .Some("manual\0${path}"),
+        .None => (),
+    }
+    match capabilities.package_name.clone() {
+        .Some(name) => .Some("npm-registry\0${name}"),
+        .None => .None,
+    }
+}
+
+pub fn latest_provider_version_cache_keys(capabilities: ProviderMaintenanceCapabilities) -> Vec<str> {
+    let out: Vec<str> = []
+    match capabilities.package_name.clone() {
+        .Some(name) => out.push(name),
+        .None => (),
+    }
+    match installer_latest_version_key(capabilities.clone()) {
+        .Some(key) => out.push(key),
+        .None => (),
+    }
+    out
+}
+
+fn manual_update_message(latest_version: str, install_path: Option<str>) -> str {
+    match install_path {
+        .Some(path) => "Version ${latest_version} is out. T3 Code runs ${path}; update it with the app or tool that installed it.".clone(),
+        .None => "Version ${latest_version} is out. Update it with the app or tool that installed it.".clone(),
+    }
+}
+
+fn optional_str_json(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(text) => provider_core.support.str_val(text),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn create_provider_version_advisory(input: VersionAdvisoryInput) -> std.json.Value {
+    let capabilities: ProviderMaintenanceCapabilities = match input.maintenance_capabilities.clone() {
+        .Some(c) => c,
+        .None => make_manual_only_provider_maintenance_capabilities(ManualCapabilitiesInput {
+            provider: input.driver.clone(),
+            package_name: .None,
+        }),
+    }
+    let latest_version: Option<str> = input.latest_version.clone()
+    let status: str = "unknown".clone()
+    let message: Option<str> = .None
+    match input.current_version.clone() {
+        .None => (),
+        .Some(current) => match latest_version.clone() {
+            .None => (),
+            .Some(latest) => {
+                if shared.semver.compare_semver_versions(current.clone(), latest.clone()) < 0.0 {
+                    status = "behind_latest".clone()
+                    message = if capabilities.update.is_none() && !capabilities.has_managed_update {
+                        .Some(manual_update_message(latest.clone(), capabilities.install_path.clone()))
+                    } else {
+                        .Some(PROVIDER_UPDATE_ACTION_TOAST_MESSAGE.clone())
+                    }
+                } else {
+                    status = "current".clone()
+                }
+            },
+        },
+    }
+    let update_command: Option<str> = match resolve_latest_provider_update_action(capabilities.clone(), latest_version.clone()) {
+        .Some(action) => .Some(action.command.clone()),
+        .None => capabilities.manual_command.clone(),
+    }
+    let can_update: bool = capabilities.update.is_some() || capabilities.has_managed_update
+    let can_install_version: bool = make_targeted_provider_update_action(capabilities.clone(), "0.0.0".clone()).is_some()
+    let out: std.json.Value = provider_core.support.obj_with([
+        ("status", provider_core.support.str_val(status)),
+        ("currentVersion", optional_str_json(input.current_version.clone())),
+        ("latestVersion", optional_str_json(latest_version.clone())),
+        ("updateCommand", optional_str_json(update_command)),
+        ("canUpdate", provider_core.support.bool_val(can_update)),
+        ("canInstallVersion", provider_core.support.bool_val(can_install_version)),
+        ("checkedAt", optional_str_json(input.checked_at.clone())),
+        ("message", optional_str_json(message)),
+    ])
+    if input.check_failed {
+        provider_core.support.set_key(out, "checkFailed", provider_core.support.bool_val(true))
+    } else {
+        out
+    }
+}

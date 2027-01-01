@@ -1,0 +1,318 @@
+namespace orchestration_v2.command_policy_tests
+
+// Ported from apps/server/src/orchestration-v2/CommandPolicy.test.ts: message delivery
+// resolution, slash-command steering, fork execution policies and capability checks.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn base_caps() -> std.json.Value {
+    parse("{\"sessions\":{\"supportsMultipleProviderThreadsPerSession\":true,\"supportsModelSwitchInSession\":true,\"supportsProviderSwitchingViaHandoff\":true,\"supportsRuntimeModeSwitchInSession\":true,\"pendingRequestsSurviveRestart\":false},\"threads\":{\"canCreateEmptyThread\":true,\"canReadThreadSnapshot\":true,\"canRollbackThread\":true,\"canForkThread\":true,\"canForkFromTurn\":true,\"canForkWhileSourceRunning\":true,\"canForkFromSubagentThread\":true,\"exposesNativeThreadId\":true},\"turns\":{\"exposesNativeTurnId\":true,\"emitsTurnStarted\":true,\"emitsTurnCompleted\":true,\"supportsInterrupt\":true,\"supportsNativeResume\":true,\"supportsActiveSteering\":true,\"activeSteeringDuringCompaction\":true,\"supportsSteeringByInterruptRestart\":true,\"supportsQueuedMessages\":true,\"terminalStatusQuality\":\"strong\"},\"context\":{\"acceptsSystemContext\":true,\"acceptsDeveloperContext\":true,\"acceptsSyntheticUserContext\":true,\"canGenerateSummaries\":true,\"canConsumeHandoffSummaries\":true,\"supportsDeltaHandoff\":true,\"supportsFullThreadHandoff\":true,\"maxRecommendedHandoffChars\":null},\"checkpointing\":{\"appCanCheckpointFilesystem\":true,\"supportsNestedCheckpointScopes\":true,\"providerCanRollbackConversation\":true,\"providerRollbackReturnsSnapshot\":true,\"providerCanReadConversationSnapshot\":true},\"identity\":{\"nativeThreadIds\":\"strong\",\"nativeTurnIds\":\"strong\",\"nativeItemIds\":\"strong\",\"nativeRequestIds\":\"strong\"},\"runtimePolicy\":{\"enforcement\":\"native\"}}")
+}
+
+fn claude_caps() -> std.json.Value {
+    let caps = base_caps()
+    caps = set_section(caps, "threads", "canForkFromSubagentThread", parse("false"))
+    caps = set_section(caps, "threads", "exposesNativeThreadId", parse("true"))
+    caps = set_section(caps, "turns", "exposesNativeTurnId", parse("false"))
+    caps = set_section(caps, "turns", "supportsSteeringByInterruptRestart", parse("false"))
+    caps = set_section(caps, "turns", "activeSteeringInterruptsTools", parse("false"))
+    caps = set_section(caps, "identity", "nativeTurnIds", parse("\"weak\""))
+    caps
+}
+
+fn cursor_caps() -> std.json.Value {
+    let caps = base_caps()
+    caps = set_section(caps, "threads", "canForkThread", parse("false"))
+    caps = set_section(caps, "threads", "canForkFromTurn", parse("false"))
+    caps = set_section(caps, "threads", "canForkWhileSourceRunning", parse("false"))
+    caps = set_section(caps, "turns", "activeSteeringInterruptsTools", parse("true"))
+    caps = set_section(caps, "turns", "activeSteeringAcceptsAttachments", parse("false"))
+    caps = set_section(caps, "identity", "nativeItemIds", parse("\"weak\""))
+    caps
+}
+
+fn set_section(caps: std.json.Value, section: str, key: str, value: std.json.Value) -> std.json.Value {
+    let body = orchestration_v2.support.get(caps.clone(), section) ?? std.json.Value.Null
+    let next = orchestration_v2.support.set_key(body, key, value)
+    orchestration_v2.support.set_key(caps, section, next)
+}
+
+fn set_turn(caps: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    set_section(caps, "turns", key, value)
+}
+
+fn boolv(b: bool) -> std.json.Value {
+    std.json.Value.parse(if b { "true" } else { "false" }) ?? std.json.Value.Null
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+const RUN_ID: str = "command-policy-active-run"
+const ATTEMPT_ID: str = "command-policy-active-attempt"
+const MESSAGE_ID: str = "command-policy-user-message"
+
+fn mode(kind: str) -> std.json.Value {
+    parse("{\"type\":\"${kind}\"}")
+}
+
+fn mode_type(result: std.json.Value) -> str {
+    orchestration_v2.support.get_str(result, "type") ?? ""
+}
+
+fn target_of(result: std.json.Value) -> str {
+    orchestration_v2.support.get_str(result, "targetRunId") ?? ""
+}
+
+fn projection_with_caps(run_status: str, caps: std.json.Value) -> std.json.Value {
+    let sessions = orchestration_v2.support.obj_with([
+        ("id", strv("command-policy-provider-session")),
+        ("capabilities", orchestration_v2.support.obj_with([("turns", orchestration_v2.support.get(caps, "turns") ?? std.json.Value.Null)])),
+    ])
+    let o = parse("{\"runs\":[{\"id\":\"${RUN_ID}\",\"status\":\"${run_status}\",\"providerThreadId\":\"command-policy-provider-thread\",\"activeAttemptId\":\"${ATTEMPT_ID}\",\"userMessageId\":\"${MESSAGE_ID}\"}],\"messages\":[{\"id\":\"${MESSAGE_ID}\",\"text\":\"first\",\"attachments\":[]}],\"providerThreads\":[{\"id\":\"command-policy-provider-thread\",\"providerSessionId\":\"command-policy-provider-session\"}],\"providerTurns\":[{\"runAttemptId\":\"${ATTEMPT_ID}\",\"status\":\"running\"}]}")
+    orchestration_v2.support.set_key(o, "providerSessions", orchestration_v2.support.list_val([sessions]))
+}
+
+test "resolves automatic message delivery from authoritative provider capabilities" {
+    let no_active_run = parse("{\"runs\":[],\"messages\":[],\"providerThreads\":[],\"providerSessions\":[],\"providerTurns\":[]}")
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(no_active_run, mode("start_immediately"), .Some("auto".clone()))) == "start_immediately"
+
+    let base = base_caps()
+    let with_caps = projection_with_caps("running", base.clone())
+    let steered = orchestration_v2.command_policy.resolve_message_dispatch_intent(with_caps.clone(), mode("start_immediately"), .Some("auto".clone()))
+    assert mode_type(steered.clone()) == "steer_active"
+    assert target_of(steered) == RUN_ID
+
+    let no_active = set_turn(base.clone(), "supportsActiveSteering", boolv(false))
+    let queued = orchestration_v2.command_policy.resolve_message_dispatch_intent(projection_with_caps("running", no_active), mode("start_immediately"), .Some("auto".clone()))
+    assert mode_type(queued) == "queue_after_active"
+
+    let no_queued = set_turn(no_active.clone(), "supportsQueuedMessages", boolv(false))
+    let restarted = orchestration_v2.command_policy.resolve_message_dispatch_intent(projection_with_caps("running", no_queued), mode("start_immediately"), .Some("auto".clone()))
+    assert mode_type(restarted.clone()) == "restart_active"
+    assert target_of(restarted) == RUN_ID
+}
+
+test "queues an automatic message while the handoff run is preparing" {
+    let preparing = projection_with_caps("preparing", base_caps())
+    let queued = orchestration_v2.command_policy.resolve_message_dispatch_intent(preparing, mode("start_immediately"), .Some("auto".clone()))
+    assert mode_type(queued) == "queue_after_active"
+}
+
+test "queues only automatic delivery when the active run's provider turn has completed or belongs to a previous attempt" {
+    let base = projection_with_caps("running", base_caps())
+    let completed_turn = orchestration_v2.support.set_key(base.clone(), "providerTurns", parse("[{\"runAttemptId\":\"${ATTEMPT_ID}\",\"status\":\"completed\"}]"))
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(completed_turn.clone(), mode("start_immediately"), .Some("auto".clone()))) == "queue_after_active"
+    let steered = orchestration_v2.command_policy.resolve_message_dispatch_intent(completed_turn.clone(), mode("start_immediately"), .Some("steer".clone()))
+    assert mode_type(steered.clone()) == "steer_active"
+    assert target_of(steered) == RUN_ID
+    let restarted = orchestration_v2.command_policy.resolve_message_dispatch_intent(completed_turn, mode("start_immediately"), .Some("restart".clone()))
+    assert mode_type(restarted.clone()) == "restart_active"
+    assert target_of(restarted) == RUN_ID
+
+    let previous_turn = orchestration_v2.support.set_key(base, "providerTurns", parse("[{\"runAttemptId\":\"previous-attempt\",\"status\":\"running\"}]"))
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(previous_turn.clone(), mode("start_immediately"), .Some("auto".clone()))) == "queue_after_active"
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(previous_turn.clone(), mode("start_immediately"), .Some("steer".clone()))) == "steer_active"
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(previous_turn, mode("start_immediately"), .Some("restart".clone()))) == "restart_active"
+}
+
+test "queues a steer for a provider that cannot steer either way" {
+    let caps = base_caps()
+    caps = set_turn(caps, "supportsActiveSteering", boolv(false))
+    caps = set_turn(caps, "supportsSteeringByInterruptRestart", boolv(false))
+    caps = set_turn(caps, "supportsQueuedMessages", boolv(true))
+    let projection = projection_with_caps("running", caps)
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(projection.clone(), mode("start_immediately"), .Some("auto".clone()))) == "queue_after_active"
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(projection.clone(), mode("start_immediately"), .Some("steer".clone()))) == "queue_after_active"
+    let explicit_steer = parse("{\"type\":\"steer_active\",\"targetRunId\":\"${RUN_ID}\"}")
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(projection.clone(), explicit_steer, .None)) == "queue_after_active"
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(projection.clone(), mode("start_immediately"), .Some("restart".clone()))) == "restart_active"
+    // A steer aimed at a run that is not there is returned unchanged.
+    let missing = parse("{\"type\":\"steer_active\",\"targetRunId\":\"command-policy-missing-run\"}")
+    let result = orchestration_v2.command_policy.resolve_message_dispatch_intent(projection, missing, .None)
+    assert mode_type(result.clone()) == "steer_active"
+    assert target_of(result) == "command-policy-missing-run"
+}
+
+test "steers slash commands only when they are not slash commands" {
+    let projection = projection_with_caps("running", base_caps())
+    let compact = parse("{\"dispatchMode\":{\"type\":\"start_immediately\"},\"deliveryIntent\":\"auto\",\"text\":\"/compact\",\"attachments\":[]}")
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch(projection.clone(), compact)) == "queue_after_active"
+    let path_text = parse("{\"dispatchMode\":{\"type\":\"start_immediately\"},\"deliveryIntent\":\"auto\",\"text\":\"/home/me/x.ts fails\",\"attachments\":[]}")
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch(projection, path_text)) == "steer_active"
+    // With an attachment the slash text is an ordinary prompt.
+    let attached = parse("{\"dispatchMode\":{\"type\":\"start_immediately\"},\"deliveryIntent\":\"auto\",\"text\":\"/compact\",\"attachments\":[{\"type\":\"file\",\"id\":\"f\"}]}")
+    let projection2 = projection_with_caps("running", base_caps())
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch(projection2, attached)) == "steer_active"
+}
+
+test "queues a steer sent while /compact runs" {
+    let projection = projection_with_caps("running", base_caps())
+    let maintenance = orchestration_v2.support.set_key(projection.clone(), "messages", parse("[{\"id\":\"${MESSAGE_ID}\",\"text\":\"/compact\",\"attachments\":[]}]"))
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(maintenance.clone(), mode("start_immediately"), .Some("auto".clone()))) == "queue_after_active"
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(maintenance.clone(), mode("start_immediately"), .Some("steer".clone()))) == "queue_after_active"
+    let explicit_steer = parse("{\"type\":\"steer_active\",\"targetRunId\":\"${RUN_ID}\"}")
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(maintenance.clone(), explicit_steer, .None)) == "queue_after_active"
+    assert mode_type(orchestration_v2.command_policy.resolve_message_dispatch_intent(maintenance, mode("start_immediately"), .Some("restart".clone()))) == "restart_active"
+}
+
+fn fork_decision(caps: std.json.Value, boundary: bool, busy: bool) -> Result<str, orchestration_v2.command_policy.CommandPolicyError> {
+    orchestration_v2.command_policy.decide_fork_execution(caps, "command-policy-test".clone(), "command-policy-thread".clone(), "custom-instance".clone(), true, true, boundary, "completed".clone(), true, busy)
+}
+
+fn decision_str(result: Result<str, orchestration_v2.command_policy.CommandPolicyError>) -> str {
+    match result {
+        .Ok(v) => v.clone(),
+        .Err(_) => "error".clone(),
+    }
+}
+
+test "falls back to portable context when Cursor cannot fork natively" {
+    let result = fork_decision(cursor_caps(), false, false)
+    assert decision_str(result) == "portable_context"
+}
+
+test "forks a busy source natively or portably by provider capabilities" {
+    let codex = base_caps()
+    assert decision_str(fork_decision(codex.clone(), true, false)) == "native_fork"
+    assert decision_str(fork_decision(codex.clone(), true, true)) == "native_fork"
+
+    let no_busy = set_section(codex.clone(), "threads", "canForkWhileSourceRunning", parse("null"))
+    assert decision_str(fork_decision(no_busy.clone(), true, false)) == "native_fork"
+    assert decision_str(fork_decision(no_busy, true, true)) == "portable_context"
+
+    // Codex exposes native turn ids, so a busy source without a turn boundary forks portably.
+    assert decision_str(fork_decision(codex.clone(), false, false)) == "native_fork"
+    assert decision_str(fork_decision(codex.clone(), false, true)) == "portable_context"
+
+    // Claude has no native turn id, so it can fork a busy source without one.
+    let claude = claude_caps()
+    assert decision_str(fork_decision(claude.clone(), false, false)) == "native_fork"
+    assert decision_str(fork_decision(claude, false, true)) == "native_fork"
+}
+
+test "checks provider capabilities and reports unsupported commands" {
+    let codex = base_caps()
+    assert orchestration_v2.command_policy.ensure_queued_messages(codex.clone(), "c".clone(), "t".clone(), "codex".clone()).is_ok()
+    let no_queue = set_turn(codex.clone(), "supportsQueuedMessages", boolv(false))
+    let queue_err = orchestration_v2.command_policy.ensure_queued_messages(no_queue, "c".clone(), "t".clone(), "codex".clone())
+    match queue_err {
+        .Err(e) => {
+            assert e.capability == "queued_messages"
+            assert e.message == "codex cannot satisfy queued_messages for command c: providerInstanceId does not support app-owned queued turns"
+        },
+        .Ok(_) => assert false,
+    }
+
+    assert decision_str(orchestration_v2.command_policy.decide_steering_execution(codex.clone(), "c".clone(), "t".clone(), "codex".clone(), false)) == "active_steering"
+    let restart_only = set_turn(set_turn(codex.clone(), "supportsActiveSteering", boolv(false)), "supportsSteeringByInterruptRestart", boolv(true))
+    assert decision_str(orchestration_v2.command_policy.decide_steering_execution(restart_only.clone(), "c".clone(), "t".clone(), "codex".clone(), false)) == "interrupt_restart"
+    let forced = orchestration_v2.command_policy.decide_steering_execution(claude_caps(), "c".clone(), "t".clone(), "claude".clone(), true)
+    match forced {
+        .Err(e) => assert e.capability == "interrupt_restart_steering",
+        .Ok(_) => assert false,
+    }
+    let cannot_steer = set_turn(set_turn(set_turn(codex.clone(), "supportsActiveSteering", boolv(false)), "supportsSteeringByInterruptRestart", boolv(false)), "supportsInterrupt", boolv(false))
+    match orchestration_v2.command_policy.decide_steering_execution(cannot_steer, "c".clone(), "t".clone(), "codex".clone(), false) {
+        .Err(e) => assert e.capability == "active_steering",
+        .Ok(_) => assert false,
+    }
+
+    assert orchestration_v2.command_policy.ensure_interrupt(codex.clone(), "c".clone(), "t".clone(), "codex".clone()).is_ok()
+    let no_interrupt = set_turn(codex.clone(), "supportsInterrupt", boolv(false))
+    match orchestration_v2.command_policy.ensure_interrupt(no_interrupt, "c".clone(), "t".clone(), "codex".clone()) {
+        .Err(e) => assert e.capability == "interrupt",
+        .Ok(_) => assert false,
+    }
+
+    assert orchestration_v2.command_policy.ensure_native_fork(codex.clone(), "c".clone(), "t".clone(), "codex".clone(), true).is_ok()
+    let no_fork = set_section(codex.clone(), "threads", "canForkThread", boolv(false))
+    match orchestration_v2.command_policy.ensure_native_fork(no_fork, "c".clone(), "t".clone(), "codex".clone(), false) {
+        .Err(e) => assert e.capability == "native_fork",
+        .Ok(_) => assert false,
+    }
+    let no_turn_fork = set_section(codex.clone(), "threads", "canForkFromTurn", boolv(false))
+    match orchestration_v2.command_policy.ensure_native_fork(no_turn_fork, "c".clone(), "t".clone(), "codex".clone(), true) {
+        .Err(e) => assert e.capability == "fork_from_turn",
+        .Ok(_) => assert false,
+    }
+    let weak_ids = set_section(codex.clone(), "identity", "nativeThreadIds", parse("\"weak\""))
+    match orchestration_v2.command_policy.ensure_native_fork(weak_ids, "c".clone(), "t".clone(), "codex".clone(), false) {
+        .Err(e) => assert e.capability == "native_fork",
+        .Ok(_) => assert false,
+    }
+
+    assert orchestration_v2.command_policy.ensure_rollback(codex.clone(), "c".clone(), "t".clone(), "codex".clone()).is_ok()
+    let no_snapshot = set_section(codex.clone(), "checkpointing", "providerRollbackReturnsSnapshot", boolv(false))
+    match orchestration_v2.command_policy.ensure_rollback(no_snapshot, "c".clone(), "t".clone(), "codex".clone()) {
+        .Err(e) => assert e.capability == "rollback_snapshot",
+        .Ok(_) => assert false,
+    }
+
+    assert orchestration_v2.command_policy.ensure_context_handoff(codex.clone(), "c".clone(), "t".clone(), "codex".clone(), "full_thread_summary".clone()).is_ok()
+    let no_full = set_section(codex.clone(), "context", "supportsFullThreadHandoff", boolv(false))
+    match orchestration_v2.command_policy.ensure_context_handoff(no_full, "c".clone(), "t".clone(), "codex".clone(), "full_thread_summary".clone()) {
+        .Err(e) => assert e.capability == "context_handoff",
+        .Ok(_) => assert false,
+    }
+    let no_delta = set_section(codex, "context", "supportsDeltaHandoff", boolv(false))
+    match orchestration_v2.command_policy.ensure_context_handoff(no_delta, "c".clone(), "t".clone(), "codex".clone(), "delta_context".clone()) {
+        .Err(e) => assert e.capability == "context_handoff",
+        .Ok(_) => assert false,
+    }
+}
+
+test "checks goal commands, sign-out prompts, follow-up owners and unattended steering" {
+    assert orchestration_v2.command_policy.is_provider_sign_out_prompt("/logout".clone(), 0u64)
+    assert orchestration_v2.command_policy.is_provider_sign_out_prompt("  /Logout ".clone(), 0u64)
+    assert !orchestration_v2.command_policy.is_provider_sign_out_prompt("/logout".clone(), 1u64)
+    assert orchestration_v2.command_policy.is_native_maintenance_command("/compact".clone(), 0u64)
+    assert !orchestration_v2.command_policy.is_native_maintenance_command("/compact".clone(), 1u64)
+    assert orchestration_v2.command_policy.goal_command_stops_active_run("set".clone(), .None)
+    assert orchestration_v2.command_policy.goal_command_stops_active_run("resume".clone(), .None)
+    assert orchestration_v2.command_policy.goal_command_stops_active_run("clear".clone(), .Some("active".clone()))
+    assert !orchestration_v2.command_policy.goal_command_stops_active_run("clear".clone(), .Some("paused".clone()))
+    assert !orchestration_v2.command_policy.goal_command_stops_active_run("show".clone(), .Some("active".clone()))
+
+    let runs = parse("[{\"id\":\"run:1\",\"ordinal\":1,\"status\":\"completed\",\"completedAt\":\"2026-01-01T00:01:00.000Z\"},{\"id\":\"run:2\",\"ordinal\":2,\"status\":\"running\",\"completedAt\":null},{\"id\":\"run:3\",\"ordinal\":3,\"status\":\"queued\",\"completedAt\":null}]")
+    let owner = orchestration_v2.command_policy.follow_up_owner_run(orchestration_v2.support.as_list(runs.clone()))
+    match owner {
+        .Some(run) => assert orchestration_v2.support.get_str(run, "id") == .Some("run:2"),
+        .None => assert false,
+    }
+    let finished = parse("[{\"id\":\"run:1\",\"ordinal\":1,\"status\":\"completed\",\"completedAt\":\"2026-01-01T00:01:00.000Z\"},{\"id\":\"run:2\",\"ordinal\":2,\"status\":\"failed\",\"completedAt\":\"2026-01-01T00:02:00.000Z\"}]")
+    match orchestration_v2.command_policy.follow_up_owner_run(orchestration_v2.support.as_list(finished)) {
+        .Some(run) => assert orchestration_v2.support.get_str(run, "id") == .Some("run:2"),
+        .None => assert false,
+    }
+
+    // Unattended steering requires a running turn, active steering without tool interruption, and the same model.
+    let base = projection_with_caps("running", base_caps())
+    let model = parse("{\"instanceId\":\"codex\",\"model\":\"gpt-5.4\"}")
+    let run_with_model = orchestration_v2.support.set_key(
+        orchestration_v2.support.as_list(orchestration_v2.support.get(base.clone(), "runs") ?? std.json.Value.Null)[0].clone(),
+        "modelSelection", model.clone())
+    let projection = orchestration_v2.support.set_key(base.clone(), "runs", orchestration_v2.support.list_val([run_with_model.clone()]))
+    assert orchestration_v2.command_policy.unattended_steer_allowed(projection.clone(), RUN_ID.clone(), model.clone(), false)
+    assert orchestration_v2.command_policy.unattended_steer_allowed(projection.clone(), RUN_ID.clone(), model.clone(), true)
+    let other_model = parse("{\"instanceId\":\"codex\",\"model\":\"gpt-5.4-mini\"}")
+    assert !orchestration_v2.command_policy.unattended_steer_allowed(projection.clone(), RUN_ID.clone(), other_model, false)
+    // Pending runtime requests and held queues block it.
+    let with_request = orchestration_v2.support.set_key(projection.clone(), "runtimeRequests", parse("[{\"id\":\"r\",\"status\":\"pending\"}]"))
+    assert !orchestration_v2.command_policy.unattended_steer_allowed(with_request, RUN_ID.clone(), model.clone(), false)
+    let held_run = orchestration_v2.support.set_key(run_with_model.clone(), "status", parse("\"queued\""))
+    let held_run = orchestration_v2.support.set_key(held_run, "queueHeld", parse("true"))
+    let with_held = orchestration_v2.support.set_key(projection.clone(), "runs", orchestration_v2.support.list_val([run_with_model, held_run]))
+    assert !orchestration_v2.command_policy.unattended_steer_allowed(with_held, RUN_ID.clone(), model.clone(), false)
+    // A provider whose steering interrupts tools, or refuses attachments, is not steered unattended.
+    let interrupts = set_turn(base_caps(), "activeSteeringInterruptsTools", boolv(true))
+    let interrupts_projection = orchestration_v2.support.set_key(projection.clone(), "providerSessions", orchestration_v2.support.list_val([orchestration_v2.support.obj_with([("id", strv("command-policy-provider-session")), ("capabilities", orchestration_v2.support.obj_with([("turns", orchestration_v2.support.get(interrupts, "turns") ?? std.json.Value.Null)]))])]))
+    assert !orchestration_v2.command_policy.unattended_steer_allowed(interrupts_projection, RUN_ID.clone(), model.clone(), false)
+    let no_attach = set_turn(base_caps(), "activeSteeringAcceptsAttachments", boolv(false))
+    let no_attach_projection = orchestration_v2.support.set_key(projection, "providerSessions", orchestration_v2.support.list_val([orchestration_v2.support.obj_with([("id", strv("command-policy-provider-session")), ("capabilities", orchestration_v2.support.obj_with([("turns", orchestration_v2.support.get(no_attach, "turns") ?? std.json.Value.Null)]))])]))
+    assert orchestration_v2.command_policy.unattended_steer_allowed(no_attach_projection.clone(), RUN_ID.clone(), model.clone(), false)
+    assert !orchestration_v2.command_policy.unattended_steer_allowed(no_attach_projection, RUN_ID.clone(), model, true)
+}

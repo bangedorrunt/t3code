@@ -1,0 +1,170 @@
+namespace provider_core.collect_stream_text
+
+// Port of packages/provider-core/src/server/collectStreamText.ts.
+
+@derive(std.Eq, std.Show)
+pub struct CollectedUint8StreamText {
+    pub text: str,
+    pub truncated: bool,
+    pub bytes: u64,
+    pub invalid_utf8: bool,
+}
+
+@derive(std.Show)
+pub struct CollectedChunks {
+    pub chunks: Vec<Vec<u8>>,
+    pub bytes: u64,
+    pub truncated: bool,
+}
+
+pub fn decode_utf8(bytes: Vec<u8>) -> (str, bool) {
+    provider_core.support.decode_utf8_lossy(bytes)
+}
+
+/// `Stream.runFold` over byte chunks with an optional byte cap; keeps draining after truncation.
+pub fn collect_uint8_stream_chunks(chunks: Vec<Vec<u8>>, max_bytes: Option<u64>) -> CollectedChunks {
+    let limit: u64 = match max_bytes {
+        .Some(n) => n,
+        .None => std.u64.MAX,
+    }
+    let out_chunks: Vec<Vec<u8>> = []
+    let bytes: u64 = 0u64
+    let truncated: bool = false
+    for i in 0..chunks.len() {
+        let chunk: Vec<u8> = chunks[i].clone()
+        if truncated || chunk.len() == 0u64 { continue }
+        let remaining: u64 = if limit >= bytes { limit - bytes } else { 0u64 }
+        if remaining == 0u64 {
+            truncated = true
+            continue
+        }
+        let next_chunk: Vec<u8> = if chunk.len() > remaining {
+            chunk.slice(0u64, remaining)
+        } else {
+            chunk.clone()
+        }
+        out_chunks.push(next_chunk.clone())
+        bytes = bytes + next_chunk.len()
+        if chunk.len() > remaining { truncated = true }
+    }
+    CollectedChunks { chunks: out_chunks, bytes, truncated }
+}
+
+fn is_continuation(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xbfu8
+}
+
+/// `decodeTruncatedUtf8`: drops a valid incomplete tail but still flags corrupt bytes.
+pub fn decode_truncated_utf8(bytes: Vec<u8>) -> (str, bool) {
+    // Walk the sequence; accept an incomplete sequence only at the very end.
+    let i: u64 = 0u64
+    let cut: u64 = bytes.len()
+    let mut_invalid: bool = false
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            i = i + 1u64
+            continue
+        }
+        let need: u64 = if b >= 0xc2u8 && b <= 0xdfu8 { 2u64 }
+            else if b >= 0xe0u8 && b <= 0xefu8 { 3u64 }
+            else if b >= 0xf0u8 && b <= 0xf4u8 { 4u64 }
+            else { 0u64 }
+        if need == 0u64 {
+            mut_invalid = true
+            break
+        }
+        let avail: u64 = bytes.len() - i
+        if avail < need {
+            // Check that the available prefix is a plausible incomplete sequence.
+            let ok: bool = if need == 2u64 {
+                true
+            } else if need == 3u64 {
+                let b1: u8 = bytes[i + 1u64]
+                let lo1: u8 = if b == 0xe0u8 { 0xa0u8 } else { 0x80u8 }
+                let hi1: u8 = if b == 0xedu8 { 0x9fu8 } else { 0xbfu8 }
+                if avail >= 2u64 { b1 >= lo1 && b1 <= hi1 } else { true }
+            } else {
+                let b1: u8 = bytes[i + 1u64]
+                let lo1: u8 = if b == 0xf0u8 { 0x90u8 } else { 0x80u8 }
+                let hi1: u8 = if b == 0xf4u8 { 0x8fu8 } else { 0xbfu8 }
+                let mut_ok: bool = if avail >= 2u64 { b1 >= lo1 && b1 <= hi1 } else { true }
+                if avail >= 3u64 && mut_ok { mut_ok = is_continuation(bytes[i + 2u64]) }
+                mut_ok
+            }
+            if ok {
+                cut = i
+                break
+            }
+            mut_invalid = true
+            break
+        }
+        let b1: u8 = bytes[i + 1u64]
+        let valid: bool = if need == 2u64 {
+            is_continuation(b1)
+        } else if need == 3u64 {
+            let b2: u8 = bytes[i + 2u64]
+            let lo1: u8 = if b == 0xe0u8 { 0xa0u8 } else { 0x80u8 }
+            let hi1: u8 = if b == 0xedu8 { 0x9fu8 } else { 0xbfu8 }
+            b1 >= lo1 && b1 <= hi1 && is_continuation(b2)
+        } else {
+            let b2: u8 = bytes[i + 2u64]
+            let b3: u8 = bytes[i + 3u64]
+            let lo1: u8 = if b == 0xf0u8 { 0x90u8 } else { 0x80u8 }
+            let hi1: u8 = if b == 0xf4u8 { 0x8fu8 } else { 0xbfu8 }
+            b1 >= lo1 && b1 <= hi1 && is_continuation(b2) && is_continuation(b3)
+        }
+        if !valid {
+            mut_invalid = true
+            break
+        }
+        i = i + need
+    }
+    if mut_invalid {
+        return provider_core.support.decode_utf8_lossy(bytes)
+    }
+    let prefix: Vec<u8> = if cut < bytes.len() { bytes.slice(0u64, cut) } else { bytes.clone() }
+    let strict: Option<str> = try {
+        .Some(std.text.from_utf8(prefix.clone())?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match strict {
+        .Some(text) => (text, false),
+        .None => provider_core.support.decode_utf8_lossy(bytes),
+    }
+}
+
+pub fn collect_uint8_stream_text(
+    chunks: Vec<Vec<u8>>,
+    max_bytes: Option<u64>,
+    truncated_marker: Option<str>,
+) -> CollectedUint8StreamText {
+    let collected: CollectedChunks = collect_uint8_stream_chunks(chunks, max_bytes)
+    let mut_bytes: Vec<u8> = []
+    for i in 0..collected.chunks.len() {
+        for j in 0..collected.chunks[i].len() {
+            mut_bytes.push(collected.chunks[i][j])
+        }
+    }
+    let decoded: (str, bool) = if collected.truncated {
+        decode_truncated_utf8(mut_bytes)
+    } else {
+        decode_utf8(mut_bytes)
+    }
+    let marker: str = match truncated_marker {
+        .Some(m) => m,
+        .None => "".clone(),
+    }
+    let text: str = if collected.truncated {
+        "${decoded.0}${marker}"
+    } else {
+        decoded.0.clone()
+    }
+    CollectedUint8StreamText {
+        text,
+        truncated: collected.truncated,
+        bytes: collected.bytes,
+        invalid_utf8: decoded.1,
+    }
+}

@@ -25,6 +25,12 @@ blood/
     client-runtime/            Client runtime core (C0 slice 3): state, query cache, selectors, subscription multiplexer, outbox/command queue, RPC client bridge, connection supervisor
       package.blood            Package { name: "client_runtime", deps: contracts, http, tls; test_deps: ws }
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
+    provider-core/             @t3tools/provider-core (Phase 3 provider-core slice 1)
+      package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
+      src/                     provider adapter types, failure normalization, ID derivation, model catalog, maintenance resolver, latest-version cache, replay/prompt helpers + *_tests.blood
+    provider-testing/          @t3tools/provider-testing pure helpers (Phase 3 provider-core slice 1)
+      package.blood            Package { name: "provider_testing", caps: [], deps: contracts, shared, provider_core, regex }
+      src/                     replay gate/transcript/workspace, fake CLI plan, TestProviderHost helpers + *_tests.blood
     shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
       package.blood            Package { name: "shared", deps: contracts, md, html, regex }
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
@@ -34,7 +40,7 @@ blood/
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
       fixtures/                generate_migrations.mts (TS oracle -> migrations_data.blood)
-    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slice 1)
+    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–2)
       package.blood            Package { name: "t3.server.orchestration-v2", caps: [], test_caps: [.Fs], deps: contracts }
       src/                     .blood sources + *_tests.blood (see orchestration-v2 core slice below)
   parity/
@@ -44,6 +50,7 @@ blood/
     markdown_frontmatter/      agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2/          agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_core/     agnogad blood-anything parity unit (not a workspace member)
+    orchestration_v2_notification_mailbox/  agnogad blood-anything parity unit (not a workspace member)
     persistence_migrations/    agnogad blood-anything parity unit (not a workspace member)
     rpc_definitions/           agnogad blood-anything parity unit (not a workspace member)
     scheduled_task/            agnogad blood-anything parity unit (not a workspace member)
@@ -55,6 +62,7 @@ packages (`parity/agent_tools/blood/agent_tools/`, `parity/cli_args/blood/cli_ar
 `parity/markdown_frontmatter/blood/markdown_frontmatter/`,
 `parity/orchestration_v2/blood/orchestration_v2/`,
 `parity/orchestration_v2_core/blood/orchestration_v2_core/`,
+`parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/`,
 `parity/persistence_migrations/blood/persistence_migrations/`,
 `parity/rpc_definitions/blood/rpc_definitions/`,
 `parity/scheduled_task/blood/scheduled_task/`) are not compiled as part of the main workspace.
@@ -498,6 +506,46 @@ TS unit-test surface (`effect_outbox_tests` 13, `event_sink_tests` 10, `projecti
   `resolve_auto_settlement_at` (saved-link terminal + inactivity only).
 - Telemetry/analytics paths are stripped per crew policy; no telemetry code is ported.
 
+## Orchestration-v2 core slice 2 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive port of the next tier of non-provider command/domain services from
+`apps/server/src/orchestration-v2/`: queued-run ordering, dispatch-mode limits, command policy,
+project commands, guest-share decisions, thread fork/deletion planning, shell change logs and
+stream filtering, notification mailbox prompts, live-stream budget sizing, live-event
+coalescing, pending settle scripts, and run outcome accounting. Pure deciders and state machines
+are ported with their TS unit tests adapted; persistence SQL, Effect fibers/PubSub streams, and
+provider adapters stay deferred. Telemetry is stripped: `RunMetrics` is ported as pure outcome
+accounting only (no OTLP `Metric.update` export). 73 new tests (20 test files in the package,
+121 tests total in `apps/server/orchestration-v2`).
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `QueuedRunOrder.ts` | `src/queued_run_order.blood` | `is_automatic_completion_run`, `last_queue_position`, `steer_queue_position`, `move_queued_run`, `queued_runs_in_delivery_order` |
+| `DispatchModeLimit.ts` | `src/dispatch_mode_limit.blood` | `DispatchModes`, `RuntimeModeCeiling`, `exceeded_dispatch_mode_limit`, `narrow_to_ceiling`, `runtime_mode_ceiling_refusal`, `threads_starting_work` |
+| `AgentPullRequestEnds.ts` | `src/agent_pull_request_ends.blood` | `AgentPullRequestEnd`, `agent_pull_request_end`, `any_pull_request_end`, `ends_pull_request`, `MemoryAgentPullRequestEnds` (record/get/thread ends/remove) |
+| `GuestShareDecider` (`GuestShare.ts` tests) | `src/guest_share_decider.blood` | Limits and failure messages, `is_guest_share_expired`, `released_guest_attachment_ids`, `trim_resolved`, `decide_guest_share_command`, `decide_guest_message_send`, `guest_share_after_cancelled_send`, `without_guest_attribution` |
+| `ProjectCommands.ts` | `src/project_commands.blood` | `ProjectCommandRejection`, `is_script_run_command`, `count_project_monogram_graphemes`, `plan_project_command` |
+| `CommandPolicy.ts` | `src/command_policy.blood` | `CommandPolicyError`, provider sign-out/maintenance/goal helpers, `provider_turn_capabilities`, `provider_switch_waits_for_turn`, `can_fork_busy_source_natively`, `follow_up_owner_run`, `resolve_message_dispatch_intent`, `resolve_message_dispatch`, `unattended_steer_allowed`, `ensure_queued_messages`, `decide_steering_execution` |
+| `ThreadForkService.ts` | `src/thread_fork_service.blood` | `ThreadForkPlan`/`ThreadForkPlanError`/`ThreadForkInput`, `is_forkable_source_run_status`, `forkable_source_run_status_error`, `plan` |
+| `ThreadDeletion.ts` | `src/thread_deletion.blood` | `ThreadDeletionIdAllocator`, `ThreadDeletionPlan`, `plan_thread_deletion` |
+| `ShellChangeLog.ts` | `src/shell_change_log.blood` | `MAX_RETAINED_AGGREGATES`, `ShellChangeEntry`, `ShellChangeLog` (record/changes_after), `make_shell_change_log`, `shell_replay_from_changes` |
+| `ShellStream.ts` | `src/shell_stream.blood` | Constants (`SHELL_EVENT_BATCH_SIZE`, `SHELL_RESUME_MAX_GAP`, `SHELL_REPLAY_PAYLOAD_BUDGET_BYTES`, `SHELL_RESUME_MAX_CHANGED_ROWS`), `ShellThreadFilter`, `is_non_shell_thread_event`, `is_subagent_transcript_event`, `should_publish_shell_application_event`, `to_shell_application_event`, `coalesce_shell_application_events`, replay stats |
+| `NotificationMailbox.ts` | `src/notification_mailbox.blood` | `delegated_completion_text`, `with_message_references`, `open_questions_opening`, `is_launch_completion`, `is_launch_notice_item`, `is_unread_steer`, `is_delegated_result_item`, `is_buffered_provider_notification`, `is_undelivered_mailbox_steer` |
+| `LiveStreamBudget.ts` | `src/live_stream_budget.blood` | `json_string_bytes`, `estimate_json_bytes`, `estimate_serialized_bytes`, `RetainedItem`, `LiveStreamBudget` state machine (`retain`, `replace`, `release`, `deliver_batch`, `release_undelivered`, `close`, `usage`, overflow failure) |
+| `ThreadLiveEventCoalescer.ts` | `src/thread_live_event_coalescer.blood` | `coalescible_update_key`, `coalesce_live_updated_events` |
+| `PendingSettleScripts.ts` | `src/pending_settle_scripts.blood` | Pure mirror of the SQLite-backed queue: `from_rows`, `has`, `is_queued`, `track_begin`/`track_end`, `persist_settlement`, `unstarted`, `enqueue`, `settle`, `is_persisted` |
+| `RunMetrics.ts` | `src/run_metrics.blood` | Pure outcome accounting: `RunOutcome`, `is_outcome_status`, `elapsed`, `model_family`, `prepare_run_outcomes`, `RunOutcomeRecorder` (dedup + oldest-first eviction); OTLP metric export stripped |
+| shared helpers (`graphemes.ts`, `remoteQuestion.ts`, `ThreadError`, `orchestrationV2PendingBackgroundWork.ts`, `contracts/guestShare.ts`) | `src/support.blood` (extended) | `utf16_len`, `grapheme_prefix`, `compact_label`, `label_with_id`, `run_ran_after`, `latest_executed_run`, `latest_root_provider_failure`, `subagent_holds_completion` |
+
+### Deferred (not in slice 2)
+
+- Persistence-backed behavior: `ProjectStore`, `CommandOutputHub` SQL retention, `PendingSettleScripts` SQLite table/triggers, `RunMetrics` EventSink/SQLite lineage-in-transaction test, `CommandReceiptStore` extensions, `TurnItemPositionStore`.
+- Effect fiber/stream machinery: `LiveStreamBudget`'s PubSub replay loop (`replayAndBufferProjectedLiveEvents`), `ThreadLiveEventCoalescer`'s fiber/queue coalescer, `ShellStream`'s snapshot/resume Effect pipelines, `ThreadForkService`/`ThreadDeletion` persistence orchestration.
+- Provider adapter/domain modules: `RuntimePolicy`, `NativeChildWorkQuery`, `RestartBackgroundNote`, `SecretRequestRecord`, `SubagentProjection`, `RunCompletionReads`, `ThreadFind`/`ThreadSearch`/`ThreadTags`, `ThreadManagementService`, `ThreadLaunchService`, `ThreadImportService`, `ThreadMessageIntake`, `StepRetention`/`pruneSteps`, `WireProjection`, `runOutput`, and the remaining Orchestrator/provider-session test suites.
+- Telemetry/analytics export paths are stripped per crew policy; no OTLP metrics, fleet sync, or event projection telemetry is ported.
+
 ## Running checks
 
 ```sh
@@ -507,10 +555,11 @@ blood check
 blood test
 ```
 
-`blood test` runs **308** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **467** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 75 in
-`apps/server/persistence`, and 48 in `apps/server/orchestration-v2`). The
+`apps/server/persistence`, 121 in `apps/server/orchestration-v2`, 75 in
+`packages/provider-core`, and 11 in `packages/provider-testing`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
@@ -533,9 +582,12 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (48 tests) covers the
-effect outbox/worker, event sink/receipts, projection store/settlement, maintenance pruning, and
-startup recovery.
+The orchestration-v2 suite (121 tests: 48 from slice 1 + 73 from slice 2) covers the
+effect outbox/worker, event sink/receipts, projection store/settlement, maintenance pruning,
+startup recovery, queued-run ordering, dispatch-mode limits, command policy, project commands,
+guest-share decisions, thread fork/deletion planning, shell change logs/stream filters,
+notification mailbox prompts, live-stream budget sizing, live-event coalescing, pending settle
+scripts, and run outcome accounting.
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
@@ -802,6 +854,115 @@ clientRemoved chunks with revision progress (ack window 4), `demo.say delivered=
   provide `std.sys.Net.Live`-style layers, so the live loopback harness provides them in the test
   body and forks the server loop and client suite inside a `scope { ... }` block.
 
+## Provider-core slice 1 (`packages/provider-core`, `packages/provider-testing`)
+
+Phase 3 slice 1 ports the pure surface of `packages/provider-core` plus the provider-testing
+equivalents its unit tests need. Both packages are pure (`caps: []`); tests are plain Blood tests
+(`blood test packages/provider-core packages/provider-testing`). Telemetry was not ported (no
+event projection, OTLP export, relay tracing, crash reporting or install-identity hashing appears
+in this slice; local provider usage/maintenance data stays).
+
+### Source map (`packages/provider-core`, 26 source files + 17 test files)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `server/providerAdapter.ts` (types, errors, turn input/message) | `provider_adapter.blood` | Runtime policy env/key digests, session status wire values, error constructors, stub adapter. |
+| `server/failure.ts` | `failure.blood` | Curated cause-chain messages, URL/credential redaction, grapheme-bounded messages, HTTP 413 handling, trusted Google verification URL check, usage-limit resetAt formatting. |
+| `server/IdAllocator.ts` (pure derivation) | `id_allocator.blood` | `derive*` IDs with URI-encoded parts, SHA-256 subagent/attempt digests, delegated-task detection. Effect `allocate` (UUIDv7) stays in TS. |
+| `server/modelShortName.ts` | `model_short_name.blood` | Family short names and vendor prefix stripping. |
+| `server/ModelCatalog.ts` | `model_catalog.blood` | `catalogServerModel`, `classifyCatalogModels`, `applyCatalogDefault`, `applyModelCatalog` over JSON drafts. |
+| `server/ProviderLatestVersions.ts` | `provider_latest_versions.blood` | Synchronous cache state machine: FOUND/MISSING TTLs, in-flight sharing, `lastKnown` retention, invalidation, stale fallback. |
+| `server/maintenanceResolver.ts` (pure surface) | `maintenance_resolver.blood` | Capability/action construction, shell quoting, npm prefix derivation, Homebrew/Chocolatey parsing, mise/pnpm/bun/yarn/nix/WinGet path classification, env cache key, advisory creation. FS/process probing stays in TS. |
+| `server/compatibility.ts` | `compatibility.blood` | Broken-version detail with recommended version/range and action. |
+| `server/listenerOwner.ts` | `listener_owner.blood` | `LISTENER_OWNER_ENV` and encoded listener owner. |
+| `server/nativeProtocolLogging.ts` | `native_protocol_logging.blood` | Structural method/tag validation and payload summaries without values. |
+| `server/instanceIdentity.ts` | `instance_identity.blood` | `withInstanceIdentity` draft stamping. |
+| `server/snapshotSettings.ts` | `snapshot_settings.blood` | Provider snapshot settings construction/change detection. |
+| `server/pathExpansion.ts` | `path_expansion.blood` | Home path/variable expansion. |
+| `server/selectionTransition.ts` | `selection_transition.blood` | Turn-scoped and ACP selection transition planning. |
+| `server/errors.ts`, `adapterDriver.ts` errors | `errors.blood` | Driver/credential/adapter-create error messages. |
+| `server/processGroup.ts` | `process_group.blood` | Process-group helper values. |
+| `server/collectStreamText.ts` | `collect_stream_text.blood` | Stream text collection and UTF-8 handling helpers. |
+| `server/client.ts` | `client.blood` | Provider client registry/definition helpers. |
+| `server/mcpSession.ts` | `mcp_session.blood` | MCP session config/relay helpers. |
+| `server/mcpToolPresentation.ts` + `shared/t3McpToolPresentation.ts` | `mcp_tool_presentation.blood` | Tool-name tables and MCP tool presentation normalization. |
+| `server/runtimeInstructions.ts` | `runtime_instructions.blood` | Runtime instruction envelope parsing/building. |
+| `server/orchestrationInstructions.ts` | `orchestration_instructions.blood` | Orchestration instruction envelopes and first-range parsing. |
+| `server/notification.ts` | `notification.blood` | Notification projection helpers. |
+| `server/promptSuggestion.ts` | `prompt_suggestion.blood` | Prompt suggestion filters and latest-sampler state machine. |
+| `server/attachmentPrompt.ts` | `attachment_prompt.blood` | Attachment prompt rendering/accessibility compaction and WAV header checks. |
+| shared helpers | `support.blood` | JSON object accessors, JS trim/lowercase/slice, SHA-256/base64url digests, ISO formatting/parsing, UTF-16 grapheme prefix, UTF-8 decode. |
+
+Test coverage: 20 `*_tests.blood` files, 75 test cases (ported from `failure.test.ts`,
+`IdAllocator.test.ts`, `ModelCatalog.test.ts`, `ProviderLatestVersions.test.ts`,
+`maintenanceResolver.test.ts`, `attachmentPrompt.test.ts`, `collectStreamText.test.ts`,
+`mcpSession.test.ts`, `mcpToolPresentation.test.ts`, `notification.test.ts`,
+`orchestrationInstructions.test.ts`, `processGroup.test.ts`, `promptSuggestion.test.ts`,
+`runtimeInstructions.test.ts`, plus coverage for modules without upstream unit files such as
+`compatibility`, `listenerOwner`, `nativeProtocolLogging`, `instanceIdentity`,
+`snapshotSettings`, `errors`, `providerAdapter`, `client`).
+
+### Source map (`packages/provider-testing`, 5 source files + 3 test files)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `replayTranscript.ts` | `replay_transcript.blood` | `<workspace>` placeholder materialization in `expect_outbound` frames and NDJSON decoding (header/fallback metadata, empty/missing-header/line-parse errors). |
+| `replayGate.ts` | `replay_gate.blood` | Gate label state machine: duplicate detection, reached/released, releaseAll, finish-armed debounce records. Promise/AbortSignal plumbing stays in TS. |
+| `fakeCli.ts` | `fake_cli.blood` | Pure file plan (stub, env sidecar, POSIX launcher or Windows `.cmd` shim). |
+| `replayWorkspace.ts` + `shared/testing/gitRepositoryEnv.ts` | `replay_workspace.blood` | Fixture git args, README content, git error message, inherited repository env selector/unset lists. |
+| `TestProviderHost.ts` | `test_provider_host.blood` | Path layout, credential key, attachment path, background-work default. |
+
+11 test cases cover these helpers; `replayWorkspace.test.ts` itself needs a real git repository and
+is deferred with the Effect/Node harness.
+
+### Provider-core agnogad gate (telemetry stripped)
+
+A standalone `provider_core` agnogad unit was recorded against the TS oracle snapshot of
+`npmGlobalPrefixFromCommandPath` from `maintenanceResolver.ts` (scratch copy at
+`~/.capy/work/tcod3/agnogad_provider_core`, kept outside `parity/` so the read-only parity corpus
+is untouched). `blood-anything gate provider_core --json` on Blood 0.0.28 reports **PASS**:
+31/31 replay cases matched (11 manual + 20 generated edge cases), 16/16 held-out differential
+inputs matched, recording verified, `blood check`, `blood build` and `blood test` passed;
+`drift` 31/31 unchanged and `canary` 31/31 accepted / 31/31 altered rejected. No telemetry code is
+present in the oracle snapshot or the Blood port.
+
+### Remaining provider-core work (not in slice 1)
+
+- Effect-service orchestration modules: `ProviderHost`, `driver.ts`, `adapterDriver.ts`,
+  `managedProvider.ts`, `providerAuthFlow.ts`, `McpProviderSessions.ts`, `lazyAdapter.ts`,
+  `snapshotProbe.ts`, `snapshot.ts`, `auth.ts`, `maintenance.ts`, `ProviderEventLoggers.ts`,
+  `ProviderContinuationRequests.ts`, `randomUuid.ts`.
+- Pure logic still unported: `instanceEnvironment.ts` (AppImage env strip + vendor CLI PATH),
+  `handoffBudget.ts`, `subagentProjection.ts`, `textGeneration*.ts`, `usage.ts`, `usageLimits.ts`,
+  `threadTitleContext.ts`.
+- `provider-testing` Effect harness: `adapterContract.ts`, `adapterHarness.ts`,
+  `TestProviderHost.layer`, `replayWorkspace.checkpointWorkspace` (git process), and the
+  `writeFakeCli` filesystem writer.
+
+### Provider-core gotchas found while porting
+
+- Effect services and fibers are not ported directly: `ProviderLatestVersions` became a
+  synchronous begin/settle state machine with explicit TTLs, and `replayGate` tracks
+  reached/released state without promises. Keep those TS host layers until the Effect runtime
+  slice lands.
+- `str` has no `+`; use `std.text.push` on a `let` string. `.len` is a field on `str` but a method
+  on `Vec`/`buf`. `let` is mutable; write `let` (never `let mut`).
+- `std.test.assert_eq(label, got, want)` takes the label first; `assert_msg(ok, label)` takes the
+  condition first. Test helper functions that assert need `needs { std.test.Asserts }`.
+- Read parameters are borrows: storing a parameter in a struct/JSON value or returning it needs
+  `.clone()` (or a `move` parameter). Match bindings over cloned values are views and need
+  `.clone()` before being kept.
+- `std.url.Url.href` returns the stored `text` rather than rebuilding from cleared fields, so
+  failure URL redaction reconstructs `scheme://host[:port]path` from parsed fields.
+- `support.grapheme_prefix` must compute the first excluded code point and pass it to
+  `shared.string.grapheme_cut_index` (it walks back over extenders/ZWJ/regional-indicator pairs);
+  passing an included count splits flags and joined emoji.
+- `std.json.Value.parse` yields `Option`-style `?? Null`; parse failure handling checks
+  `is_object`. PCRE lookbehind/backreferences work through `regex.compile_pcre`, but callbacks are
+  unavailable, so redaction loops over `captures_at` spans and rebuilds text manually.
+- `std.text.from_utf8` raises `std.Malformed` in 0.0.28 rather than returning a `Result`; wrap it
+  in `try { ...? } catch { std.Malformed { .. } => ... }`.
+
 ## Telemetry stripped
 
 Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into Blood
@@ -877,9 +1038,9 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
+## agnogad parity harness (`parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
 
-Nine pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Ten pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
@@ -922,6 +1083,12 @@ $AG gate orchestration_v2_core --json # PASS: 54/54 replay, 16/16 held-out diffe
 $AG drift orchestration_v2_core       # OK: 54/54 recorded cases unchanged
 $AG canary orchestration_v2_core      # 54/54 accepted; altered outputs/exits rejected
 $AG fuzz orchestration_v2_core --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/orchestration_v2_notification_mailbox
+$AG gate orchestration_v2_notification_mailbox --json # PASS: 66/66 replay, 16/16 held-out differential
+$AG drift orchestration_v2_notification_mailbox       # OK: 66/66 recorded cases unchanged
+$AG canary orchestration_v2_notification_mailbox      # 66/66 accepted; altered outputs/exits rejected
+$AG fuzz orchestration_v2_notification_mailbox --iterations 30 --seed 42   # 30/30 matched
 
 cd blood/parity/rpc_definitions
 $AG gate rpc_definitions --json  # PASS: 335/335 replay, 16/16 held-out differential
@@ -993,6 +1160,16 @@ $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
   `Cannot read properties of null (reading 'snoozedUntil')`, primitives/arrays/markers → `false`,
   `$num` NaN/±Infinity, string/bool/array/object `nowMs` coercion). `recorded-from.json` records
   the 54-case digest and source-tree fingerprint (verified by `gate` and `drift`).
+- **`orchestration_v2_notification_mailbox`**: `delegatedCompletionText` from
+  `NotificationMailbox.ts`; 66 cases = 13 generated edge cases + 53 manual cases
+  (`manual_cases.jsonl`) covering single/multiple/empty task ids, escaping, unicode and
+  surrogate pairs, non-string entries, array-like objects, and protocol markers (`$undefined`,
+  `$num`, `$bigint`, `$utf16`, `$map`/`$set`, `$bytes`/`$buffer`/`$typed`, `$date`/`$regexp`,
+  `$object`). The port reproduces JS `JSON.stringify` (key enumeration order, marker decoding,
+  BigInt `TypeError`) and V8 `Cannot read properties of null/undefined (reading 'length')`
+  errors. `recorded-from.json` records the 66-case digest and 2-file source fingerprint
+  (`orchestration_v2_notification_mailbox.mts` + `manual_cases.jsonl`; verified by `gate` and
+  `drift`).
 - **`persistence_migrations`**: `reconciledV2PreviewHistory` from
   `reconcileV2PreviewMigration.ts`; 41 cases = 13 generated edge cases + 28 manual cases
   (`manual_cases.jsonl`) covering preview 53/54/cleanup histories, invalid combinations,
@@ -1027,6 +1204,7 @@ $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
   `parity/markdown_frontmatter/blood/markdown_frontmatter/REPORT.md`,
   `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
   `parity/orchestration_v2_core/blood/orchestration_v2_core/REPORT.md`,
+  `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/REPORT.md`,
   `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`,
   `parity/rpc_definitions/blood/rpc_definitions/REPORT.md`, and
   `parity/scheduled_task/blood/scheduled_task/REPORT.md` for the latest scorecards.
@@ -1034,11 +1212,12 @@ $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
 ## Compiler 0.0.27 → 0.0.28
 
 The workspace was switched to 0.0.28 after the project adopted it for the web client. No Blood
-source changes were needed: `blood check` and the workspace tests pass unchanged, and all nine
+source changes were needed: `blood check` and the workspace tests pass unchanged, and all ten
 agnogad gates pass on 0.0.28 (`blood 0.0.28 (#43475fb3)`, agent_tools 143/143, cli_args 29/29,
 managed_policy 68/68, markdown_frontmatter 38/38, orchestration_v2 172/172,
-orchestration_v2_core 54/54, persistence_migrations 41/41, rpc_definitions 335/335,
-scheduled_task 112/112, each + 16/16 held-out differential). APIs used are stable
+orchestration_v2_core 54/54, orchestration_v2_notification_mailbox 66/66,
+persistence_migrations 41/41, rpc_definitions 335/335, scheduled_task 112/112, each + 16/16
+held-out differential). APIs used are stable
 across 0.0.27/0.0.28: `std.json.Value`/`ObjectBuilder`, `std.text.push_f64_shortest_compact`,
 `std.num.parse_f64`, `@std.Json(transparent)`/`rename`, `std.buf`, `std.Map`, `test_caps: [.Fs]`
 with `provide { std.sys.Host }`.

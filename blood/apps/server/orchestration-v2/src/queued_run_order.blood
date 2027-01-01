@@ -1,0 +1,249 @@
+namespace orchestration_v2.queued_run_order
+
+// Port of apps/server/src/orchestration-v2/QueuedRunOrder.ts: queue lanes, manual
+// reordering positions, and the delivery order of queued runs (messages, notifications,
+// delegated completions interleaved by request time within each lane).
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_absent(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => true,
+    }
+}
+
+/// completion, notification, or message lane of a queued run's user message.
+pub fn queue_lane(message: std.json.Value) -> str {
+    if !is_absent(message.clone(), "delegatedCompletion") { return "completion".clone() }
+    if is_absent(message, "notification") { "message".clone() } else { "notification".clone() }
+}
+
+/// A delegated completion or wake notification: delivered in request order, never moved by hand.
+pub fn is_automatic_completion_run(projection: std.json.Value, run: std.json.Value) -> bool {
+    let message_id = jstr(run, "userMessageId")
+    let messages = orchestration_v2.support.get_list(projection, "messages")
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "id") == message_id {
+            return queue_lane(message) != "message"
+        }
+    }
+    false
+}
+
+const QUEUE_GAP: i64 = 2_000_000i64
+
+/// The place behind everything sent so far.
+pub fn last_queue_position(run_ordinal: i64) -> i64 {
+    run_ordinal * QUEUE_GAP
+}
+
+/// The place of a steer that was never queued: behind the runs queued before it, in send order.
+pub fn steer_queue_position(after_run_ordinal: i64, item_ordinal: i64) -> f64 {
+    (after_run_ordinal.to_f64() + 0.5f64) * QUEUE_GAP.to_f64() + (item_ordinal % 1_000_000i64).to_f64()
+}
+
+pub fn position_of(run: std.json.Value) -> f64 {
+    match orchestration_v2.support.get(run.clone(), "queuePosition") {
+        .Some(v) => match contracts.json_value.number_f64(v) {
+            .Some(n) => n,
+            .None => (orchestration_v2.support.get_i64(run, "ordinal") ?? 0i64).to_f64(),
+        },
+        .None => (orchestration_v2.support.get_i64(run, "ordinal") ?? 0i64).to_f64(),
+    }
+}
+
+fn by_queue_position(left: std.json.Value, right: std.json.Value) -> std.Ordering {
+    let a = position_of(left.clone())
+    let b = position_of(right.clone())
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    let oa = orchestration_v2.support.get_i64(left, "ordinal") ?? 0i64
+    let ob = orchestration_v2.support.get_i64(right, "ordinal") ?? 0i64
+    if oa < ob { return .Less }
+    if oa > ob { return .Greater }
+    .Equal
+}
+
+fn number_value(n: i64) -> std.json.Value {
+    std.json.Value.from_i64(n)
+}
+
+/// Moves a run in front of `next` (`"first"` for the front, `Null` for the end). Returns changed runs.
+pub fn move_queued_run(
+    runs: Vec<std.json.Value>,
+    moving: std.json.Value,
+    next: std.json.Value,
+) -> Vec<std.json.Value> {
+    let moving_id = jstr(moving.clone(), "id")
+    let others: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if jstr(run.clone(), "id") == moving_id { continue }
+        let queued = jstr(run.clone(), "status") == "queued"
+        let positioned = !is_absent(run.clone(), "queuePosition")
+        if queued || positioned {
+            others.push(run)
+        }
+    }
+    others.sort_by { a, b => by_queue_position(a, b) }
+    let is_first = match next.clone() {
+        .Str { value } => value == "first",
+        _ => false,
+    }
+    let is_end = orchestration_v2.support.is_null(next.clone())
+    let index: u64 = if is_first {
+        0u64
+    } else if is_end {
+        others.len()
+    } else {
+        let next_id = jstr(next.clone(), "id")
+        let found: Option<u64> = .None
+        for i in 0..others.len() {
+            if jstr(others[i].clone(), "id") == next_id {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(i) => i,
+            .None => if others.len() == 0u64 { 0u64 } else { others.len() - 1u64 },
+        }
+    }
+    let target: i64 = if is_first || is_end {
+        0i64
+    } else {
+        position_of(next.clone()).to_i64() - 1i64
+    }
+    let sequence: Vec<std.json.Value> = []
+    for i in 0..others.len() {
+        if i == index {
+            sequence.push(moving.clone())
+        }
+        sequence.push(others[i].clone())
+    }
+    if index >= others.len() {
+        sequence.push(moving.clone())
+    }
+    let changed: Vec<std.json.Value> = []
+    let previous: i64 = 0i64
+    for i in 0..sequence.len() {
+        let run = sequence[i].clone()
+        let is_moving = jstr(run.clone(), "id") == moving_id
+        let raw_position = if is_moving {
+            target
+        } else {
+            position_of(run.clone()).to_i64()
+        }
+        previous = std.num.max(raw_position, previous + 1i64)
+        let same = match orchestration_v2.support.get(run.clone(), "queuePosition") {
+            .Some(v) => match contracts.json_value.number_f64(v) {
+                .Some(n) => n == previous.to_f64(),
+                .None => false,
+            },
+            .None => false,
+        }
+        if !same {
+            let updated = orchestration_v2.support.set_key(run, "queuePosition", number_value(previous))
+            changed.push(updated)
+        }
+    }
+    changed
+}
+
+/// Queued runs in the order they are delivered: each lane keeps its queue order and lanes
+/// interleave by request time.
+pub fn queued_runs_in_delivery_order(projection: std.json.Value) -> Vec<std.json.Value> {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let queued: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        if jstr(runs[i].clone(), "status") == "queued" {
+            queued.push(runs[i].clone())
+        }
+    }
+    if queued.len() < 2u64 { return queued }
+    let queued_ids: std.Map<str, bool> = std.Map.new<str, bool>()
+    for i in 0..queued.len() {
+        queued_ids.insert(jstr(queued[i].clone(), "userMessageId"), true)
+    }
+    let lane_by_message_id: std.Map<str, str> = std.Map.new<str, str>()
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        let id = jstr(message.clone(), "id")
+        if queued_ids.contains(id.clone()) {
+            lane_by_message_id.insert(id, queue_lane(message))
+        }
+    }
+    queued.sort_by { a, b => by_queue_position(a, b) }
+    let all_messages = true
+    for i in 0..queued.len() {
+        let lane = match lane_by_message_id.lookup(jstr(queued[i].clone(), "userMessageId")) {
+            .Some(l) => l.clone(),
+            .None => "message".clone(),
+        }
+        if lane != "message" { all_messages = false }
+    }
+    if all_messages { return queued }
+    let lane_names = ["completion".clone(), "notification".clone(), "message".clone()]
+    let lane_runs: Vec<Vec<std.json.Value>> = []
+    let lane_index: Vec<u64> = []
+    for l in 0..lane_names.len() {
+        let filtered: Vec<std.json.Value> = []
+        for i in 0..queued.len() {
+            let run = queued[i].clone()
+            let lane = match lane_by_message_id.lookup(jstr(run.clone(), "userMessageId")) {
+                .Some(x) => x.clone(),
+                .None => "message".clone(),
+            }
+            if lane == lane_names[l] {
+                filtered.push(run)
+            }
+        }
+        lane_runs.push(filtered)
+        lane_index.push(0u64)
+    }
+    let ordered: Vec<std.json.Value> = []
+    let total: u64 = 0u64
+    while total < queued.len() {
+        let next_lane: Option<u64> = .None
+        let next_time: i64 = 0i64
+        for l in 0..lane_names.len() {
+            let idx = lane_index[l]
+            if idx < lane_runs[l].len() {
+                let run = lane_runs[l][idx].clone()
+                let requested = orchestration_v2.support.parse_time_field(run.clone(), "requestedAt") ?? 0i64
+                match next_lane {
+                    .None => {
+                        next_lane = .Some(l)
+                        next_time = requested
+                    },
+                    .Some(_) => if requested < next_time {
+                        next_lane = .Some(l)
+                        next_time = requested
+                    },
+                }
+            }
+        }
+        match next_lane {
+            .None => break,
+            .Some(l) => {
+                let idx = lane_index[l]
+                ordered.push(lane_runs[l][idx].clone())
+                lane_index[l] = idx + 1u64
+                total += 1u64
+            },
+        }
+    }
+    ordered
+}

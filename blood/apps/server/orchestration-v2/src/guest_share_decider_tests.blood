@@ -1,0 +1,219 @@
+namespace orchestration_v2.guest_share_decider_tests
+
+// Ported from apps/server/src/orchestration-v2/GuestShare.test.ts (the Orchestrator dispatch
+// scenarios reduced to GuestShareDecider's pure decisions) plus attachment/trim helpers.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn thread() -> std.json.Value {
+    parse("{\"id\":\"thread:guest-share\",\"archivedAt\":null,\"deletedAt\":null,\"settledOverride\":null,\"settledAt\":null,\"unsettledAt\":null,\"guestShare\":null,\"updatedAt\":\"2026-01-01T00:00:00.000Z\"}")
+}
+
+const NOW: i64 = 1_767_225_600_000i64
+const HOUR: i64 = 3_600_000i64
+
+fn ok_value(result: Result<std.json.Value, str>) -> std.json.Value {
+    match result {
+        .Ok(v) => v.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+fn err_message(result: Result<std.json.Value, str>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(e) => e.clone(),
+    }
+}
+
+fn is_ok(result: Result<std.json.Value, str>) -> bool {
+    match result {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn open_cmd(share_id: str, expires_at: str) -> std.json.Value {
+    parse("{\"type\":\"thread.guest-share.open\",\"shareId\":\"${share_id}\",\"host\":\"env.t3.test\",\"expiresAt\":\"${expires_at}\"}")
+}
+
+fn redeem_cmd(share_id: str, guest_name: str) -> std.json.Value {
+    parse("{\"type\":\"thread.guest-share.redeem\",\"shareId\":\"${share_id}\",\"guestName\":\"${guest_name}\"}")
+}
+
+fn submit_cmd(share_id: str, guest_message_id: str, text: str) -> std.json.Value {
+    parse("{\"type\":\"thread.guest-message.submit\",\"shareId\":\"${share_id}\",\"guestMessageId\":\"${guest_message_id}\",\"text\":\"${text}\"}")
+}
+
+test "redeems a guest link once and sends each guest message once, with its turn" {
+    let t = thread()
+    let expires = orchestration_v2.support.format_iso(NOW + 24i64 * HOUR)
+    let opened = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(t, open_cmd("share:one", expires), NOW))
+    assert orchestration_v2.support.get_str(orchestration_v2.support.get(opened.clone(), "guestShare") ?? std.json.Value.Null, "id") == .Some("share:one")
+
+    // Submitting before redeem is rejected as inactive.
+    let early = orchestration_v2.guest_share_decider.decide_guest_share_command(opened.clone(), submit_cmd("share:one", "guest-message:one", "Hello"), NOW)
+    assert err_message(early) == orchestration_v2.guest_share_decider.GUEST_FAILURE_INACTIVE
+
+    let redeemed = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(opened.clone(), redeem_cmd("share:one", "Sam"), NOW))
+    let again = orchestration_v2.guest_share_decider.decide_guest_share_command(redeemed.clone(), redeem_cmd("share:one", "Sam"), NOW)
+    assert err_message(again) == orchestration_v2.guest_share_decider.GUEST_FAILURE_USED
+
+    let submitted = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(redeemed.clone(), submit_cmd("share:one", "guest-message:one", "Why not keep the old cache?"), NOW))
+    let share = orchestration_v2.support.get(submitted.clone(), "guestShare") ?? std.json.Value.Null
+    let messages = orchestration_v2.support.get_list(share.clone(), "messages")
+    assert messages.len() == 1u64
+    assert orchestration_v2.support.get_str(messages[0].clone(), "status") == .Some("pending")
+    assert orchestration_v2.projection.pending_guest_message_count(share.clone()) == 1i64
+
+    // Replacing the link while a guest message waits is refused.
+    let replacement = orchestration_v2.guest_share_decider.decide_guest_share_command(submitted.clone(), open_cmd("share:replacement", expires), NOW)
+    assert err_message(replacement) == "Answer or dismiss waiting guest messages before replacing this link."
+
+    let sent = ok_value(orchestration_v2.guest_share_decider.decide_guest_message_send(submitted.clone(), "guest-message:one", NOW))
+    let next_thread = orchestration_v2.support.get(sent.clone(), "thread") ?? std.json.Value.Null
+    let next_share = orchestration_v2.support.get(next_thread.clone(), "guestShare") ?? std.json.Value.Null
+    let next_messages = orchestration_v2.support.get_list(next_share.clone(), "messages")
+    assert orchestration_v2.support.get_str(next_messages[0].clone(), "status") == .Some("sent")
+    assert orchestration_v2.support.get_str(sent.clone(), "text") == .Some("Message from guest Sam, sent by the owner:\n\nWhy not keep the old cache?")
+    let guest = orchestration_v2.support.get(sent.clone(), "guest") ?? std.json.Value.Null
+    assert orchestration_v2.support.get_str(guest.clone(), "guestMessageId") == .Some("guest-message:one")
+    assert orchestration_v2.support.get_str(guest.clone(), "name") == .Some("Sam")
+    assert orchestration_v2.support.get_str(guest.clone(), "text") == .Some("Why not keep the old cache?")
+    assert orchestration_v2.support.get_str(guest, "shareId") == .Some("share:one")
+    assert orchestration_v2.projection.pending_guest_message_count(next_share) == 0i64
+
+    // A second owner device clicking Send must not start another turn.
+    let second = orchestration_v2.guest_share_decider.decide_guest_message_send(next_thread, "guest-message:one", NOW)
+    assert !is_ok(second)
+    assert err_message(second) == "Guest message guest-message:one is not pending."
+}
+
+test "rejects guest messages until the link is redeemed and after archive" {
+    let t = thread()
+    let expires = orchestration_v2.support.format_iso(NOW + 24i64 * HOUR)
+    let opened = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(t, open_cmd("share:one", expires), NOW))
+    let submit = orchestration_v2.guest_share_decider.decide_guest_share_command(opened.clone(), submit_cmd("share:one", "guest-message:one", "Hello"), NOW)
+    assert err_message(submit) == orchestration_v2.guest_share_decider.GUEST_FAILURE_INACTIVE
+
+    let archived = orchestration_v2.support.set_key(opened.clone(), "archivedAt", orchestration_v2.support.str_val("2026-01-01T00:00:00.000Z"))
+    let redeem = orchestration_v2.guest_share_decider.decide_guest_share_command(archived.clone(), redeem_cmd("share:one", "Sam"), NOW)
+    assert err_message(redeem) == orchestration_v2.guest_share_decider.GUEST_FAILURE_INACTIVE
+    let reopen = orchestration_v2.guest_share_decider.decide_guest_share_command(archived, open_cmd("share:two", expires), NOW)
+    assert err_message(reopen) == "Archived threads cannot be shared."
+}
+
+test "brings a settled thread back when its guest sends a request" {
+    let t = thread()
+    let expires = orchestration_v2.support.format_iso(NOW + 24i64 * HOUR)
+    let opened = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(t, open_cmd("share:one", expires), NOW))
+    let redeemed = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(opened, redeem_cmd("share:one", "Sam"), NOW))
+    let settled = orchestration_v2.support.set_key(redeemed, "settledOverride", orchestration_v2.support.str_val("settled"))
+    let settled = orchestration_v2.support.set_key(settled, "settledAt", orchestration_v2.support.str_val("2026-01-01T00:00:00.000Z"))
+    let submitted = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(settled, submit_cmd("share:one", "guest-message:one", "Why?"), NOW))
+    assert orchestration_v2.support.is_null(orchestration_v2.support.get(submitted.clone(), "settledOverride") ?? std.json.Value.Null)
+    assert orchestration_v2.support.is_null(orchestration_v2.support.get(submitted.clone(), "settledAt") ?? std.json.Value.Null)
+    assert orchestration_v2.support.get_str(submitted.clone(), "unsettledAt") == .Some(orchestration_v2.support.format_iso(NOW))
+}
+
+test "closes a share only for its own share id and expires links" {
+    let t = thread()
+    let expires = orchestration_v2.support.format_iso(NOW + 24i64 * HOUR)
+    let opened = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(t, open_cmd("share:two", expires), NOW))
+    let close_other = parse("{\"type\":\"thread.guest-share.close\",\"shareId\":\"share:one\"}")
+    let kept = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(opened.clone(), close_other, NOW))
+    assert orchestration_v2.support.get_str(orchestration_v2.support.get(kept.clone(), "guestShare") ?? std.json.Value.Null, "id") == .Some("share:two")
+    let close_own = parse("{\"type\":\"thread.guest-share.close\",\"shareId\":\"share:two\"}")
+    let closed = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(opened.clone(), close_own, NOW))
+    assert orchestration_v2.support.is_null(orchestration_v2.support.get(closed, "guestShare") ?? std.json.Value.Null)
+    // Expired links cannot be redeemed or used to submit.
+    let late = NOW + 25i64 * HOUR
+    let expired_redeem = orchestration_v2.guest_share_decider.decide_guest_share_command(opened.clone(), redeem_cmd("share:two", "Sam"), late)
+    assert err_message(expired_redeem) == orchestration_v2.guest_share_decider.GUEST_FAILURE_INACTIVE
+}
+
+test "enforces the pending message and attachment byte limits and trims resolved messages" {
+    let t = thread()
+    let expires = orchestration_v2.support.format_iso(NOW + 24i64 * HOUR)
+    let opened = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(t, open_cmd("share:one", expires), NOW))
+    let redeemed = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(opened, redeem_cmd("share:one", "Sam"), NOW))
+    let fresh = redeemed.clone()
+    let one = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(redeemed, submit_cmd("share:one", "m:1", "one"), NOW))
+    let two = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(one, submit_cmd("share:one", "m:2", "two"), NOW))
+    let three = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(two, submit_cmd("share:one", "m:3", "three"), NOW))
+    let busy = orchestration_v2.guest_share_decider.decide_guest_share_command(three.clone(), submit_cmd("share:one", "m:4", "four"), NOW)
+    assert err_message(busy) == orchestration_v2.guest_share_decider.GUEST_FAILURE_BUSY
+
+    // Attachments over the pending byte limit are refused with the files-specific message.
+    let huge = parse("{\"type\":\"thread.guest-message.submit\",\"shareId\":\"share:one\",\"guestMessageId\":\"m:big\",\"text\":\"big\",\"attachments\":[{\"id\":\"file:big\",\"name\":\"big.bin\",\"mimeType\":\"application/octet-stream\",\"sizeBytes\":20971521}]}")
+    let files_busy = orchestration_v2.guest_share_decider.decide_guest_share_command(fresh, huge, NOW)
+    assert err_message(files_busy) == orchestration_v2.guest_share_decider.GUEST_FAILURE_FILES_BUSY
+
+    // Dismissing a waiting message marks it dismissed and keeps the rest.
+    let dismissed = parse("{\"type\":\"thread.guest-message.dismiss\",\"guestMessageId\":\"m:2\"}")
+    let after_dismiss = ok_value(orchestration_v2.guest_share_decider.decide_guest_share_command(three.clone(), dismissed, NOW))
+    let dismissed_share = orchestration_v2.support.get(after_dismiss.clone(), "guestShare") ?? std.json.Value.Null
+    let dismissed_messages = orchestration_v2.support.get_list(dismissed_share.clone(), "messages")
+    assert dismissed_messages.len() == 3u64
+    assert orchestration_v2.support.get_str(dismissed_messages[1].clone(), "status") == .Some("dismissed")
+    assert orchestration_v2.projection.pending_guest_message_count(dismissed_share) == 2i64
+    // A thread without a share cannot dismiss.
+    let no_share = orchestration_v2.guest_share_decider.decide_guest_share_command(thread(), dismissed, NOW)
+    assert err_message(no_share) == "This thread has no guest link."
+}
+
+test "keeps every pending message and only the newest resolved messages" {
+    let messages: Vec<std.json.Value> = []
+    for i in 0..25u64 {
+        messages.push(parse("{\"id\":\"m:${i}\",\"status\":\"sent\"}"))
+    }
+    messages.push(parse("{\"id\":\"m:pending\",\"status\":\"pending\"}"))
+    let trimmed = orchestration_v2.guest_share_decider.trim_resolved(messages)
+    assert trimmed.len() == 21u64
+    assert orchestration_v2.support.get_str(trimmed[0].clone(), "id") == .Some("m:5")
+    assert orchestration_v2.support.get_str(trimmed[20].clone(), "id") == .Some("m:pending")
+}
+
+test "releases stored files of dismissed and dropped messages but keeps sent ones" {
+    let before = parse("{\"id\":\"share:one\",\"messages\":[{\"id\":\"m:1\",\"status\":\"pending\",\"attachments\":[{\"id\":\"file:a\"}]},{\"id\":\"m:2\",\"status\":\"sent\",\"attachments\":[{\"id\":\"file:b\"}]},{\"id\":\"m:3\",\"status\":\"pending\",\"attachments\":[{\"id\":\"file:c\"}]}]}")
+    let after = parse("{\"id\":\"share:one\",\"messages\":[{\"id\":\"m:1\",\"status\":\"dismissed\",\"attachments\":[{\"id\":\"file:a\"}]},{\"id\":\"m:2\",\"status\":\"sent\",\"attachments\":[{\"id\":\"file:b\"}]}]}")
+    let released = orchestration_v2.guest_share_decider.released_guest_attachment_ids(.Some(before.clone()), .Some(after))
+    assert released.len() == 2u64
+    assert released.contains("file:a".clone())
+    assert released.contains("file:c".clone())
+    assert !released.contains("file:b".clone())
+    // Replacing the whole share drops every pending file.
+    let replaced = parse("{\"id\":\"share:two\",\"messages\":[]}")
+    let all = orchestration_v2.guest_share_decider.released_guest_attachment_ids(.Some(before), .Some(replaced))
+    assert all.len() == 2u64
+    assert all.contains("file:a".clone())
+    assert all.contains("file:c".clone())
+    assert orchestration_v2.guest_share_decider.released_guest_attachment_ids(.None, .None).len() == 0u64
+}
+
+test "marks a cancelled queued send dismissed only for the same share" {
+    let sent_thread = parse("{\"id\":\"thread:g\",\"updatedAt\":\"2026-01-01T00:00:00.000Z\",\"guestShare\":{\"id\":\"share:one\",\"messages\":[{\"id\":\"m:1\",\"status\":\"sent\"},{\"id\":\"m:2\",\"status\":\"pending\"}]}}")
+    let cancelled = orchestration_v2.guest_share_decider.guest_share_after_cancelled_send(sent_thread.clone(), "m:1", "share:one", NOW)
+    let share = orchestration_v2.support.get(cancelled.clone(), "guestShare") ?? std.json.Value.Null
+    let messages = orchestration_v2.support.get_list(share, "messages")
+    assert orchestration_v2.support.get_str(messages[0].clone(), "status") == .Some("dismissed")
+    assert orchestration_v2.support.get_str(messages[1].clone(), "status") == .Some("pending")
+    assert orchestration_v2.support.get_str(cancelled.clone(), "updatedAt") == .Some(orchestration_v2.support.format_iso(NOW))
+    // Another share, or a message that is not sent, is left alone.
+    let other = orchestration_v2.guest_share_decider.guest_share_after_cancelled_send(sent_thread.clone(), "m:1", "share:two", NOW)
+    assert orchestration_v2.support.json_equal(other, sent_thread.clone())
+    let pending = orchestration_v2.guest_share_decider.guest_share_after_cancelled_send(sent_thread.clone(), "m:2", "share:one", NOW)
+    assert orchestration_v2.support.json_equal(pending, sent_thread)
+}
+
+test "strips client-claimed guest attribution from commands" {
+    let command = parse("{\"type\":\"message.dispatch\",\"text\":\"hi\",\"context\":{\"guest\":{\"guestMessageId\":\"m:1\"},\"other\":true}}")
+    let stripped = orchestration_v2.guest_share_decider.without_guest_attribution(command)
+    let context = orchestration_v2.support.get(stripped.clone(), "context") ?? std.json.Value.Null
+    assert orchestration_v2.support.get(context.clone(), "guest").is_none()
+    assert orchestration_v2.support.get_bool(context, "other") == .Some(true)
+    let clean = parse("{\"type\":\"message.dispatch\",\"text\":\"hi\",\"context\":{\"other\":true}}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.guest_share_decider.without_guest_attribution(clean.clone()), clean)
+}
