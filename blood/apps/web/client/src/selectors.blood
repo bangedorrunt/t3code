@@ -1,0 +1,319 @@
+/// Memoized selectors over JSON state (Blood-native replacement for derived Atom families)
+/// plus the pure thread-order selectors from `state/threadSort.ts`.
+namespace t3web.client.selectors
+
+pub struct SelectorEntry {
+    pub input: std.json.Value,
+    pub output: std.json.Value,
+    pub computes: u64,
+}
+
+/// Per-key memoization table: recomputes only when the input changes structurally.
+pub struct SelectorCache {
+    entries: Map<str, SelectorEntry>,
+}
+
+pub fn SelectorCache.new() -> SelectorCache {
+    SelectorCache { entries: Map.new<str, SelectorEntry>() }
+}
+
+pub fn SelectorCache.computes(c: SelectorCache, key: str) -> u64 {
+    match c.entries.lookup_str(key) {
+        .Some(e) => e.computes,
+        .None => 0u64,
+    }
+}
+
+pub fn SelectorCache.len(c: SelectorCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn SelectorCache.clear(mut c: SelectorCache) {
+    c.entries.clear()
+}
+
+/// Returns the cached output for `key` when `input` is structurally equal to the last input,
+/// otherwise runs `compute` and stores its result.
+pub fn select(mut c: SelectorCache, key: str, input: std.json.Value, compute: (std.json.Value) -> std.json.Value) -> std.json.Value {
+    match c.entries.lookup_str(key) {
+        .Some(prev) => if t3web.client.state.same_data(prev.input.clone(), input.clone()) {
+            return prev.output.clone()
+        },
+        .None => (),
+    }
+    let prev_computes: u64 = match c.entries.lookup_str(key) {
+        .Some(prev) => prev.computes,
+        .None => 0u64,
+    }
+    let out: std.json.Value = compute(input.clone())
+    c.entries.insert(key.clone(), SelectorEntry {
+        input: input.clone(),
+        output: out.clone(),
+        computes: prev_computes + 1u64,
+    })
+    out
+}
+
+// ── Thread ordering selectors (state/threadSort.ts) ────────────────────────────────────────────
+
+pub const NEG_INF_MS: i64 = -9_223_372_036_854_775_808i64
+
+/// Parses an ISO-8601 timestamp into epoch milliseconds; `.None` when absent or malformed.
+pub fn to_sortable_timestamp(iso: Option<str>) -> Option<i64> {
+    match iso {
+        .Some(text) => {
+            let parsed: Option<std.time.Timestamp> = try { Option.Some(std.time.parse_rfc3339(text)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(ts) => Option.Some(ts.ns / 1_000_000i64),
+                .None => Option.None,
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn field_str(v: std.json.Value, key: str) -> Option<str> {
+    contracts.json_value.get_str(v, key)
+}
+
+priv fn first_ts2(a: Option<str>, b: Option<str>) -> Option<i64> {
+    match to_sortable_timestamp(a) {
+        .Some(t) => Option.Some(t),
+        .None => to_sortable_timestamp(b),
+    }
+}
+
+/// Port of `resolveThreadActivityTimestamp`: latest of `latestUserMessageAt` and
+/// `latestRun.{requestedAt,startedAt,completedAt}`, falling back to `updatedAt`.
+pub fn resolve_thread_activity_timestamp(thread: std.json.Value) -> Option<str> {
+    let candidates: Vec<Option<str>> = []
+    candidates.push(field_str(thread.clone(), "latestUserMessageAt"))
+    let run: std.json.Value = contracts.json_value.get(thread.clone(), "latestRun") ?? std.json.Value.Null
+    if contracts.json_value.is_object(run.clone()) {
+        candidates.push(field_str(run.clone(), "requestedAt"))
+        candidates.push(field_str(run.clone(), "startedAt"))
+        candidates.push(field_str(run.clone(), "completedAt"))
+    }
+    let latest: Option<str> = Option.None
+    let latest_ms: i64 = NEG_INF_MS
+    for i in 0..candidates.len() {
+        let c: Option<str> = candidates[i].clone()
+        match c {
+            .Some(text) => match to_sortable_timestamp(Option.Some(text.clone())) {
+                .Some(ms) => if ms > latest_ms {
+                    latest = Option.Some(text)
+                    latest_ms = ms
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    match latest {
+        .Some(_) => latest,
+        .None => match to_sortable_timestamp(field_str(thread, "updatedAt")) {
+            .Some(_) => field_str(thread, "updatedAt"),
+            .None => Option.None,
+        },
+    }
+}
+
+/// Port of `resolveSettledThreadTimestamp`.
+pub fn resolve_settled_thread_timestamp(thread: std.json.Value) -> Option<str> {
+    let settled: Option<str> = field_str(thread.clone(), "settledAt")
+    match settled {
+        .Some(text) => match to_sortable_timestamp(Option.Some(text.clone())) {
+            .Some(_) => Option.Some(text),
+            .None => resolve_thread_activity_timestamp(thread.clone()),
+        },
+        .None => resolve_thread_activity_timestamp(thread.clone()),
+    }
+}
+
+priv fn activity_timestamp_ms(thread: std.json.Value) -> i64 {
+    let latest: i64 = NEG_INF_MS
+    let candidates: Vec<Option<str>> = []
+    candidates.push(field_str(thread.clone(), "latestUserMessageAt"))
+    let run: std.json.Value = contracts.json_value.get(thread.clone(), "latestRun") ?? std.json.Value.Null
+    if contracts.json_value.is_object(run.clone()) {
+        candidates.push(field_str(run.clone(), "requestedAt"))
+        candidates.push(field_str(run.clone(), "startedAt"))
+        candidates.push(field_str(run.clone(), "completedAt"))
+    }
+    for i in 0..candidates.len() {
+        match to_sortable_timestamp(candidates[i].clone()) {
+            .Some(ms) => if ms > latest { latest = ms },
+            .None => (),
+        }
+    }
+    if latest != NEG_INF_MS { return latest }
+    match to_sortable_timestamp(field_str(thread, "updatedAt")) {
+        .Some(ms) => ms,
+        .None => 0i64,
+    }
+}
+
+priv fn settled_timestamp_ms(thread: std.json.Value) -> i64 {
+    let settled: Option<str> = field_str(thread.clone(), "settledAt")
+    match settled {
+        .Some(text) => match to_sortable_timestamp(Option.Some(text)) {
+            .Some(ms) => ms,
+            .None => activity_timestamp_ms(thread.clone()),
+        },
+        .None => activity_timestamp_ms(thread.clone()),
+    }
+}
+
+priv fn str_cmp(a: str, b: str) -> i64 {
+    if a < b { -1i64 } else if a > b { 1i64 } else { 0i64 }
+}
+
+/// Latest user-authored message timestamp used by the default sidebar sort order.
+/// Agents also post in the user role; only `latestUserAuthoredMessageAt`, `latestUserMessageAt`
+/// and `messages[role == "user"]` count, falling back to creation.
+pub fn latest_user_message_timestamp(thread: std.json.Value) -> i64 {
+    if contracts.json_value.has(thread.clone(), "latestUserAuthoredMessageAt") {
+        let authored: Option<str> = field_str(thread.clone(), "latestUserAuthoredMessageAt")
+        let created: Option<str> = field_str(thread.clone(), "createdAt")
+        let updated: Option<str> = field_str(thread.clone(), "updatedAt")
+        match first_ts2(authored, created) {
+            .Some(ms) => return ms,
+            .None => match to_sortable_timestamp(updated) {
+                .Some(ms) => return ms,
+                .None => return NEG_INF_MS,
+            },
+        }
+    }
+    match field_str(thread.clone(), "latestUserMessageAt") {
+        .Some(text) => match to_sortable_timestamp(Option.Some(text)) {
+            .Some(ms) => return ms,
+            .None => (),
+        },
+        .None => (),
+    }
+    let messages: Vec<std.json.Value> = match contracts.json_value.get(thread.clone(), "messages") {
+        .Some(list) => match contracts.json_value.list_items(list) {
+            .Some(items) => items,
+            .None => [],
+        },
+        .None => [],
+    }
+    let latest: Option<i64> = Option.None
+    for i in 0..messages.len() {
+        let m: std.json.Value = messages[i].clone()
+        let role: str = contracts.json_value.get_str(m.clone(), "role") ?? ""
+        if role != "user" { continue }
+        match to_sortable_timestamp(field_str(m.clone(), "createdAt")) {
+            .Some(ms) => match latest {
+                .Some(prev) => if ms > prev { latest = Option.Some(ms) },
+                .None => latest = Option.Some(ms),
+            },
+            .None => (),
+        }
+    }
+    match latest {
+        .Some(ms) => return ms,
+        .None => (),
+    }
+    let updated: Option<str> = field_str(thread.clone(), "updatedAt")
+    let created: Option<str> = field_str(thread.clone(), "createdAt")
+    match first_ts2(updated, created) {
+        .Some(ms) => ms,
+        .None => NEG_INF_MS,
+    }
+}
+
+/// Port of `getThreadSortTimestamp`.
+pub fn thread_sort_timestamp(thread: std.json.Value, sort_order: str) -> i64 {
+    if sort_order == "created_at" {
+        let created: Option<str> = field_str(thread.clone(), "createdAt")
+        let updated: Option<str> = field_str(thread, "updatedAt")
+        return match first_ts2(created, updated) {
+            .Some(ms) => ms,
+            .None => NEG_INF_MS,
+        }
+    }
+    latest_user_message_timestamp(thread)
+}
+
+/// Port of `sortThreads`: descending timestamp, ties by descending id.
+pub fn sort_threads(threads: Vec<std.json.Value>, sort_order: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..threads.len() { out.push(threads[i].clone()) }
+    let n: u64 = out.len()
+    if n < 2u64 { return out }
+    let i: u64 = 1u64
+    while i < n {
+        let current: std.json.Value = out[i].clone()
+        let current_ts: i64 = thread_sort_timestamp(current.clone(), sort_order)
+        let current_id: str = contracts.json_value.get_str(current.clone(), "id") ?? ""
+        let mut_j: i64 = i.to_i64() - 1i64
+        while mut_j >= 0i64 {
+            let j: u64 = mut_j.to_u64()
+            let prev: std.json.Value = out[j].clone()
+            let prev_ts: i64 = thread_sort_timestamp(prev.clone(), sort_order)
+            let prev_id: str = contracts.json_value.get_str(prev.clone(), "id") ?? ""
+            let prev_before: bool = if prev_ts < current_ts { true } else if prev_ts > current_ts { false } else { prev_id < current_id }
+            if !prev_before { break }
+            out[j + 1u64] = prev
+            mut_j -= 1i64
+        }
+        out[(mut_j + 1i64).to_u64()] = current
+        i += 1u64
+    }
+    out
+}
+
+/// Port of `sortSettledThreads`: descending settled/activity timestamp, ties by ascending id.
+pub fn sort_settled_threads(threads: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..threads.len() { out.push(threads[i].clone()) }
+    let n: u64 = out.len()
+    if n < 2u64 { return out }
+    let i: u64 = 1u64
+    while i < n {
+        let current: std.json.Value = out[i].clone()
+        let current_ts: i64 = settled_timestamp_ms(current.clone())
+        let current_id: str = contracts.json_value.get_str(current.clone(), "id") ?? ""
+        let mut_j: i64 = i.to_i64() - 1i64
+        while mut_j >= 0i64 {
+            let j: u64 = mut_j.to_u64()
+            let prev: std.json.Value = out[j].clone()
+            let prev_ts: i64 = settled_timestamp_ms(prev.clone())
+            let prev_id: str = contracts.json_value.get_str(prev.clone(), "id") ?? ""
+            let prev_before: bool = if prev_ts < current_ts { true } else if prev_ts > current_ts { false } else { prev_id > current_id }
+            if !prev_before { break }
+            out[j + 1u64] = prev
+            mut_j -= 1i64
+        }
+        out[(mut_j + 1i64).to_u64()] = current
+        i += 1u64
+    }
+    out
+}
+
+/// Port of `getLatestThreadForProject`: newest non-archived thread of `project_id`.
+pub fn get_latest_thread_for_project(threads: Vec<std.json.Value>, project_id: str, sort_order: str) -> Option<std.json.Value> {
+    let latest: Option<std.json.Value> = Option.None
+    let latest_ts: i64 = NEG_INF_MS
+    let latest_id: str = ""
+    for i in 0..threads.len() {
+        let t: std.json.Value = threads[i].clone()
+        let pid: str = contracts.json_value.get_str(t.clone(), "projectId") ?? ""
+        if pid != project_id { continue }
+        let archived: std.json.Value = contracts.json_value.get(t.clone(), "archivedAt") ?? std.json.Value.Null
+        if !(archived is std.json.Value.Null) { continue }
+        let ts: i64 = thread_sort_timestamp(t.clone(), sort_order)
+        let id: str = contracts.json_value.get_str(t.clone(), "id") ?? ""
+        let better: bool = match latest {
+            .None => true,
+            .Some(_) => ts > latest_ts || (ts == latest_ts && id > latest_id),
+        }
+        if better {
+            latest = Option.Some(t)
+            latest_ts = ts
+            latest_id = id
+        }
+    }
+    latest
+}

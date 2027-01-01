@@ -1,0 +1,297 @@
+/// Per-thread serial command lanes with optimistic pending updates (port of
+/// `state/threadCommandQueue.ts` pure pieces). Commands run in order per (environment, thread);
+/// an optimistic patch is shown until the server accepts it and the shell snapshot reaches the
+/// command's sequence, or dropped when the command fails.
+namespace t3web.client.command_queue
+
+pub struct PendingUpdate {
+    pub id: u64,
+    pub environment_id: str,
+    pub thread_id: str,
+    pub sequence: Option<u64>,
+    pub accepted: bool,
+    pub patch: std.json.Value,
+}
+
+pub struct Lane {
+    pub running: bool,
+    pub queue: Vec<u64>,
+}
+
+pub struct CommandQueue {
+    pending: Vec<PendingUpdate>,
+    lanes: Map<str, Lane>,
+    next_id: u64,
+}
+
+pub fn CommandQueue.new() -> CommandQueue {
+    CommandQueue { pending: [], lanes: Map.new<str, Lane>(), next_id: 1u64 }
+}
+
+fn lane_key(environment_id: str, thread_id: str) -> str {
+    let parts: Vec<std.json.Value> = [contracts.json_value.str_value(environment_id), contracts.json_value.str_value(thread_id)]
+    std.json.encode(contracts.json_value.list_from(move parts))
+}
+
+fn lane_of(q: CommandQueue, environment_id: str, thread_id: str) -> Lane {
+    match q.lanes.lookup_str(lane_key(environment_id, thread_id)) {
+        .Some(l) => l,
+        .None => Lane { running: false, queue: [] },
+    }
+}
+
+fn put_lane(mut q: CommandQueue, environment_id: str, thread_id: str, move lane: Lane) {
+    q.lanes.insert(lane_key(environment_id, thread_id), move lane)
+}
+
+/// Queues a command for the thread's lane and records its optimistic patch.
+pub fn CommandQueue.enqueue(mut q: CommandQueue, environment_id: str, thread_id: str, patch: std.json.Value) -> u64 {
+    let id: u64 = q.next_id
+    q.next_id += 1u64
+    q.pending.push(PendingUpdate {
+        id,
+        environment_id: environment_id.clone(),
+        thread_id: thread_id.clone(),
+        sequence: Option.None,
+        accepted: false,
+        patch: patch.clone(),
+    })
+    let lane: Lane = lane_of(q, environment_id, thread_id)
+    lane.queue.push(id)
+    put_lane(mut q, environment_id, thread_id, move lane)
+    id
+}
+
+/// Starts the next queued command of the thread's lane when the lane is free.
+pub fn CommandQueue.begin_next(mut q: CommandQueue, environment_id: str, thread_id: str) -> Option<u64> {
+    let lane: Lane = lane_of(q, environment_id, thread_id)
+    if lane.running { return Option.None }
+    if lane.queue.len() == 0u64 { return Option.None }
+    let head_opt: Option<u64> = try { Option.Some(lane.queue.remove(0u64)?) } catch { std.NotFound { .. } => Option.None }
+    match head_opt {
+        .Some(id) => {
+            lane.running = true
+            put_lane(mut q, environment_id, thread_id, move lane)
+            Option.Some(id)
+        },
+        .None => Option.None,
+    }
+}
+
+/// Marks the lane free after its command finished (success or failure).
+pub fn CommandQueue.complete(mut q: CommandQueue, environment_id: str, thread_id: str) {
+    let lane: Lane = lane_of(q, environment_id, thread_id)
+    lane.running = false
+    put_lane(mut q, environment_id, thread_id, move lane)
+}
+
+/// Records the server sequence for an accepted command; the optimistic patch stays until the
+/// shell snapshot reaches that sequence.
+pub fn CommandQueue.accept(mut q: CommandQueue, id: u64, sequence: u64) -> bool {
+    for i in 0..q.pending.len() {
+        if q.pending[i].id == id {
+            let p: PendingUpdate = q.pending[i].clone()
+            let updated: PendingUpdate = PendingUpdate {
+                id: p.id,
+                environment_id: p.environment_id,
+                thread_id: p.thread_id,
+                sequence: Option.Some(sequence),
+                accepted: true,
+                patch: p.patch,
+            }
+            q.pending[i] = move updated
+            return true
+        }
+    }
+    false
+}
+
+/// Drops a failed command's optimistic patch and frees its lane.
+pub fn CommandQueue.fail(mut q: CommandQueue, id: u64) -> bool {
+    let mut_idx: Option<u64> = Option.None
+    let mut_env: str = ""
+    let mut_thread: str = ""
+    for i in 0..q.pending.len() {
+        if q.pending[i].id == id {
+            mut_idx = Option.Some(i)
+            mut_env = q.pending[i].environment_id.clone()
+            mut_thread = q.pending[i].thread_id.clone()
+            break
+        }
+    }
+    match mut_idx {
+        .Some(i) => {
+            let _ = try { q.pending.remove(i)?; true } catch { std.NotFound { .. } => false }
+            let lane: Lane = lane_of(q, mut_env.clone(), mut_thread.clone())
+            lane.running = false
+            put_lane(mut q, mut_env, mut_thread, move lane)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Removes accepted patches the shell snapshot now reflects (`sequence <= snapshotSequence`).
+pub fn CommandQueue.confirm(mut q: CommandQueue, snapshot_sequence: u64) -> u64 {
+    let removed: u64 = 0u64
+    let keep: Vec<PendingUpdate> = []
+    for i in 0..q.pending.len() {
+        let p: PendingUpdate = q.pending[i].clone()
+        let reflected: bool = match p.sequence {
+            .Some(seq) => p.accepted && seq <= snapshot_sequence,
+            .None => false,
+        }
+        if reflected {
+            removed += 1u64
+        } else {
+            keep.push(p)
+        }
+    }
+    q.pending = move keep
+    removed
+}
+
+/// Drops accepted patches whose sequence the shell no longer contains (a restored backup
+/// rewound past the event log the reply refers to).
+pub fn CommandQueue.rewind(mut q: CommandQueue, snapshot_sequence: u64) -> u64 {
+    let removed: u64 = 0u64
+    let keep: Vec<PendingUpdate> = []
+    for i in 0..q.pending.len() {
+        let p: PendingUpdate = q.pending[i].clone()
+        let rewound: bool = match p.sequence {
+            .Some(seq) => p.accepted && seq > snapshot_sequence,
+            .None => false,
+        }
+        if rewound {
+            removed += 1u64
+        } else {
+            keep.push(p)
+        }
+    }
+    q.pending = move keep
+    removed
+}
+
+pub fn CommandQueue.len(q: CommandQueue) -> u64 {
+    q.pending.len()
+}
+
+pub fn CommandQueue.queued_len(q: CommandQueue, environment_id: str, thread_id: str) -> u64 {
+    lane_of(q, environment_id, thread_id).queue.len()
+}
+
+pub fn CommandQueue.is_running(q: CommandQueue, environment_id: str, thread_id: str) -> bool {
+    lane_of(q, environment_id, thread_id).running
+}
+
+pub fn CommandQueue.get(q: CommandQueue, id: u64) -> Option<PendingUpdate> {
+    for i in 0..q.pending.len() {
+        if q.pending[i].id == id { return Option.Some(q.pending[i].clone()) }
+    }
+    Option.None
+}
+
+pub fn CommandQueue.pending_for(q: CommandQueue, environment_id: str) -> Vec<PendingUpdate> {
+    let out: Vec<PendingUpdate> = []
+    for i in 0..q.pending.len() {
+        if q.pending[i].environment_id == environment_id { out.push(q.pending[i].clone()) }
+    }
+    out
+}
+
+pub fn CommandQueue.pending_all(q: CommandQueue) -> Vec<PendingUpdate> {
+    let out: Vec<PendingUpdate> = []
+    for i in 0..q.pending.len() { out.push(q.pending[i].clone()) }
+    out
+}
+
+pub fn snapshot_sequence_of(snapshot: std.json.Value) -> u64 {
+    match contracts.json_value.get(snapshot, "snapshotSequence") {
+        .Some(v) => match contracts.json_value.as_i64(v) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+/// True when `update` is not reflected by a snapshot at `snapshot_sequence`.
+pub fn update_is_shown(update: PendingUpdate, snapshot_sequence: u64) -> bool {
+    match update.sequence {
+        .Some(seq) => seq > snapshot_sequence,
+        .None => true,
+    }
+}
+
+fn merge_patch(thread: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    if !contracts.json_value.is_object(thread.clone()) || !contracts.json_value.is_object(patch.clone()) { return thread.clone() }
+    match contracts.json_value.Obj.from_value(thread.clone()) {
+        .Some(o) => {
+            match contracts.json_value.Obj.from_value(patch.clone()) {
+                .Some(p) => {
+                    for i in 0..p.keys.len() {
+                        o.set(p.keys[i], p.values[i].clone())
+                    }
+                },
+                .None => (),
+            }
+            o.to_value()
+        },
+        .None => thread.clone(),
+    }
+}
+
+/// Applies pending optimistic patches to a shell snapshot's matching threads (port of
+/// `applyPendingThreadUpdates`). Updates whose sequence the snapshot already reflects are skipped.
+pub fn apply_pending_thread_updates(snapshot: std.json.Value, pending: Vec<PendingUpdate>) -> std.json.Value {
+    if pending.len() == 0u64 { return snapshot.clone() }
+    if !contracts.json_value.is_object(snapshot.clone()) { return snapshot.clone() }
+    let snapshot_seq: u64 = snapshot_sequence_of(snapshot.clone())
+    let threads_opt: Option<Vec<std.json.Value>> = match contracts.json_value.get(snapshot.clone(), "threads") {
+        .Some(list) => contracts.json_value.list_items(list),
+        .None => Option.None,
+    }
+    let threads: Vec<std.json.Value> = match threads_opt {
+        .Some(items) => items,
+        .None => return snapshot.clone(),
+    }
+    let mut_changed: bool = false
+    let out_threads: Vec<std.json.Value> = []
+    for i in 0..threads.len() {
+        let mut_thread: std.json.Value = threads[i].clone()
+        let tid: str = contracts.json_value.get_str(mut_thread.clone(), "id") ?? ""
+        for j in 0..pending.len() {
+            let p: PendingUpdate = pending[j].clone()
+            if p.thread_id == tid && update_is_shown(p.clone(), snapshot_seq) {
+                mut_thread = merge_patch(mut_thread, p.patch)
+                mut_changed = true
+            }
+        }
+        out_threads.push(mut_thread)
+    }
+    if !mut_changed { return snapshot.clone() }
+    let o: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(snapshot.clone()) {
+        .Some(existing) => existing,
+        .None => return snapshot.clone(),
+    }
+    o.set("threads", contracts.json_value.list_from(move out_threads))
+    o.to_value()
+}
+
+/// Thread ids whose shown row an update not yet in the snapshot can still replace (port of
+/// `pendingThreadIds`); empty when the snapshot is absent.
+pub fn pending_thread_ids(snapshot: std.json.Value, pending: Vec<PendingUpdate>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !contracts.json_value.is_object(snapshot.clone()) { return out }
+    let snapshot_seq: u64 = snapshot_sequence_of(snapshot.clone())
+    for i in 0..pending.len() {
+        let p: PendingUpdate = pending[i].clone()
+        if !update_is_shown(p.clone(), snapshot_seq) { continue }
+        let seen: bool = false
+        for j in 0..out.len() {
+            if out[j] == p.thread_id { seen = true; break }
+        }
+        if !seen { out.push(p.thread_id.clone()) }
+    }
+    out
+}

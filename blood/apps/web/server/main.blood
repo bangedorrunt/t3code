@@ -10,6 +10,9 @@ priv const R_ASSET: u32 = 5u32
 priv const R_HEALTH: u32 = 6u32
 priv const R_ROOT: u32 = 7u32
 priv const R_FONT: u32 = 8u32
+priv const R_SUB_SHELL: u32 = 9u32
+priv const R_SUB_THREAD: u32 = 10u32
+priv const R_DISPATCH: u32 = 11u32
 
 priv const LIVE_TOPIC: str = "live"
 
@@ -63,10 +66,17 @@ priv fn contract_files() -> Vec<str> {
     [
         "apps/web/contract/api.blood",
         "apps/web/ui/app.blood",
-        "apps/web/ui/shell.blood",
+        "apps/web/ui/appearance.blood",
+        "apps/web/ui/appearance_view.blood",
         "apps/web/ui/session.blood",
+        "apps/web/ui/settings_view.blood",
+        "apps/web/ui/shell.blood",
+        "apps/web/ui/strings.blood",
+        "apps/web/ui/thread_view.blood",
         "apps/web/ui/threads.blood",
         "apps/web/ui/uikit_demo.blood",
+        "apps/web/ui/uikit_view.blood",
+        "apps/web/ui/workspace.blood",
     ]
 }
 
@@ -104,6 +114,71 @@ priv fn handle_echo_wire(req: http.Request) -> http.Response needs { http.SseHub
     }
 }
 
+priv fn json_ok(value: std.json.Value) -> http.Response {
+    http.Response.text(200u16, std.json.encode(value))
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn json_error(status: u16, code: str, message: str) -> http.Response {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("error", contracts.json_value.str_value(code))
+    o.set("message", contracts.json_value.str_value(message))
+    http.Response.text(status, std.json.encode(o.to_value()))
+        .with_header("Content-Type", "application/json; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn mock_error_response(e: t3web.mock.MockError) -> http.Response {
+    json_error(t3web.mock.MockError.status(e), t3web.mock.MockError.code(e), t3web.mock.MockError.message(e))
+}
+
+priv fn handle_subscribe_shell(req: http.Request, state: Shared<Mutex<t3web.mock.MockState>>) -> http.Response {
+    let text = std.text.from_utf8_lossy(req.body_bytes())
+    let result = state.with_mutex { s => t3web.mock.subscribe_shell(s, text.clone()) }
+    match result {
+        .Ok(v) => json_ok(v),
+        .Err(e) => mock_error_response(e),
+    }
+}
+
+priv fn handle_subscribe_thread(req: http.Request, state: Shared<Mutex<t3web.mock.MockState>>) -> http.Response {
+    let text = std.text.from_utf8_lossy(req.body_bytes())
+    let result = state.with_mutex { s => t3web.mock.subscribe_thread(s, text.clone()) }
+    match result {
+        .Ok(v) => json_ok(v),
+        .Err(e) => mock_error_response(e),
+    }
+}
+
+priv fn handle_dispatch(req: http.Request, state: Shared<Mutex<t3web.mock.MockState>>) -> http.Response needs { http.SseHub, LiveClock } {
+    let text = std.text.from_utf8_lossy(req.body_bytes())
+    let parsed = match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(v) => v,
+        .Err(_) => return json_error(422u16, "invalid_json", "request body is not valid JSON"),
+    }
+    let result = state.with_mutex { s => t3web.mock.dispatch(mut s, parsed.clone()) }
+    match result {
+        .Ok(outcome) => {
+            let id = "${LiveClock.current_seq()}"
+            for i in 0..outcome.events.len() {
+                let ev = outcome.events[i].clone()
+                let _ = http.SseHub.publish(LIVE_TOPIC, http.SseFrame {
+                    event: ev.event,
+                    id: id.clone(),
+                    data: std.json.encode(ev.data),
+                })
+            }
+            json_ok(outcome.result)
+        },
+        .Err(e) => mock_error_response(e),
+    }
+}
+
+priv fn live_shell_item(state: Shared<Mutex<t3web.mock.MockState>>) -> str {
+    state.with_mutex { s => std.json.encode(t3web.mock.shell_snapshot_item(s)) }
+}
+
 priv fn render_page(path: str, gzip: bool) -> http.Response needs { WebConfig } {
     let route = t3web.api.parse_path(path)
     let route_title = t3web.api.title(route)
@@ -121,7 +196,7 @@ priv fn render_page(path: str, gzip: bool) -> http.Response needs { WebConfig } 
     if dev_mode {
         more.push(web.Head.Tag.script("/__bw_dev/blood-dev.js", true))
     }
-    let styles: Vec<str> = if is_ui_kit { ["/assets/ui-kit.css", "/assets/app.css"] } else { ["/assets/app.css"] }
+    let styles: Vec<str> = ["/assets/ui-kit.css", "/assets/app.css"]
     let head = web.Head {
         title: page_title,
         description: "t3code Blood web client foundation",
@@ -173,7 +248,7 @@ priv fn serve_font(req: http.Request, name: str) -> http.Response needs { std.sy
     web.http.serve_file_request(req, "${WebConfig.public_dir()}/fonts/${name}", WebConfig.dev_mode())
 }
 
-priv layer WebExchange: http.Exchange needs {
+priv layer WebExchange.Live(mock_state: Shared<Mutex<t3web.mock.MockState>>): http.Exchange needs {
     WebConfig, LiveClock, http.SseHub, std.sys.Fs, std.sys.Clock, std.sys.Stdio
 } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -184,6 +259,9 @@ priv layer WebExchange: http.Exchange needs {
         b.add_stream(.Get, "/live", R_LIVE)?
         b.add(.Post, "/rpc/echo", R_RPC_JSON)?
         b.add(.Post, "/rpc/echo-wire", R_RPC_WIRE)?
+        b.add(.Post, "/rpc/orchestration.subscribeShell", R_SUB_SHELL)?
+        b.add(.Post, "/rpc/orchestration.subscribeThread", R_SUB_THREAD)?
+        b.add(.Post, "/rpc/orchestration.dispatchCommand", R_DISPATCH)?
         b.add(.Get, "/*rest", R_PAGE)?
     }
 
@@ -195,6 +273,9 @@ priv layer WebExchange: http.Exchange needs {
         if rid == R_RPC_WIRE { return .Reply(handle_echo_wire(req)) }
         if rid == R_ASSET { return .Reply(serve_asset(req, req.param(0u64) ?? "")) }
         if rid == R_FONT { return .Reply(serve_font(req, req.param(0u64) ?? "")) }
+        if rid == R_SUB_SHELL { return .Reply(handle_subscribe_shell(req, mock_state)) }
+        if rid == R_SUB_THREAD { return .Reply(handle_subscribe_thread(req, mock_state)) }
+        if rid == R_DISPATCH { return .Reply(handle_dispatch(req, mock_state)) }
         if rid == R_LIVE {
             let out = web.http.sse_subscribe(meta.conn_id, LIVE_TOPIC, 15_000u64)
             if out is .Sse { .. } {
@@ -204,6 +285,11 @@ priv layer WebExchange: http.Exchange needs {
                     event: "hello",
                     id: "${seq}",
                     data: std.json.encode(hello),
+                })
+                let _ = http.SseHub.push_to(meta.conn_id, http.SseFrame {
+                    event: "shell",
+                    id: "${seq}",
+                    data: live_shell_item(mock_state),
                 })
             }
             return out
@@ -239,6 +325,8 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
         }
         let live_state = Shared.new_mutex<LiveCounter>(LiveCounter { seq: 0u64 })
         defer live_state.release_mutex()
+        let mock_state = Shared.new_mutex<t3web.mock.MockState>(t3web.mock.seed())
+        defer mock_state.release_mutex()
         provide {
             WebConfig.Live(config),
             LiveClock.Live(live_state),
@@ -246,7 +334,7 @@ pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict } {
             http.Ticker.None,
             http.WorkerLane.None,
             http.PipeLane.None,
-            WebExchange,
+            WebExchange.Live(mock_state),
         } {
             let (srv, handle) = http.BoundServer.bind(.{
                 addr: http.LOOPBACK,

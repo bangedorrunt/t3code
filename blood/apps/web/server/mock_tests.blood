@@ -1,0 +1,184 @@
+namespace t3web.mock_tests
+
+priv fn parse(text: str) -> std.json.Value {
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn err_name(e: contracts.schema_runtime.CodecError) -> str {
+    match e {
+        .UnknownSchema => "UnknownSchema", .InvalidType => "InvalidType", .MissingField => "MissingField",
+        .InvalidValue => "InvalidValue", .PatternMismatch => "PatternMismatch", .TooShort => "TooShort",
+        .TooLong => "TooLong", .NotInteger => "NotInteger", .OutOfRange => "OutOfRange",
+        .InvalidDate => "InvalidDate", .InvalidLiteral => "InvalidLiteral", .CustomCheck => "CustomCheck",
+    }
+}
+
+priv fn schema_ok(name: str, v: std.json.Value) -> bool needs { std.sys.Stdio } {
+    match try { contracts.schema_runtime.decode_named(name, v)? } {
+        .Ok(_) => true,
+        .Err(e) => { std.sys.Stdio.eprintln("schema ${name}: ${err_name(e)}"); false },
+    }
+}
+
+priv fn decode_ok(name: str, v: std.json.Value) -> std.json.Value {
+    match try { contracts.schema_runtime.decode_named(name, v)? } {
+        .Ok(x) => x,
+        .Err(e) => { assert false; v },
+    }
+}
+
+test "seed payloads validate against the orchestrationV2 contract schemas" {
+    provide { std.sys.SystemStdio } {
+        let s = t3web.mock.seed()
+        assert s.seq == 10u64
+        assert s.threads.len() == 3u64
+        assert s.archived.len() == 1u64
+        assert s.projects.len() == 1u64
+        assert t3web.mock.mock_ts(11u64) == "2027-01-01T00:00:11Z"
+        let shell_item = t3web.mock.shell_snapshot_item(s)
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellStreamItem", shell_item.clone())
+        let snapshot = contracts.json_value.get(shell_item, "snapshot") ?? std.json.Value.Null
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellSnapshot", snapshot.clone())
+        let threads = contracts.json_value.list_items(contracts.json_value.get(snapshot, "threads") ?? std.json.Value.Null) ?? []
+        assert threads.len() == 3u64
+        for i in 0..threads.len() {
+            assert schema_ok("orchestrationV2.OrchestrationV2ThreadShell", threads[i].clone())
+        }
+        let projects = contracts.json_value.list_items(contracts.json_value.get(snapshot, "projects") ?? std.json.Value.Null) ?? []
+        assert projects.len() == 1u64
+        assert schema_ok("orchestrationProject.OrchestrationProjectShell", projects[0u64].clone())
+        let thread_item = t3web.mock.thread_snapshot_item(s, s.threads[0u64].clone())
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadStreamItem", thread_item.clone())
+        let projection = contracts.json_value.get(thread_item, "projection") ?? std.json.Value.Null
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadProjection", projection.clone())
+        let messages = contracts.json_value.list_items(contracts.json_value.get(projection, "messages") ?? std.json.Value.Null) ?? []
+        assert messages.len() == 2u64
+        assert schema_ok("orchestrationV2.OrchestrationV2ConversationMessage", messages[0u64].clone())
+    }
+}
+
+test "subscribeShell and subscribeThread validate inputs and return contract stream items" {
+    provide { std.sys.SystemStdio } {
+        let s = t3web.mock.seed()
+        let shell = match t3web.mock.subscribe_shell(s, "{}") { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        assert contracts.json_value.get_str(shell.clone(), "kind") == .Some("snapshot")
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellStreamItem", shell)
+        assert t3web.mock.subscribe_shell(s, "not json") is .Err(.InvalidCommand)
+
+        let thread = match t3web.mock.subscribe_thread(s, "{\"threadId\":\"thread-welcome\"}") { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        assert contracts.json_value.get_str(thread.clone(), "kind") == .Some("snapshot")
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadStreamItem", thread)
+        let projection = contracts.json_value.get(thread, "projection") ?? std.json.Value.Null
+        let p = decode_ok("orchestrationV2.OrchestrationV2ThreadProjection", projection)
+        let thread_obj = contracts.json_value.get(p, "thread") ?? std.json.Value.Null
+        assert contracts.json_value.get_str(thread_obj, "title") == .Some("Welcome to t3code")
+
+        assert t3web.mock.subscribe_thread(s, "{\"threadId\":\"missing\"}") is .Err(.ThreadNotFound)
+        assert t3web.mock.subscribe_thread(s, "{}") is .Err(.InvalidCommand)
+        assert t3web.mock.subscribe_thread(s, "nope") is .Err(.InvalidCommand)
+    }
+}
+
+test "message.dispatch validates against OrchestrationV2Command and appends a message with shell + thread events" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let cmd = t3web.api.message_dispatch_command("cmd-1", "thread-welcome", "msg-1", "Hello from the test")
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", cmd.clone())
+        let outcome = match t3web.mock.dispatch(mut state, cmd) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert state.seq == 11u64
+        assert contracts.json_value.as_i64(contracts.json_value.get(outcome.result, "sequence") ?? std.json.Value.Null) == .Some(11i64)
+        assert schema_ok("orchestrationV2.OrchestrationV2DispatchCommandResult", outcome.result)
+        assert outcome.events.len() == 2u64
+        assert outcome.events[0u64].event == "shell"
+        assert contracts.json_value.get_str(outcome.events[0u64].data.clone(), "kind") == .Some("thread.updated")
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellStreamItem", outcome.events[0u64].data.clone())
+        let seq_field = contracts.json_value.as_i64(contracts.json_value.get(outcome.events[0u64].data.clone(), "sequence") ?? std.json.Value.Null)
+        assert seq_field == .Some(11i64)
+        assert outcome.events[1u64].event == "thread"
+        assert contracts.json_value.get_str(outcome.events[1u64].data.clone(), "kind") == .Some("snapshot")
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadStreamItem", outcome.events[1u64].data.clone())
+        assert state.threads[0u64].messages.len() == 3u64
+        let last = state.threads[0u64].messages[2u64].clone()
+        assert last.id == "msg-1"
+        assert last.text == "Hello from the test"
+        assert last.role == "user"
+        assert last.created_at == "2027-01-01T00:00:11Z"
+
+        let thread = match t3web.mock.subscribe_thread(state, "{\"threadId\":\"thread-welcome\"}") { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        let projection = contracts.json_value.get(thread, "projection") ?? std.json.Value.Null
+        let msgs = contracts.json_value.list_items(contracts.json_value.get(projection, "messages") ?? std.json.Value.Null) ?? []
+        assert msgs.len() == 3u64
+        assert contracts.json_value.get_str(msgs[2u64].clone(), "text") == .Some("Hello from the test")
+    }
+}
+
+test "message.dispatch is idempotent on messageId and rejects missing threads or invalid commands" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let cmd = t3web.api.message_dispatch_command("cmd-1", "thread-welcome", "msg-1", "Once")
+        let _ = t3web.mock.dispatch(mut state, cmd.clone())
+        assert state.seq == 11u64
+        assert state.threads[0u64].messages.len() == 3u64
+        let _ = t3web.mock.dispatch(mut state, cmd)
+        assert state.threads[0u64].messages.len() == 3u64
+
+        let missing = t3web.api.message_dispatch_command("cmd-2", "missing-thread", "msg-2", "Nope")
+        assert t3web.mock.dispatch(mut state, missing) is .Err(.ThreadNotFound)
+        assert t3web.mock.dispatch(mut state, parse("{\"type\":\"message.dispatch\",\"commandId\":\"c\"}")) is .Err(.InvalidCommand)
+        assert t3web.mock.dispatch(mut state, parse("{\"type\":\"not.a.command\"}")) is .Err(.InvalidCommand)
+        let unsupported = parse("{\"type\":\"thread.pin\",\"commandId\":\"cmd-pin\",\"threadId\":\"thread-welcome\",\"orderKey\":\"a\"}")
+        assert t3web.mock.dispatch(mut state, unsupported) is .Err(.UnsupportedCommand)
+    }
+}
+
+test "thread.create, archive, unarchive, delete, and stop follow the contract command shapes" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let create = t3web.api.thread_create_command("cmd-create-1", "thread-local-1", "project-1", "Fresh thread")
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", create.clone())
+        let outcome = match t3web.mock.dispatch(mut state, create.clone()) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert state.seq == 11u64
+        assert state.threads.len() == 4u64
+        assert outcome.events.len() == 2u64
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellStreamItem", outcome.events[0u64].data.clone())
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadStreamItem", outcome.events[1u64].data.clone())
+        let shell = t3web.mock.shell_snapshot_item(state)
+        let snapshot = contracts.json_value.get(shell, "snapshot") ?? std.json.Value.Null
+        let threads = contracts.json_value.list_items(contracts.json_value.get(snapshot, "threads") ?? std.json.Value.Null) ?? []
+        assert threads.len() == 4u64
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellSnapshot", snapshot)
+        assert t3web.mock.dispatch(mut state, create) is .Err(.ThreadExists)
+        let bad_project = t3web.api.thread_create_command("cmd-create-2", "thread-local-2", "missing-project", "Bad project")
+        assert t3web.mock.dispatch(mut state, bad_project) is .Err(.ProjectNotFound)
+
+        let archive = parse("{\"type\":\"thread.archive\",\"commandId\":\"cmd-archive\",\"threadId\":\"thread-welcome\"}")
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", archive.clone())
+        let out_a = match t3web.mock.dispatch(mut state, archive) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert state.threads.len() == 3u64
+        assert state.archived.len() == 2u64
+        assert contracts.json_value.get_str(out_a.events[0u64].data.clone(), "location") == .Some("archive")
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellStreamItem", out_a.events[0u64].data.clone())
+
+        let unarchive = parse("{\"type\":\"thread.unarchive\",\"commandId\":\"cmd-unarchive\",\"threadId\":\"thread-welcome\"}")
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", unarchive.clone())
+        let _ = t3web.mock.dispatch(mut state, unarchive)
+        assert state.threads.len() == 4u64
+        assert state.archived.len() == 1u64
+
+        let del = parse("{\"type\":\"thread.delete\",\"commandId\":\"cmd-delete\",\"threadId\":\"thread-local-1\"}")
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", del.clone())
+        let out_d = match t3web.mock.dispatch(mut state, del) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert state.threads.len() == 3u64
+        assert contracts.json_value.get_str(out_d.events[0u64].data.clone(), "kind") == .Some("thread.removed")
+        assert schema_ok("orchestrationV2.OrchestrationV2ShellStreamItem", out_d.events[0u64].data.clone())
+
+        let stop = parse("{\"type\":\"thread.stop\",\"commandId\":\"cmd-stop\",\"threadId\":\"thread-welcome\"}")
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", stop.clone())
+        let out_s = match t3web.mock.dispatch(mut state, stop) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out_s.events.len() == 0u64
+        assert state.seq == 15u64
+    }
+}
