@@ -1,0 +1,322 @@
+namespace orchestration_v2.shell_change_log_tests
+
+// Ported from apps/server/src/orchestration-v2/ShellChangeLog.test.ts: replay equivalence of
+// the change log across cursors and planShellResume's snapshot/events/changes choices.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn intv(n: i64) -> std.json.Value {
+    orchestration_v2.support.int_val(n)
+}
+
+fn nullv() -> std.json.Value {
+    std.json.Value.Null
+}
+
+fn thread_event(sequence: u64, thread_id: str, event_type: str, payload: std.json.Value) -> std.json.Value {
+    let event = orchestration_v2.support.obj_with([
+        ("threadId", strv(thread_id)),
+        ("type", strv(event_type)),
+        ("payload", payload.clone()),
+    ])
+    orchestration_v2.support.obj_with([
+        ("sequence", intv(sequence.to_i64())),
+        ("commandId", nullv()),
+        ("event", event),
+    ])
+}
+
+fn project_event(sequence: u64, project_id: str, event_type: str) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("sequence", intv(sequence.to_i64())),
+        ("aggregateKind", strv("project")),
+        ("aggregateId", strv(project_id)),
+        ("type", strv(event_type)),
+    ])
+}
+
+fn created(sequence: u64, thread_id: str, subagent: bool) -> std.json.Value {
+    let relationship = if subagent { "\"subagent\"" } else { "null" }
+    let payload = parse("{\"lineage\":{\"relationshipToParent\":${relationship}}}")
+    thread_event(sequence, thread_id, "thread.created", payload)
+}
+
+fn next_rand(state: u64, count: u64) -> (u64, u64) {
+    let next_state = (state * 1664525u64 + 1013904223u64) % 4294967296u64
+    (next_state, next_state % count)
+}
+
+fn update_event(sequence: u64, index: u64, thread_id: str) -> std.json.Value {
+    if index == 0u64 { return thread_event(sequence, thread_id, "message.updated", parse("{}")) }
+    if index == 1u64 { return thread_event(sequence, thread_id, "node.updated", parse("{}")) }
+    if index == 2u64 { return thread_event(sequence, thread_id, "provider-turn.updated", parse("{}")) }
+    if index == 3u64 { return thread_event(sequence, thread_id, "turn-item.updated", parse("{\"type\":\"command_execution\"}")) }
+    if index == 4u64 { return thread_event(sequence, thread_id, "turn-item.updated", parse("{\"type\":\"secret_request\"}")) }
+    if index == 5u64 { return thread_event(sequence, thread_id, "run.updated", parse("{}")) }
+    if index == 6u64 { return thread_event(sequence, thread_id, "thread.settled", parse("{}")) }
+    if index == 7u64 { return thread_event(sequence, thread_id, "thread.pinned", parse("{}")) }
+    thread_event(sequence, thread_id, "thread.deleted", parse("{}"))
+}
+
+fn build_events() -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    events.push(created(1u64, "parent".clone(), false))
+    events.push(created(2u64, "child".clone(), true))
+    events.push(created(3u64, "archived-child".clone(), true))
+    events.push(project_event(4u64, "project:a".clone(), "project.created".clone()))
+    let state: u64 = 7u64
+    let seq: u64 = 5u64
+    while seq <= 3000u64 {
+        if seq == 1500u64 {
+            events.push(created(seq, "late-child".clone(), true))
+            seq += 1u64
+            continue
+        }
+        let (s1, roll) = next_rand(state, 20u64)
+        state = s1
+        if roll == 0u64 {
+            let (s2, project_pick) = next_rand(state, 2u64)
+            state = s2
+            let (s3, type_pick) = next_rand(state, 4u64)
+            state = s3
+            let project_id = if project_pick == 0u64 { "project:a".clone() } else { "project:b".clone() }
+            let event_type = if type_pick == 0u64 { "project.deleted".clone() } else { "project.meta-updated".clone() }
+            events.push(project_event(seq, project_id, event_type))
+            seq += 1u64
+            continue
+        }
+        let threads: Vec<str> = []
+        threads.push("parent".clone())
+        threads.push("child".clone())
+        threads.push("archived-child".clone())
+        if seq > 1500u64 { threads.push("late-child".clone()) }
+        let (s4, thread_pick) = next_rand(state, threads.len())
+        state = s4
+        let (s5, update_pick) = next_rand(state, 9u64)
+        state = s5
+        events.push(update_event(seq, update_pick, threads[thread_pick]))
+        seq += 1u64
+    }
+    events
+}
+
+fn same_ids(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if !right.contains(left[i].clone()) { return false }
+    }
+    true
+}
+
+test "matches replaying and coalescing the events after any cursor" {
+    let events = build_events()
+    let log = orchestration_v2.shell_change_log.ShellChangeLog.new(orchestration_v2.shell_change_log.MAX_RETAINED_AGGREGATES)
+    log.record(events.clone())
+
+    let active_sets: Vec<Vec<str>> = []
+    let child_only: Vec<str> = []
+    child_only.push("child".clone())
+    let both: Vec<str> = []
+    both.push("child".clone())
+    both.push("late-child".clone())
+    active_sets.push(child_only)
+    active_sets.push(both)
+
+    let cursors: Vec<i64> = []
+    cursors.push(0i64)
+    cursors.push(3i64)
+    cursors.push(4i64)
+    cursors.push(100i64)
+    cursors.push(1499i64)
+    cursors.push(1500i64)
+    cursors.push(2990i64)
+    cursors.push(3000i64)
+
+    for a in 0..active_sets.len() {
+        for c in 0..cursors.len() {
+            let after_sequence = cursors[c]
+            let replayed_filter = orchestration_v2.shell_stream.ShellThreadFilter.new(active_sets[a].clone())
+            let published: Vec<std.json.Value> = []
+            for i in 0..events.len() {
+                let stored = events[i].clone()
+                let sequence = orchestration_v2.support.get_i64(stored.clone(), "sequence") ?? 0i64
+                if sequence > after_sequence && orchestration_v2.shell_stream.should_publish_shell_application_event(stored.clone(), mut replayed_filter) {
+                    published.push(orchestration_v2.shell_stream.to_shell_application_event(stored))
+                }
+            }
+            let expected = orchestration_v2.shell_stream.coalesce_shell_application_events(published)
+
+            let logged_filter = orchestration_v2.shell_stream.ShellThreadFilter.new(active_sets[a].clone())
+            let changes = log.changes_after(after_sequence)
+            let changes_json = match changes {
+                .Some(v) => v,
+                .None => parse("{\"throughSequence\":0,\"changes\":[]}"),
+            }
+            assert orchestration_v2.support.get_i64(changes_json.clone(), "throughSequence") == .Some(3000i64)
+            let actual = orchestration_v2.shell_change_log.shell_replay_from_changes(orchestration_v2.support.get_list(changes_json, "changes"), after_sequence, mut logged_filter)
+            let expected_json = orchestration_v2.support.list_val(expected)
+            let actual_json = orchestration_v2.support.list_val(actual)
+            assert orchestration_v2.support.json_equal(expected_json, actual_json)
+            assert same_ids(logged_filter.ids.clone(), replayed_filter.ids.clone())
+        }
+    }
+}
+
+pub struct TestResumeStore {
+    pub holds: bool,
+    pub pruned: i64,
+    pub raw_bytes: i64,
+    pub log: orchestration_v2.shell_change_log.ShellChangeLog,
+}
+
+impl orchestration_v2.shell_stream.ShellResumeStore for TestResumeStore {
+    fn holds_cursor(this: Self, sequence: u64, event_log_id: Option<str>) -> bool { this.holds }
+    fn pruned_through_sequence(this: Self) -> i64 { this.pruned }
+    fn get_replay_stats(this: Self, after_sequence: i64, through_sequence: i64) -> orchestration_v2.shell_stream.ReplayStats {
+        orchestration_v2.shell_stream.ReplayStats { event_count: through_sequence - after_sequence, raw_payload_bytes: this.raw_bytes }
+    }
+    fn shell_changes_after(this: Self, after_sequence: i64) -> Option<std.json.Value> {
+        this.log.changes_after(after_sequence)
+    }
+}
+
+fn clone_log(log: orchestration_v2.shell_change_log.ShellChangeLog) -> orchestration_v2.shell_change_log.ShellChangeLog {
+    orchestration_v2.shell_change_log.ShellChangeLog {
+        max_changes: log.max_changes,
+        entries: log.entries.clone(),
+        head: log.head,
+        covered_after: log.covered_after,
+    }
+}
+
+fn plan(
+    log: orchestration_v2.shell_change_log.ShellChangeLog,
+    after: i64,
+    head: i64,
+    raw_payload_bytes: i64,
+    subagent_ids: Vec<str>,
+) -> std.json.Value {
+    let store = TestResumeStore { holds: true, pruned: 0i64, raw_bytes: raw_payload_bytes, log: clone_log(log) }
+    orchestration_v2.shell_stream.plan_shell_resume(store, after, head, subagent_ids, .None)
+}
+
+fn plan_kind(plan_json: std.json.Value) -> str {
+    orchestration_v2.support.get_str(plan_json, "kind") ?? ""
+}
+
+const MAX_SAFE: i64 = 9_007_199_254_740_991i64
+
+test "replays changed rows across short and long gaps with few keys" {
+    let log = orchestration_v2.shell_change_log.ShellChangeLog.new(orchestration_v2.shell_change_log.MAX_RETAINED_AGGREGATES)
+    let thread_ids: Vec<str> = []
+    for i in 0..45u64 {
+        if i < 38u64 {
+            thread_ids.push("child:${i}")
+        } else {
+            thread_ids.push("thread:${i}")
+        }
+    }
+    let created_events: Vec<std.json.Value> = []
+    for i in 0..thread_ids.len() {
+        created_events.push(created(i + 1u64, thread_ids[i].clone(), i < 38u64))
+    }
+    log.record(created_events)
+    let cursor: i64 = 45i64
+    let state: u64 = 11u64
+    let events: Vec<std.json.Value> = []
+    let seq: u64 = 46u64
+    while seq <= 67043u64 {
+        let (s1, thread_pick) = next_rand(state, thread_ids.len())
+        state = s1
+        let (s2, update_pick) = next_rand(state, 6u64)
+        state = s2
+        events.push(update_event(seq, update_pick, thread_ids[thread_pick]))
+        seq += 1u64
+    }
+    log.record(events)
+    let head: i64 = 67043i64
+
+    let no_ids: Vec<str> = []
+    let resume = plan(log.clone(), cursor, head, 0i64, no_ids.clone())
+    assert plan_kind(resume.clone()) == "changes"
+    assert orchestration_v2.support.get_i64(resume.clone(), "throughSequence") == .Some(head)
+    assert orchestration_v2.support.get_list(resume, "changes").len() == 45u64
+
+    let after = head - 512i64
+    assert plan_kind(plan(log.clone(), after, head, 0i64, no_ids.clone())) == "changes"
+    // Preserve parent updates across batch boundaries and commits the log has not seen.
+    assert plan_kind(plan(log.clone(), after - 1i64, head, 0i64, no_ids.clone())) == "events"
+    assert plan_kind(plan(log.clone(), after + 1i64, head + 1i64, 0i64, no_ids.clone())) == "events"
+}
+
+fn over_budget(log: orchestration_v2.shell_change_log.ShellChangeLog, after: i64, head: i64) -> str {
+    let no_ids: Vec<str> = []
+    plan_kind(plan(log, after, head, MAX_SAFE, no_ids))
+}
+
+test "takes a snapshot when the log cannot vouch for the cursor" {
+    let log = orchestration_v2.shell_change_log.ShellChangeLog.new(40u64)
+    assert over_budget(log.clone(), 0i64, 10i64) == "snapshot"
+
+    let events: Vec<std.json.Value> = []
+    for i in 0..41u64 {
+        events.push(thread_event(i + 1u64, "thread:${i}", "run.updated", parse("{}")))
+    }
+    log.record(events)
+    assert over_budget(log.clone(), 0i64, 41i64) == "snapshot"
+    assert over_budget(log.clone(), 1i64, 41i64) == "changes"
+    // A commit the database holds and the log has not recorded.
+    assert over_budget(log.clone(), 1i64, 42i64) == "snapshot"
+
+    // A sequence the log never saw, and one it saw twice.
+    let saw_43: Vec<std.json.Value> = []
+    saw_43.push(thread_event(43u64, "thread:0".clone(), "run.updated", parse("{}")))
+    log.record(saw_43)
+    assert over_budget(log.clone(), 41i64, 43i64) == "snapshot"
+    assert over_budget(log.clone(), 42i64, 43i64) == "changes"
+    let repeated: Vec<std.json.Value> = []
+    repeated.push(thread_event(43u64, "thread:1".clone(), "run.updated", parse("{}")))
+    log.record(repeated)
+    assert over_budget(log.clone(), 42i64, 43i64) == "snapshot"
+
+    // A cursor past the log's head.
+    assert over_budget(log.clone(), 44i64, 50i64) == "snapshot"
+}
+
+fn resume_kind(log: orchestration_v2.shell_change_log.ShellChangeLog, head: i64, subagent_ids: Vec<str>) -> str {
+    plan_kind(plan(log, 0i64, head, MAX_SAFE, subagent_ids))
+}
+
+test "counts only the rows a client would get toward the cap" {
+    let children: Vec<str> = []
+    for i in 0..200u64 {
+        children.push("child:${i}")
+    }
+    let log = orchestration_v2.shell_change_log.ShellChangeLog.new(orchestration_v2.shell_change_log.MAX_RETAINED_AGGREGATES)
+    let events: Vec<std.json.Value> = []
+    for i in 0..50u64 {
+        events.push(thread_event(i + 1u64, "thread:${i}", "run.updated", parse("{}")))
+    }
+    for i in 0..children.len() {
+        events.push(thread_event(i + 51u64, children[i].clone(), "message.updated", parse("{}")))
+    }
+    log.record(events)
+    assert resume_kind(log.clone(), 250i64, children.clone()) == "changes"
+    // An archived child is no longer filtered, so its row is the 51st.
+    let archived_first: Vec<str> = []
+    for i in 1..children.len() {
+        archived_first.push(children[i].clone())
+    }
+    assert resume_kind(log.clone(), 250i64, archived_first) == "snapshot"
+
+    let more: Vec<std.json.Value> = []
+    more.push(thread_event(251u64, "thread:50".clone(), "run.updated", parse("{}")))
+    log.record(more)
+    assert resume_kind(log.clone(), 251i64, children) == "snapshot"
+}

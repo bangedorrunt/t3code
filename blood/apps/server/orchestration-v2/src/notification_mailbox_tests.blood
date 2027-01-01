@@ -1,0 +1,118 @@
+namespace orchestration_v2.notification_mailbox_tests
+
+// Unit cases for NotificationMailbox.ts (no dedicated TS unit test file; behavior adapted
+// from the exported predicates and message-reference/sender-note helpers).
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn ids(values: Vec<str>) -> Vec<str> {
+    values.clone()
+}
+
+test "formats delegated completion prompts" {
+    let one: Vec<str> = []
+    one.push("task:child".clone())
+    assert orchestration_v2.notification_mailbox.delegated_completion_text(one) == "Delegated task finished. Read the result with task_status {\"taskId\":\"task:child\"}"
+    let two: Vec<str> = []
+    two.push("task:a".clone())
+    two.push("task:b".clone())
+    assert orchestration_v2.notification_mailbox.delegated_completion_text(two) == "Delegated tasks finished. Call task_status once per taskId in [\"task:a\",\"task:b\"]"
+}
+
+test "derives user turn item ids and builds thread message references" {
+    assert orchestration_v2.notification_mailbox.user_turn_item_id("message:1".clone()) == "turn-item:message:message%3A1"
+    let message = parse("{\"threadId\":\"thread:a\",\"id\":\"message:1\"}")
+    let reference = orchestration_v2.notification_mailbox.thread_message_reference(message)
+    assert reference == "Read the message with t3_thread_read {\"threadId\":\"thread:a\",\"itemId\":\"turn-item:message:message%3A1\",\"maxCharsPerItem\":20000}"
+}
+
+test "adds sender notes for agent, linked, scheduled and MCP messages but keeps commands as sent" {
+    let agent = parse("{\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"senderThreadId\":\"thread:parent\"}")
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(agent.clone(), "hello".clone()) == "[T3 Code: the agent in T3 thread \"thread:parent\" sent this message, not the user.]\n\nhello"
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(agent.clone(), "/compact".clone()) == "/compact"
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(agent.clone(), "$$deploy".clone()) == "$$deploy"
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(agent.clone(), "/home/me/x.ts fails".clone()) == "/home/me/x.ts fails"
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(agent.clone(), "$$5 deploy".clone()) == "[T3 Code: the agent in T3 thread \"thread:parent\" sent this message, not the user.]\n\n$5 deploy"
+
+    let linked = parse("{\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"linkedSender\":{\"threadId\":\"thread:remote\",\"environmentId\":\"env:one\",\"receiverLabel\":\"Mikasa\"}}")
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(linked, "hello".clone()) == "[T3 Code: the agent in T3 thread \"thread:remote\" on another environment \"env:one\" sent this message, not the user. You are running on \"Mikasa\", not on that environment.]\n\nhello"
+    let linked_default = parse("{\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"linkedSender\":{\"threadId\":\"thread:remote\",\"environmentId\":\"env:one\"}}")
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(linked_default, "".clone()) == "[T3 Code: the agent in T3 thread \"thread:remote\" on another environment \"env:one\" sent this message, not the user. You are running on the machine it was sent to, not on that environment.]"
+    let scheduled = parse("{\"createdBy\":\"server\",\"creationSource\":\"schedule\",\"scheduledTaskId\":\"task:nightly\"}")
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(scheduled, "run".clone()) == "[T3 Code: scheduled task \"task:nightly\" sent this prompt, not the user typing in this chat.]\n\nrun"
+    let mcp = parse("{\"createdBy\":\"agent\",\"creationSource\":\"mcp\"}")
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(mcp, "run".clone()) == "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\nrun"
+    let user = parse("{\"createdBy\":\"user\",\"creationSource\":\"web\"}")
+    assert orchestration_v2.notification_mailbox.with_message_sender_note(user, "hello".clone()) == "hello"
+}
+
+test "rewrites prompts for providers that prefer message references" {
+    let delegated = parse("{\"threadId\":\"thread:a\",\"id\":\"message:1\",\"text\":\"Delegated task (…abcd) left a question open. Why?\\n\\nDelegated task (…efgh) left a question open. Also?\\n\\nold\",\"delegatedCompletion\":{\"taskIds\":[\"task:child\"]}}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.notification_mailbox.with_message_references(delegated.clone(), false, false), delegated)
+    let rewritten = orchestration_v2.notification_mailbox.with_message_references(delegated, true, false)
+    assert orchestration_v2.support.get_str(rewritten.clone(), "text") == .Some("Delegated task (…abcd) left a question open. Why?\n\nDelegated task (…efgh) left a question open. Also?\n\nDelegated task finished. Read the result with task_status {\"taskId\":\"task:child\"}")
+    // The opening is only consumed from the very start of the text.
+    let plain = parse("{\"text\":\"Delegated task (…abcd) left a question open. Why?\\n\\n\",\"delegatedCompletion\":{\"taskIds\":[\"task:child\"]}}")
+    let plain_text = orchestration_v2.support.get_str(orchestration_v2.notification_mailbox.with_message_references(plain, true, false), "text") ?? ""
+    assert plain_text == "Delegated task (…abcd) left a question open. Why?\n\nDelegated task finished. Read the result with task_status {\"taskId\":\"task:child\"}"
+
+    let long_text = "This is a long message from another thread that should be replaced by a shorter reference. It repeats enough detail that the read reference is shorter than the message itself."
+    let message = parse("{\"threadId\":\"thread:a\",\"id\":\"message:1\",\"text\":\"${long_text}\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"senderThreadId\":\"thread:parent\"}")
+    let replaced = orchestration_v2.notification_mailbox.with_message_references(message.clone(), true, false)
+    assert orchestration_v2.support.get_str(replaced.clone(), "text") == .Some("Read the message with t3_thread_read {\"threadId\":\"thread:a\",\"itemId\":\"turn-item:message:message%3A1\",\"maxCharsPerItem\":20000}")
+    // Opening a thread keeps the full task text.
+    assert orchestration_v2.support.json_equal(orchestration_v2.notification_mailbox.with_message_references(message.clone(), true, true), message)
+    // Short texts stay as sent because the reference would be longer.
+    let short = parse("{\"threadId\":\"thread:a\",\"id\":\"message:1\",\"text\":\"hi\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"senderThreadId\":\"thread:parent\"}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.notification_mailbox.with_message_references(short.clone(), true, false), short)
+    // Messages with composer records or from a user are not rewritten.
+    let with_records = parse("{\"threadId\":\"thread:a\",\"id\":\"message:1\",\"text\":\"${long_text}\",\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"senderThreadId\":\"thread:parent\",\"context\":{\"records\":[{\"kind\":\"skill\"}]}}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.notification_mailbox.with_message_references(with_records.clone(), true, false), with_records)
+    let from_user = parse("{\"threadId\":\"thread:a\",\"id\":\"message:1\",\"text\":\"${long_text}\",\"createdBy\":\"user\",\"creationSource\":\"web\"}")
+    assert orchestration_v2.support.json_equal(orchestration_v2.notification_mailbox.with_message_references(from_user.clone(), true, false), from_user)
+}
+
+test "classifies launch, mailbox and delegated notification items" {
+    let launch_completion = parse("{\"createdBy\":\"server\",\"creationSource\":\"server\",\"notification\":{\"source\":{\"kind\":\"system\",\"launchedThreadId\":\"thread:child\"}}}")
+    assert orchestration_v2.notification_mailbox.is_launch_completion(launch_completion)
+    assert !orchestration_v2.notification_mailbox.is_launch_completion(parse("{\"createdBy\":\"server\",\"creationSource\":\"provider\",\"notification\":{\"source\":{\"kind\":\"system\",\"launchedThreadId\":\"thread:child\"}}}"))
+    assert !orchestration_v2.notification_mailbox.is_launch_completion(parse("{\"createdBy\":\"server\",\"creationSource\":\"server\",\"notification\":{\"source\":{\"kind\":\"system\"}}}"))
+
+    let launch_item = parse("{\"type\":\"notification\",\"status\":\"pending\",\"source\":{\"kind\":\"system\",\"launchedThreadId\":\"thread:child\"}}")
+    assert orchestration_v2.notification_mailbox.is_launch_notice_item(launch_item.clone())
+    assert orchestration_v2.notification_mailbox.is_unread_steer(launch_item.clone())
+    let read_item = parse("{\"type\":\"notification\",\"status\":\"read\",\"source\":{\"kind\":\"system\",\"launchedThreadId\":\"thread:child\"}}")
+    assert !orchestration_v2.notification_mailbox.is_unread_steer(read_item)
+    assert orchestration_v2.notification_mailbox.is_unread_steer(parse("{\"type\":\"user_message\",\"status\":\"pending\",\"inputIntent\":\"steer\"}"))
+    assert orchestration_v2.notification_mailbox.is_unread_steer(parse("{\"type\":\"user_message\",\"status\":\"pending\",\"inputIntent\":\"promoted_queued_to_steer\"}"))
+    assert !orchestration_v2.notification_mailbox.is_unread_steer(parse("{\"type\":\"user_message\",\"status\":\"pending\",\"inputIntent\":\"send\"}"))
+
+    assert orchestration_v2.notification_mailbox.is_delegated_result_item(parse("{\"type\":\"notification\",\"outcome\":\"completed\",\"source\":{\"kind\":\"delegated_task\"}}"))
+    assert !orchestration_v2.notification_mailbox.is_delegated_result_item(parse("{\"type\":\"notification\",\"outcome\":\"updated\",\"source\":{\"kind\":\"delegated_task\"}}"))
+    assert !orchestration_v2.notification_mailbox.is_delegated_result_item(parse("{\"type\":\"notification\",\"outcome\":\"completed\",\"source\":{\"kind\":\"system\"}}"))
+
+    let buffered = parse("{\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"notification\":{\"source\":{\"kind\":\"background_task\"}}}")
+    assert orchestration_v2.notification_mailbox.is_buffered_provider_notification(buffered)
+    assert !orchestration_v2.notification_mailbox.is_buffered_provider_notification(parse("{\"createdBy\":\"agent\",\"creationSource\":\"provider\",\"notification\":{\"source\":{\"kind\":\"background_task\"}},\"delegatedCompletion\":{\"generation\":1}}"))
+    assert !orchestration_v2.notification_mailbox.is_buffered_provider_notification(parse("{\"createdBy\":\"user\",\"creationSource\":\"provider\",\"notification\":{\"source\":{\"kind\":\"background_task\"}}}"))
+    assert !orchestration_v2.notification_mailbox.is_buffered_provider_notification(parse("{\"createdBy\":\"agent\",\"creationSource\":\"provider\"}"))
+}
+
+test "detects undelivered mailbox steers from the run or provider turn state" {
+    let projection = parse("{\"messages\":[{\"id\":\"message:steer\",\"runId\":\"run:delivery\",\"delegatedCompletion\":{\"generation\":1,\"taskIds\":[\"task:child\"]}}],\"runs\":[{\"id\":\"run:delivery\",\"status\":\"completed\",\"userMessageId\":\"message:original\",\"activeAttemptId\":\"attempt:one\"}],\"providerTurns\":[]}")
+    assert orchestration_v2.notification_mailbox.is_undelivered_mailbox_steer(projection.clone(), "message:steer".clone())
+    // A run whose userMessageId is the message itself has already consumed it.
+    let own_run = orchestration_v2.support.set_key(projection.clone(), "runs", parse("[{\"id\":\"run:delivery\",\"status\":\"completed\",\"userMessageId\":\"message:steer\",\"activeAttemptId\":\"attempt:one\"}]"))
+    assert !orchestration_v2.notification_mailbox.is_undelivered_mailbox_steer(own_run, "message:steer".clone())
+    // A running run is still undelivered only when its provider turn completed.
+    let running = orchestration_v2.support.set_key(projection.clone(), "runs", parse("[{\"id\":\"run:delivery\",\"status\":\"running\",\"userMessageId\":\"message:original\",\"activeAttemptId\":\"attempt:one\"}]"))
+    assert !orchestration_v2.notification_mailbox.is_undelivered_mailbox_steer(running.clone(), "message:steer".clone())
+    let completed_turn = orchestration_v2.support.set_key(running.clone(), "providerTurns", parse("[{\"runAttemptId\":\"attempt:one\",\"status\":\"completed\",\"ordinal\":1}]"))
+    assert orchestration_v2.notification_mailbox.is_undelivered_mailbox_steer(completed_turn, "message:steer".clone())
+    // Ordinary messages without delegated completion never count.
+    let plain = parse("{\"messages\":[{\"id\":\"message:steer\",\"runId\":\"run:delivery\"}],\"runs\":[{\"id\":\"run:delivery\",\"status\":\"completed\",\"userMessageId\":\"message:other\"}],\"providerTurns\":[]}")
+    assert !orchestration_v2.notification_mailbox.is_undelivered_mailbox_steer(plain, "message:steer".clone())
+    assert !orchestration_v2.notification_mailbox.is_undelivered_mailbox_steer(projection, "message:missing".clone())
+}

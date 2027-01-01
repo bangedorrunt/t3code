@@ -1,0 +1,82 @@
+namespace orchestration_v2.thread_live_event_coalescer_tests
+
+// Ported from apps/server/src/orchestration-v2/ThreadLiveEventCoalescer.test.ts: the three
+// pure `coalesceLiveUpdatedEvents` cases plus `coalescibleUpdateKey` rule coverage. The
+// Effect fiber/queue coalescer stream tests are deferred with the effect runtime slice.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn tool_activity(sequence: u64, tool_call_id: str, status: str) -> std.json.Value {
+    parse("{\"kind\":\"event\",\"sequence\":${sequence},\"event\":{\"id\":\"event-${sequence}\",\"type\":\"turn-item.updated\",\"threadId\":\"thread-coalescer-test\",\"runId\":\"run-coalescer-test\",\"occurredAt\":\"2026-01-01T00:00:01.000Z\",\"payload\":{\"id\":\"${tool_call_id}\",\"type\":\"command_execution\",\"threadId\":\"thread-coalescer-test\",\"runId\":\"run-coalescer-test\",\"ordinal\":0,\"status\":\"${status}\",\"title\":\"Editing app.ts\",\"input\":\"echo app.ts\",\"output\":\"output-${sequence}\"}}}")
+}
+
+fn text_item(sequence: u64, id: str, item_type: str, status: str, streaming: bool) -> std.json.Value {
+    parse("{\"kind\":\"event\",\"sequence\":${sequence},\"event\":{\"id\":\"event-${sequence}\",\"type\":\"turn-item.updated\",\"threadId\":\"thread-coalescer-test\",\"runId\":\"run-coalescer-test\",\"occurredAt\":\"2026-01-01T00:00:01.000Z\",\"payload\":{\"id\":\"${id}\",\"type\":\"${item_type}\",\"threadId\":\"thread-coalescer-test\",\"runId\":\"run-coalescer-test\",\"ordinal\":0,\"status\":\"${status}\",\"text\":\"text-${sequence}\",\"streaming\":${streaming}}}}")
+}
+
+fn streaming_message(sequence: u64, id: str, streaming: bool) -> std.json.Value {
+    parse("{\"kind\":\"event\",\"sequence\":${sequence},\"event\":{\"id\":\"event-${sequence}\",\"type\":\"message.updated\",\"threadId\":\"thread-coalescer-test\",\"runId\":\"run-coalescer-test\",\"occurredAt\":\"2026-01-01T00:00:01.000Z\",\"payload\":{\"id\":\"${id}\",\"threadId\":\"thread-coalescer-test\",\"role\":\"assistant\",\"text\":\"text-${sequence}\",\"streaming\":${streaming}}}}")
+}
+
+fn sequences(events: Vec<std.json.Value>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for event in events {
+        out.push(orchestration_v2.support.get_i64(event.clone(), "sequence") ?? 0i64)
+    }
+    out
+}
+
+test "preserves tool-call identity switches as insertion-order boundaries" {
+    let events: Vec<std.json.Value> = []
+    events.push(tool_activity(1u64, "call-a", "running"))
+    events.push(tool_activity(2u64, "call-b", "running"))
+    events.push(tool_activity(3u64, "call-a", "running"))
+    assert sequences(orchestration_v2.thread_live_event_coalescer.coalesce_live_updated_events(events)) == [1i64, 2i64, 3i64]
+}
+
+test "flushes a stable update run before a completion boundary" {
+    let events: Vec<std.json.Value> = []
+    events.push(tool_activity(1u64, "call-edit", "running"))
+    events.push(tool_activity(2u64, "call-edit", "running"))
+    events.push(tool_activity(3u64, "call-edit", "completed"))
+    events.push(tool_activity(4u64, "call-edit", "running"))
+    assert sequences(orchestration_v2.thread_live_event_coalescer.coalesce_live_updated_events(events)) == [2i64, 3i64, 4i64]
+}
+
+test "preserves assistant-message identity changes as insertion-order boundaries" {
+    let events: Vec<std.json.Value> = []
+    events.push(streaming_message(1u64, "message-a", true))
+    events.push(text_item(2u64, "item-a", "assistant_message", "running", true))
+    events.push(streaming_message(3u64, "message-b", true))
+    events.push(text_item(4u64, "item-b", "assistant_message", "running", true))
+    events.push(streaming_message(5u64, "message-a", true))
+    events.push(text_item(6u64, "item-a", "assistant_message", "running", true))
+    assert sequences(orchestration_v2.thread_live_event_coalescer.coalesce_live_updated_events(events)) == [1i64, 2i64, 3i64, 4i64, 5i64, 6i64]
+}
+
+test "coalesces streaming text and running tool updates within one family" {
+    let events: Vec<std.json.Value> = []
+    events.push(streaming_message(1u64, "message-a", true))
+    events.push(text_item(2u64, "item-a", "reasoning", "running", true))
+    events.push(streaming_message(3u64, "message-a", true))
+    events.push(text_item(4u64, "item-a", "reasoning", "running", true))
+    events.push(tool_activity(5u64, "call-edit", "running"))
+    events.push(tool_activity(6u64, "call-edit", "running"))
+    // Paired message/item updates coalesce, and the surviving tool update stays at its last sequence.
+    assert sequences(orchestration_v2.thread_live_event_coalescer.coalesce_live_updated_events(events)) == [3i64, 4i64, 6i64]
+}
+
+test "coalescibleUpdateKey boundaries and identities" {
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(parse("{\"kind\":\"synchronized\"}")).is_none()
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(streaming_message(1u64, "message-a", true)) == .Some("thread-coalescer-test\u{0}run-coalescer-test\u{0}message.updated\u{0}message-a")
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(streaming_message(1u64, "message-a", false)).is_none()
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(text_item(1u64, "item-a", "assistant_message", "running", true)) == .Some("thread-coalescer-test\u{0}run-coalescer-test\u{0}turn-item.updated\u{0}assistant_message\u{0}item-a")
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(text_item(1u64, "item-a", "reasoning", "running", false)).is_none()
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(text_item(1u64, "item-a", "assistant_message", "completed", true)).is_none()
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(text_item(1u64, "item-a", "plan", "running", true)).is_none()
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(tool_activity(1u64, "call-edit", "running")) == .Some("thread-coalescer-test\u{0}run-coalescer-test\u{0}turn-item.updated\u{0}command_execution\u{0}call-edit")
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(tool_activity(1u64, "call-edit", "completed")).is_none()
+    assert orchestration_v2.thread_live_event_coalescer.coalescible_update_key(text_item(1u64, "item-d", "dynamic_tool", "running", false)) == .Some("thread-coalescer-test\u{0}run-coalescer-test\u{0}turn-item.updated\u{0}dynamic_tool\u{0}item-d")
+}

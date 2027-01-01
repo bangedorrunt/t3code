@@ -1,0 +1,577 @@
+namespace orchestration_v2.command_policy
+
+// Port of apps/server/src/orchestration-v2/CommandPolicy.ts: message delivery resolution,
+// capability checks and fork/steering/rollback/handoff decisions. Pure JSON in/out; the
+// CommandPolicyV2 Effect service is represented by Result-returning functions.
+
+pub struct CommandPolicyError {
+    pub command_id: str,
+    pub thread_id: str,
+    pub provider_instance_id: str,
+    pub capability: str,
+    pub detail: str,
+    pub message: str,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.get_bool(v, key) ?? false
+}
+
+fn jhas(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => !orchestration_v2.support.is_null(x),
+        .None => false,
+    }
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn mode_obj(kind: str) -> std.json.Value {
+    orchestration_v2.support.obj_with([("type", strv(kind))])
+}
+
+fn target_mode_obj(kind: str, run_id: str) -> std.json.Value {
+    orchestration_v2.support.obj_with([("type", strv(kind)), ("targetRunId", strv(run_id))])
+}
+
+fn queue_after_active() -> std.json.Value {
+    mode_obj("queue_after_active")
+}
+
+fn start_immediately() -> std.json.Value {
+    mode_obj("start_immediately")
+}
+
+fn mode_type(mode: std.json.Value) -> str {
+    jstr(mode, "type")
+}
+
+fn attachments_count(message: std.json.Value) -> u64 {
+    orchestration_v2.support.get_list(message, "attachments").len()
+}
+
+/// A message that signs a provider account out at turn start, as `providerAuthLogout` does.
+/// With attachments the same text is an ordinary prompt.
+pub fn is_provider_sign_out_prompt(text: str, attachments_len: u64) -> bool {
+    attachments_len == 0u64 && contracts.base_schemas.js_trim(text).lower() == "/logout"
+}
+
+pub fn is_native_maintenance_command(text: str, attachments_len: u64) -> bool {
+    if attachments_len != 0u64 { return false }
+    let trimmed = contracts.base_schemas.js_trim(text).lower()
+    trimmed == "/compact" || trimmed == "/logout"
+}
+
+/// A goal command sent into active work stops that work when it starts or replaces goal work,
+/// or ends a goal that is driving the run.
+pub fn goal_command_stops_active_run(goal_command_type: str, goal_status: Option<str>) -> bool {
+    if goal_command_type == "set" || goal_command_type == "resume" { return true }
+    if goal_command_type == "clear" || goal_command_type == "pause" {
+        return match goal_status {
+            .Some(status) => status == "active",
+            .None => false,
+        }
+    }
+    false
+}
+
+/// A run that still owns the thread's provider turn.
+pub fn is_active_run(run: std.json.Value) -> bool {
+    let status = jstr(run, "status")
+    status == "preparing" || status == "starting" || status == "running" || status == "waiting"
+}
+
+/// The provider session capabilities turns block for the run's provider thread.
+pub fn provider_turn_capabilities(projection: std.json.Value, run: std.json.Value) -> Option<std.json.Value> {
+    let run_thread_id = jstr(run.clone(), "providerThreadId")
+    let provider_threads = orchestration_v2.support.get_list(projection.clone(), "providerThreads")
+    let provider_thread: Option<std.json.Value> = .None
+    for i in 0..provider_threads.len() {
+        if jstr(provider_threads[i].clone(), "id") == run_thread_id {
+            provider_thread = .Some(provider_threads[i].clone())
+            break
+        }
+    }
+    let thread = match provider_thread {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let session_id = jstr(thread, "providerSessionId")
+    if session_id.len() == 0u64 { return .None }
+    let sessions = orchestration_v2.support.get_list(projection, "providerSessions")
+    for i in 0..sessions.len() {
+        let session = sessions[i].clone()
+        if jstr(session.clone(), "id") == session_id {
+            let capabilities = jget(session, "capabilities")
+            return orchestration_v2.support.get(capabilities, "turns")
+        }
+    }
+    .None
+}
+
+/// A provider that cannot restart its turn for new input runs a provider switch after the turn.
+pub fn provider_switch_waits_for_turn(turns: std.json.Value) -> bool {
+    jbool(turns.clone(), "supportsQueuedMessages")
+        && !(jbool(turns.clone(), "supportsInterrupt") && jbool(turns, "supportsSteeringByInterruptRestart"))
+}
+
+/// Providers that key forks on native turn ids can only fork a busy source from a turn with one;
+/// a synthetic or missing boundary would fork the live conversation, including the running turn.
+pub fn can_fork_busy_source_natively(capabilities: std.json.Value, has_native_turn_boundary: bool) -> bool {
+    let threads = jget(capabilities.clone(), "threads")
+    let turns = jget(capabilities, "turns")
+    jbool(threads, "canForkWhileSourceRunning") && (has_native_turn_boundary || !jbool(turns, "exposesNativeTurnId"))
+}
+
+/// The run a follow-up to a finished child binds to: the latest active one, else the last that ran.
+pub fn follow_up_owner_run(runs: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let active: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        if is_active_run(runs[i].clone()) {
+            active.push(runs[i].clone())
+        }
+    }
+    let latest_active: Option<std.json.Value> = .None
+    for i in 0..active.len() {
+        match latest_active.clone() {
+            .None => latest_active = .Some(active[i].clone()),
+            .Some(current) => {
+                let a = orchestration_v2.support.get_i64(active[i].clone(), "ordinal") ?? 0i64
+                let b = orchestration_v2.support.get_i64(current.clone(), "ordinal") ?? 0i64
+                if a > b { latest_active = .Some(active[i].clone()) }
+            },
+        }
+    }
+    match latest_active {
+        .Some(run) => .Some(run),
+        .None => orchestration_v2.support.latest_executed_run(runs),
+    }
+}
+
+fn is_slash_command(text: str, attachments_len: u64) -> bool {
+    if attachments_len != 0u64 { return false }
+    let trimmed = contracts.base_schemas.js_trim(text)
+    if trimmed.len() == 0u64 || trimmed.byte(0u64) != 47u8 { return false }
+    let i: u64 = 1u64
+    let word_len: u64 = 0u64
+    while i < trimmed.len() {
+        let b = trimmed.byte(i)
+        let word = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 58u8 || b == 45u8
+        if word {
+            word_len += 1u64
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    if word_len == 0u64 { return false }
+    if i == trimmed.len() { return true }
+    let cp = contracts.utf8.scalar_at(trimmed, i)
+    contracts.base_schemas.is_js_whitespace(cp)
+}
+
+fn is_strictly_true(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn resolve_delivery_intent(
+    projection: std.json.Value,
+    requested_mode: std.json.Value,
+    delivery_intent: Option<str>,
+) -> std.json.Value {
+    let intent = match delivery_intent {
+        .Some(v) => v.clone(),
+        .None => return requested_mode.clone(),
+    }
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let active_run: Option<std.json.Value> = .None
+    let i: u64 = 0u64
+    while i < runs.len() {
+        if is_active_run(runs[i].clone()) {
+            active_run = .Some(runs[i].clone())
+        }
+        i += 1u64
+    }
+    let active = match active_run {
+        .Some(run) => run,
+        .None => return start_immediately(),
+    }
+    let active_id = jstr(active.clone(), "id")
+    if intent == "steer" { return target_mode_obj("steer_active", active_id) }
+    if intent == "restart" { return target_mode_obj("restart_active", active_id) }
+    let status = jstr(active.clone(), "status")
+    if status == "preparing" || status == "starting" {
+        return queue_after_active()
+    }
+    let active_attempt = jstr(active.clone(), "activeAttemptId")
+    let turns_running = false
+    let provider_turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    for t in 0..provider_turns.len() {
+        let turn = provider_turns[t].clone()
+        if jstr(turn.clone(), "runAttemptId") == active_attempt && jstr(turn, "status") == "running" {
+            turns_running = true
+            break
+        }
+    }
+    if !turns_running { return queue_after_active() }
+    match provider_turn_capabilities(projection, active.clone()) {
+        .Some(caps) => {
+            if is_strictly_true(caps.clone(), "supportsActiveSteering") {
+                return target_mode_obj("steer_active", active_id)
+            }
+            if jbool(caps.clone(), "supportsQueuedMessages") {
+                return queue_after_active()
+            }
+            if jbool(caps, "supportsSteeringByInterruptRestart") {
+                return target_mode_obj("restart_active", active_id)
+            }
+            queue_after_active()
+        },
+        .None => queue_after_active(),
+    }
+}
+
+/// How a message joins active work when it is free to steer.
+pub fn resolve_message_dispatch_intent(
+    projection: std.json.Value,
+    requested_mode: std.json.Value,
+    delivery_intent: Option<str>,
+) -> std.json.Value {
+    let mode = resolve_delivery_intent(projection.clone(), requested_mode, delivery_intent)
+    if mode_type(mode.clone()) != "steer_active" { return mode }
+    let target_run_id = jstr(mode.clone(), "targetRunId")
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let target: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        if jstr(runs[i].clone(), "id") == target_run_id {
+            target = .Some(runs[i].clone())
+            break
+        }
+    }
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let target_message: Option<std.json.Value> = .None
+    match target.clone() {
+        .Some(run) => {
+            let user_message_id = jstr(run, "userMessageId")
+            for i in 0..messages.len() {
+                if jstr(messages[i].clone(), "id") == user_message_id {
+                    target_message = .Some(messages[i].clone())
+                    break
+                }
+            }
+        },
+        .None => (),
+    }
+    match target_message.clone() {
+        .Some(message) => {
+            if is_native_maintenance_command(jstr(message.clone(), "text"), attachments_count(message)) {
+                return queue_after_active()
+            }
+        },
+        .None => (),
+    }
+    let turns: Option<std.json.Value> = .None
+    match target.clone() {
+        .Some(run) => if is_active_run(run.clone()) {
+            turns = provider_turn_capabilities(projection, run)
+        },
+        .None => (),
+    }
+    match turns {
+        .Some(caps) => {
+            if !is_strictly_true(caps.clone(), "supportsActiveSteering") && provider_switch_waits_for_turn(caps) {
+                return queue_after_active()
+            }
+        },
+        .None => (),
+    }
+    mode
+}
+
+/// A provider runs a steered command in place of the turn's task, so commands wait.
+pub fn resolve_message_dispatch(projection: std.json.Value, message: std.json.Value) -> std.json.Value {
+    let delivery_intent: Option<str> = .None
+    match orchestration_v2.support.get(message.clone(), "deliveryIntent") {
+        .Some(v) => match orchestration_v2.support.as_str(v) {
+            .Some(s) => delivery_intent = .Some(s),
+            .None => (),
+        },
+        .None => (),
+    }
+    let mode = resolve_message_dispatch_intent(projection, jget(message.clone(), "dispatchMode"), delivery_intent)
+    if mode_type(mode.clone()) == "steer_active"
+        && is_slash_command(jstr(message.clone(), "text"), attachments_count(message)) {
+        return queue_after_active()
+    }
+    mode
+}
+
+fn model_selections_equal(left: std.json.Value, right: std.json.Value) -> bool {
+    if jstr(left.clone(), "instanceId") != jstr(right.clone(), "instanceId") { return false }
+    if jstr(left.clone(), "model") != jstr(right.clone(), "model") { return false }
+    let left_options = orchestration_v2.support.get_list(left, "options")
+    let right_options = orchestration_v2.support.get_list(right, "options")
+    let left_sorted = left_options.clone()
+    left_sorted.sort_by { a, b => compare_option_id(a, b) }
+    let right_sorted = right_options.clone()
+    right_sorted.sort_by { a, b => compare_option_id(a, b) }
+    if left_sorted.len() != right_sorted.len() { return false }
+    for i in 0..left_sorted.len() {
+        if jstr(left_sorted[i].clone(), "id") != jstr(right_sorted[i].clone(), "id") { return false }
+        let lv = jget(left_sorted[i].clone(), "value")
+        let rv = jget(right_sorted[i].clone(), "value")
+        if !orchestration_v2.support.json_equal(lv, rv) { return false }
+    }
+    true
+}
+
+fn compare_option_id(left: std.json.Value, right: std.json.Value) -> std.Ordering {
+    let a = jstr(left, "id")
+    let b = jstr(right, "id")
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+/// Whether a scheduled task's automatic send may join the target turn right now.
+pub fn unattended_steer_allowed(
+    projection: std.json.Value,
+    target_run_id: str,
+    model_selection: std.json.Value,
+    has_attachments: bool,
+) -> bool {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let target: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        if jstr(runs[i].clone(), "id") == target_run_id {
+            target = .Some(runs[i].clone())
+            break
+        }
+    }
+    let run = match target {
+        .Some(r) => r,
+        .None => return false,
+    }
+    if jstr(run.clone(), "status") != "running" { return false }
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let target_message: Option<std.json.Value> = .None
+    for i in 0..messages.len() {
+        if jstr(messages[i].clone(), "id") == jstr(run.clone(), "userMessageId") {
+            target_message = .Some(messages[i].clone())
+            break
+        }
+    }
+    let message = match target_message {
+        .Some(m) => m,
+        .None => return false,
+    }
+    if is_native_maintenance_command(jstr(message.clone(), "text"), attachments_count(message)) {
+        return false
+    }
+    let turns = match provider_turn_capabilities(projection.clone(), run.clone()) {
+        .Some(t) => t,
+        .None => return false,
+    }
+    let active_attempt = jstr(run.clone(), "activeAttemptId")
+    let turn_running = false
+    let provider_turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    for t in 0..provider_turns.len() {
+        if jstr(provider_turns[t].clone(), "runAttemptId") == active_attempt && jstr(provider_turns[t].clone(), "status") == "running" {
+            turn_running = true
+            break
+        }
+    }
+    if !turn_running { return false }
+    let runtime_requests = orchestration_v2.support.get_list(projection.clone(), "runtimeRequests")
+    for r in 0..runtime_requests.len() {
+        if jstr(runtime_requests[r].clone(), "status") == "pending" { return false }
+    }
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if jstr(candidate.clone(), "status") == "queued" && is_strictly_true(candidate, "queueHeld") {
+            return false
+        }
+    }
+    if !is_strictly_true(turns.clone(), "supportsActiveSteering") { return false }
+    if is_strictly_true(turns.clone(), "activeSteeringInterruptsTools") { return false }
+    let accepts_attachments = match orchestration_v2.support.get(turns.clone(), "activeSteeringAcceptsAttachments") {
+        .Some(x) => match x {
+            .Bool { value } => value,
+            _ => true,
+        },
+        .None => true,
+    }
+    if has_attachments && !accepts_attachments { return false }
+    model_selections_equal(jget(run, "modelSelection"), model_selection)
+}
+
+fn unsupported(
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+    capability: str,
+    detail: str,
+) -> CommandPolicyError {
+    CommandPolicyError {
+        command_id: command_id.clone(),
+        thread_id: thread_id.clone(),
+        provider_instance_id: provider_instance_id.clone(),
+        capability: capability.clone(),
+        detail: detail.clone(),
+        message: "${provider_instance_id} cannot satisfy ${capability} for command ${command_id}: ${detail}",
+    }
+}
+
+pub fn ensure_queued_messages(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+) -> Result<(), CommandPolicyError> {
+    if jbool(jget(capabilities, "turns"), "supportsQueuedMessages") { return .Ok(()) }
+    .Err(unsupported(command_id, thread_id, provider_instance_id, "queued_messages".clone(), "providerInstanceId does not support app-owned queued turns".clone()))
+}
+
+pub fn decide_steering_execution(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+    force_restart: bool,
+) -> Result<str, CommandPolicyError> {
+    let turns = jget(capabilities, "turns")
+    if !force_restart && jbool(turns.clone(), "supportsActiveSteering") {
+        return .Ok("active_steering".clone())
+    }
+    if jbool(turns.clone(), "supportsInterrupt") && jbool(turns.clone(), "supportsSteeringByInterruptRestart") {
+        return .Ok("interrupt_restart".clone())
+    }
+    let capability = if force_restart || jbool(turns, "supportsInterrupt") { "interrupt_restart_steering".clone() } else { "active_steering".clone() }
+    let detail = if force_restart {
+        "providerInstanceId cannot satisfy a required interrupt-and-restart".clone()
+    } else {
+        "providerInstanceId cannot steer active turns directly or by interrupt-and-restart".clone()
+    }
+    .Err(unsupported(command_id, thread_id, provider_instance_id, capability, detail))
+}
+
+pub fn ensure_interrupt(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+) -> Result<(), CommandPolicyError> {
+    if jbool(jget(capabilities, "turns"), "supportsInterrupt") { return .Ok(()) }
+    .Err(unsupported(command_id, thread_id, provider_instance_id, "interrupt".clone(), "providerInstanceId does not support turn interrupts".clone()))
+}
+
+pub fn ensure_native_fork(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+    from_specific_turn: bool,
+) -> Result<(), CommandPolicyError> {
+    let threads = jget(capabilities.clone(), "threads")
+    if !jbool(threads.clone(), "canForkThread") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "native_fork".clone(), "providerInstanceId does not support native thread forks".clone()))
+    }
+    if from_specific_turn && !jbool(threads, "canForkFromTurn") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "fork_from_turn".clone(), "providerInstanceId cannot fork from a specific completed turn".clone()))
+    }
+    if jstr(jget(capabilities, "identity"), "nativeThreadIds") != "strong" {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "native_fork".clone(), "providerInstanceId does not expose strong native thread ids".clone()))
+    }
+    .Ok(())
+}
+
+pub fn ensure_rollback(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+) -> Result<(), CommandPolicyError> {
+    let threads = jget(capabilities.clone(), "threads")
+    let checkpointing = jget(capabilities.clone(), "checkpointing")
+    let context = jget(capabilities.clone(), "context")
+    if !jbool(threads, "canRollbackThread")
+        || (!jbool(checkpointing.clone(), "providerCanRollbackConversation") && !jbool(context, "canConsumeHandoffSummaries")) {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "rollback".clone(), "providerInstanceId conversation rollback is unavailable".clone()))
+    }
+    if !jbool(checkpointing, "providerRollbackReturnsSnapshot") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "rollback_snapshot".clone(), "rollback must return a providerInstanceId thread snapshot".clone()))
+    }
+    .Ok(())
+}
+
+pub fn ensure_context_handoff(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+    strategy: str,
+) -> Result<(), CommandPolicyError> {
+    let context = jget(capabilities, "context")
+    if !jbool(context.clone(), "canConsumeHandoffSummaries") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "context_handoff".clone(), "providerInstanceId cannot consume handoff summaries".clone()))
+    }
+    if !jbool(context.clone(), "acceptsSyntheticUserContext") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "context_handoff".clone(), "providerInstanceId cannot receive synthetic user context".clone()))
+    }
+    if (strategy == "fork_delta_context" || strategy == "delta_context") && !jbool(context.clone(), "supportsDeltaHandoff") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "context_handoff".clone(), "providerInstanceId does not support delta handoff".clone()))
+    }
+    if strategy == "full_thread_summary" && !jbool(context, "supportsFullThreadHandoff") {
+        return .Err(unsupported(command_id, thread_id, provider_instance_id, "context_handoff".clone(), "providerInstanceId does not support full-thread handoff".clone()))
+    }
+    .Ok(())
+}
+
+pub fn decide_fork_execution(
+    capabilities: std.json.Value,
+    command_id: str,
+    thread_id: str,
+    provider_instance_id: str,
+    same_provider: bool,
+    has_strong_native_source: bool,
+    has_native_turn_boundary: bool,
+    source_run_status: str,
+    from_specific_turn: bool,
+    source_busy: bool,
+) -> Result<str, CommandPolicyError> {
+    let threads = jget(capabilities.clone(), "threads")
+    let can_fork_natively =
+        (source_run_status == "completed" || source_run_status == "waiting")
+        && same_provider
+        && has_strong_native_source
+        && (!source_busy || can_fork_busy_source_natively(capabilities.clone(), has_native_turn_boundary))
+        && jbool(threads.clone(), "canForkThread")
+        && (!from_specific_turn || jbool(threads, "canForkFromTurn"))
+        && jstr(jget(capabilities.clone(), "identity"), "nativeThreadIds") == "strong"
+    if can_fork_natively {
+        return .Ok("native_fork".clone())
+    }
+    match ensure_context_handoff(capabilities, command_id, thread_id, provider_instance_id, "full_thread_summary".clone()) {
+        .Ok(_) => .Ok("portable_context".clone()),
+        .Err(e) => .Err(e),
+    }
+}

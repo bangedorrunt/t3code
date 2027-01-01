@@ -1,0 +1,309 @@
+namespace orchestration_v2.live_stream_budget
+
+// Port of the pure parts of apps/server/src/orchestration-v2/LiveStreamBudget.ts:
+// JSON sizing (`jsonStringBytes`, `estimateJsonBytes`, `estimateSerializedBytes`) and the
+// retained-item budget state machine (retain/replace/release/deliver batch, overflow failure,
+// usage). The Effect fiber/PubSub replay loop (`makeLiveStreamBudget`'s stream plumbing and
+// `replayAndBufferProjectedLiveEvents`) and the streaming-text incremental sizing cache are
+// deferred with the effect runtime slice.
+
+pub const LIVE_STREAM_MAX_ITEMS: u64 = 1_000u64
+pub const LIVE_STREAM_MAX_SERIALIZED_BYTES: i64 = 8_388_608i64
+pub const LIVE_STREAM_BUFFER_FULL_MESSAGE: str = "The live event buffer is full. Resume from the last received sequence."
+
+const MAX_ESTIMATE_DEPTH: i64 = 32i64
+
+/// Byte length of `JSON.stringify(value)` for a string: quotes, escapes, and UTF-8 bytes.
+/// Lone surrogates cannot exist in a well-formed Blood string, so every scalar is encoded as UTF-8.
+pub fn json_string_bytes(value: str) -> i64 {
+    let bytes: i64 = 2i64
+    let i: u64 = 0u64
+    let len: u64 = value.len()
+    while i < len {
+        let cp: u32 = contracts.utf8.scalar_at(value, i)
+        let c: u64 = cp.to_u64()
+        i = i + contracts.utf8.scalar_len(value, i)
+        if c == 0x22u64 || c == 0x5cu64 {
+            bytes = bytes + 2i64
+        } else if c < 0x20u64 {
+            if c == 0x0au64 || c == 0x0du64 || c == 0x09u64 || c == 0x08u64 || c == 0x0cu64 {
+                bytes = bytes + 2i64
+            } else {
+                bytes = bytes + 6i64
+            }
+        } else if c < 0x80u64 {
+            bytes = bytes + 1i64
+        } else if c < 0x800u64 {
+            bytes = bytes + 2i64
+        } else if c > 0xFFFFu64 {
+            bytes = bytes + 4i64
+        } else {
+            bytes = bytes + 3i64
+        }
+    }
+    bytes
+}
+
+fn number_bytes(n: std.json.Number) -> i64 {
+    let text: str = n.text.clone()
+    let x: f64 = try { std.num.parse_f64(text.clone())? } catch { std.Malformed { .. } => return 4i64 }
+    if x.is_nan() || x.is_infinite() {
+        return 4i64
+    }
+    if x >= 0.0 && x < 1_000_000_000.0 && x == x.trunc() {
+        if x < 10.0 {
+            return 1i64
+        } else if x < 100.0 {
+            return 2i64
+        } else if x < 1_000.0 {
+            return 3i64
+        } else if x < 10_000.0 {
+            return 4i64
+        } else if x < 100_000.0 {
+            return 5i64
+        } else if x < 1_000_000.0 {
+            return 6i64
+        } else if x < 10_000_000.0 {
+            return 7i64
+        } else if x < 100_000_000.0 {
+            return 8i64
+        } else {
+            return 9i64
+        }
+    }
+    contracts.canonical_digest.js_number_text(text).len().to_i64()
+}
+
+/// Estimated `JSON.stringify` byte length of a parsed JSON value. Mirrors `estimateJsonBytes`
+/// (numbers, booleans, null, arrays, objects, and the depth-32 full-encode fallback); the
+/// `toJSON`/`DateTime`/`Uint8Array`/`undefined` cases cannot occur in parsed JSON.
+pub fn estimate_json_bytes(value: std.json.Value, depth: i64) -> i64 {
+    match value {
+        .Null => 4i64,
+        .Bool { value: b } => if b { 4i64 } else { 5i64 },
+        .Number { value: n } => number_bytes(n),
+        .Str { value: s } => json_string_bytes(s),
+        .List { items } => {
+            if depth > MAX_ESTIMATE_DEPTH {
+                return std.json.encode(value).len().to_i64()
+            }
+            let total: i64 = 2i64
+            for i in 0..items.len() {
+                if i > 0u64 {
+                    total = total + 1i64
+                }
+                total = total + estimate_json_bytes(items[i].clone(), depth + 1i64)
+            }
+            total
+        },
+        .Object { keys, values } => {
+            if depth > MAX_ESTIMATE_DEPTH {
+                return std.json.encode(value).len().to_i64()
+            }
+            let total: i64 = 2i64
+            let first: bool = true
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if !first {
+                    total = total + 1i64
+                }
+                first = false
+                total = total + json_string_bytes(keys[i].clone()) + 1i64
+                total = total + estimate_json_bytes(values[i].clone(), depth + 1i64)
+            }
+            total
+        },
+    }
+}
+
+pub fn estimate_serialized_bytes(value: std.json.Value) -> i64 {
+    estimate_json_bytes(value, 0i64)
+}
+
+pub struct RetainedItem {
+    pub id: u64,
+    pub bytes: i64,
+    pub value: std.json.Value,
+}
+
+/// Pure budget state machine backing `makeLiveStreamBudget`: retained items carry a stable id
+/// so release/replace/deliver can mirror the TS `Set` identity semantics without fibers.
+pub struct LiveStreamBudget {
+    pub max_items: u64,
+    pub max_serialized_bytes: i64,
+    pub retained: Vec<RetainedItem>,
+    pub in_flight: Vec<u64>,
+    pub failure: Option<str>,
+    pub closed: bool,
+    pub next_id: u64,
+}
+
+pub fn LiveStreamBudget.new(max_items: u64, max_serialized_bytes: i64) -> LiveStreamBudget {
+    LiveStreamBudget {
+        max_items: max_items,
+        max_serialized_bytes: max_serialized_bytes,
+        retained: [],
+        in_flight: [],
+        failure: .None,
+        closed: false,
+        next_id: 1u64,
+    }
+}
+
+pub fn LiveStreamBudget.retained_bytes(this: LiveStreamBudget) -> i64 {
+    let total: i64 = 0i64
+    for item in this.retained {
+        total = total + item.bytes
+    }
+    total
+}
+
+pub fn LiveStreamBudget.usage(this: LiveStreamBudget) -> (u64, i64) {
+    (this.retained.len(), this.retained_bytes())
+}
+
+pub fn LiveStreamBudget.check(this: LiveStreamBudget) -> Result<(), str> {
+    match this.failure {
+        .None => .Ok(()),
+        .Some(message) => .Err(message.clone()),
+    }
+}
+
+fn overflow(mut this: LiveStreamBudget) -> str {
+    match this.failure {
+        .Some(message) => message.clone(),
+        .None => {
+            let message: str = LIVE_STREAM_BUFFER_FULL_MESSAGE.clone()
+            this.failure = .Some(message.clone())
+            message
+        },
+    }
+}
+
+pub fn LiveStreamBudget.retain(mut this: LiveStreamBudget, value: std.json.Value) -> Result<u64, str> {
+    match this.check() {
+        .Err(message) => return .Err(message),
+        .Ok(_) => {},
+    }
+    let bytes: i64 = estimate_serialized_bytes(value.clone())
+    let next_items: u64 = this.retained.len() + 1u64
+    let next_bytes: i64 = this.retained_bytes() + bytes
+    if next_items > this.max_items || next_bytes > this.max_serialized_bytes {
+        let message: str = overflow(mut this)
+        return .Err(message)
+    }
+    let id: u64 = this.next_id
+    this.next_id = this.next_id + 1u64
+    this.retained.push(RetainedItem { id: id, bytes: bytes, value: value.clone() })
+    .Ok(id)
+}
+
+fn retained_bytes_of(this: LiveStreamBudget, id: u64) -> Option<i64> {
+    for item in this.retained {
+        if item.id == id {
+            return .Some(item.bytes)
+        }
+    }
+    .None
+}
+
+pub fn LiveStreamBudget.release(mut this: LiveStreamBudget, ids: Vec<u64>) -> () {
+    let kept: Vec<RetainedItem> = []
+    for item in this.retained {
+        let found: bool = false
+        for id in ids.clone() {
+            if id == item.id {
+                found = true
+            }
+        }
+        if !found {
+            kept.push(item.clone())
+        }
+    }
+    this.retained = kept
+}
+
+pub fn LiveStreamBudget.replace(
+    mut this: LiveStreamBudget,
+    previous: Vec<u64>,
+    values: Vec<std.json.Value>,
+) -> Result<Vec<u64>, str> {
+    match this.check() {
+        .Err(message) => return .Err(message),
+        .Ok(_) => {},
+    }
+    let next_items: u64 = this.retained.len()
+    let next_bytes: i64 = this.retained_bytes()
+    for id in previous.clone() {
+        match retained_bytes_of(this, id) {
+            .Some(bytes) => {
+                next_items = next_items - 1u64
+                next_bytes = next_bytes - bytes
+            },
+            .None => {},
+        }
+    }
+    let added: Vec<i64> = []
+    for value in values.clone() {
+        let bytes: i64 = estimate_serialized_bytes(value.clone())
+        added.push(bytes)
+        next_items = next_items + 1u64
+        next_bytes = next_bytes + bytes
+    }
+    if next_items > this.max_items || next_bytes > this.max_serialized_bytes {
+        let message: str = overflow(mut this)
+        return .Err(message)
+    }
+    this.release(previous)
+    let ids: Vec<u64> = []
+    for i in 0..values.len() {
+        let id: u64 = this.next_id
+        this.next_id = this.next_id + 1u64
+        this.retained.push(RetainedItem { id: id, bytes: added[i], value: values[i].clone() })
+        ids.push(id)
+    }
+    .Ok(ids)
+}
+
+/// Marks a delivered batch as in flight, releasing any previously delivered batch first.
+pub fn LiveStreamBudget.deliver_batch(mut this: LiveStreamBudget, ids: Vec<u64>) -> () {
+    let previous: Vec<u64> = this.in_flight.clone()
+    this.release(previous)
+    let next: Vec<u64> = []
+    for id in ids.clone() {
+        match retained_bytes_of(this, id) {
+            .Some(_) => next.push(id),
+            .None => {},
+        }
+    }
+    this.in_flight = next
+}
+
+/// Releases every retained item that is not part of the in-flight batch (source closed while a
+/// delivered batch still waits for its ACK).
+pub fn LiveStreamBudget.release_undelivered(mut this: LiveStreamBudget) -> () {
+    let kept: Vec<RetainedItem> = []
+    for item in this.retained {
+        let in_flight: bool = false
+        for id in this.in_flight.clone() {
+            if id == item.id {
+                in_flight = true
+            }
+        }
+        if in_flight {
+            kept.push(item.clone())
+        }
+    }
+    this.retained = kept
+}
+
+pub fn LiveStreamBudget.close(mut this: LiveStreamBudget) -> () {
+    this.release(this.in_flight.clone())
+    let all: Vec<u64> = []
+    for item in this.retained {
+        all.push(item.id)
+    }
+    this.release(all)
+    this.in_flight = []
+    this.closed = true
+}

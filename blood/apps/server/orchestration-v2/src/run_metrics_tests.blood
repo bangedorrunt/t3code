@@ -1,0 +1,112 @@
+namespace orchestration_v2.run_metrics_tests
+
+// Ported from apps/server/src/orchestration-v2/RunMetrics.test.ts. The Metric snapshot
+// assertions are replaced by the outcomes `record` reports, since OTLP metric export is
+// stripped; the EventSink/SQLite lineage-in-transaction test is deferred to the persistence
+// slice.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn run_updated(sequence: u64, provider: str, run_fields: str) -> std.json.Value {
+    parse("{\"sequence\":${sequence},\"commandId\":null,\"event\":{\"type\":\"run.updated\",\"id\":\"event:${provider}:${sequence}\",\"threadId\":\"thread:metrics\",\"occurredAt\":\"2026-10-19T12:00:00.000Z\",\"payload\":{\"threadId\":\"thread:metrics\",\"ordinal\":1,\"providerInstanceId\":\"${provider}\",\"modelSelection\":{\"instanceId\":\"${provider}\",\"model\":\"claude-opus-5-5\"},\"requestedAt\":\"2026-10-19T12:00:00.000Z\",${run_fields}}}}")
+}
+
+fn vec1(value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    out.push(value.clone())
+    out
+}
+
+fn str_list1(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(value.clone())
+    out
+}
+
+fn no_threads() -> Vec<str> {
+    let out: Vec<str> = []
+    out
+}
+
+test "counts completed runs without recording negative latency" {
+    let events = vec1(run_updated(1u64, "clock-skew", "\"id\":\"run:metrics:skew\",\"status\":\"completed\",\"startedAt\":\"2026-10-19T11:59:55.000Z\",\"completedAt\":\"2026-10-19T11:59:50.000Z\""))
+    let outcomes = orchestration_v2.run_metrics.prepare_run_outcomes(events, no_threads())
+    assert outcomes.len() == 1u64
+    let recorder = orchestration_v2.run_metrics.RunOutcomeRecorder.new(orchestration_v2.run_metrics.REMEMBERED_RUNS)
+    let emitted = recorder.record(outcomes.clone())
+    assert emitted.len() == 1u64
+    assert emitted[0].outcome == "completed"
+    assert emitted[0].queue_wait_ms.is_none()
+    assert emitted[0].duration_ms.is_none()
+}
+
+test "records a finished run once, labelled, with its queue wait and duration" {
+    let recorder = orchestration_v2.run_metrics.RunOutcomeRecorder.new(orchestration_v2.run_metrics.REMEMBERED_RUNS)
+    // A subagent thread's first run carries no delegatedTaskId; only its lineage says delegated.
+    let subagent_threads = str_list1("thread:metrics")
+    let running = vec1(run_updated(1u64, "p1", "\"id\":\"run:metrics:once\",\"status\":\"running\",\"startedAt\":\"2026-10-19T12:00:30.000Z\",\"completedAt\":null"))
+    let prepared_running = orchestration_v2.run_metrics.prepare_run_outcomes(running, subagent_threads.clone())
+    assert prepared_running.len() == 0u64
+    assert recorder.record(prepared_running).len() == 0u64
+
+    let finished_fields = "\"id\":\"run:metrics:once\",\"status\":\"completed\",\"startedAt\":\"2026-10-19T12:00:30.000Z\",\"completedAt\":\"2026-10-19T12:10:30.000Z\""
+    // A transaction that rolls back prepares and never records; it must not reserve the run.
+    let rolled_back = orchestration_v2.run_metrics.prepare_run_outcomes(vec1(run_updated(2u64, "p1", finished_fields)), subagent_threads.clone())
+    assert rolled_back.len() == 1u64
+    let committed = orchestration_v2.run_metrics.prepare_run_outcomes(vec1(run_updated(2u64, "p1", finished_fields)), subagent_threads.clone())
+    let emitted = recorder.record(committed)
+    assert emitted.len() == 1u64
+    assert emitted[0].provider == "p1"
+    assert emitted[0].model_family == .Some("claude".clone())
+    assert emitted[0].outcome == "completed"
+    assert emitted[0].delegated
+    assert emitted[0].queue_wait_ms == .Some(30_000i64)
+    assert emitted[0].duration_ms == .Some(600_000i64)
+    // Later updates to a finished run, such as its checkpoint, are not another run.
+    let later = orchestration_v2.run_metrics.prepare_run_outcomes(vec1(run_updated(3u64, "p1", finished_fields)), subagent_threads.clone())
+    assert recorder.record(later).len() == 0u64
+}
+
+test "uses lineage only without delegatedTaskId and evicts the oldest counted run" {
+    let recorder = orchestration_v2.run_metrics.RunOutcomeRecorder.new(2u64)
+    let subagent_threads = str_list1("thread:child")
+    let a = parse("{\"sequence\":1,\"event\":{\"type\":\"run.updated\",\"payload\":{\"id\":\"run:a\",\"threadId\":\"thread:child\",\"providerInstanceId\":\"p1\",\"modelSelection\":{\"model\":\"gpt-6.1\"},\"requestedAt\":\"2026-10-19T12:00:00.000Z\",\"startedAt\":\"2026-10-19T12:00:01.000Z\",\"completedAt\":\"2026-10-19T12:00:03.000Z\",\"status\":\"failed\"}}}")
+    let b = parse("{\"sequence\":2,\"event\":{\"type\":\"run.updated\",\"payload\":{\"id\":\"run:b\",\"threadId\":\"thread:parent\",\"providerInstanceId\":\"p1\",\"modelSelection\":{\"model\":\"mystery-model\"},\"requestedAt\":\"2026-10-19T12:00:00.000Z\",\"startedAt\":\"2026-10-19T12:00:01.000Z\",\"completedAt\":\"2026-10-19T12:00:03.000Z\",\"status\":\"cancelled\"}}}")
+    let c = parse("{\"sequence\":3,\"event\":{\"type\":\"run.updated\",\"payload\":{\"id\":\"run:c\",\"threadId\":\"thread:parent\",\"providerInstanceId\":\"p1\",\"modelSelection\":{\"model\":\"gemini-3-pro\"},\"requestedAt\":\"2026-10-19T12:00:00.000Z\",\"startedAt\":\"2026-10-19T12:00:01.000Z\",\"completedAt\":\"2026-10-19T12:00:03.000Z\",\"status\":\"interrupted\",\"delegatedTaskId\":\"task:1\"}}}")
+    let outcomes_a = orchestration_v2.run_metrics.prepare_run_outcomes(vec1(a.clone()), subagent_threads.clone())
+    let outcomes_b = orchestration_v2.run_metrics.prepare_run_outcomes(vec1(b.clone()), subagent_threads.clone())
+    let outcomes_c = orchestration_v2.run_metrics.prepare_run_outcomes(vec1(c.clone()), subagent_threads.clone())
+    assert outcomes_a[0].delegated
+    assert outcomes_a[0].model_family == .Some("gpt".clone())
+    assert !outcomes_b[0].delegated
+    assert outcomes_b[0].model_family == .Some("other".clone())
+    // delegatedTaskId marks delegation without consulting lineage.
+    assert outcomes_c[0].delegated
+    assert outcomes_c[0].model_family == .Some("gemini".clone())
+    assert recorder.record(outcomes_a.clone()).len() == 1u64
+    assert recorder.record(outcomes_b.clone()).len() == 1u64
+    // Capacity 2: recording c evicts the oldest counted run (a), while b and c stay deduped.
+    assert recorder.record(outcomes_c.clone()).len() == 1u64
+    assert recorder.record(outcomes_b.clone()).len() == 0u64
+    assert recorder.record(outcomes_c.clone()).len() == 0u64
+    // The evicted runs count again once their ids fall out of the remembered window.
+    assert recorder.record(outcomes_a.clone()).len() == 1u64
+    assert recorder.record(outcomes_b.clone()).len() == 1u64
+}
+
+test "model family and elapsed edge cases" {
+    assert orchestration_v2.run_metrics.model_family(.None).is_none()
+    assert orchestration_v2.run_metrics.model_family(.Some("  ")).is_none()
+    assert orchestration_v2.run_metrics.model_family(.Some("Claude Opus 5")) == .Some("claude".clone())
+    assert orchestration_v2.run_metrics.model_family(.Some("GPT-6.1")) == .Some("gpt".clone())
+    assert orchestration_v2.run_metrics.model_family(.Some("antigravity-default")) == .Some("gemini".clone())
+    assert orchestration_v2.run_metrics.model_family(.Some("o3")) == .Some("other".clone())
+    assert orchestration_v2.run_metrics.elapsed(.None, .Some(10i64)).is_none()
+    assert orchestration_v2.run_metrics.elapsed(.Some(10i64), .None).is_none()
+    assert orchestration_v2.run_metrics.elapsed(.Some(10i64), .Some(9i64)).is_none()
+    assert orchestration_v2.run_metrics.elapsed(.Some(10i64), .Some(10i64)) == .Some(0i64)
+    assert orchestration_v2.run_metrics.is_outcome_status("completed") && orchestration_v2.run_metrics.is_outcome_status("failed") && orchestration_v2.run_metrics.is_outcome_status("cancelled") && orchestration_v2.run_metrics.is_outcome_status("interrupted")
+    assert !orchestration_v2.run_metrics.is_outcome_status("running") && !orchestration_v2.run_metrics.is_outcome_status("queued")
+}

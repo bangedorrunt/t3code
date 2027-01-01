@@ -1,0 +1,101 @@
+namespace orchestration_v2.queued_run_order_tests
+
+// Ported from apps/server/src/orchestration-v2/QueuedRunOrder.test.ts plus unit cases for
+// moveQueuedRun, isAutomaticCompletionRun and queue position helpers.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn ids(runs: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..runs.len() {
+        out.push(orchestration_v2.support.get_str(runs[i].clone(), "id") ?? "")
+    }
+    out
+}
+
+fn sample_projection(kind_json: str, prefix: str) -> std.json.Value {
+    parse("{\"messages\":[{\"id\":\"message:old\"},{\"id\":\"message:moved\"},{\"id\":\"message:earlier-automatic\"${kind_json}},{\"id\":\"message:later-automatic\"${kind_json}}],\"runs\":[{\"id\":\"run:old\",\"ordinal\":3,\"queuePosition\":2,\"requestedAt\":\"2026-01-01T10:00:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:old\"},{\"id\":\"run:moved\",\"ordinal\":4,\"queuePosition\":1,\"requestedAt\":\"2026-01-01T10:02:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:moved\"},{\"id\":\"run:earlier-automatic\",\"ordinal\":2,\"queuePosition\":3,\"requestedAt\":\"2026-01-01T09:59:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:earlier-automatic\"},{\"id\":\"run:later-automatic\",\"ordinal\":5,\"queuePosition\":4,\"requestedAt\":\"2026-01-01T10:03:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:later-automatic\"}]}")
+}
+
+test "delivers completions and queued messages in request order, keeping manual queue order" {
+    let kind = ",\"delegatedCompletion\":{\"generation\":1,\"parentRunId\":\"run:parent\",\"taskIds\":[\"task:child\"]}"
+    let ordered = orchestration_v2.queued_run_order.queued_runs_in_delivery_order(sample_projection(kind, "completion"))
+    assert orchestration_v2.support.contains_str(ids(ordered.clone()), "run:earlier-automatic")
+    let got = ids(ordered)
+    assert got.len() == 4u64
+    assert got[0] == "run:earlier-automatic"
+    assert got[1] == "run:moved"
+    assert got[2] == "run:old"
+    assert got[3] == "run:later-automatic"
+}
+
+test "delivers wake notifications and queued messages in request order, keeping manual queue order" {
+    let kind = ",\"notification\":{\"source\":{\"kind\":\"background_task\"},\"outcome\":\"updated\",\"summary\":\"Background activity updated\"}"
+    let ordered = orchestration_v2.queued_run_order.queued_runs_in_delivery_order(sample_projection(kind, "notification"))
+    let got = ids(ordered)
+    assert got.len() == 4u64
+    assert got[0] == "run:earlier-automatic"
+    assert got[1] == "run:moved"
+    assert got[2] == "run:old"
+    assert got[3] == "run:later-automatic"
+}
+
+test "keeps manual queue order for queued messages when history holds automatic ones" {
+    let projection = parse("{\"messages\":[{\"id\":\"message:delivered-wake\",\"notification\":{\"source\":{\"kind\":\"background_task\"},\"outcome\":\"updated\",\"summary\":\"Background activity updated\"}},{\"id\":\"message:first\"},{\"id\":\"message:moved\"}],\"runs\":[{\"id\":\"run:delivered-wake\",\"ordinal\":1,\"requestedAt\":\"2026-01-01T09:00:00.000Z\",\"status\":\"completed\",\"userMessageId\":\"message:delivered-wake\"},{\"id\":\"run:first\",\"ordinal\":2,\"queuePosition\":2,\"requestedAt\":\"2026-01-01T10:00:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:first\"},{\"id\":\"run:moved\",\"ordinal\":3,\"queuePosition\":1,\"requestedAt\":\"2026-01-01T10:01:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:moved\"}]}")
+    let got = ids(orchestration_v2.queued_run_order.queued_runs_in_delivery_order(projection))
+    assert got.len() == 2u64
+    assert got[0] == "run:moved"
+    assert got[1] == "run:first"
+}
+
+test "keeps request order for a wake saved behind a later completion" {
+    let projection = parse("{\"messages\":[{\"id\":\"message:wake\",\"notification\":{\"source\":{\"kind\":\"background_task\"},\"outcome\":\"updated\",\"summary\":\"wake\"}},{\"id\":\"message:user\"},{\"id\":\"message:completion\",\"delegatedCompletion\":{\"generation\":1,\"parentRunId\":\"run:parent\",\"taskIds\":[\"task:child\"]}}],\"runs\":[{\"id\":\"run:wake\",\"ordinal\":1,\"queuePosition\":2,\"requestedAt\":\"2026-01-01T10:00:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:wake\"},{\"id\":\"run:user\",\"ordinal\":2,\"queuePosition\":3,\"requestedAt\":\"2026-01-01T10:01:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:user\"},{\"id\":\"run:completion\",\"ordinal\":3,\"queuePosition\":1,\"requestedAt\":\"2026-01-01T10:02:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:completion\"}]}")
+    let got = ids(orchestration_v2.queued_run_order.queued_runs_in_delivery_order(projection))
+    assert got.len() == 3u64
+    assert got[0] == "run:wake"
+    assert got[1] == "run:user"
+    assert got[2] == "run:completion"
+}
+
+test "keeps a requeued wake ahead of the later wakes it was placed before" {
+    let projection = parse("{\"messages\":[{\"id\":\"message:requeued\",\"notification\":{\"source\":{\"kind\":\"background_task\"},\"outcome\":\"updated\",\"summary\":\"requeued\"}},{\"id\":\"message:waiting\",\"notification\":{\"source\":{\"kind\":\"background_task\"},\"outcome\":\"updated\",\"summary\":\"waiting\"}}],\"runs\":[{\"id\":\"run:waiting\",\"ordinal\":1,\"queuePosition\":2,\"requestedAt\":\"2026-01-01T10:00:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:waiting\"},{\"id\":\"run:requeued\",\"ordinal\":2,\"queuePosition\":1,\"requestedAt\":\"2026-01-01T10:05:00.000Z\",\"status\":\"queued\",\"userMessageId\":\"message:requeued\"}]}")
+    let got = ids(orchestration_v2.queued_run_order.queued_runs_in_delivery_order(projection))
+    assert got.len() == 2u64
+    assert got[0] == "run:requeued"
+    assert got[1] == "run:waiting"
+}
+
+test "moves a queued run to the front, before another run, and to the end" {
+    let runs = parse("[{\"id\":\"run:a\",\"ordinal\":1,\"queuePosition\":1,\"status\":\"queued\"},{\"id\":\"run:b\",\"ordinal\":2,\"queuePosition\":2,\"status\":\"queued\"},{\"id\":\"run:c\",\"ordinal\":3,\"queuePosition\":3,\"status\":\"queued\"}]")
+    let items = orchestration_v2.support.as_list(runs.clone())
+    let moving = items[2].clone()
+    let to_front = orchestration_v2.queued_run_order.move_queued_run(items.clone(), moving.clone(), orchestration_v2.support.str_val("first"))
+    assert to_front.len() == 3u64
+    assert orchestration_v2.support.get_str(to_front[0].clone(), "id") == .Some("run:c")
+    assert orchestration_v2.support.get_i64(to_front[0].clone(), "queuePosition") == .Some(1i64)
+    assert orchestration_v2.support.get_i64(to_front[1].clone(), "queuePosition") == .Some(2i64)
+    assert orchestration_v2.support.get_i64(to_front[2].clone(), "queuePosition") == .Some(3i64)
+
+    let before_b = orchestration_v2.queued_run_order.move_queued_run(items.clone(), moving.clone(), items[1].clone())
+    assert before_b.len() == 2u64
+    assert orchestration_v2.support.get_str(before_b[0].clone(), "id") == .Some("run:c")
+    assert orchestration_v2.support.get_i64(before_b[0].clone(), "queuePosition") == .Some(2i64)
+    assert orchestration_v2.support.get_str(before_b[1].clone(), "id") == .Some("run:b")
+    assert orchestration_v2.support.get_i64(before_b[1].clone(), "queuePosition") == .Some(3i64)
+
+    let to_end = orchestration_v2.queued_run_order.move_queued_run(items.clone(), items[0].clone(), std.json.Value.Null)
+    assert to_end.len() == 1u64
+    assert orchestration_v2.support.get_str(to_end[0].clone(), "id") == .Some("run:a")
+    assert orchestration_v2.support.get_i64(to_end[0].clone(), "queuePosition") == .Some(4i64)
+}
+
+test "recognizes automatic completion runs and computes queue positions" {
+    let projection = parse("{\"messages\":[{\"id\":\"message:user\"},{\"id\":\"message:wake\",\"notification\":{\"source\":{\"kind\":\"background_task\"}}},{\"id\":\"message:completion\",\"delegatedCompletion\":{\"generation\":1}}],\"runs\":[]}")
+    assert !orchestration_v2.queued_run_order.is_automatic_completion_run(projection.clone(), orchestration_v2.support.obj_with([("userMessageId", orchestration_v2.support.str_val("message:user"))]))
+    assert orchestration_v2.queued_run_order.is_automatic_completion_run(projection.clone(), orchestration_v2.support.obj_with([("userMessageId", orchestration_v2.support.str_val("message:wake"))]))
+    assert orchestration_v2.queued_run_order.is_automatic_completion_run(projection, orchestration_v2.support.obj_with([("userMessageId", orchestration_v2.support.str_val("message:completion"))]))
+    assert orchestration_v2.queued_run_order.last_queue_position(3i64) == 6_000_000i64
+    assert orchestration_v2.queued_run_order.steer_queue_position(3i64, 7i64) == 7_000_007.0f64
+}
