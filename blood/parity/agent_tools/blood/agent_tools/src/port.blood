@@ -1,0 +1,791 @@
+// Blood port for the agnogad unit agent_tools.
+// Function port: suggestMcpServerName and the other pure helpers in
+// packages/contracts/src/agentTools.ts
+// (language: typescript, source: agent_tools.mts).
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"suggestMcpServerName","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace agent_tools
+
+const MCP_SERVER_NAME_MAX_CHARS: u64 = 48u64;
+
+struct Obj {
+    keys: Vec<str>,
+    values: Vec<std.json.Value>,
+}
+
+fn Obj.new() -> Obj {
+    Obj { keys: [], values: [] }
+}
+
+fn Obj.set(mut o: Obj, key: str, value: std.json.Value) {
+    for i in 0..o.keys.len() {
+        if o.keys[i] == key {
+            o.values[i] = value.clone()
+            return
+        }
+    }
+    o.keys.push(key.clone())
+    o.values.push(value.clone())
+}
+
+fn Obj.to_value(move o: Obj) -> std.json.Value {
+    let ks: buf<str> = std.buf.new<str>()
+    let vs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for k in move o.keys { ks.push(move k) }
+    for v in move o.values { vs.push(move v) }
+    std.json.Value.Object { keys: ks, values: vs }
+}
+
+fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+fn undefined_value() -> std.json.Value {
+    let o: Obj = Obj.new()
+    o.set(r#"$undefined"#, bool_value(true))
+    o.to_value()
+}
+
+fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => keys.len() == 1u64 && values.len() == 1u64 && keys[0] == r#"$undefined"#,
+        _ => false,
+    }
+}
+
+fn marker_key(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 {
+                .Some(keys[0].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn unwrap_object(v: std.json.Value) -> std.json.Value {
+    match v.clone() {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 && keys[0] == r#"$object"# {
+                match values[0] {
+                    .Object { .. } => values[0].clone(),
+                    _ => v.clone(),
+                }
+            } else {
+                v
+            }
+        },
+        _ => v,
+    }
+}
+
+fn property_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match unwrap_object(v) {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+fn is_true(v: std.json.Value) -> bool {
+    match v {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+fn is_null(v: std.json.Value) -> bool {
+    match v { .Null => true, _ => false }
+}
+
+fn arg_at(args: Vec<std.json.Value>, index: u64) -> std.json.Value {
+    if index >= args.len() { return undefined_value() }
+    args[index].clone()
+}
+
+fn scalar_len(s: str, i: u64) -> u64 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { 1u64 }
+    else if b0 < 0xe0u8 { 2u64 }
+    else if b0 < 0xf0u8 { 3u64 }
+    else { 4u64 }
+}
+
+fn scalar_at(s: str, i: u64) -> u32 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return b0.to_u32() }
+    if b0 < 0xe0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        return ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+    }
+    if b0 < 0xf0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        return ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b1 & 0x3fu8).to_u32() << 6u32)
+            | (b2 & 0x3fu8).to_u32()
+    }
+    let b1: u8 = s.byte(i + 1u64)
+    let b2: u8 = s.byte(i + 2u64)
+    let b3: u8 = s.byte(i + 3u64)
+    ((b0 & 0x07u8).to_u32() << 18u32)
+        | ((b1 & 0x3fu8).to_u32() << 12u32)
+        | ((b2 & 0x3fu8).to_u32() << 6u32)
+        | (b3 & 0x3fu8).to_u32()
+}
+
+fn js_lowercase(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let cp: u32 = scalar_at(s, i)
+        let n: u64 = scalar_len(s, i)
+        if cp < 0x80u32 {
+            if cp >= 0x41u32 && cp <= 0x5au32 {
+                std.text.push_scalar(mut out, cp + 32u32)
+            } else {
+                std.text.push(mut out, s[i..i + n].clone())
+            }
+        } else if cp == 0x0130u32 {
+            std.text.push(mut out, "i\u{0307}")
+        } else {
+            std.text.push(mut out, std.text.lower(s[i..i + n].clone()))
+        }
+        i = i + n
+    }
+    out
+}
+
+fn js_number_text(text: str) -> str {
+    let x: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return "null".clone() }
+    let bits: u64 = x.to_bits()
+    if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { return "null".clone() }
+    if x == 0.0 { return "0".clone() }
+    let neg: bool = x < 0.0
+    let absx: f64 = if neg { 0.0 - x } else { x }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, absx)
+
+    let mant: str = ""
+    let exp_part: str = ""
+    let seen_e: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 0x65u8 {
+            seen_e = true
+        } else if !seen_e {
+            std.text.push(mut mant, raw[i..i + 1u64].clone())
+        } else {
+            std.text.push(mut exp_part, raw[i..i + 1u64].clone())
+        }
+    }
+
+    let digits: str = ""
+    let dot_pos: i64 = -1i64
+    for i in 0..mant.len() {
+        let b: u8 = mant.byte(i)
+        if b == 0x2eu8 {
+            dot_pos = i.to_i64()
+        } else {
+            std.text.push(mut digits, mant[i..i + 1u64].clone())
+        }
+    }
+    let int_digits: i64 = if dot_pos < 0i64 { digits.len().to_i64() } else { dot_pos }
+    let exp_val: i64 = if exp_part.len() == 0u64 {
+        0i64
+    } else {
+        try { std.num.parse_i64(exp_part)? } catch { _ => 0i64 }
+    }
+    let point: i64 = int_digits + exp_val
+
+    let out: str = ""
+    if neg { std.text.push(mut out, "-") }
+    if point >= -5i64 && point <= 21i64 {
+        if point <= 0i64 {
+            std.text.push(mut out, "0.")
+            for _ in 0..(0i64 - point).to_u64() { std.text.push(mut out, "0") }
+            std.text.push(mut out, digits)
+        } else if point >= digits.len().to_i64() {
+            std.text.push(mut out, digits)
+            for _ in 0..(point - digits.len().to_i64()).to_u64() { std.text.push(mut out, "0") }
+        } else {
+            let at: u64 = point.to_u64()
+            std.text.push(mut out, digits[0..at].clone())
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[at..].clone())
+        }
+    } else {
+        std.text.push(mut out, digits[0..1].clone())
+        if digits.len() > 1u64 {
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[1..].clone())
+        }
+        let e: i64 = point - 1i64
+        if e >= 0i64 {
+            std.text.push(mut out, "e+")
+            std.text.push(mut out, "${e}")
+        } else {
+            std.text.push(mut out, "e-")
+            std.text.push(mut out, "${0i64 - e}")
+        }
+    }
+    out
+}
+
+fn js_number_to_string(text: str) -> str {
+    let x: f64 = try { std.num.parse_f64(text)? } catch { _ => return "NaN".clone() }
+    let bits: u64 = x.to_bits()
+    let exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let mant: u64 = bits & 0xfffffffffffffu64
+    if exp == 0x7ffu64 {
+        if mant != 0u64 { return "NaN".clone() }
+        if x < 0.0 { return "-Infinity".clone() }
+        return "Infinity".clone()
+    }
+    if x == 0.0 { return "0".clone() }
+    js_number_text(text)
+}
+
+fn js_to_string(v: std.json.Value) -> str {
+    match v.clone() {
+        .Null => "null".clone(),
+        .Bool { value: b } => if b { "true".clone() } else { "false".clone() },
+        .Number { value: n } => js_number_to_string(n.text),
+        .Str { value: s } => s.clone(),
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0u64 { std.text.push(mut out, ",") }
+                let item: std.json.Value = items[i].clone()
+                if !is_null(item.clone()) && !is_undefined_marker(item.clone()) {
+                    std.text.push(mut out, js_to_string(item))
+                }
+            }
+            out
+        },
+        .Object { keys, values } => {
+            match marker_key(v.clone()) {
+                .Some(key) => {
+                    if key == r#"$undefined"# { "undefined".clone() }
+                    else if key == r#"$num"# {
+                        match as_str(values[0].clone()) {
+                            .Some(s) => if s == "-0" { "0".clone() } else { s },
+                            .None => "NaN".clone(),
+                        }
+                    }
+                    else if key == r#"$bigint"# {
+                        match as_str(values[0].clone()) {
+                            .Some(s) => s,
+                            .None => "0".clone(),
+                        }
+                    }
+                    else if key == r#"$object"# {
+                        match unwrap_object(v.clone()) {
+                            .Object { .. } => "[object Object]".clone(),
+                            _ => "[object Object]".clone(),
+                        }
+                    }
+                    else if key == r#"$set"# { "[object Set]".clone() }
+                    else if key == r#"$map"# { "[object Map]".clone() }
+                    else if key == r#"$date"# { "[object Date]".clone() }
+                    else if key == r#"$regexp"# { "[object RegExp]".clone() }
+                    else { "[object Object]".clone() }
+                },
+                .None => "[object Object]".clone(),
+            }
+        },
+    }
+}
+
+fn js_join_element(v: std.json.Value) -> str {
+    if is_null(v.clone()) || is_undefined_marker(v.clone()) { return "".clone() }
+    js_to_string(v)
+}
+
+fn is_reserved_name(name: str) -> bool {
+    name == "t3-code" || name == "t3-code-direct"
+}
+
+fn is_allowed_name_scalar(cp: u32) -> bool {
+    (cp >= 0x61u32 && cp <= 0x7au32) || (cp >= 0x30u32 && cp <= 0x39u32) || cp == 0x5fu32 || cp == 0x2du32
+}
+
+fn is_lower_letter(cp: u32) -> bool {
+    cp >= 0x61u32 && cp <= 0x7au32
+}
+
+fn mcp_server_name_base(name: str) -> str {
+    let lower: str = js_lowercase(name)
+    let replaced: str = ""
+    let last_invalid: bool = false
+    let i: u64 = 0u64
+    while i < lower.len {
+        let cp: u32 = scalar_at(lower.clone(), i)
+        let n: u64 = scalar_len(lower.clone(), i)
+        if is_allowed_name_scalar(cp) {
+            std.text.push(mut replaced, lower[i..i + n].clone())
+            last_invalid = false
+        } else if !last_invalid {
+            std.text.push(mut replaced, "-")
+            last_invalid = true
+        }
+        i = i + n
+    }
+    let start: u64 = 0u64
+    while start < replaced.len && !is_lower_letter(replaced.byte(start).to_u32()) {
+        start = start + 1u64
+    }
+    let end: u64 = replaced.len
+    while end > start && replaced.byte(end - 1u64) == 0x2du8 {
+        end = end - 1u64
+    }
+    let trimmed: str = if start == 0u64 && end == replaced.len { replaced } else { replaced[start..end].clone() }
+    let cut: u64 = if trimmed.len > 48u64 { 48u64 } else { trimmed.len }
+    let base: str = trimmed[0u64..cut].clone()
+    if base.len == 0u64 { "server".clone() } else { base }
+}
+
+fn numbered_mcp_server_name(base: str, suffix: str) -> str {
+    let keep: u64 = 48u64 - suffix.len - 1u64
+    let head: str = if base.len > keep { base[0u64..keep].clone() } else { base }
+    "$head-$suffix"
+}
+
+fn u64_text(n: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, n)
+    out
+}
+
+fn strip_leading_zeros(digits: str) -> str {
+    let i: u64 = 0u64
+    while i < digits.len && digits.byte(i) == 0x30u8 { i = i + 1u64 }
+    if i == digits.len { "0".clone() } else { digits[i..digits.len].clone() }
+}
+
+fn js_number_string_of_digits(digits: str) -> str {
+    if digits.len <= 15u64 { return digits.clone() }
+    let x: f64 = try { std.num.parse_f64(digits.clone())? } catch { _ => return "Infinity".clone() }
+    let bits: u64 = x.to_bits()
+    if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { return "Infinity".clone() }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, x)
+    js_number_text(raw)
+}
+
+enum TakenOutcome {
+    Has { found: bool },
+    Error { message: str },
+}
+
+fn taken_has(taken: std.json.Value, candidate: str) -> TakenOutcome {
+    match taken.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'has')".clone() },
+        _ => (),
+    }
+    if is_undefined_marker(taken.clone()) {
+        return .Error { message: "Cannot read properties of undefined (reading 'has')".clone() }
+    }
+    match marker_key(taken.clone()) {
+        .Some(key) => {
+            if key == r#"$set"# || key == r#"$map"# {
+                let inner: std.json.Value = match property_get(taken.clone(), key.clone()) {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                }
+                match inner {
+                    .List { items } => {
+                        for i in 0..items.len() {
+                            let item: std.json.Value = items[i].clone()
+                            if key == r#"$set"# {
+                                match as_str(item) {
+                                    .Some(s) => if s == candidate { return .Has { found: true } },
+                                    .None => (),
+                                }
+                            } else {
+                                match item {
+                                    .List { items: pair } => {
+                                        if pair.len() >= 1u64 {
+                                            match as_str(pair[0].clone()) {
+                                                .Some(s) => if s == candidate { return .Has { found: true } },
+                                                .None => (),
+                                            }
+                                        }
+                                    },
+                                    _ => (),
+                                }
+                            }
+                        }
+                        .Has { found: false }
+                    },
+                    _ => .Has { found: false },
+                }
+            } else {
+                .Error { message: "taken.has is not a function".clone() }
+            }
+        },
+        .None => .Error { message: "taken.has is not a function".clone() },
+    }
+}
+
+enum JsOutcome {
+    Value { value: std.json.Value },
+    Error { message: str },
+}
+
+pub fn suggest_mcp_server_name_value(name: std.json.Value, taken: std.json.Value) -> JsOutcome {
+    let name_text: str = match name.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'toLowerCase')".clone() },
+        .Str { value } => value,
+        _ => {
+            if is_undefined_marker(name.clone()) {
+                return .Error { message: "Cannot read properties of undefined (reading 'toLowerCase')".clone() }
+            }
+            return .Error { message: "name.toLowerCase is not a function".clone() }
+        },
+    }
+    let base: str = mcp_server_name_base(name_text)
+    match taken_has(taken.clone(), base.clone()) {
+        .Error { message } => return .Error { message },
+        .Has { found } => {
+            if !found && !is_reserved_name(base.clone()) {
+                return .Value { value: str_value(base) }
+            }
+        },
+    }
+    let suffix: u64 = 2u64
+    while true {
+        let candidate: str = numbered_mcp_server_name(base.clone(), u64_text(suffix))
+        match taken_has(taken.clone(), candidate.clone()) {
+            .Error { message } => return .Error { message },
+            .Has { found } => {
+                if !found && !is_reserved_name(candidate.clone()) {
+                    return .Value { value: str_value(candidate) }
+                }
+            },
+        }
+        suffix = suffix + 1u64
+    }
+    .Value { value: str_value(base) }
+}
+
+fn trailing_suffix_digits(candidate: str) -> Option<str> {
+    let end: u64 = candidate.len
+    if end == 0u64 { return .None }
+    let last_st: u64 = loop (i: u64 = end - 1u64) {
+        if i == 0u64 || (candidate.byte(i) & 0xc0u8) != 0x80u8 { break i }
+        continue(i - 1u64)
+    }
+    let last_cp: u32 = scalar_at(candidate.clone(), last_st)
+    if last_cp == 0x0au32 || last_cp == 0x0du32 || last_cp == 0x2028u32 || last_cp == 0x2029u32 {
+        end = last_st
+    }
+    if end == 0u64 { return .None }
+    let digit_start: u64 = loop (i: u64 = end) {
+        if i == 0u64 { break 0u64 }
+        let b: u8 = candidate.byte(i - 1u64)
+        if b >= 0x30u8 && b <= 0x39u8 { continue(i - 1u64) } else { break i }
+    }
+    if digit_start == end { return .None }
+    if digit_start == 0u64 { return .None }
+    if candidate.byte(digit_start - 1u64) != 0x2du8 { return .None }
+    .Some(candidate[digit_start..end].clone())
+}
+
+pub fn is_suggested_mcp_server_name_value(name: std.json.Value, candidate: std.json.Value) -> JsOutcome {
+    match candidate.clone() {
+        .Str { value } => {
+            if is_reserved_name(value) {
+                return .Value { value: bool_value(false) }
+            }
+        },
+        _ => (),
+    }
+    let name_text: str = match name.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'toLowerCase')".clone() },
+        .Str { value } => value,
+        _ => {
+            if is_undefined_marker(name.clone()) {
+                return .Error { message: "Cannot read properties of undefined (reading 'toLowerCase')".clone() }
+            }
+            return .Error { message: "name.toLowerCase is not a function".clone() }
+        },
+    }
+    let base: str = mcp_server_name_base(name_text)
+    let cand: str = match as_str(candidate.clone()) {
+        .Some(s) => s,
+        .None => return .Value { value: bool_value(false) },
+    }
+    if cand == base { return .Value { value: bool_value(true) } }
+    let digits_raw: str = match trailing_suffix_digits(cand.clone()) {
+        .Some(s) => s,
+        .None => return .Value { value: bool_value(false) },
+    }
+    let digits: str = strip_leading_zeros(digits_raw)
+    let is_two_or_more: bool = if digits.len > 1u64 { true } else { digits.byte(0u64) >= 0x32u8 }
+    if !is_two_or_more { return .Value { value: bool_value(false) } }
+    let suffix_text: str = js_number_string_of_digits(digits)
+    .Value { value: bool_value(cand == numbered_mcp_server_name(base, suffix_text)) }
+}
+
+fn collect_iterable(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match v.clone() {
+        .Null => .None,
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            .Some(out)
+        },
+        .Str { value: s } => {
+            let out: Vec<std.json.Value> = []
+            let i: u64 = 0u64
+            while i < s.len {
+                let n: u64 = scalar_len(s.clone(), i)
+                out.push(str_value(s[i..i + n].clone()))
+                i = i + n
+            }
+            .Some(out)
+        },
+        .Object { .. } => {
+            if is_undefined_marker(v.clone()) { return .None }
+            match marker_key(v.clone()) {
+                .Some(key) => {
+                    if key == r#"$set"# {
+                        match property_get(v.clone(), key.clone()) {
+                            .Some(inner) => match inner {
+                                .List { items } => {
+                                    let out: Vec<std.json.Value> = []
+                                    for i in 0..items.len() { out.push(items[i].clone()) }
+                                    .Some(out)
+                                },
+                                _ => .Some([]),
+                            },
+                            .None => .Some([]),
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn mcp_server_transport_summary_value(transport: std.json.Value) -> JsOutcome {
+    match transport.clone() {
+        .Null => return .Error { message: "Cannot read properties of null (reading 'type')".clone() },
+        _ => (),
+    }
+    if is_undefined_marker(transport.clone()) {
+        return .Error { message: "Cannot read properties of undefined (reading 'type')".clone() }
+    }
+    let is_stdio: bool = match property_get(transport.clone(), "type") {
+        .Some(v) => match as_str(v) {
+            .Some(s) => s == "stdio",
+            .None => false,
+        },
+        .None => false,
+    }
+    if !is_stdio {
+        return match property_get(transport, "url") {
+            .Some(v) => .Value { value: v },
+            .None => .Value { value: undefined_value() },
+        }
+    }
+    let command_text: str = match property_get(transport.clone(), "command") {
+        .Some(v) => js_join_element(v),
+        .None => "".clone(),
+    }
+    let args_value: std.json.Value = match property_get(transport, "args") {
+        .Some(v) => v,
+        .None => undefined_value(),
+    }
+    match collect_iterable(args_value) {
+        .None => .Error { message: "transport.args is not iterable".clone() },
+        .Some(items) => {
+            let out: str = command_text
+            for item in items {
+                std.text.push(mut out, " ")
+                std.text.push(mut out, js_join_element(item))
+            }
+            .Value { value: str_value(out) }
+        },
+    }
+}
+
+pub fn mcp_server_variable_record_value(variables: std.json.Value) -> JsOutcome {
+    match variables.clone() {
+        .Null => return .Error { message: "variables is not iterable".clone() },
+        _ => (),
+    }
+    if is_undefined_marker(variables.clone()) {
+        return .Error { message: "variables is not iterable".clone() }
+    }
+    let items: Vec<std.json.Value> = match collect_iterable(variables) {
+        .Some(v) => v,
+        .None => return .Error { message: "variables is not iterable".clone() },
+    }
+    let out: Obj = Obj.new()
+    for variable in items {
+        let redacted_raw: Option<std.json.Value> = property_get(variable.clone(), "valueRedacted")
+        if redacted_raw.is_none() {
+            match variable.clone() {
+                .Null => return .Error { message: "Cannot read properties of null (reading 'valueRedacted')".clone() },
+                _ => (),
+            }
+            if is_undefined_marker(variable.clone()) {
+                return .Error { message: "Cannot read properties of undefined (reading 'valueRedacted')".clone() }
+            }
+        }
+        let redacted: bool = match redacted_raw {
+            .Some(v) => is_true(v),
+            .None => false,
+        }
+        let value_opt: Option<std.json.Value> = property_get(variable.clone(), "value")
+        if redacted {
+            let value_for_length: std.json.Value = match value_opt.clone() {
+                .Some(v) => v,
+                .None => undefined_value(),
+            }
+            let skip: bool = match value_for_length.clone() {
+                .Null => return .Error { message: "Cannot read properties of null (reading 'length')".clone() },
+                .Str { value: s } => s.len == 0u64,
+                .List { items: list_items } => list_items.len() == 0u64,
+                _ => {
+                    if is_undefined_marker(value_for_length.clone()) {
+                        return .Error { message: "Cannot read properties of undefined (reading 'length')".clone() }
+                    }
+                    false
+                },
+            }
+            if skip { continue }
+        }
+        let name_value: std.json.Value = match property_get(variable.clone(), "name") {
+            .Some(v) => v,
+            .None => undefined_value(),
+        }
+        let value: std.json.Value = match value_opt {
+            .Some(v) => v,
+            .None => undefined_value(),
+        }
+        out.set(js_to_string(name_value), value)
+    }
+    .Value { value: out.to_value() }
+}
+
+fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+fn args_list(request: std.json.Value) -> Vec<std.json.Value> {
+    match property_get(request.clone(), "args") {
+        .Some(v) => match v {
+            .List { items } => {
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() { out.push(items[i].clone()) }
+                out
+            },
+            _ => [],
+        },
+        .None => [],
+    }
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let fn_name: str = match property_get(request.clone(), "fn") {
+        .Some(v) => match as_str(v) {
+            .Some(s) => s,
+            .None => "suggestMcpServerName".clone(),
+        },
+        .None => "suggestMcpServerName".clone(),
+    }
+    let args: Vec<std.json.Value> = args_list(request)
+    if fn_name == "suggestMcpServerName" {
+        match suggest_mcp_server_name_value(arg_at(args, 0u64), arg_at(args, 1u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    if fn_name == "isSuggestedMcpServerName" {
+        match is_suggested_mcp_server_name_value(arg_at(args, 0u64), arg_at(args, 1u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    if fn_name == "mcpServerTransportSummary" {
+        match mcp_server_transport_summary_value(arg_at(args, 0u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    if fn_name == "mcpServerVariableRecord" {
+        match mcp_server_variable_record_value(arg_at(args, 0u64)) {
+            .Value { value } => return response_ok(value),
+            .Error { message } => return response_err("TypeError", message),
+        }
+    }
+    response_err("TypeError", "function '$fn_name' not found")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "response envelope" {
+    let request = std.json.Value.parse(r#"{"fn":"suggestMcpServerName","args":["hello",{"$set":[]}]}"#)?
+    let response = handle(request)
+    let ok = try { response.get("ok")? } catch { _ => std.json.Value.Null }
+    assert ok.as_bool().is_some()
+}

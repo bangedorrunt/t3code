@@ -4582,3 +4582,1188 @@ console.log(`pure_functions.json: ${Object.keys(pureModules).length} modules, ${
   });
   console.log(`orchestration_v2_schema_id_table.json: ${idTableCases.length} cases`);
 }
+
+// ---------------------------------------------------------------------------
+// Slice 6 pure functions and constants (schema-ported domain modules)
+// ---------------------------------------------------------------------------
+{
+  type Pure6Case = { fn: string; args: unknown[]; expected: unknown };
+  type Pure6Module = { constants: Record<string, unknown>; cases: Pure6Case[] };
+  const pure6Modules: Record<string, Pure6Module> = {};
+  function pure6(moduleName: string): Pure6Module {
+    if (!pure6Modules[moduleName]) pure6Modules[moduleName] = { constants: {}, cases: [] };
+    return pure6Modules[moduleName];
+  }
+  function record6Constants(moduleName: string, names: string[]) {
+    const mod = mods[`${moduleName}.ts`];
+    if (!mod) throw new Error(`slice6 module ${moduleName} not loaded`);
+    const target = pure6(moduleName).constants;
+    for (const name of names) {
+      if (!(name in mod)) throw new Error(`missing slice6 constant ${moduleName}.${name}`);
+      const value = mod[name];
+      if (typeof value === "function" || value === undefined) throw new Error(`slice6 constant ${moduleName}.${name} is not a value`);
+      target[name] = fnResult(value);
+    }
+  }
+  function record6Call(moduleName: string, fnName: string, args: unknown[], callArgs: unknown[]) {
+    const mod = mods[`${moduleName}.ts`];
+    const fn = mod?.[fnName];
+    if (typeof fn !== "function") throw new Error(`missing slice6 function ${moduleName}.${fnName}`);
+    let result: unknown;
+    try {
+      result = fn(...callArgs);
+    } catch (error) {
+      console.log(`slice6 pure fn THREW ${moduleName}.${fnName} args=${JSON.stringify(args)}: ${(error as Error).message.split("\n")[0].slice(0, 120)}`);
+      return;
+    }
+    pure6(moduleName).cases.push({ fn: fnName, args, expected: fnResult(result) });
+  }
+  function record6(moduleName: string, fnName: string, args: unknown[], opts: { nullAsUndefined?: boolean } = {}) {
+    const callArgs = opts.nullAsUndefined ? args.map((a) => (a === null ? undefined : a)) : args;
+    record6Call(moduleName, fnName, args, callArgs);
+  }
+  const M6 = mods;
+
+  // --- constants for constants-only and mixed modules ---
+  record6Constants("project", ["PROJECT_SEARCH_CONTENTS_QUERY_MAX_LENGTH", "PROJECT_TRACKED_FOLDERS_MAX"]);
+  record6Constants("projectClone", ["PROJECT_CLONE_DETAIL_MAX_LENGTH", "PROJECT_CLONE_ERROR_MAX_LENGTH"]);
+  record6Constants("filesystem", ["FILESYSTEM_METADATA_BATCH_LIMIT", "FILESYSTEM_METADATA_PATH_MAX_LENGTH"]);
+  record6Constants("terminal", [
+    "DEFAULT_MAX_TERMINAL_BUFFER_BYTES",
+    "DEFAULT_TERMINAL_ID",
+    "TERMINAL_BRACKETED_PASTE_END",
+    "TERMINAL_BRACKETED_PASTE_START",
+    "TERMINAL_SEQUENCE_GROUND",
+    "TERMINAL_WRITE_MAX_LENGTH",
+  ]);
+  record6Constants("issue", [
+    "ISSUE_CANDIDATES_QUERY_MAX_LENGTH",
+    "ISSUE_LIST_MAX_EXCLUDED_PROJECTS",
+    "ISSUE_SUMMARY_BATCH_LIMIT",
+    "MAX_ISSUE_TRACKER_ADDITIONAL_SCOPES",
+  ]);
+  record6Constants("pullRequest", ["PULL_REQUEST_CHANGE_BATCH_LIMIT", "PULL_REQUEST_LIST_PROJECT_LIMIT"]);
+  record6Constants("review", ["REVIEW_FILE_GROUP_LIMIT"]);
+  record6Constants("model", [
+    "ANTIGRAVITY_DEFAULT_MODEL",
+    "DEFAULT_MODEL",
+    "DEFAULT_MODEL_BY_PROVIDER",
+    "DEFAULT_TEXT_GENERATION_MODEL",
+    "DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER",
+    "DEFAULT_TEXT_GENERATION_REASONING_EFFORT",
+    "MODEL_SLUG_ALIASES_BY_PROVIDER",
+    "MUSE_DEFAULT_MODEL",
+    "PREFERRED_DEFAULT_CODEX_MODELS",
+    "PROVIDER_DISPLAY_NAMES",
+  ]);
+  record6Constants("assets", ["ATTACHMENT_UPLOAD_URL_TTL_MS", "SOURCE_CONTROL_MEDIA_ASSET"]);
+  record6Constants("chatAttachment", [
+    "PROVIDER_SEND_TURN_MAX_ATTACHMENTS",
+    "PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES",
+    "PROVIDER_SEND_TURN_MAX_FILE_BYTES",
+    "PROVIDER_SEND_TURN_MAX_IMAGE_BYTES",
+    "PROVIDER_SEND_TURN_MAX_INPUT_CHARS",
+    "PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES",
+    "SNAP_SHOT_ACCESSIBILITY_MAX_NODES",
+    "SNAP_SHOT_ACCESSIBILITY_MAX_SERIALIZED_CHARS",
+    "SNAP_SHOT_ACCESSIBLE_TEXT_MAX_CHARS",
+  ]);
+  record6Constants("checkpointDiff", ["CHECKPOINT_DIFF_TRUNCATED_MARKER"]);
+  record6Constants("composerContext", [
+    "COMPOSER_CONTEXT_ELEMENT_STYLES_MAX_CHARS",
+    "COMPOSER_CONTEXT_KINDS",
+    "COMPOSER_CONTEXT_LABEL_MAX_CHARS",
+    "COMPOSER_CONTEXT_MAX_RECORDS",
+    "COMPOSER_CONTEXT_PAGE_TITLE_MAX_CHARS",
+    "COMPOSER_CONTEXT_PAGE_URL_MAX_CHARS",
+    "COMPOSER_CONTEXT_PREVIEW_COMMENT_MAX_CHARS",
+    "COMPOSER_CONTEXT_PREVIEW_ELEMENTS_MAX",
+    "COMPOSER_CONTEXT_PREVIEW_STYLE_CHANGES_MAX",
+    "COMPOSER_CONTEXT_REVIEW_DIFF_MAX_CHARS",
+    "COMPOSER_CONTEXT_REVIEW_TEXT_MAX_CHARS",
+    "COMPOSER_CONTEXT_SHORT_STRING_MAX_CHARS",
+    "COMPOSER_CONTEXT_TAG_NAME_MAX_CHARS",
+    "COMPOSER_CONTEXT_TERMINAL_TEXT_MAX_CHARS",
+  ]);
+  record6Constants("composerContextClipboard", ["COMPOSER_CONTEXT_CLIPBOARD_MIME"]);
+  record6Constants("device", ["LOCAL_DEVICE_HOST_ID", "LOCAL_DEVICE_HOST_LABEL"]);
+  record6Constants("editor", ["EDITORS", "LOCAL_FILE_LINK_SCHEMES", "REMOTE_CAPABLE_EDITOR_IDS"]);
+  record6Constants("scheduledTask", [
+    "MAX_WEBHOOK_DELIVERY_AGE_MINUTES",
+    "MAX_WEBHOOK_FILTERS",
+    "MIN_SCHEDULED_TASK_INTERVAL_MS",
+  ]);
+  record6Constants("workflow", ["WorkflowReferenceKind"]);
+  record6Constants("workspaceFolders", ["TASK_FOLDER_DEFAULT_REPOSITORIES_MAX"]);
+  record6Constants("threadSearch", ["THREAD_SEARCH_QUERY_MAX_LENGTH"]);
+  record6Constants("secretRequest", ["SECRET_FILE_NOTE", "SECRET_REQUEST_UNSAVED_NOTE"]);
+  record6Constants("preview", [
+    "BROWSER_RECORDING_FRAME_RATES",
+    "CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS",
+    "DEFAULT_BROWSER_RECORDING_FRAME_RATE",
+    "DEFAULT_PREVIEW_APPEARANCE",
+    "DEFAULT_PREVIEW_ZOOM_FACTOR",
+    "FILL_PREVIEW_VIEWPORT",
+    "PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE",
+    "PREVIEW_STREAM_UNAVAILABLE_CLOSE_CODE",
+    "PREVIEW_TITLE_MAX_LENGTH",
+    "PREVIEW_URL_MAX_LENGTH",
+    "PREVIEW_VIEWPORT_MAX_AREA",
+    "PREVIEW_VIEWPORT_MAX_DIMENSION",
+    "PREVIEW_VIEWPORT_MIN_DIMENSION",
+    "PREVIEW_VIEWPORT_PRESET_IDS",
+    "PREVIEW_ZOOM_LEVELS",
+  ]);
+  record6Constants("previewAutomation", [
+    "PREVIEW_AUTOMATION_SERVER_OPERATIONS",
+    "PREVIEW_AUTOMATION_V1_OPERATIONS",
+    "PREVIEW_RECORDING_STOP_TIMEOUT_MS",
+    "SERVER_BROWSER_AUTOMATION_CLIENT_ID",
+  ]);
+  record6Constants("guestShare", [
+    "GUEST_ATTACHMENT_ROUTE",
+    "GUEST_COMMAND_OUTPUT_ROUTE",
+    "GUEST_HISTORY_ROUTE",
+    "GUEST_ITEM_ROUTE",
+    "GUEST_MEDIA_ROUTE",
+    "GUEST_MESSAGE_MAX_ATTACHMENTS",
+    "GUEST_MESSAGE_MAX_ATTACHMENT_BYTES",
+    "GUEST_MESSAGE_MAX_LENGTH",
+    "GUEST_NAME_MAX_LENGTH",
+    "GUEST_PENDING_ATTACHMENT_BYTES_LIMIT",
+    "GUEST_PENDING_MESSAGE_LIMIT",
+    "GUEST_RENDER_ROUTE",
+    "GUEST_RESOLVED_MESSAGE_LIMIT",
+    "GUEST_ROUTE_PREFIX",
+    "GUEST_SHARE_PARAM",
+    "GUEST_SHARE_TTL_MS",
+  ]);
+  record6Constants("peerLink", [
+    "PEER_LINK_THREAD_HISTORY_ROUTE",
+    "PEER_LINK_THREAD_ITEM_ROUTE",
+    "PEER_LINK_THREAD_STREAM_ROUTE",
+  ]);
+  record6Constants("relay", [
+    "DEFAULT_MANAGED_TUNNEL_LIMIT",
+    "RELAY_CLOUD_MINT_KEYS_PATH",
+    "RelayAccessTokenType",
+    "RelayDpopTokenExchangeGrantType",
+    "RelayEnvironmentConnectScope",
+    "RelayEnvironmentStatusScope",
+    "RelayJwtSubjectTokenType",
+    "RelayMobileClientId",
+    "RelayMobileRegistrationScope",
+    "RelayWebClientId",
+    "T3CHAT_PLAN_TUNNEL_LIMITS",
+  ]);
+  record6Constants("server", ["PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS", "THEME_CSS_MAX_LENGTH", "TRIAGE_PROMPT_FILE_NAME"]);
+  record6Constants("speech", [
+    "CLOUD_SPEECH_LABELS",
+    "CLOUD_SPEECH_PROVIDER_NAMES",
+    "DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL",
+    "DEFAULT_SPEECH_POST_PROCESSING_PROMPT",
+    "DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS",
+    "SPEECH_MAX_OPTIONS_BYTES",
+    "SPEECH_STREAM_MAX_CHUNK_BYTES",
+    "SPEECH_STREAM_PATH",
+  ]);
+  record6Constants("readAloud", [
+    "DEFAULT_READ_ALOUD_SETTINGS",
+    "EMPTY_SPEECH_SYNTHESIS_CATALOG",
+    "READ_ALOUD_LABELS",
+    "READ_ALOUD_SPEEDS",
+    "SPEECH_SYNTHESIS_AUDIO_PATH",
+    "SPEECH_SYNTHESIS_MAX_TEXT",
+    "WORD_TIMING_MODEL_ID",
+  ]);
+  record6Constants("browserImport", ["BROWSER_IMPORT_FAILURE_COPY"]);
+  record6Constants("browserProfile", [
+    "BROWSER_PROFILE_MAX_COUNT",
+    "BROWSER_PROFILE_NAME_MAX_LENGTH",
+    "BUILT_IN_BROWSER_PROFILES",
+    "DEFAULT_BROWSER_PROFILE_ID",
+    "INCOGNITO_BROWSER_PROFILE_ID",
+  ]);
+  record6Constants("desktopAppActivation", ["DESKTOP_APP_ACTIVATION_PROTOCOL_VERSION"]);
+  record6Constants("desktopBootstrap", [
+    "DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE",
+    "DESKTOP_UPDATE_IN_PROGRESS_TTL_MS",
+    "DESKTOP_UPDATE_RESTART_MARKER_FILE",
+    "SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE",
+    "SERVER_EXIT_CODE_MANAGED_POLICY",
+    "SERVER_EXIT_CODE_STATE_DIR_OWNED",
+  ]);
+  record6Constants("ipc", [
+    "DESKTOP_PREVIEW_RECORDING_CAPTURE_TRIGGER",
+    "DesktopSshPasswordPromptCancelledType",
+    "FAVICON_CAPTURED_AT_MAX",
+    "FAVICON_DATA_URL_MAX_LENGTH",
+    "PRIMARY_LOCAL_ENVIRONMENT_ID",
+  ]);
+  record6Constants("acpRegistry", [
+    "ACP_REGISTRY_LEGACY_SESSION_CURSOR_MAX_LENGTH",
+    "ACP_REGISTRY_MAX_AGENTS",
+    "ACP_REGISTRY_SEARCH_QUERY_MAX_LENGTH",
+    "ACP_REGISTRY_SESSION_CURSOR_MAX_LENGTH",
+  ]);
+  record6Constants("orchestratorMcp", [
+    "MAX_HANDOFF_SUBAGENT_BRANCHES",
+    "ORCHESTRATOR_MCP_RUNNING_TASK_NEXT",
+    "ORCHESTRATOR_MCP_TITLE_MAX_LENGTH",
+  ]);
+  record6Constants("worktreeSetup", [
+    "WORKTREE_SETUP_DETAIL_MAX_LENGTH",
+    "WORKTREE_SETUP_ERROR_MAX_LENGTH",
+    "WORKTREE_SETUP_STAGE_ORDER",
+    "WORKTREE_SETUP_TAIL_LINE_MAX_LENGTH",
+  ]);
+  record6Constants("t3ProjectFile", [
+    "PROJECT_FILE_BACKED_SETTINGS",
+    "T3_PROJECT_FILE_NAME",
+    "T3_PROJECT_FILE_SCHEMA_URL",
+  ]);
+
+  // --- projectClone ---
+  {
+    const r = (args: unknown[]) => record6("projectClone", "projectCloneDisplayName", args);
+    for (const snapshot of [
+      { repository: { nameWithOwner: "owner/repo" }, destinationPath: "/Users/a/projects/demo" },
+      { repository: null, destinationPath: "/Users/a/projects/demo" },
+      { destinationPath: "/Users/a/projects/demo/" },
+      { destinationPath: "/" },
+      { destinationPath: "///" },
+      { destinationPath: "demo" },
+      { destinationPath: "" },
+      { destinationPath: "C:\\Users\\a\\proj" },
+      { destinationPath: "C:/Users/a/proj" },
+      { destinationPath: "\\\\server\\share\\dir" },
+      { destinationPath: "\\\\server\\share\\dir\\" },
+      { destinationPath: "C:\\" },
+    ]) r([snapshot]);
+  }
+
+  // --- terminal ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("terminal", fn, args);
+    r("chunkTerminalWrite", [""]);
+    r("chunkTerminalWrite", ["hello"]);
+    r("chunkTerminalWrite", ["a".repeat(65536)]);
+    r("chunkTerminalWrite", ["a".repeat(65537)]);
+    r("chunkTerminalWrite", ["a".repeat(65535) + "\u{1F600}b"]);
+    r("chunkTerminalWrite", ["a".repeat(65534) + "\u{1F600}b"]);
+    r("chunkTerminalWrite", ["a".repeat(65533) + "\u{1F600}" + "b".repeat(10)]);
+    for (const [index, count] of [
+      [0, 1], [1, 1], [0, 0], [0, -1], [0, 2], [1, 2], [0, 3], [1, 3], [2, 3],
+      [-1, 3], [3, 3], [5, 3], [0, 5], [2, 5], [4, 5], [1, 2.5],
+    ]) r("terminalWritePhase", [index, count]);
+  }
+
+  // --- issue ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("issue", fn, args);
+    for (const binding of [
+      { tracker: "github", scope: "owner/repo" },
+      { tracker: "github", scope: "owner/repo", additionalScopes: [] },
+      { tracker: "linear", scope: "team", additionalScopes: ["team2", "team3"] },
+      { tracker: "jira", scope: "PROJ", accountId: "acc1", additionalScopes: ["A", "B"] },
+    ]) r("issueTrackerBindingScopes", [binding]);
+    for (const key of [
+      { tracker: "github", host: "GitHub.com", scope: "Owner/Repo", key: "ABC-1" },
+      { tracker: "linear", host: "  Linear.app  ", scope: " TEAM ", key: "  eng-42 " },
+      { tracker: "jira", host: "", scope: "", key: "" },
+      { tracker: "github", host: "github.com", scope: "owner/repo", key: "abc-1" },
+      { tracker: "linear", host: "linear.app", scope: "team", key: "ENG-42" },
+    ]) r("threadIssueKeyOf", [key]);
+    for (const [left, right] of [
+      [{ tracker: "github", host: "GitHub.com", scope: "Owner/Repo", key: "ABC-1" }, { tracker: "github", host: "github.com", scope: "owner/repo", key: "abc-1" }],
+      [{ tracker: "github", host: "github.com", scope: "owner/repo", key: "abc-1" }, { tracker: "linear", host: "github.com", scope: "owner/repo", key: "abc-1" }],
+      [{ tracker: "github", host: "github.com", scope: "owner/repo", key: "abc-1" }, { tracker: "github", host: "github.com", scope: "owner/repo", key: "abc-2" }],
+      [{ tracker: "github", host: "a", scope: "b", key: "c" }, { tracker: "github", host: " a ", scope: " b ", key: " c " }],
+    ]) r("threadIssueKeysEqual", [left, right]);
+  }
+
+  // --- pullRequest ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("pullRequest", fn, args);
+    const rt1 = { id: "rt1", path: "a.ts" };
+    const rt2 = { id: "rt2", path: "b.ts" };
+    const ov1 = { id: "ov1", path: "c.ts" };
+    for (const activity of [
+      { reviewThreads: [], overviewThreads: undefined },
+      { reviewThreads: [rt1, rt2] },
+      { reviewThreads: [rt1, rt2], overviewThreads: [] },
+      { reviewThreads: [rt1], overviewThreads: [ov1] },
+      { reviewThreads: [], overviewThreads: [ov1] },
+      { reviewThreads: [], overviewThreads: [] },
+    ]) r("pullRequestConversationThreads", [activity]);
+    for (const [author, viewer] of [
+      ["me", null], ["me", undefined], ["ME", null], ["@me", null], [" @Me ", null],
+      ["me", ""], ["me", "   "], ["me", "alice"], ["me", "  alice  "],
+      ["bob", "alice"], ["  bob  ", "alice"], ["@someone", "alice"], ["", "alice"],
+      ["me@example.com", "alice"], ["m", "alice"], ["me ", "alice"], ["@ME", "viewer"],
+    ]) r("resolvePullRequestAuthorFilter", [author, viewer]);
+  }
+
+  // --- agentTools ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("agentTools", fn, args);
+    for (const transport of [
+      { type: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-everything"] },
+      { type: "stdio", command: "server", args: [] },
+      { type: "stdio", command: "my server", args: ["a b", "c"] },
+      { type: "http", url: "https://example.com/mcp" },
+      { type: "http", url: "http://localhost:8080/sse?x=1" },
+    ]) r("mcpServerTransportSummary", [transport]);
+    for (const variables of [
+      [],
+      [{ name: "A", value: "1" }, { name: "B", value: "2" }],
+      [{ name: "A", value: "", valueRedacted: true }],
+      [{ name: "A", value: "", valueRedacted: true }, { name: "B", value: "x" }],
+      [{ name: "A", value: "secret", valueRedacted: true }],
+      [{ name: "A", value: "", valueRedacted: false }],
+      [{ name: "A", value: "1" }, { name: "B", value: "2" }, { name: "A", value: "3" }],
+      [{ name: "A", value: "1", sensitive: true }, { name: "A", value: "", valueRedacted: true }],
+    ]) r("mcpServerVariableRecord", [variables]);
+    const suggestCases: Array<[string, string[]]> = [
+      ["My Server", []],
+      ["My Server", ["my-server"]],
+      ["My Server", ["my-server", "my-server-2"]],
+      ["My Server", ["my-server", "my-server-2", "my-server-3"]],
+      ["t3 code", []],
+      ["t3-code", ["t3-code"]],
+      ["t3-code-direct", []],
+      ["123", []],
+      ["", []],
+      ["!!!", []],
+      ["A_B-9", []],
+      ["a".repeat(60), []],
+      ["a".repeat(60), ["a".repeat(48)]],
+      ["a".repeat(60), ["a".repeat(48), "a".repeat(46) + "-2"]],
+      ["Foo   Bar  Baz", []],
+      ["abc---", []],
+      ["---abc", []],
+      ["99bottles", []],
+      ["Café Server", []],
+      ["my_server", ["my_server"]],
+      ["My Server", ["other", "my-server-10"]],
+      ["t3 code", ["t3-code-2"]],
+      ["a", ["a", "a-2", "a-3", "a-4"]],
+    ];
+    for (const [name, taken] of suggestCases) {
+      record6Call("agentTools", "suggestMcpServerName", [name, taken], [name, new Set(taken)]);
+    }
+    const suggestedCases: Array<[string, string]> = [
+      ["My Server", "my-server"],
+      ["My Server", "my-server-2"],
+      ["My Server", "my-server-1"],
+      ["My Server", "my-server-02"],
+      ["My Server", "my-server-10"],
+      ["My Server", "my-server-2x"],
+      ["My Server", "my-server--2"],
+      ["My Server", "other"],
+      ["t3 code", "t3-code"],
+      ["t3 code", "t3-code-2"],
+      ["t3 code", "t3-code-direct"],
+      ["123", "server"],
+      ["123", "server-2"],
+      ["", "server"],
+      ["A_B-9", "a_b-9"],
+      ["A_B-9", "a_b-9-2"],
+      ["a".repeat(60), "a".repeat(48)],
+      ["a".repeat(60), "a".repeat(46) + "-2"],
+      ["a".repeat(60), "a".repeat(45) + "-2"],
+      ["My Server", "my-server-999999999999999999999999"],
+    ];
+    for (const [name, candidate] of suggestedCases) r("isSuggestedMcpServerName", [name, candidate]);
+  }
+
+  // --- chatAttachment ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("chatAttachment", fn, args);
+    for (const mime of [
+      "image/png", "IMAGE/PNG", "Image/Jpeg", "image/jpeg", "image/gif", "image/webp",
+      "image/svg+xml", "image/jpg", "", " image/png", "image/png ", "text/plain", "application/pdf",
+    ]) r("isProviderSendTurnSupportedImageMimeType", [mime]);
+    const MB = 1024 * 1024;
+    const att = (type: string, sizeBytes: number) => ({ type, sizeBytes });
+    for (const attachments of [
+      [],
+      [att("image", 1)],
+      Array.from({ length: 100 }, () => att("file", 1)),
+      Array.from({ length: 101 }, () => att("file", 1)),
+      Array.from({ length: 8 }, () => att("image", 10 * MB)),
+      [...Array.from({ length: 8 }, () => att("image", 10 * MB)), att("image", 1)],
+      [...Array.from({ length: 8 }, () => att("image", 10 * MB)), att("file", 50 * MB)],
+      [...Array.from({ length: 8 }, () => att("image", 10 * MB)), att("file", 50 * MB), att("file", 50 * MB)],
+      Array.from({ length: 100 }, () => att("image", 1)),
+      Array.from({ length: 101 }, () => att("image", 1)),
+      [att("image", 40 * MB), att("image", 40 * MB)],
+      [att("image", 40 * MB), att("image", 40 * MB + 1)],
+      [att("file", 2 * 1024 * MB)],
+      [att("unknown", 100 * MB)],
+      [att("image", 0), att("file", 0)],
+    ]) r("getProviderAttachmentLimitError", [attachments]);
+  }
+
+  // --- device ---
+  {
+    const r = (args: unknown[]) => record6("device", "deviceToolInstallMessage", args);
+    r(["Xcode", null]);
+    r(["Android SDK", { installedVersions: [], requiredVersion: "1.0" }]);
+    r(["Xcode", { installedVersions: ["1.2.9", "1.2.10"], requiredVersion: "1.2.10" }]);
+    r(["Xcode", { installedVersions: ["1.2.9", "1.2.10"], requiredVersion: "1.2.11" }]);
+    r(["Xcode", { runningVersion: "1.2.8", installedVersions: ["1.2.9", "1.2.10"], requiredVersion: "1.2.10" }]);
+    r(["Xcode", { runningVersion: "", installedVersions: ["1.2.9"], requiredVersion: "2.0" }]);
+    r(["Xcode", { runningVersion: "1.0.0", installedVersions: ["1.0.0"], requiredVersion: "1.0.0" }]);
+    r(["Xcode", { installedVersions: ["1.9.0", "1.10.0", "1.2.0"], requiredVersion: "1.11.0" }]);
+    r(["Xcode", { installedVersions: ["2.0", "10.0"], requiredVersion: "11.0" }]);
+    r(["Xcode", { installedVersions: ["1.0.10", "1.0.9", "1.0.2"], requiredVersion: "1.0.11" }]);
+    r(["Xcode", { installedVersions: ["1.0.0"], requiredVersion: "1.0.1" }]);
+    r(["", { installedVersions: ["1.0"], requiredVersion: "1.1" }]);
+    r(["Xcode", { runningVersion: "1.0", installedVersions: [], requiredVersion: "1.1" }]);
+  }
+
+  // --- editor ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("editor", fn, args);
+    for (const id of ["cursor", "trae", "kiro", "vscode", "vscode-insiders", "vscodium", "zed", "antigravity", "idea", "aqua", "clion", "datagrip", "dataspell", "goland", "phpstorm", "pycharm", "rider", "rubymine", "rustrover", "webstorm", "file-manager", "devin", "nope", ""]) {
+      r("remoteSchemeForEditor", [id]);
+    }
+    const urlCases = [
+      "cursor://file/Users/a/x.ts",
+      "vscode://file/Users/a/x.ts:12:3",
+      "vscode-insiders://file/Users/a/x.ts",
+      "vscodium://file/Users/a/x.ts",
+      "cursor://file/",
+      "cursor://file",
+      "cursor://host/Users/a",
+      "cursor://user@file/Users/a",
+      "cursor://user:pass@file/Users/a",
+      "zed://file/Users/a",
+      "jetbrains://file/Users/a",
+      "vscode://file//x",
+      "file:///Users/a",
+      "cursor://file/Users/a%20b/x.ts",
+      "cursor://file/C:/Users/a/x.ts",
+      "cursor://FILE/Users/a/x.ts",
+    ];
+    for (const url of urlCases) {
+      record6Call("editor", "isLocalEditorFileUrl", [url], [new URL(url)]);
+    }
+    const openCases: Array<Record<string, unknown>> = [
+      { editor: "cursor", host: "host.example", absolutePath: "/Users/a/proj" },
+      { editor: "cursor", host: "host.example", absolutePath: "/Users/a/proj", isFile: true },
+      { editor: "vscode", host: "host.example", absolutePath: "/Users/a/proj", username: "alice" },
+      { editor: "vscode-insiders", host: "h", absolutePath: "/x", username: "bob", isFile: true },
+      { editor: "vscodium", host: "h", absolutePath: "/x" },
+      { editor: "cursor", host: "h", absolutePath: "/Users/a/My Project/x.ts", isFile: true },
+      { editor: "cursor", host: "h", absolutePath: "/Users/a/caf\u00e9/x.ts" },
+      { editor: "cursor", host: "h", absolutePath: "C:\\Users\\a\\proj", username: "alice" },
+      { editor: "cursor", host: "h", absolutePath: "Users/a/proj" },
+      { editor: "cursor", host: "h", absolutePath: "\\Users\\a" },
+      { editor: "cursor", host: "h", absolutePath: "/a~b/c?d#e/f g" },
+      { editor: "vscode", host: "a+b", absolutePath: "/x" },
+      { editor: "vscode", host: "a+b", username: "u", absolutePath: "/x", isFile: true },
+      { editor: "vscode", host: "h+", username: "u v", absolutePath: "/x y" },
+      { editor: "vscode", host: "caf\u00e9", username: "u", absolutePath: "/x" },
+      { editor: "zed", host: "h", absolutePath: "/a/b" },
+      { editor: "zed", host: "h", absolutePath: "/a/b", username: "u" },
+      { editor: "zed", host: "h", absolutePath: "C:\\a\\b" },
+      { editor: "zed", host: "h", absolutePath: "c:/a/b" },
+      { editor: "zed", host: "h", absolutePath: "D:/a/b", username: "u" },
+      { editor: "zed", host: "h", absolutePath: "/a b/c~d", username: "u v" },
+      { editor: "zed", host: "h+", absolutePath: "/x" },
+      { editor: "idea", host: "h", absolutePath: "/Users/a/My Proj" },
+      { editor: "idea", host: "h", absolutePath: "/Users/a/My Proj", username: "u" },
+      { editor: "webstorm", host: "host.example", absolutePath: "C:\\a\\b c", username: "a b" },
+      { editor: "pycharm", host: "h", absolutePath: "/a~b/c?d", username: "u" },
+      { editor: "trae", host: "h", absolutePath: "/x" },
+      { editor: "file-manager", host: "h", absolutePath: "/x" },
+      { editor: "nope", host: "h", absolutePath: "/x" },
+    ];
+    for (const input of openCases) r("buildRemoteOpenUrl", [input]);
+  }
+
+  // --- scheduledTask ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("scheduledTask", fn, args);
+    for (const everyMs of [0, 1, 59999, 60000, 60001, 120000, -5, 3600000]) r("scheduledTaskEffectiveIntervalMs", [everyMs]);
+    for (const task of [
+      { threadId: null },
+      { threadId: "t1" },
+      { threadId: "t1", threadMode: "continue" },
+      { threadId: "t1", threadMode: "new_thread" },
+      { threadId: "t1", threadMode: "fresh_session" },
+      { threadId: null, threadMode: "continue" },
+      { threadId: null, threadMode: "fresh_session" },
+      { threadId: "t1", threadMode: null },
+    ]) r("scheduledTaskThreadMode", [task]);
+    for (const task of [
+      { threadId: "t1", sendMode: "queue" },
+      { threadId: "t1", sendMode: "steer" },
+      { threadId: "t1", threadMode: "continue", sendMode: "steer" },
+      { threadId: "t1", threadMode: "fresh_session", sendMode: "steer" },
+      { threadId: "t1", threadMode: "new_thread", sendMode: "steer" },
+      { threadId: null, threadMode: "continue", sendMode: "steer" },
+      { threadId: null, sendMode: "steer" },
+      { threadId: "t1", threadMode: null, sendMode: "steer" },
+    ]) r("scheduledTaskEffectiveSendMode", [task]);
+    for (const status of ["succeeded", "failed", "running", "queued", "cancelled", "interrupted", "timed_out"]) {
+      for (const queued of [undefined, false, true]) {
+        for (const inProgress of [undefined, false, true]) {
+          const task: Record<string, unknown> = { lastRunStatus: status };
+          if (queued !== undefined) task.lastRunQueued = queued;
+          if (inProgress !== undefined) task.lastRunInProgress = inProgress;
+          r("reportedScheduledRunStatus", [task]);
+        }
+      }
+    }
+    for (const template of [
+      "{{body.id}}", "{{headers.x-event-id}}", "{{query.token}}", "{{request}}",
+      "{{body.a.b}}", "{{ body.a }}", "{{body. a}}", "{{body.a b}}", "{{body. a b}}",
+      "x-{{body.id}}-{{headers.h}}", "{{headers}}", "{{body}}", "{{query}}",
+      "{{body.a}} {{body.b}}", "{{body.a}}{{headers.b}}", "{{body.a}} trailing",
+      "", "plain", "{{}}", "{{ }}", "{{body.}}", "{{body..a}}", "{{body. a.b}}",
+      "{{body .a}}", "{{body.a.}}", "{{body.a.b.}}", "{{bodyx.a}}", "{{request.x}}",
+      "{{body.a}} {{", "{{body.a}} }}", "{{body.a}} {{{body.b}}}", "{{{body.a}}}",
+      "{{body.a-b}}", "{{headers.X-Event}}", "{{query.a?b}}", "{{body.  a}}",
+      "{{body.\ta}}", "{{body.a\t}}", "{{request }}", "{{ request}}", "{{REQUEST}}",
+      "{{body.a}}\n{{headers.b}}", "{{body.\u00a0a}}",
+    ]) r("isWebhookDedupeTemplate", [template]);
+  }
+
+  // --- workflow ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("workflow", fn, args);
+    for (const question of [
+      { runId: "r1", name: "q1" },
+      { runId: "r1", name: "a\"b\\c\nd" },
+      { runId: "", name: "" },
+      { runId: "caf\u00e9", name: "\u{1F600}" },
+      { runId: "r1", name: "q1", extra: 1 },
+    ]) r("workflowQuestionKey", [question]);
+    const run = (runId: string, startedAt: string, extra: Record<string, unknown> = {}) => ({ runId, startedAt, workflow: "w", ...extra });
+    const q = (runId: string, name: string, askedAt: string) => ({ runId, name, askedAt });
+    const snapshotFull = {
+      workflows: [{ id: "w1" }],
+      runs: [run("r1", "2027-01-01T00:00:00Z"), run("r2", "2027-01-03T00:00:00Z"), run("r3", "2027-01-02T00:00:00Z")],
+      questions: [q("r1", "b", "2027-01-02T00:00:00Z"), q("r1", "a", "2027-01-02T00:00:00Z"), q("r2", "a", "2027-01-01T00:00:00Z")],
+      definition: { present: true },
+      unlisted: { runs: 1, questions: 2 },
+    };
+    const snapshotCase = { workflows: [], runs: [run("r9", "2027-01-01T00:00:00Z")], questions: [], unlisted: { runs: 0, questions: 0 } };
+    r("applyWorkflowRunsUpdate", [snapshotFull, snapshotCase]);
+    r("applyWorkflowRunsUpdate", [null, snapshotCase]);
+    r("applyWorkflowRunsUpdate", [null, { _tag: "changed", runs: [], removed: [], questions: [], closed: [] }]);
+    r("applyWorkflowRunsUpdate", [snapshotFull, { _tag: "changed", runs: [], removed: [], questions: [], closed: [] }]);
+    r("applyWorkflowRunsUpdate", [
+      snapshotFull,
+      { _tag: "changed", runs: [run("r4", "2027-01-04T00:00:00Z")], removed: ["r1"], questions: [q("r3", "x", "2027-01-02T00:00:00Z")], closed: [{ runId: "r1", name: "a" }], unlisted: { runs: 3, questions: 4 } },
+    ]);
+    r("applyWorkflowRunsUpdate", [
+      snapshotFull,
+      { _tag: "changed", runs: [run("r2", "2027-01-03T00:00:00Z", { title: "updated" })], removed: [], questions: [], closed: [] },
+    ]);
+    r("applyWorkflowRunsUpdate", [
+      snapshotFull,
+      { _tag: "changed", runs: [run("r5", "2027-01-05T00:00:00Z"), run("r6", "2027-01-05T00:00:00Z"), run("r7", "2027-01-05T00:00:00Z")], removed: ["r3"], questions: [q("r9", "z", "2027-01-01T00:00:00Z"), q("r8", "z", "2027-01-01T00:00:00Z")], closed: [] },
+    ]);
+    r("applyWorkflowRunsUpdate", [
+      { workflows: [], runs: [run("r1", "2027-01-01T00:00:00Z", { title: "old" })], questions: [] },
+      { _tag: "changed", runs: [run("r1", "2027-01-02T00:00:00Z", { title: "new" }), run("r1", "2027-01-03T00:00:00Z", { title: "newest" })], removed: ["r1"], questions: [], closed: [] },
+    ]);
+    r("applyWorkflowRunsUpdate", [
+      { workflows: [], runs: [run("r1", "2027-01-01T00:00:00Z"), run("r2", "2027-01-02T00:00:00Z")], questions: [] },
+      { _tag: "changed", runs: [run("r1", "2027-01-03T00:00:00Z")], removed: [], questions: [], closed: [] },
+    ]);
+    r("applyWorkflowRunsUpdate", [
+      snapshotFull,
+      { _tag: "changed", runs: [], removed: [], questions: [], closed: [], unlisted: null },
+    ]);
+    r("applyWorkflowRunsUpdate", [
+      { workflows: [], runs: [], questions: [], unlisted: { runs: 1, questions: 1 } },
+      { _tag: "changed", runs: [], removed: [], questions: [], closed: [] },
+    ]);
+  }
+
+  // --- milestones ---
+  {
+    const r = (args: unknown[]) => record6("milestones", "milestoneMatches", args);
+    const events: Array<Record<string, unknown>> = [
+      { type: "run.completed", isSubagentChild: false, projectId: "p1", threadId: "t1", workflow: "w1", workflowRunId: "wr1" },
+      { type: "run.completed", isSubagentChild: true, projectId: "p1", threadId: "t1", workflow: "w1", workflowRunId: "wr1" },
+      { type: "run.completed", projectId: null, threadId: null, workflow: "w1", workflowRunId: "wr1" },
+      { type: "question.asked", projectId: "p2", threadId: "t2" },
+      { type: "run.failed", isSubagentChild: true, projectId: "p2", threadId: "t2", workflow: "w2", workflowRunId: "wr2" },
+      { type: "run.started", projectId: "p1", threadId: "t1", workflowRunId: "wr1" },
+    ];
+    const filters: Array<Record<string, unknown>> = [
+      {},
+      { includeSubagentChildren: true },
+      { includeSubagentChildren: false },
+      { types: ["run.completed"] },
+      { types: ["question.asked", "run.failed"] },
+      { types: [] },
+      { projectIds: ["p1"] },
+      { projectIds: ["p2", "p3"] },
+      { projectIds: [] },
+      { threadIds: ["t1", "t2"] },
+      { threadIds: [] },
+      { workflows: ["w1"] },
+      { workflows: [] },
+      { workflowRunIds: ["wr1", "wr2"] },
+      { workflowRunIds: [] },
+      { types: ["run.completed"], projectIds: ["p1"], threadIds: ["t1"], workflows: ["w1"], workflowRunIds: ["wr1"] },
+      { includeSubagentChildren: true, types: ["run.completed", "run.failed"], workflows: ["w1", "w2"] },
+      { projectIds: ["p1"], workflows: ["w2"] },
+      { extra: true },
+    ];
+    for (const event of events) {
+      r([event]);
+      for (const filter of filters) r([event, filter]);
+    }
+  }
+
+  // --- preview ---
+  {
+    const r = (args: unknown[]) => record6("preview", "truncatePreviewTitle", args);
+    const ri = (n: number) => Array.from({ length: n }, (_, i) => String.fromCodePoint(0x1f1e6 + (i % 26))).join("");
+    for (const title of [
+      "",
+      "Hello",
+      "a".repeat(511),
+      "a".repeat(512),
+      "a".repeat(513),
+      "a".repeat(511) + "\u{1F600}",
+      "a".repeat(510) + "\u{1F600}",
+      "a".repeat(510) + "\u{1F600}b",
+      "a".repeat(509) + "\u{1F600}bc",
+      ri(1),
+      "a".repeat(510) + ri(1),
+      "a".repeat(508) + ri(2),
+      "a".repeat(508) + ri(4),
+      "a".repeat(508) + ri(2) + "b",
+      "a".repeat(509) + ri(3),
+      "a".repeat(510) + ri(3),
+      "a".repeat(506) + ri(3),
+      "a".repeat(508) + ri(1) + "b",
+      ri(2) + "a".repeat(510),
+      ri(3) + "a".repeat(508),
+      ri(256),
+      ri(257),
+      ri(258),
+      "a".repeat(500) + ri(7),
+      "a".repeat(500) + ri(8),
+    ]) r([title]);
+  }
+
+  // --- guestShare ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("guestShare", fn, args);
+    for (const id of ["abc", "", "share-1_2", "caf\u00e9", "a b"]) r("guestSessionCookieName", [id]);
+    for (const share of [
+      null,
+      { messages: [] },
+      { messages: [{ status: "pending" }, { status: "sent" }, { status: "dismissed" }] },
+      { messages: [{ status: "pending" }, { status: "pending" }] },
+      { messages: [{ status: "sent" }] },
+      { messages: [{ status: "pending" }, { status: "other" }] },
+      { guestName: null, messages: [{ status: "pending", id: "1", text: "x" }] },
+    ]) r("pendingGuestMessageCount", [share]);
+  }
+
+  // --- peerLink ---
+  {
+    const r = (args: unknown[]) => record6("peerLink", "peerLinkFailureKind", args);
+    for (const error of [
+      { reason: "unreachable" },
+      { reason: "not_a_t3_environment" },
+      { reason: "pairing_rejected" },
+      { reason: "timeout" },
+      { reason: "other" },
+      { reason: "unreachable", answeredAs: "env2" },
+      { reason: "pairing_rejected", answeredAs: "" },
+      { reason: "not_a_t3_environment", answeredAs: "x" },
+      { reason: "other", answeredAs: null },
+    ]) r([error]);
+  }
+
+  // --- environmentHttp ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("environmentHttp", fn, args);
+    for (const result of [
+      { status: "reachable", readyConnections: null, protocol: null },
+      { status: "reachable", readyConnections: null },
+      { status: "reachable", readyConnections: 0 },
+      { status: "reachable", readyConnections: 1 },
+      { status: "reachable", readyConnections: 2 },
+      { status: "reachable", readyConnections: 1, protocol: "quic" },
+      { status: "reachable", readyConnections: 2, protocol: "http2" },
+      { status: "reachable", readyConnections: 1, protocol: "" },
+      { status: "reachable", readyConnections: null, protocol: "quic" },
+      { status: "reachable", readyConnections: 1, protocol: "h2" },
+    ]) r("formatConnectReachable", [result]);
+    const sections = [
+      "the-hosts-tunnel-is-offline", "port-7844-is-blocked-on-the-host",
+      "the-tunnel-works-but-t3-code-does-not-answer", "t3-code-on-the-host-returned-an-error",
+      "the-t3-connect-address-does-not-resolve-or-answer", "this-device-cant-reach-t3-connect",
+      "sign-in-account-or-link-problems", "the-clock-is-off", "the-host-runs-an-older-t3-code",
+      "t3-connect-returned-an-error", "x",
+    ];
+    for (const section of sections) r("t3ConnectTroubleshootingUrl", [section]);
+    for (const cause of [
+      "not_linked", "connector_not_running", "connector_not_ready", "no_connector",
+      "edge_unreachable", "origin_unreachable", "unexpected_response", "dns_failed", "timeout",
+    ]) r("connectReachabilityHelpUrl", [cause]);
+  }
+
+  // --- server ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("server", fn, args);
+    const prov = (instanceId: string, extra: Record<string, unknown> = {}) => ({ instanceId, driver: "codex", checkedAt: "2027-01-01T00:00:00.000Z", ...extra });
+    const src = (id: string, checkedAt: string, accounts: unknown[]) => ({ id, checkedAt, accounts });
+    const acct = (id: string, checkedAt: string) => ({ id, label: id, usageLimits: { checkedAt } });
+    for (const snapshot of [{}, { availability: "available" }, { availability: "unavailable" }, { availability: null }, { availability: "unknown" }]) r("isProviderAvailable", [snapshot]);
+    for (const snapshot of [{}, { supportsTextGeneration: true }, { supportsTextGeneration: false }, { supportsTextGeneration: null }]) r("isProviderTextGenerationCapable", [snapshot]);
+    for (const snapshot of [{}, { investigatesCheckout: true }, { investigatesCheckout: false }, { investigatesCheckout: null }]) r("isProviderCheckoutInvestigationCapable", [snapshot]);
+    for (const snapshot of [{}, { slashCommandsPending: true }, { modelsPending: true }, { slashCommandsPending: false, modelsPending: false }, { slashCommandsPending: "true" }]) r("isProviderWorkspaceSnapshotPending", [snapshot]);
+    const baseMs = Date.parse("2027-01-01T00:00:00.000Z");
+    for (const [checkedAt, nowMs] of [
+      ["2027-01-01T00:00:00.000Z", baseMs],
+      ["2027-01-01T00:00:00.000Z", baseMs + 299999],
+      ["2027-01-01T00:00:00.000Z", baseMs + 300000],
+      ["2027-01-01T00:00:00.000Z", baseMs + 300001],
+      ["2027-01-01T00:00:00.000Z", baseMs - 1],
+      ["2027-01-01T00:00:00Z", baseMs + 1],
+      ["2027-01-01T02:00:00+02:00", baseMs + 1000],
+      ["2027-01-01T00:00:00.5Z", baseMs + 500],
+      ["2027-01-01T00:00:00.123456Z", baseMs + 123],
+      ["2026-12-31T23:55:00.000Z", baseMs],
+      ["2027-01-01", baseMs + 1],
+      ["not-a-date", baseMs],
+      ["", baseMs],
+    ] as Array<[string, number]>) {
+      r("isProviderWorkspaceSnapshotCurrent", [{ checkedAt }, nowMs]);
+    }
+    for (const config of [
+      null,
+      { environment: { platform: { machine: "linux" } } },
+      { environment: { platform: { machine: "linux" } }, settings: {} },
+      { environment: { platform: { machine: "linux" } }, settings: { environmentIcon: "desktop" } },
+      { environment: { platform: { machine: "cloud" } }, settings: { environmentIcon: null } },
+      { environment: { platform: { machine: "mac-mini" } }, settings: { environmentIcon: "" } },
+      { environment: { platform: {} } },
+      { environment: { platform: { machine: "mac-studio" } }, settings: { environmentIcon: "laptop", other: 1 }, extra: true },
+    ]) r("resolveEnvironmentMachineKind", [config]);
+    for (const file of [
+      {}, { canvas: "#fff" }, { accent: "#000" }, { canvas: "#fff", accent: "#000" },
+      { colors: {} }, { colors: { a: "#fff" } }, { colors: { a: "#fff" }, canvas: "#fff" },
+      { colors: { a: "#fff", b: "#000" } }, { variants: { light: { a: "#fff" } } },
+      { canvas: null, accent: null },
+    ]) r("environmentThemeFileHasColors", [file]);
+    const previousProviders = [
+      prov("a", { usageLimits: { checkedAt: "2027-01-01T00:00:00.000Z" }, versionAdvisory: { checkedAt: "2027-01-01T00:00:00.000Z" } }),
+      prov("b", { models: [{ id: "m1" }] }),
+      prov("c"),
+    ];
+    const nextProviders = [
+      prov("a", { usageLimits: { checkedAt: "2027-01-02T00:00:00.000Z" }, versionAdvisory: { checkedAt: "2027-01-01T00:00:00.000Z" } }),
+      prov("b", { models: [{ id: "m1" }] }),
+      prov("c"),
+    ];
+    for (const [prev, next] of [
+      [[], []],
+      [previousProviders, previousProviders],
+      [previousProviders, nextProviders],
+      [[prov("a")], [prov("b")]],
+      [[prov("a")], [prov("a"), prov("b")]],
+      [previousProviders, [previousProviders[0], prov("b", { models: [{ id: "m1" }] })]],
+      [[prov("a", { checkedAt: "t0", usageLimits: { checkedAt: "u0" }, versionAdvisory: { checkedAt: "v0" } })], [prov("a", { checkedAt: "t1", usageLimits: { checkedAt: "u1" }, versionAdvisory: { checkedAt: "v1" } })]],
+      [[prov("a", { checkedAt: "t0" }), prov("a", { checkedAt: "t1" })], [prov("a", { checkedAt: "t2" }), prov("a", { checkedAt: "t3" })]],
+      [[prov("a", { checkedAt: "t0", versionAdvisory: { checkedAt: "v0" } })], [prov("a", { checkedAt: "t0", versionAdvisory: { checkedAt: "v1" } })]],
+    ] as Array<[unknown[], unknown[]]>) r("serverProviderCheckStamps", [prev, next]);
+    const stamps = [
+      [{ instanceId: "a", checkedAt: "2027-01-02T00:00:00.000Z" }],
+      [{ instanceId: "a", checkedAt: "2027-01-02T00:00:00.000Z", usageLimitsCheckedAt: "2027-01-03T00:00:00.000Z" }],
+      [{ instanceId: "a", versionAdvisoryCheckedAt: "2027-01-04T00:00:00.000Z" }],
+      [{ instanceId: "a", checkedAt: "2027-01-01T00:00:00.000Z" }],
+      [{ instanceId: "a", usageLimitsCheckedAt: "2027-01-01T00:00:00.000Z" }],
+      [{ instanceId: "b", checkedAt: "2027-01-02T00:00:00.000Z" }],
+      [{ instanceId: "z", checkedAt: "2027-01-02T00:00:00.000Z" }],
+      [{ instanceId: "a", checkedAt: "2027-01-02T00:00:00.000Z" }, { instanceId: "a", checkedAt: "2027-01-05T00:00:00.000Z" }],
+      [{ instanceId: "a", usageLimitsCheckedAt: "2027-01-03T00:00:00.000Z", versionAdvisoryCheckedAt: "2027-01-04T00:00:00.000Z" }],
+    ];
+    for (const prev of [[], previousProviders, [prov("b", { usageLimits: null })], [prov("a")]]) {
+      for (const stampList of [[], ...stamps]) r("applyServerProviderCheckStamps", [prev, stampList]);
+    }
+    const prevForDeltas = [
+      prov("a", { models: [{ id: "m1" }], slashCommands: [{ name: "s1" }], skills: [{ name: "k1" }], other: 1 }),
+      prov("b", { models: [{ id: "m2" }], slashCommands: [], skills: [] }),
+      prov("c", { models: [{ id: "m3" }] }),
+    ];
+    for (const next of [
+      [],
+      prevForDeltas,
+      [prov("a", { models: [{ id: "m1" }], slashCommands: [{ name: "s1" }], skills: [{ name: "k1" }], other: 1 })],
+      [prov("a", { models: [{ id: "m1x" }], slashCommands: [{ name: "s1" }], skills: [{ name: "k1" }], other: 2 })],
+      [prov("a", { models: [{ id: "m1" }], slashCommands: [{ name: "s2" }], skills: [{ name: "k1" }] })],
+      [prov("a", { models: [{ id: "m1" }], slashCommands: [{ name: "s1" }], skills: [{ name: "k2" }] })],
+      [prov("d", { models: [], slashCommands: [], skills: [] })],
+      [prov("a", { other: 1 })],
+      [prov("a", { models: [{ id: "m1" }], slashCommands: [{ name: "s1" }], skills: [{ name: "k1" }], other: 1, extra: true })],
+    ]) r("serverProviderDeltas", [prevForDeltas, next]);
+    r("serverProviderDeltas", [[], [prov("x", { models: [] })]]);
+    r("serverProviderDeltas", [[prov("a", { models: [{ id: "m1", x: 1, y: 2 }] })], [prov("a", { models: [{ y: 2, x: 1, id: "m1" }] })]]);
+    const deltasList: Array<Record<string, unknown>> = [
+      { instanceId: "a", driver: "codex", models: [{ id: "m1" }], slashCommands: [], skills: [] },
+      { instanceId: "b", driver: "codex" },
+      { instanceId: "b", driver: "codex", models: [{ id: "m2" }] },
+      { instanceId: "b", driver: "codex", models: [{ id: "m2" }], slashCommands: [] },
+      { instanceId: "c", driver: "codex", slashCommands: [], skills: [] },
+      { instanceId: "d", driver: "codex", models: [], slashCommands: [], skills: [] },
+      { instanceId: "a", driver: "codex", models: null, slashCommands: [], skills: [] },
+      { instanceId: "b", driver: "codex", models: null, slashCommands: null, skills: null },
+    ];
+    for (const deltas of [
+      [],
+      [deltasList[0]],
+      [deltasList[1]],
+      [deltasList[2]],
+      [deltasList[3]],
+      [deltasList[4]],
+      [deltasList[5]],
+      [deltasList[6]],
+      [deltasList[7]],
+      deltasList,
+      [{ instanceId: "z", driver: "x", models: [], slashCommands: [], skills: [], extra: 1 }],
+    ]) r("applyServerProviderDeltas", [prevForDeltas, deltas]);
+    r("applyServerProviderDeltas", [[], [{ instanceId: "a", driver: "x", models: [{ id: "m" }], slashCommands: [], skills: [] }]]);
+    const prevSources = [
+      src("s1", "2027-01-01T00:00:00.000Z", [acct("a1", "2027-01-01T00:00:00.000Z"), acct("a2", "2027-01-01T00:00:00.000Z")]),
+      src("s2", "2027-01-01T00:00:00.000Z", [acct("b1", "2027-01-01T00:00:00.000Z")]),
+      src("s3", "2027-01-01T00:00:00.000Z", [acct("dup", "2027-01-01T00:00:00.000Z"), acct("dup", "2027-01-01T00:00:00.000Z")]),
+    ];
+    for (const next of [
+      [],
+      prevSources,
+      [src("s1", "2027-01-02T00:00:00.000Z", [acct("a1", "2027-01-01T00:00:00.000Z"), acct("a2", "2027-01-01T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+      [src("s1", "2027-01-01T00:00:00.000Z", [acct("a1", "2027-01-02T00:00:00.000Z"), acct("a2", "2027-01-01T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+      [src("s1", "2027-01-01T00:00:00.000Z", [acct("a1", "2027-01-01T00:00:00.000Z"), acct("a2", "2027-01-03T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+      [src("s1", "2027-01-01T00:00:00.000Z", [acct("a2", "2027-01-02T00:00:00.000Z"), acct("a1", "2027-01-01T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+      [src("s1", "2027-01-01T00:00:00.000Z", [acct("a1", "2027-01-02T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+      [src("s1", "2027-01-01T00:00:00.000Z", []), prevSources[1], prevSources[2]],
+      [src("s3", "2027-01-01T00:00:00.000Z", [acct("dup", "2027-01-02T00:00:00.000Z"), acct("dup", "2027-01-02T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+      [src("s2", "2027-01-01T00:00:00.000Z", [acct("b1", "2027-01-02T00:00:00.000Z")]), prevSources[0], prevSources[2]],
+      [src("s2", "2027-01-01T00:00:00.000Z", [acct(" ", "2027-01-02T00:00:00.000Z")]), prevSources[0], prevSources[2]],
+      [src("s2", "2027-01-01T00:00:00.000Z", [acct("", "2027-01-02T00:00:00.000Z")]), prevSources[0], prevSources[2]],
+      [prevSources[0], src("s2", "2027-01-02T00:00:00.000Z", [acct("b1", "2027-01-02T00:00:00.000Z")]), prevSources[2]],
+      [prevSources[0], prevSources[1], src("s3", "2027-01-01T00:00:00.000Z", [acct("dup", "2027-01-02T00:00:00.000Z")])],
+      [src("s9", "2027-01-02T00:00:00.000Z", [acct("x", "2027-01-02T00:00:00.000Z")]), prevSources[1], prevSources[2]],
+    ]) r("usageLimitSourceCheckStamps", [prevSources, next]);
+    const sourceStamps = [
+      [{ id: "s1", checkedAt: "2027-01-02T00:00:00.000Z" }],
+      [{ id: "s1", accounts: [{ index: 0, id: "a1", checkedAt: "2027-01-03T00:00:00.000Z" }] }],
+      [{ id: "s1", accounts: [{ index: 0, id: "a2", checkedAt: "2027-01-03T00:00:00.000Z" }] }],
+      [{ id: "s1", accounts: [{ index: 0, id: "unknown", checkedAt: "2027-01-03T00:00:00.000Z" }] }],
+      [{ id: "s1", accounts: [{ index: 0, id: "a1", checkedAt: "2027-01-01T00:00:00.000Z" }] }],
+      [{ id: "s1", checkedAt: "2027-01-02T00:00:00.000Z", accounts: [{ index: 0, id: "a1", checkedAt: "2027-01-03T00:00:00.000Z" }, { index: 1, id: "a2", checkedAt: "2027-01-04T00:00:00.000Z" }] }],
+      [{ id: "s1", accounts: [] }],
+      [{ id: "s1", accounts: [{ index: 0, id: "dup", checkedAt: "2027-01-03T00:00:00.000Z" }] }],
+      [{ id: "s3", accounts: [{ index: 0, id: "dup", checkedAt: "2027-01-03T00:00:00.000Z" }] }],
+      [{ id: "s2", checkedAt: "2027-01-02T00:00:00.000Z" }, { id: "s2", checkedAt: "2027-01-05T00:00:00.000Z" }],
+      [{ id: "s9", checkedAt: "2027-01-02T00:00:00.000Z" }],
+      [{ id: "s1", checkedAt: "2027-01-01T00:00:00.000Z" }],
+    ];
+    for (const prev of [[], prevSources, [src("s1", "2027-01-01T00:00:00.000Z", [acct("a1", "2027-01-01T00:00:00.000Z")])]]) {
+      for (const stampList of [[], ...sourceStamps]) r("applyUsageLimitSourceCheckStamps", [prev, stampList]);
+    }
+    const configs = [
+      { providers: [], extra: 1 },
+      { providers: [prov("a", { usageLimits: { checkedAt: "u1" }, versionAdvisory: { checkedAt: "v1" } }), prov("b")], serverTime: "2027-01-01T00:00:00.000Z", lastEventLoopStall: 5, settings: {} },
+      { providers: [prov("a")], serverTime: null },
+      { providers: [prov("a")], lastEventLoopStall: 0, environmentThemes: [], usageLimitSources: [], hostPressure: {} },
+    ];
+    for (const config of configs) r("serverConfigSnapshotUnchangedEvent", [config]);
+    for (const [cached, event] of [
+      [
+        { providers: [prov("a")], settings: {}, environmentThemes: [], usageLimitSources: [], hostPressure: {}, serverTime: "t0", lastEventLoopStall: 1, other: 2 },
+        { version: 1, type: "snapshotUnchanged", providerCheckStamps: [{ instanceId: "a", checkedAt: "t1" }], serverTime: "t1", lastEventLoopStall: 2 },
+      ],
+      [
+        { providers: [prov("a")], settings: {}, environmentThemes: [], usageLimitSources: [], hostPressure: {}, serverTime: "t0", lastEventLoopStall: 1 },
+        { version: 1, type: "snapshotUnchanged" },
+      ],
+      [
+        { providers: [prov("a", { usageLimits: { checkedAt: "u0" } })], settings: {} },
+        { version: 1, type: "snapshotUnchanged", providerCheckStamps: [] },
+      ],
+      [
+        { providers: [prov("a")], settings: {}, environmentThemes: [], usageLimitSources: [], hostPressure: {} },
+        { version: 1, type: "snapshotUnchanged", providerCheckStamps: [{ instanceId: "a", checkedAt: "t2" }], serverTime: "t2" },
+      ],
+      [
+        { providers: [], settings: {}, environmentThemes: [] },
+        { version: 1, type: "snapshotUnchanged", lastEventLoopStall: 7 },
+      ],
+    ] as Array<[Record<string, unknown>, Record<string, unknown>]>) r("expandSnapshotUnchangedConfig", [cached, event]);
+    for (const section of ["update-refused-old-service-launcher", "x", ""]) r("updatingTroubleshootingUrl", [section]);
+    const descriptorsA = [{ id: "x", choices: [{ value: "a" }] }, { id: "y", choices: [] }];
+    const descriptorsB = [{ id: "z" }];
+    const descriptorsC = [{ id: "w" }];
+    const model = (id: string, descriptors?: unknown[], extra: Record<string, unknown> = {}) => ({
+      id,
+      ...(descriptors === undefined ? {} : { capabilities: { optionDescriptors: descriptors, extraCap: true, ...extra } }),
+    });
+    const providerWithModels = (instanceId: string, models: unknown[], extra: Record<string, unknown> = {}) => ({ instanceId, driver: "codex", models, ...extra });
+    for (const providers of [
+      [],
+      [providerWithModels("a", [model("m1")])],
+      [providerWithModels("a", [model("m1", []), model("m2")])],
+      [providerWithModels("a", [model("m1", descriptorsA), model("m2", descriptorsA)])],
+      [providerWithModels("a", [model("m1", descriptorsA), model("m2", descriptorsA), model("m3", descriptorsB)])],
+      [providerWithModels("a", [model("m1", descriptorsA), model("m2", descriptorsA)]), providerWithModels("b", [model("m3", descriptorsA), model("m4", descriptorsB), model("m5", descriptorsB)])],
+      [
+        providerWithModels("a", [model("m1", descriptorsA)], {
+          workspaceSnapshots: [{ checkedAt: "t", models: [model("m2", descriptorsA), model("m3", descriptorsB)] }],
+        }),
+        providerWithModels("b", [model("m4", descriptorsB)]),
+      ],
+      [
+        providerWithModels("a", [model("m1", descriptorsA)], { workspaceSnapshots: [{ checkedAt: "t", models: [model("m2", descriptorsB)] }, { checkedAt: "t2" }] }),
+      ],
+      [providerWithModels("a", [model("m1", descriptorsC), model("m2", descriptorsC)], { extraProvider: true })],
+      [providerWithModels("a", [model("m1", descriptorsA, { other: 1 }), model("m2", descriptorsA)])],
+      [{ instanceId: "a", driver: "codex" }],
+    ] as Array<Array<Record<string, unknown>>>) {
+      r("compactProviderModelCapabilities", [providers]);
+    }
+    const compacted = M6["server.ts"].compactProviderModelCapabilities([
+      providerWithModels("a", [model("m1", descriptorsA), model("m2", descriptorsA)]),
+    ]);
+    const profiles = compacted.modelCapabilityProfiles;
+    for (const [providers, profileMap] of [
+      [[], null],
+      [[providerWithModels("a", [model("m1")])], undefined],
+      [[providerWithModels("a", [model("m1")])], profiles],
+      [compacted.providers, profiles],
+      [compacted.providers, { ...profiles, extra: descriptorsB }],
+      [compacted.providers, { ...profiles, p0: null }],
+      [
+        [providerWithModels("a", [model("m1", undefined, { optionProfileId: "p0" }), model("m2", undefined, { optionProfileId: "missing" })]), providerWithModels("b", [model("m3", descriptorsB)], { workspaceSnapshots: [{ checkedAt: "t", models: [model("m4", undefined, { optionProfileId: "p0" })] }] })],
+        profiles,
+      ],
+      [[providerWithModels("a", [model("m1", undefined, { optionProfileId: "toString" })])], profiles],
+    ] as Array<[unknown[], unknown]>) {
+      r("expandProviderModelCapabilities", [providers, profileMap]);
+    }
+  }
+
+  // --- settingsSecretValue ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("settingsSecretValue", fn, args);
+    const ref = (provider: string, reference: string, extra: Record<string, unknown> = {}) => ({ provider, reference, ...extra });
+    for (const value of [
+      ref("personal", "x"),
+      ref("personal", "x", { extra: 1 }),
+      ref(" personal ", "x"),
+      ref("personal", " x "),
+      ref("personal", "a\nb"),
+      ref("personal", "a\rb"),
+      ref("", "x"),
+      ref("-bad", "x"),
+      ref("personal", ""),
+      ref("personal", " "),
+      ref("personal", "\t"),
+      ref("personal", "a\tb"),
+      ref("personal", "x".repeat(1024)),
+      ref("personal", "x".repeat(1025)),
+      ref("a".repeat(64), "x"),
+      ref("a".repeat(65), "x"),
+      ref("1Pass", "a b"),
+      { provider: "personal" },
+      { reference: "x" },
+      { provider: "personal", reference: 5 },
+      { provider: 5, reference: "x" },
+      null, "str", 5, true, [], [ref("personal", "x")],
+    ]) r("isSecretReference", [value]);
+    for (const value of [
+      null, "str", 5, true, [], {},
+      ref("personal", "x"),
+      ref("personal", "x", { extra: 1 }),
+      { nested: ref("personal", "x") },
+      { a: { b: { c: ref("personal", "x") } } },
+      { list: [1, "x", ref("personal", "x")] },
+      { list: [1, "x", { provider: "personal" }] },
+      { provider: "personal", reference: "x", deep: { more: true } },
+      { "": ref("personal", "x") },
+    ]) r("containsSecretReference", [value]);
+    for (const value of ["literal", "", "a b", "x".repeat(10), null, ref("personal", "x"), 5, true, [], {}]) {
+      r("settingsSecretLiteral", [value]);
+    }
+    for (const [settings, slots] of [
+      [{}, [{ field: "a", value: "v1" }]],
+      [{ a: "old", b: 2 }, [{ field: "a", value: "new" }]],
+      [{ a: "old", b: 2 }, [{ field: "c", value: "new" }]],
+      [{ secrets: { one: "1", two: "2" }, other: true }, [{ field: "secrets", key: "one", value: "x" }]],
+      [{ secrets: { one: "1" } }, [{ field: "secrets", key: "two", value: "y" }]],
+      [{}, [{ field: "secrets", key: "k", value: "v" }]],
+      [{}, [{ field: "a", value: "v1" }, { field: "b", value: "v2" }]],
+      [{}, [{ field: "s", key: "a", value: "1" }, { field: "s", key: "b", value: "2" }]],
+      [{ s: { a: "0", b: "0" } }, [{ field: "s", key: "b", value: "1" }, { field: "s", key: "c", value: "2" }]],
+      [{ a: 1 }, [{ field: "a", key: "k", value: "v" }]],
+      [{ a: "x" }, [{ field: "a", key: null, value: "y" }]],
+      [{ a: { k: "1" } }, [{ field: "a", key: "k", value: "2" }]],
+    ] as Array<[Record<string, unknown>, Array<Record<string, unknown>>]>) {
+      r("withSettingsSecrets", [settings, slots]);
+    }
+  }
+
+  // --- readAloud ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("readAloud", fn, args);
+    const catalog = (fallback: boolean, models: unknown[]) => ({ defaultModel: "", apiKeyProvider: null, supportsModelSelection: false, supportsVoiceSelection: false, speedAppliedByProvider: fallback, models });
+    for (const [cat, model] of [
+      [catalog(false, []), "m1"],
+      [catalog(true, []), "m1"],
+      [catalog(false, [{ id: "m1", speedAppliedByProvider: true }]), "m1"],
+      [catalog(true, [{ id: "m1", speedAppliedByProvider: false }]), "m1"],
+      [catalog(true, [{ id: "m1" }]), "m1"],
+      [catalog(false, [{ id: "m1" }]), "m1"],
+      [catalog(false, [{ id: "m1", speedAppliedByProvider: null }]), "m1"],
+      [catalog(true, [{ id: "m2", speedAppliedByProvider: false }]), "m1"],
+      [catalog(false, [{ id: "m1", speedAppliedByProvider: true }, { id: "m2", speedAppliedByProvider: false }]), "m2"],
+      [catalog(true, [{ id: "m1", speedAppliedByProvider: true }, { id: "m1", speedAppliedByProvider: false }]), "m1"],
+    ] as Array<[unknown, string]>) r("speechSpeedAppliedByProvider", [cat, model]);
+  }
+
+  // --- browserProfile ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("browserProfile", fn, args);
+    const profiles = [
+      { id: "default", name: "Default", kind: "persistent" },
+      { id: "incognito", name: "Incognito", kind: "incognito" },
+      { id: "work", name: "Work", kind: "persistent", extra: 1 },
+    ];
+    for (const [list, id] of [
+      [profiles, "default"], [profiles, "work"], [profiles, "nope"], [profiles, undefined], [profiles, null],
+      [[], "default"],
+      [[{ id: "dup", name: "A", kind: "persistent" }, { id: "dup", name: "B", kind: "persistent" }], "dup"],
+    ] as Array<[unknown[], unknown]>) r("findBrowserProfile", [list, id]);
+    for (const id of ["default", "incognito", "Default", "custom", "", "default ", "persistent"]) r("isBuiltInBrowserProfileId", [id]);
+    for (const userProfiles of [
+      [],
+      [{ id: "work", name: "Work", kind: "persistent" }],
+      [{ id: "work", name: "Work", kind: "incognito" }],
+      [{ id: "default", name: "Mine", kind: "persistent" }],
+      [{ id: "incognito", name: "Mine", kind: "persistent" }],
+      [{ id: "work", name: "Work", kind: "persistent" }, { id: "work", name: "Work 2", kind: "persistent" }],
+      [{ id: "work", name: "Work", kind: "persistent", extra: true }, { id: "play", name: "Play", kind: "incognito", extra: 2 }],
+      [{ id: "a", name: "A" }],
+    ]) r("resolveBrowserProfiles", [userProfiles]);
+  }
+
+  // --- acpRegistry ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("acpRegistry", fn, args);
+    for (const agentId of [
+      "claude-code", "a", "1agent", "a_b.c-d", "A", "-a", "_a", "a/b", "a b", "", null, undefined,
+      "agent.with.dots", "agent--dash", "z9", "a".repeat(100),
+    ]) r("officialAcpRegistryIconUrlForAgentId", [agentId]);
+    for (const icon of [
+      "https://cdn.agentclientprotocol.com/registry/v1/latest/foo.svg",
+      "https://CDN.AgentClientProtocol.com/registry/v1/latest/Foo.SVG",
+      "https://cdn.agentclientprotocol.com:443/registry/v1/latest/foo.svg",
+      "https://cdn.agentclientprotocol.com/registry/v1/latest/foo.svg?x=1",
+      "https://cdn.agentclientprotocol.com/registry/v1/latest/foo.svg#frag",
+      "https://cdn.agentclientprotocol.com/",
+      "https://cdn.agentclientprotocol.com",
+      "http://cdn.agentclientprotocol.com/registry/v1/latest/foo.svg",
+      "https://example.com/registry/v1/latest/foo.svg",
+      "https://cdn.agentclientprotocol.com:8443/foo.svg",
+      "https://user@cdn.agentclientprotocol.com/foo.svg",
+      "https://user:pass@cdn.agentclientprotocol.com/foo.svg",
+      "not a url", "", null, undefined, "https://cdn.agentclientprotocol.com/a/../b",
+      " https://cdn.agentclientprotocol.com/x ",
+    ]) r("resolveOfficialAcpRegistryIconUrl", [icon]);
+  }
+
+  // --- orchestratorMcp ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("orchestratorMcp", fn, args);
+    for (const id of ["thread:abc", "t1", "", "caf\u00e9", "a:b:c"]) r("threadMoveMessageId", [id]);
+    for (const message of [
+      { id: "thread:import:abc:continue", linkedSender: { environmentId: "e" } },
+      { id: "thread:import:abc:continue", linkedSender: null },
+      { id: "thread:import:abc:continue" },
+      { id: "thread:import:ABC:continue", linkedSender: {} },
+      { id: "thread:import::continue", linkedSender: {} },
+      { id: "thread:import:0:continue", linkedSender: {} },
+      { id: "thread:import:abc:continue ", linkedSender: {} },
+      { id: "thread:import:abc", linkedSender: {} },
+      { id: "thread:import:g:continue", linkedSender: {} },
+      { id: "thread:import:abc:continue:extra", linkedSender: {} },
+      { id: "xthread:import:abc:continue", linkedSender: {} },
+      { id: "thread:import:0123456789abcdef:continue", linkedSender: {} },
+    ]) r("isThreadMoveMessage", [message]);
+    for (const [threadId, requestIds] of [
+      ["t1", []], ["t1", ["r1"]], ["t1", ["r1", "r2"]], ["t1", ["r1", "r2", "r3"]], ["", ["a", "b"]], ["caf\u00e9", ["q"]],
+    ]) r("orchestratorMcpQuestionBlocksSend", [threadId, requestIds]);
+    for (const input of [
+      { threadId: "t1", parentThreadId: "p1", callerIsParent: true },
+      { threadId: "t1", parentThreadId: null, callerIsParent: true },
+      { threadId: "t1", parentThreadId: "p1", callerIsParent: false },
+      { threadId: "t1", parentThreadId: null, callerIsParent: false },
+      { threadId: "t1", parentThreadId: "", callerIsParent: false },
+      { threadId: "caf\u00e9", parentThreadId: "p\u00e9", callerIsParent: false },
+    ]) r("orchestratorMcpReadOnlySubagentSend", [input]);
+    for (const thread of [
+      { lineage: { relationshipToParent: "subagent" }, creationSource: "provider" },
+      { lineage: { relationshipToParent: "subagent" }, creationSource: "user" },
+      { lineage: { relationshipToParent: "subagent" } },
+      { lineage: { relationshipToParent: "fork" }, creationSource: "provider" },
+      { lineage: {}, creationSource: "provider" },
+    ]) r("orchestratorMcpThreadReadOnly", [thread]);
+    for (const arg of [
+      { handoff: { state: "departed", environmentId: "e1", label: "Env", threadId: "t1", extra: 1 } },
+      { handoff: { state: "departed", environmentId: "e1", label: "", threadId: "t1" } },
+      { handoff: { state: "arrived", environmentId: "e1", label: "Env", threadId: "t1" } },
+      { handoff: { environmentId: "e1", label: "Env", threadId: "t1" } },
+      { handoff: null },
+      { handoff: undefined },
+      {},
+    ]) r("orchestratorMcpThreadMovedTo", [arg]);
+    for (const [delivery, promote] of [
+      ["queued", { environmentId: "e1", threadId: "t1", queuedRunId: "q1" }],
+      ["queued", { threadId: "t1", queuedRunId: "q1" }],
+      ["queued", { threadId: "t1", queuedRunId: "q1", environmentId: "e1" }],
+      ["queued", { environmentId: "e\"x", threadId: "t\n1", queuedRunId: "q\\1" }],
+      ["queued", { environmentId: "caf\u00e9", threadId: "\u{1F600}", queuedRunId: "q" }],
+      ["queued", { environmentId: "e1", threadId: "t1", queuedRunId: "q1", extra: true }],
+      ["started", { environmentId: "e1", threadId: "t1", queuedRunId: "q1" }],
+      ["steered", { threadId: "t1", queuedRunId: "q1" }],
+      ["restarted", { threadId: "t1", queuedRunId: "q1" }],
+      ["queued ", { threadId: "t1", queuedRunId: "q1" }],
+    ] as Array<[string, Record<string, unknown>]>) r("orchestratorMcpQueueSendNext", [delivery, promote]);
+    for (const run of [
+      { environmentId: "e1", threadId: "t1", runId: "r1" },
+      { threadId: "t1", runId: "r1" },
+      { threadId: "t\"1", runId: "r\n1", environmentId: "e\\1" },
+      { threadId: "caf\u00e9", runId: "\u{1F600}" },
+      { environmentId: "e1", threadId: "t1", runId: "r1", extra: 1 },
+      { threadId: "t1", runId: "r1", environmentId: null },
+    ]) r("orchestratorMcpOutsideLaunchNext", [run]);
+  }
+
+  // --- worktreeSetup ---
+  {
+    const r = (fn: string, args: unknown[]) => record6("worktreeSetup", fn, args);
+    for (const id of ["check-project", "fetch", "checkout", "submodules", "setup-script", "agent", "x", ""]) {
+      r("pendingWorktreeSetupStage", [id]);
+      r("worktreeSetupStageLabel", [id]);
+    }
+  }
+
+  writeJson("pure_functions_slice6.json", pure6Modules);
+  const slice6CaseCount = Object.values(pure6Modules).reduce((n, m) => n + m.cases.length, 0);
+  console.log(`pure_functions_slice6.json: ${Object.keys(pure6Modules).length} modules, ${slice6CaseCount} cases`);
+}
