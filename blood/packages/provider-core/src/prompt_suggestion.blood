@@ -1,0 +1,201 @@
+namespace provider_core.prompt_suggestion
+
+// Port of packages/provider-core/src/server/promptSuggestion.ts.
+
+pub const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+
+fn attachment_placeholder_opening() -> str {
+    let idx: u64 = match provider_core.support.find_sub(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT, ".", 0u64) {
+        .Some(i) => i,
+        .None => ATTACHMENT_ONLY_BOOTSTRAP_PROMPT.len,
+    }
+    provider_core.support.js_lowercase(ATTACHMENT_ONLY_BOOTSTRAP_PROMPT[0u64..idx].clone())
+}
+
+@derive(std.Show)
+pub struct PromptSuggestionSource {
+    pub app_thread: std.json.Value,
+    pub thread_id: str,
+    pub run_id: str,
+    pub message: provider_core.provider_adapter.ProviderAdapterTurnMessage,
+}
+
+// A delivered steer has its own sender and attachments, with no inline history from the opening prompt.
+pub fn prompt_suggestion_source(
+    turn: provider_core.provider_adapter.ProviderAdapterTurnInput,
+    steer: Option<provider_core.provider_adapter.ProviderAdapterTurnMessage>,
+) -> PromptSuggestionSource {
+    let message: provider_core.provider_adapter.ProviderAdapterTurnMessage = match steer {
+        .Some(s) => s.clone(),
+        .None => turn.message.clone(),
+    }
+    PromptSuggestionSource {
+        app_thread: turn.app_thread.clone(),
+        thread_id: turn.thread_id.clone(),
+        run_id: turn.run_id.clone(),
+        message,
+    }
+}
+
+// Check the current send. Tasks inherit their author's identity and imports lose the original sender.
+pub fn can_suggest_prompt(turn: provider_core.provider_adapter.ProviderAdapterTurnInput) -> bool {
+    let message = turn.message.clone()
+    if turn.resume || turn.restart_continuation_of_run_id.is_some() { return false }
+    if message.created_by != "user" { return false }
+    if message.creation_source != "web" && message.creation_source != "mobile" { return false }
+    if message.scheduled_task_id.is_some() { return false }
+    if contracts.orchestration_v2_pure.is_delegated_app_thread(turn.app_thread.clone()) { return false }
+    let compaction_input: std.json.Value = provider_core.support.obj_with([
+        ("role", provider_core.support.str_val("user".clone())),
+        ("text", provider_core.support.str_val(message.text.clone())),
+        ("attachments", provider_core.support.list_val(message.attachments.clone())),
+    ])
+    if contracts.orchestration_v2_pure.is_compaction_command_message(compaction_input) { return false }
+    true
+}
+
+/// Instruction for providers that predict the next prompt by sampling a throwaway turn.
+pub const PROMPT_SUGGESTION_INSTRUCTION: str = "Predict the human user's next message in their own words, under 20 words. Never mimic automatic notifications. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools."
+
+fn strip_ultrathink_prefix(suggestion: str) -> str {
+    // /^Ultrathink:\s*/i
+    if provider_core.support.starts_with_ci(suggestion.clone(), "ultrathink:") {
+        let rest: str = suggestion[11u64..suggestion.len].clone()
+        return provider_core.support.js_trim_start(rest)
+    }
+    suggestion.clone()
+}
+
+// Suggestions insert only text. A model can echo the placeholder from any earlier upload,
+// sometimes cut short, so match its opening rather than the whole string.
+pub fn repeats_attachment_prompt(
+    message: provider_core.provider_adapter.ProviderAdapterTurnMessage,
+    inline_context_length: u64,
+    suggestion: str,
+) -> bool {
+    let unprefixed: str = provider_core.support.js_lowercase(
+        provider_core.prompt_suggestion.strip_ultrathink_prefix(suggestion.clone()),
+    )
+    if unprefixed.starts_with(provider_core.prompt_suggestion.attachment_placeholder_opening()) {
+        return true
+    }
+    if message.attachments.len() == 0u64 { return false }
+    let tail: str = shared.text.js_slice_utf16(
+        message.text.clone(),
+        inline_context_length,
+        shared.text.utf16_len(message.text.clone()),
+    )
+    provider_core.support.js_lowercase(provider_core.support.js_trim(tail)) == provider_core.support.js_lowercase(suggestion)
+}
+
+// Models sometimes explain that they have no prediction: "Next step isn't obvious, so no
+// suggestion." Real prompts use the same words ("List errors only; no suggestions."), so match
+// only the bare phrase and the two reported endings, with no quote or colon before them.
+fn no_suggestion_explanation(text: str) -> bool {
+    let pattern: str = r##"(?i)^(?:(?:[^:"“‘`]*, so )?no suggestions?|(?:[^:"“‘`]*; )?nothing to suggest)[.!…]*\z"##
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn update_on_pull_request(text: str) -> bool {
+    let pattern: str = r"(?i)^Update on pull request #[0-9]+(?: \(|[,:])"
+    let re = try { regex.compile_pcre(pattern)? } catch { regex.Refused { .. } => return false }
+    re.is_match(text)
+}
+
+fn has_letter_or_number(text: str) -> bool {
+    let i: u64 = 0u64
+    while i < text.len {
+        let cp: u32 = shared.text.scalar_at(text, i)
+        let len: u64 = shared.text.scalar_len_at(text, i)
+        let chunk: str = text[i..i + len].clone()
+        if chunk.len > 0u64 {
+            let re = try { regex.compile_pcre(r"^[\p{L}\p{N}]$")? } catch { regex.Refused { .. } => return false }
+            if re.is_match(chunk) { return true }
+        }
+        i = i + len
+    }
+    false
+}
+
+/// The trimmed suggestion to offer after `turn`, or null when it is not worth offering.
+pub fn offerable_prompt_suggestion(
+    turn: provider_core.provider_adapter.ProviderAdapterTurnInput,
+    suggestion: str,
+) -> Option<str> {
+    let text: str = provider_core.support.js_trim(suggestion)
+    // Delegated threads have no one typing. Delegated completion wakes and PR watch updates
+    // arrive as user input, so a prediction can imitate one even after a human turn.
+    if !provider_core.prompt_suggestion.has_letter_or_number(text.clone())
+        || provider_core.prompt_suggestion.no_suggestion_explanation(text.clone())
+        || contracts.orchestration_v2_pure.is_delegated_app_thread(turn.app_thread.clone())
+        || text.starts_with("Delegated task")
+        || provider_core.prompt_suggestion.update_on_pull_request(text.clone())
+        || provider_core.prompt_suggestion.repeats_attachment_prompt(turn.message.clone(), turn.inline_context_length, text.clone()) {
+        return .None
+    }
+    .Some(text)
+}
+
+/// At most one prediction per thread: a newer turn's prediction supersedes the one it
+/// supersedes, and `cancel` withdraws it. Adapters run the actual fiber; this tracks identity.
+@derive(std.Show)
+pub struct LatestPromptSampler {
+    pub running: Vec<(str, u64)>,
+    pub next_token: u64 = 1u64,
+}
+
+pub fn LatestPromptSampler.new() -> LatestPromptSampler {
+    LatestPromptSampler { running: [], next_token: 1u64 }
+}
+
+/// Starts a sample for `thread_id`, superseding any previous one. Returns the token.
+pub fn LatestPromptSampler.begin(mut this: LatestPromptSampler, thread_id: str) -> u64 {
+    let token: u64 = this.next_token
+    this.next_token = this.next_token + 1u64
+    let out: Vec<(str, u64)> = []
+    for i in 0..this.running.len() {
+        if this.running[i].0 != thread_id { out.push((this.running[i].0.clone(), this.running[i].1)) }
+    }
+    out.push((thread_id.clone(), token))
+    this.running = out
+    token
+}
+
+/// Cancels the running prediction for `thread_id` (new turn needs no prediction).
+pub fn LatestPromptSampler.cancel(mut this: LatestPromptSampler, thread_id: str) -> bool {
+    let out: Vec<(str, u64)> = []
+    let removed: bool = false
+    for i in 0..this.running.len() {
+        if this.running[i].0 == thread_id {
+            removed = true
+        } else {
+            out.push((this.running[i].0.clone(), this.running[i].1))
+        }
+    }
+    this.running = out
+    removed
+}
+
+/// Clears the thread's token when its sample finishes; stale tokens leave the newer sample.
+pub fn LatestPromptSampler.finish(mut this: LatestPromptSampler, thread_id: str, token: u64) -> bool {
+    let out: Vec<(str, u64)> = []
+    let removed: bool = false
+    for i in 0..this.running.len() {
+        if this.running[i].0 == thread_id && this.running[i].1 == token {
+            removed = true
+        } else {
+            out.push((this.running[i].0.clone(), this.running[i].1))
+        }
+    }
+    this.running = out
+    removed
+}
+
+/// `causeErrorTag`: only the tag is logged, never provider error text.
+pub fn cause_error_tag(cause: std.json.Value) -> str {
+    match provider_core.support.get_str(cause, "_tag") {
+        .Some(tag) => tag,
+        .None => "Empty".clone(),
+    }
+}

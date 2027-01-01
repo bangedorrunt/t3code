@@ -1,0 +1,152 @@
+namespace provider_testing.replay_transcript
+
+// Port of packages/provider-testing/src/replayTranscript.ts (pure materialization and NDJSON
+// decoding; Effect/Schema error channels become an explicit result value).
+
+pub const REPLAY_TRANSCRIPT_WORKSPACE_PLACEHOLDER: str = "<workspace>"
+
+pub fn materialize_workspace_placeholder(value: std.json.Value, workspace: str) -> std.json.Value {
+    match value.clone() {
+        .Str { value: text } => {
+            if text == REPLAY_TRANSCRIPT_WORKSPACE_PLACEHOLDER {
+                provider_core.support.str_val(workspace.clone())
+            } else {
+                value
+            }
+        },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(materialize_workspace_placeholder(items[i].clone(), workspace.clone()))
+            }
+            provider_core.support.list_val(move out)
+        },
+        .Object { keys, values } => {
+            let out: std.json.Value = provider_core.support.empty_obj()
+            let n: u64 = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..n {
+                out = provider_core.support.set_key(
+                    out,
+                    keys[i].clone(),
+                    materialize_workspace_placeholder(values[i].clone(), workspace.clone()),
+                )
+            }
+            out
+        },
+        _ => value,
+    }
+}
+
+pub fn materialize_replay_transcript_workspace(transcript: std.json.Value, workspace: str) -> std.json.Value {
+    let entries: Vec<std.json.Value> = provider_core.support.get_list(transcript.clone(), "entries")
+    let out: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        let entry: std.json.Value = entries[i].clone()
+        let entry_type: str = provider_core.support.get_str(entry.clone(), "type") ?? "".clone()
+        if entry_type == "expect_outbound" {
+            let frame: std.json.Value = provider_core.support.get(entry.clone(), "frame") ?? std.json.Value.Null
+            out.push(provider_core.support.set_key(
+                entry,
+                "frame",
+                materialize_workspace_placeholder(frame, workspace.clone()),
+            ))
+        } else {
+            out.push(entry)
+        }
+    }
+    provider_core.support.set_key(transcript, "entries", provider_core.support.list_val(move out))
+}
+
+pub enum ReplayDecodeError {
+    LineParse { line_number: i64, line: str },
+    MissingHeader,
+    Empty,
+}
+
+pub fn ReplayDecodeError.message(e: ReplayDecodeError) -> str {
+    match e {
+        .LineParse { line_number, .. } => "Failed to parse provider replay NDJSON line ${line_number}.".clone(),
+        .MissingHeader => "Provider replay NDJSON requires a transcript_start header or fallback transcript metadata.".clone(),
+        .Empty => "Provider replay NDJSON did not contain any records.".clone(),
+    }
+}
+
+pub struct ReplayDecodeResult {
+    pub transcript: Option<std.json.Value> = Option.None,
+    pub error: Option<ReplayDecodeError> = Option.None,
+}
+
+fn line_result(line: str, line_number: i64) -> ReplayDecodeResult {
+    ReplayDecodeResult {
+        transcript: .None,
+        error: .Some(.LineParse { line_number: line_number, line: line.clone() }),
+    }
+}
+
+fn header_metadata(header: std.json.Value) -> std.json.Value {
+    let out: std.json.Value = provider_core.support.empty_obj()
+    let obj: Option<contracts.json_value.Obj> = contracts.json_value.Obj.from_value(header.clone())
+    match obj {
+        .Some(o) => {
+            for i in 0..o.keys.len() {
+                if o.keys[i] != "type" {
+                    out = provider_core.support.set_key(out, o.keys[i].clone(), o.values[i].clone())
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn decode_provider_replay_ndjson(input: str, fallback_metadata: Option<std.json.Value>) -> ReplayDecodeResult {
+    let lines: Vec<str> = []
+    let line_numbers: Vec<i64> = []
+    let raw_lines: Vec<str> = shared.text.split_str(input, "\n")
+    for i in 0..raw_lines.len() {
+        let raw: str = raw_lines[i].clone()
+        let trimmed_cr: str = if raw.ends_with("\r") { raw[0u64..raw.len - 1u64].clone() } else { raw.clone() }
+        let trimmed: str = provider_core.support.js_trim(trimmed_cr)
+        if trimmed.len > 0u64 {
+            lines.push(trimmed)
+            line_numbers.push(i.to_i64() + 1i64)
+        }
+    }
+    if lines.len() == 0u64 {
+        return ReplayDecodeResult { transcript: .None, error: .Some(.Empty) }
+    }
+    let first_line: str = lines[0].clone()
+    let first_number: i64 = line_numbers[0]
+    let first_parsed: std.json.Value = std.json.Value.parse(first_line.clone()) ?? std.json.Value.Null
+    if !provider_core.support.is_object(first_parsed.clone()) {
+        return line_result(first_line, first_number)
+    }
+    let first_type: str = provider_core.support.get_str(first_parsed.clone(), "type") ?? "".clone()
+    let metadata: Option<std.json.Value> = if first_type == "transcript_start" {
+        .Some(header_metadata(first_parsed.clone()))
+    } else {
+        fallback_metadata.clone()
+    }
+    let base: std.json.Value = match metadata {
+        .None => return ReplayDecodeResult { transcript: .None, error: .Some(.MissingHeader) },
+        .Some(m) => m,
+    }
+    let entries: Vec<std.json.Value> = []
+    if first_type != "transcript_start" {
+        entries.push(first_parsed.clone())
+    }
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let number: i64 = line_numbers[i]
+        let parsed: std.json.Value = std.json.Value.parse(line.clone()) ?? std.json.Value.Null
+        if !provider_core.support.is_object(parsed.clone()) {
+            return line_result(line, number)
+        }
+        if (provider_core.support.get_str(parsed.clone(), "type") ?? "".clone()) == "transcript_start" {
+            return line_result(line, number)
+        }
+        entries.push(parsed)
+    }
+    let transcript: std.json.Value = provider_core.support.set_key(base, "entries", provider_core.support.list_val(move entries))
+    ReplayDecodeResult { transcript: .Some(transcript), error: .None }
+}
