@@ -91,11 +91,14 @@ repo-root `parity/` golden corpus.
 | `src/keybindings.ts` | `src/keybindings.blood` + registry | `max_when_expression_depth` (64), `max_script_id_length` (24), `max_keybindings_count` (256), `thread_jump_keybinding_commands`, `model_picker_jump_keybinding_commands`, `static_keybinding_commands` (99), `constants_json`, schema descriptors |
 | `src/managedPolicy.ts` | `src/managedPolicy.blood` + registry | All 11 pure functions (`managed_updates_message`, `managed_nightly_denied_message`, `is_managed_setting_path`, `managed_policy_denied_message`, `managed_runtime_mode_ceiling_message`, `managed_runtime_mode_denial`, `clamp_managed_runtime_mode`, `managed_capability_denial`, `allows_preview_tunnel`, `is_managed_driver_allowed`, `managed_updates_denial`), schema descriptors minus `telemetry` fields |
 | `src/clientRpcPermissions.ts` | `src/clientRpcPermissions.blood` + registry | 78-entry guarded wire-method → scope table (`guarded_scope`, `guarded_scopes_json`, `guarded_scope_methods`, `guarded_scope_count`), `stripped_methods` (3 telemetry methods omitted from the table), `client_rpc_required_scopes` (special cases for `git.preparePullRequestThread`, `git.runStackedAction`, `peerLinks.pairLink`, `guestShare.create`, `server.checkSecretSource`), schema descriptors |
-| Effect Schema ASTs for the tier-2 modules + RPC roots | `src/schema_registry.blood` (generated) + `src/schema_runtime.blood` | **1564** descriptors: 457 kept target schemas (256 from slices 1–2 + 201 `orchestrationV2` exports) + 3 extra roots (`git.GitPreparePullRequestThreadInput`, `git.GitRunStackedActionInput`, `peerLink.PeerLinkLinkPairingInput`) + 641 RPC payload/success/error roots (400 named + 241 inline synthetic) + external closure schemas; the 20 stripped telemetry schemas are absent. `schema_runtime` is a generic JSON-level codec interpreter (`decode_named`, `encode_named`, `decode`, `encode`, `same_json_value`, `json_equal`, `js_trim`, `parse_date_time_utc`, `matches_pattern`, `utf16_len`, `descriptor_struct_fields`) with `CodecError` reasons, structs, records (incl. `max_props`), tuples, `Never`, Option JSON codec (`{_tag:"Some",value}` / `{_tag:"None"}`), arrays, unions, optional/default transforms, and the custom transforms used by the ported modules (model selection, provider env vars, chat attachments, read-aloud mapping, legacy writing style, binary-path fallback, hidden thread tags, duration-from-millis, sparse settings envelopes, defects, `DeviceHostSplit`, plus orchestration-v2 compact-shell wire, record id table, forward-compatible union arrays, projected turn-item arrays, unknown thread stream events, legacy background work icons, unknown kind union fallbacks). Slice 4 adds string checks `IsoWithOffset`/`WebhookDedupeTemplate`/`Uuid`, array check `ProviderAttachmentLimits`, object checks `TurnDiffRange`/`TerminalWriteAbortPair`/`CompactServerConfig`, and 19 string patterns (`ImageFileExtension`, `HexColor`, `ThemeId`, `HtmlPreviewColor`, `GitMergeBase`, `NpmSpec`, `TimeHmOptionalHourZero`, `WebhookPathExpression`, `WebhookPathPrefix`, `CssVarName`, `CsvItem`, `Sha256Hex`, `AcpAgentId`, `ErrorTag`, `AssetApiPath`, `AttachmentUploadPath`, `LocalOAuthCallback`, `HttpsNoSpace`, `OaiAppClientId`) |
+| Effect Schema ASTs for the tier-2 modules + slice-5 domain modules + RPC roots | `src/schema_registry.blood` (generated) + `src/schema_runtime.blood` | **2216** descriptors (5.1 MB / 11,345 lines): **1934** kept target schemas (457 from slices 1–4 + 1477 from the 68 slice-5 modules) + 3 extra roots (`git.GitPreparePullRequestThreadInput`, `git.GitRunStackedActionInput`, `peerLink.PeerLinkLinkPairingInput`) + 641 RPC payload/success/error roots (400 named + 241 inline synthetic) + external closure schemas; the 20 stripped telemetry schemas are absent. `schema_runtime` is a generic JSON-level codec interpreter (`decode_named`, `encode_named`, `decode`, `encode`, `same_json_value`, `json_equal`, `js_trim`, `parse_date_time_utc`, `matches_pattern`, `utf16_len`, `descriptor_struct_fields`) with `CodecError` reasons, structs, records (incl. `max_props`), tuples, `Never`, Option JSON codec (`{_tag:"Some",value}` / `{_tag:"None"}`), arrays, unions, optional/default transforms, and the custom transforms used by the ported modules (model selection, provider env vars, chat attachments, read-aloud mapping, legacy writing style, binary-path fallback, hidden thread tags, duration-from-millis, sparse settings envelopes, defects, `DeviceHostSplit`, plus orchestration-v2 compact-shell wire, record id table, forward-compatible union arrays, projected turn-item arrays, unknown thread stream events, legacy background work icons, unknown kind union fallbacks). Slice 4 adds string checks `IsoWithOffset`/`WebhookDedupeTemplate`/`Uuid`, array check `ProviderAttachmentLimits`, object checks `TurnDiffRange`/`TerminalWriteAbortPair`/`CompactServerConfig`, and 19 string patterns (`ImageFileExtension`, `HexColor`, `ThemeId`, `HtmlPreviewColor`, `GitMergeBase`, `NpmSpec`, `TimeHmOptionalHourZero`, `WebhookPathExpression`, `WebhookPathPrefix`, `CssVarName`, `CsvItem`, `Sha256Hex`, `AcpAgentId`, `ErrorTag`, `AssetApiPath`, `AttachmentUploadPath`, `LocalOAuthCallback`, `HttpsNoSpace`, `OaiAppClientId`). Slice 5 adds string checks `Trimmed`/`NonEmpty`/`SingleLineName`/`PairedSurrogates`/`HttpUrlValid`/`UuidV4` (and UTC year bounds in `IsoWithOffset`), patterns `HexDash`/`Hex16`/`SecretFieldName`/`HostRequestId`/`CloudSpeechApiKey`, array checks `UniqueContextIds`/`UniqueFieldNames`, object checks `PreviewOpenTabReuse`/`PreviewExactlyOneUrlTarget`/`PreviewResizeMode`/`PreviewSinglePointerTarget`/`PreviewExactlyOneSelectorLocator`/`PreviewAtMostOneSelectorLocator`/`PreviewScrollTarget`/`PreviewWaitForCondition`/`RelayDeviceRegistration`/`ThreadMetadataRenameTitle`, and transforms `ClampMax`/`FromJsonString`/`RecordToSelections`/`SpeechBenchmark`/`SpeechBenchmarkTier`/`DropOptional`/`BoundedJson`/`Uint8Array` plus `FcArray` source-array `max_len`/`serialized_limit` params |
 
-Slices 1–4 cover 18 of the 115 TS files in `packages/contracts/src` (the remaining ~97 files are other
-contract schema modules and `*.test.ts` specs); slice 4 completes `rpc.ts` beyond its method table by
-generating payload/success/error descriptors for every parity `Rpc.make`. Type-level TS machinery
+Slices 1–5 cover **80 of the 115** TS files in `packages/contracts/src` (90 non-test files; the 10
+remaining non-test modules are `agentFeedback.ts` (telemetry-stripped), `assistantCitations.ts`,
+`remoteAccess.ts`, `resourceTelemetry.ts`, `providerPolicy.ts`, and the hand-ported
+`baseSchemas.ts`/`canonicalDigest.ts`/`orchestrationV2IdTable.ts`/`orchestrationV2ShellWire.ts`/`rpc.ts`);
+slice 4 completes `rpc.ts` beyond its method table by generating payload/success/error descriptors
+for every parity `Rpc.make`. Type-level TS machinery
 (`ShellWirePolicy`/`ShellFieldPolicy` exhaustiveness, `ForwardCompatible*` generic schema types,
 `Schema.brand` type branding) is replaced by typed Blood enums/structs plus JSON-level
 validators/descriptors.
@@ -143,6 +146,26 @@ pure exports and are covered by schema descriptors/vectors only.
 - **Telemetry pure symbols**: telemetry-tier/agent-feedback/observability functions and constants
   are stripped rather than ported.
 
+### Slice 5 domain schema modules
+
+Slice 5 adds **68** contract modules and **1477** kept schema descriptors (80 target modules total,
+1934 kept target schemas, 14 target-module stripped schemas, 1948 exported target schemas in the
+parity catalog). Coverage in this slice is **schema descriptors and wire vectors only**; exported
+pure functions/constants in these modules (e.g. `server` 24, `terminal` 13, `composerContext` 14,
+`guestShare` 18, `relay` 24, `settingsSecretValue` 7 helpers) are not standalone Blood ports yet.
+`settingsSecretValue`'s 3 schemas are covered; its helpers remain under the slice-2 note above.
+
+| Domain | Modules (kept schemas) |
+| --- | --- |
+| Projects, git, filesystem, terminal, review | `applicationEvent`:9, `project`:47, `projectClone`:9, `git`:41, `filesystem`:8, `vcs`:22, `terminal`:27, `sourceControl`:33, `issue`:61, `pullRequest`:107, `pullRequestReviewGuide`:7, `review`:11, `workspaceFolders`:19, `worktreeMcp`:6, `worktreeSetup`:9, `t3ProjectFile`:2 |
+| Models, agents, threads, schedules | `model`:12, `modelSelection`:1, `agentSessions`:11, `agentTools`:21, `assets`:25, `chatAttachment`:15, `checkpointDiff`:9, `composerContext`:22, `composerContextClipboard`:1, `device`:54, `editor`:15, `scheduledTask`:29, `workflow`:33, `threadMetadataMcp`:3, `threadPullRequest`:9, `threadSearch`:5, `threadTags`:2, `threadTitle`:4, `secretReference`:4, `secretRequest`:5, `usageLimitSourceId`:1, `milestones`:6, `background`:10, `wrapped`:4, `homeWidget`:19, `settingsSecretValue`:3, `readAloud`:18, `providerSetup`:20, `orchestratorMcp`:69, `orchestrationDispatch`:1, `orchestrationProject`:1, `mcpApps`:9, `acpRegistry`:33 |
+| Preview, browser, desktop | `preview`:35, `previewAutomation`:68, `previewCapture`:1, `browserImport`:8, `browserProfile`:4, `desktopAppActivation`:6, `desktopBootstrap`:1, `desktopBrowser`:2, `ipc`:97 |
+| Sharing, relay, speech, server | `guestShare`:9, `guestStream`:3, `peerLink`:22, `relay`:121, `relayClient`:5, `relayHostRequests`:17, `environmentHttp`:28, `environmentConnectHttp`:6, `speech`:41, `server`:111 |
+
+The 14 target-module stripped schemas are 3 `settings` schemas (slice 2), 1 `relay` schema
+(`RelayMobileTelemetrySignal`), and 10 `server` schemas (crash reporting / OTLP / telemetry tier).
+The 6 `agentFeedback` schemas stay excluded as additional stripped roots.
+
 ### Slice 4 RPC definitions
 
 `rpc_definitions.blood` covers every parity `Rpc.make` in `rpc.ts`: payload, success, and error
@@ -162,7 +185,7 @@ tests: definitions/golden parity and vector decode/encode/roundtrip/invalid reje
 
 All fixtures are generated from the real TS implementation by
 `packages/contracts/fixtures/generate.mts`, which imports
-`packages/contracts/fixtures/generate_schemas.mts` for slices 2–4 (Node 26 runs `.mts` directly;
+`packages/contracts/fixtures/generate_schemas.mts` for slices 2–5 (Node 26 runs `.mts` directly;
 `npx tsx` also works). `generate_schemas.mts` can also be run on its own:
 
 ```sh
@@ -173,7 +196,7 @@ node blood/packages/contracts/fixtures/generate.mts
 
 The scripts import the actual TS contracts (`baseSchemas.ts`, `canonicalDigest.ts`,
 `orchestrationV2IdTable.ts`, `orchestrationV2ShellWire.ts`, `rpc.ts` incl. its `Rpc.make`
-definitions and `WsRpcGroup` schemas, `orchestrationV2.ts`, and the 12 target modules with their
+definitions and `WsRpcGroup` schemas, `orchestrationV2.ts`, and all 80 target modules with their
 real Effect Schema ASTs) and write:
 
 | File | Contents |
@@ -183,15 +206,15 @@ real Effect Schema ASTs) and write:
 | `orchestration_v2_id_table.json` | 6 encode/decode/roundtrip cases (top-level, keyed, no-records, merged/repeated ids, empty) + 1 out-of-range invalid case |
 | `orchestration_v2_shell_wire.json` | Policy tables + 20 shell wire cases (HTTP snapshot full/minimal/flags/PRs/empty/archived, archived snapshot, thread family, older-settled page, 6 stream item kinds) |
 | `orchestration_v2_schema_id_table.json` | 3 TS-generated `withRecordIdTable` encode/decode/roundtrip cases (`OrchestrationV2ThreadBoundedSnapshot`, `OrchestrationV2ThreadHistoryPage` with unknown turn item dropped, `OrchestrationV2ThreadStreamItem` snapshot); each emits a non-empty `ids` table and decodes back to the plain canonical value. |
-| `orchestration_v2_parity.json` | Orchestration-v2 catalog parity fixture: counts (60 public command variants/types, 27 internal command types, 26 domain-event variants / 50 types, 18 projection fields, 201 orchestrationV2 exports, 88 related exports, 9 key JSON schemas), 201 export names, 9 JSON schema field/variant summaries, command/event/projection listings, and stripped markers (4 stripped WS methods, 3 stripped schemas, `feedback_request` variant fields, ledger strip summary). |
+| `orchestration_v2_parity.json` | Orchestration-v2 catalog parity fixture: counts (60 public command variants/types, 27 internal command types, 26 domain-event variants / 50 types, 18 projection fields, 201 orchestrationV2 exports, 88 related exports, 9 key JSON schemas), 201 export names, 9 JSON schema field/variant summaries, command/event/projection listings, and stripped markers (4 stripped WS methods, 14 stripped schemas, `feedback_request` variant fields, ledger strip summary). |
 | `method_tables.json` | Exact key/variant/wire rows for the 258 kept `WS_METHODS`, the 4 `strippedWsMethods` (with reason), all 23 `ORCHESTRATION_V2_WS_METHODS`, and counts (incl. `upstreamWsMethods: 262`) |
-| `schema_vectors.json` | 518 valid vectors (456 synthesized one per kept target schema + 27 parity canonical cases + 35 curated orchestration/base cases; the one synth miss, `OrchestrationV2LimitRecoveryUpdate`, is covered by curated `auto-resume`/`snooze` valid vectors and a `no-auto-resume-or-snooze` invalid vector) with `schema`, `name`, `input`, `decoded`, `encoded`, `roundtrip` JSON strings; 35 invalid inputs with schema/name/input/note. Every valid vector decodes, encodes, and re-decodes byte-for-byte in Blood; every invalid input is rejected. |
-| `schema_parity.json` | Parity cross-check: catalog counts (457 target schemas, 3 stripped schemas, 460 exported target schemas), 457 target entries, 3 stripped entries, mixed-field entries, 4 stripped WS method names; 28 canonical cases (27 roundtrip + 1 encode-mode compact-shell wire with upstream `expectedEncoded`), 13 invalid cases, 7 `sessionGrantsScope` function vectors, 53 skipped out-of-scope case ids. |
+| `schema_vectors.json` | **2043** valid vectors (1916 synthesized + 60 parity canonical + 67 curated; the 18 synth misses are covered by curated vectors, and every one of the 1934 kept target schemas has at least one valid vector) with `schema`, `name`, `input`, `decoded`, `encoded`, `roundtrip` JSON strings; **115** invalid inputs (49 parity + 66 curated) with schema/name/input/note. Every valid vector decodes, encodes, and re-decodes byte-for-byte in Blood; every invalid input is rejected. |
+| `schema_parity.json` | Parity cross-check: catalog counts (1934 target schemas, 14 stripped schemas, 1948 exported target schemas), 1934 target entries, 14 stripped entries, 11 mixed-field entries, 4 stripped WS method names; 62 canonical cases (60 roundtrip + 2 encode-mode compact-shell wire cases with upstream `expectedEncoded`), 49 invalid cases, 1 `skippedInvalidCases` golden-drift entry (`rpc.vcsCreateWorktree.rejects-git-hooks-path`), 7 `sessionGrantsScope` function vectors, 19 skipped out-of-scope case ids. |
 | `rpc_methods.json` | RPC definition fixture: counts (281 definitions, 258 `wsMethods`, 23 `orchestrationV2Methods`, 35 streaming, 4 stripped, 285 upstream methods, 641 descriptor roots = 400 named + 241 inline), golden cross-check (`namesMatch`/`refsMatch`/`streamMatch`/`strippedMatch` true; 1 known fingerprint mismatch, `server.getWrappedHistory` success), 281 `methods` (key/method/rpc/table/stream + payload/success/error ref, inline flag, descriptor), 281 `goldenMethods`, 4 `stripped` + 4 `goldenStripped` (reason/goldenReason/stream). |
 | `rpc_vectors.json` | RPC payload/success/error vectors: 653 valid (641 synthesized one per descriptor root + 12 curated: `DeviceHostSplit` merge, Option `None`, `terminal.write` abort-empty-data, ISO offset `runAt`, webhook dedupe/filter, MCP app document UUID, 48-color theme, theme invalid-key drop, 16 credentials, 128 env vars, turn range, scratch target) + 666 invalid (641 wrong-type one per root + 25 curated: bad `DeviceHostSplit` easHost, Option `Some` missing value, abort pairing, ISO bad day/no offset, webhook bad dedupe/filter path/list value, MCP app bad variant/not UUID, 49-color theme/bad color, 17 credentials, 129 env vars, 101 attachments/image bytes, inverted turn range, cwd not-string/blank/missing, unknown error tag, bad target tag, empty config); 0 skipped. Every valid vector has literal `input`/`decoded`/`encoded`/`roundtrip` strings and every invalid input is rejected. |
 | `pure_functions.json` | 11 modules, 905 cases + constants. Structure per module: `{constants: {...}, cases: [{fn, args, expected}]}`. `orchestrationV2` adds 305 cases covering its 23 pure helpers and 10 constants. |
 
-`generate_schemas.mts` also regenerates `src/schema_registry.blood` (**1564** names / **1564**
+`generate_schemas.mts` also regenerates `src/schema_registry.blood` (**2216** names / **2216**
 descriptor functions), `src/rpc_definitions.blood`, and the RPC fixtures from the real Effect Schema
 ASTs and `rpc.ts` `Rpc.make` calls, so schema changes are picked up by re-running the generator.
 Both generators are deterministic: running `node
@@ -229,9 +252,11 @@ and port drift.
   `canonicalize_json(parse(expectedEncoded))`; the literal decoded/encoded bytes are also checked
   against the fixture. Encode-mode cases (`OrchestrationV2ShellHttpSnapshot` compact wire) call
   `encode_named` directly and compare both literal bytes and canonical JSON against the golden
-  wire. The parity catalog test asserts all 457 kept descriptors exist, all 3 stripped descriptors
-  are absent, every catalog mixed field is absent from its descriptor, and the four manually
-  stripped `ServerSettingsUpdateResult` fields are absent.
+  wire. The parity catalog test asserts all 1934 kept descriptors exist, all 14 stripped descriptors
+  are absent, every one of the 11 catalog mixed fields is absent from its descriptor, and the four
+  manually stripped `ServerSettingsUpdateResult` fields are absent. The invalid cross-check also
+  asserts the one recorded golden-drift entry (`rpc.vcsCreateWorktree.rejects-git-hooks-path` in
+  `skippedInvalidCases`) so it cannot grow silently.
 - **Orchestration-v2 parity** cross-checks descriptor variant counts against the golden catalog
   (60 command variants, 26 event variants, 18 projection fields, 9 JSON schemas) and compares
   `DomainEventJson` variant type sets (same 50 types; catalog literal order differs for two
@@ -359,42 +384,47 @@ Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into
   `ServerSetTelemetryTierInput`, `TelemetryLockedError`, `ServerObservability` OTLP fields),
   `ServerReportClientErrorInput` (crash reports), and the agent-feedback preview/trace fields in
   `orchestrationV2.ts`.
-- **Slice 2 schema strip**: the generator skips three whole settings schemas —
-  `settings.AgentFeedbackMode`, `settings.ObservabilitySettings`, `settings.TelemetryTier` — and
-  strips mixed fields recorded in `schema_parity.json.catalog.mixedFields` (8 schemas):
+- **Slice 2/5 schema strip**: `STRIPPED_SCHEMA_NAMES` excludes 14 target-module schemas:
+  `settings.AgentFeedbackMode`, `settings.ObservabilitySettings`, `settings.TelemetryTier`,
+  `relay.RelayMobileTelemetrySignal`, and 10 `server` schemas (`ClientErrorSource`,
+  `OtlpEndpointCheckInput`, `OtlpEndpointCheckResult`, `OtlpEndpointSource`, `OtlpSignal`,
+  `ServerReportClientErrorInput`, `ServerSetTelemetryTierInput`, `ServerTelemetryStatus`,
+  `TelemetryLockSource`, `TelemetryLockedError`). Mixed fields recorded in
+  `schema_parity.json.catalog.mixedFields` (11 schemas) are stripped from descriptors:
+  `desktopBootstrap.DesktopBackendBootstrap` (5 telemetry fields),
   `environment.ExecutionEnvironmentCapabilities` (`otlpEndpointCheck`, `agentFeedback`,
   `telemetryTiers`), `managedPolicy.ManagedPolicyLimits` / `ManagedPolicySummaryLimits`
-  (`telemetry`), `settings.ClientServerSettingsPatch` (`agentFeedback`, `observability`),
+  (`telemetry`), `server.ServerConfigSettingsUpdatedPayload` (`telemetry`,
+  `relayTracingAllowed`), `server.ServerObservability` (14 OTLP/relay/telemetry fields),
+  `settings.ClientServerSettingsPatch` (`agentFeedback`, `observability`),
   `settings.ClientSettingsSchema` (`telemetryTier`, `telemetryTierUpdatedAt`),
   `settings.ServerSettings` / `ServerSettingsFullWire` / `ServerSettingsPatch` (`agentFeedback`,
   `telemetryTier`, `telemetryTierUpdatedAt`, `observability`). `settings.ServerSettingsUpdateResult`
   is additionally stripped by hand for the same four fields (it is a custom sparse-envelope
-  transform and is not listed in the upstream catalog's mixed-field map).
+  transform and is not listed in the upstream catalog's mixed-field map). The 6 `agentFeedback`
+  schemas are excluded as additional stripped roots, for 20 stripped schemas total.
 - **Slice 2 pure/table strip**: no telemetry-tier/agent-feedback/observability pure functions or
   constants are ported; `clientRpcPermissions.CLIENT_GUARDED_RPC_SCOPES` omits the 3 stripped
   wire methods (`server.checkOtlpEndpoint`, `server.setTelemetryTier`,
   `agentFeedback.answerRequest`), records them in `strippedTable`, and the Blood test asserts
   they are absent from the guarded table and listed in `stripped_methods()`.
-- **Slice 4 RPC/schema strip**: `rpc_definitions.blood` omits the 4 telemetry RPC methods from
+- **Slice 4/5 RPC/schema strip**: `rpc_definitions.blood` omits the 4 telemetry RPC methods from
   `RPC_DEFINITIONS` and lists them in `STRIPPED_RPC_METHODS` with reasons; the generator fails if
   a kept RPC root references a stripped schema or the strip list names an unknown method. The
-  generator also excludes 17 additional whole schemas from registry closure (20 stripped schemas
-  total): `agentFeedback.AgentFeedbackAnswerInput`, `AgentFeedbackKind`, `AgentFeedbackPreview`,
-  `AgentFeedbackRequestError`, `AgentFeedbackRequestStatus`, `AgentFeedbackTrace`,
-  `relay.RelayMobileTelemetrySignal`, and `server.ClientErrorSource`, `OtlpEndpointCheckInput`,
-  `OtlpEndpointCheckResult`, `OtlpEndpointSource`, `OtlpSignal`, `ServerReportClientErrorInput`,
-  `ServerSetTelemetryTierInput`, `ServerTelemetryStatus`, `TelemetryLockSource`,
-  `TelemetryLockedError`. Mixed-field additions: `desktopBootstrap.DesktopBackendBootstrap`
-  (`otlpTracesUrl`, `otlpMetricsUrl`, `otlpLogsUrl`, `desktopTelemetryFd`,
-  `desktopTelemetryControlFd`), `resourceTelemetry.ShellEnvironmentPatch` (`DO_NOT_TRACK`,
-  `T3CODE_TELEMETRY_ENABLED`, `T3CODE_TELEMETRY_TIER`),
+  generator excludes the 14 target-module stripped schemas above plus the 6 `agentFeedback`
+  schemas (`AgentFeedbackAnswerInput`, `AgentFeedbackKind`, `AgentFeedbackPreview`,
+  `AgentFeedbackRequestError`, `AgentFeedbackRequestStatus`, `AgentFeedbackTrace`) from registry
+  closure (20 stripped schemas total). Mixed-field additions (beyond the slice-2 list):
+  `desktopBootstrap.DesktopBackendBootstrap` (`otlpTracesUrl`, `otlpMetricsUrl`, `otlpLogsUrl`,
+  `desktopTelemetryFd`, `desktopTelemetryControlFd`),
   `server.ServerConfigSettingsUpdatedPayload` (`telemetry`, `relayTracingAllowed`), and
   `server.ServerObservability` (14 OTLP/relay/telemetry fields). Nested `STRIPPED_PATHS`:
   `server.ServerConfigStreamSettingsPatchedEvent.payload.{telemetry,relayTracingAllowed}` and
   `server.CompactServerConfig.settings.{agentFeedback,telemetryTier,telemetryTierUpdatedAt,observability}`.
   The generator's fixture model strip is AST-guided across nested named schemas and these paths,
   and the RPC tests assert stripped methods/fields are absent from definitions, descriptors, and
-  vectors.
+  vectors. `orchestration_v2_parity.json.stripped.schemaStripped` now lists all 14 stripped schema
+  names and its test asserts that count.
 
 **Kept** (not stripped): local-only diagnostics — `server.getTraceDiagnostics`,
 `server.getProcessDiagnostics`, `server.getHostResources`, `server.getProcessResourceHistory`,
@@ -523,9 +553,56 @@ with `provide { std.sys.Host }`.
   UTF-8 scalars and append non-ASCII chunks with `std.text.push(mut out, slice.clone())`; the
   emoji `/goal` objective case caught this in both `contracts.orchestration_v2_pure` and the
   `orchestration_v2` parity unit.
-- The Effect Schema synthesizer cannot synthesize `OrchestrationV2LimitRecoveryUpdate` because
-  its custom check requires `autoResume` or `snooze`; curated `auto-resume`/`snooze` valid vectors
-  and a `no-auto-resume-or-snooze` invalid vector cover it instead (456/457 synthesized).
+- The Effect Schema synthesizer cannot satisfy custom object/filter checks or a few string
+  refinements: slice 5 has **18** synth failures (1916/1934 synthesized): the 7 preview-automation
+  target checks, `RelayDeviceRegistrationRequest`, `RelayMintKeyReadinessRequest` (minLength 2),
+  `CompactServerConfig` / `ServerConfigStreamCompactSnapshotEvent` (require `settings` or
+  `sparseSettings`), `ThreadMetadataMcpUpdateInput` (rename/title pairing),
+  `ResponseContextRecord` (citation range), the 3 `ipc` `Uint8Array` schemas (synth emits null
+  instead of base64), the two UUID-v4 `ipc` notification schemas (synth emits nil UUID), and
+  `OrchestrationV2LimitRecoveryUpdate` (already covered by curated `auto-resume`/`snooze`). All 18
+  are covered by curated valid vectors so every kept target schema has at least one vector.
+  `CompactServerConfig` inputs include the two stripped telemetry booleans
+  (`otlpTracesEnabled`, `otlpMetricsEnabled`) only because upstream TS still requires them on
+  decode; Blood descriptors and fixture `decoded`/`encoded`/`roundtrip` models strip them.
+- The parity invalid golden `rpc.vcsCreateWorktree.rejects-git-hooks-path` names
+  `VcsCreateWorktreeInput`, but the upstream test exercised the inline RPC payload
+  `{...VcsCreateWorktreeInput.fields, path: Schema.Null}` (`rpc.ts`), which is not an exported
+  target schema; `git.VcsCreateWorktreeInput` accepts that input. The generator records it in
+  `schema_parity.json.skippedInvalidCases` (1 entry) instead of emitting a failing vector, and the
+  parity test asserts that drift list so it cannot grow silently. `parity/` is untouched.
+- `Schema.Uint8Array` is a `Declaration` whose `annotations.representation.id` is
+  `effect/schema/Uint8Array` *and* which also carries `toCodecJson`; the generator must check the
+  representation id before the generic JSON-codec declaration fallback. Its JSON codec is standard
+  padded base64 (`A-Za-z0-9+/`, `=` padding, length multiple of 4, CR/LF ignored anywhere, spaces
+  and tabs rejected, lenient trailing bits), and its decoded model is an object keyed `"0"`,
+  `"1"`, … with byte numbers (empty bytes → `{}`).
+- Effect `isUUID()` accepts nil/max UUIDs and versions 1–8 with variant 8/9/a/b, while
+  `isUUID(4)` accepts only version 4 (nil/max rejected); slice 5 adds `STR_CHECK.UuidV4` for
+  `ipc.DesktopThreadNotification*` and keeps generic `Uuid` for `assets.mcpAppDocumentId`.
+- `BoundedJson` checks `JSON.stringify(payload).length <= 64000` (UTF-16 code units) and runs on
+  both decode and encode; Blood uses `utf16_len(std.json.encode(v))`.
+- `FcArray` (ForwardCompatibleArray) source-array checks (`isMaxLength`, serialized-length filter)
+  live on the source array link, not the target array; the generator captures them in the
+  transform param (`max_len`, `min_len`, `serialized_limit`) and Blood applies them before dropping
+  undecodable items on decode and to the encoded array on encode, then applies target array checks
+  (`UniqueContextIds`).
+- Schema transform descriptors store `[target, source]` (the AST itself is the target, `link.to`
+  is the source): `ClampMax` decodes source → clamps → target and encodes target → source;
+  `FromJsonString` parses/stringifies; `RecordToSelections` maps record entries to
+  `{id,value}` selections (target array decode trims ids) and back with `Obj.set` (last value wins,
+  first key position); `SpeechBenchmark` normalizes scalar/object `secondsPer30s` and always
+  encodes scalar `secondsPer30s` plus `cpuSecondsPer30s` when `cpu` is present;
+  `SpeechBenchmarkTier` fills a missing tier from `acceleration`/`gpuDevices` and keeps an explicit
+  tier; `DropOptional` rejects present values on decode and omits the field on encode.
+- `IsoWithOffset` now also enforces that the parsed UTC instant stays in years 0000–9999
+  (`scheduledTask.runAt` `9999-12-31T23:30-01:00` rolls into year 10000 and is rejected).
+- Blood's JSON parser cannot preserve a lone UTF-16 surrogate escape (`"\ud800"` normalizes to
+  U+FFFD in a UTF-8 `str`), so the TS-only invalid lone-surrogate vector for
+  `ThreadMetadataMcpUpdateInput.clientRequestId` is not included; a valid paired-surrogate vector
+  (`"a😀b"`) covers the `PairedSurrogates` acceptance path.
+- Blood string literals interpolate `$name`; the generator's string-literal helper escapes `$` as
+  `$$` so the `t3ProjectFile` schema's `$schema` field name survives in `schema_registry.blood`.
 - Streaming RPCs in `rpc.ts` wrap success/error in `RpcSchema.StreamSchema` and leave
   `errorSchema` as `Never`; the generator unwraps `successSchema.success` / `successSchema.error`
   for the actual descriptors and vectors. Golden fingerprints were captured at `bb2a0d1`; all 281
