@@ -1,0 +1,316 @@
+/// Connection supervisor state machine (port of `connection/supervisor.ts` backoff ladder,
+/// liveness heartbeat and phase transitions) plus URL/ack-window helpers. Pure module.
+namespace client_runtime.connection
+
+pub const RETRY_BASE_DELAY_MS: u64 = 1_000u64
+pub const RETRY_MAX_DELAY_MS: u64 = 300_000u64
+pub const BACKOFF_RESET_AFTER_MS: u64 = 30_000u64
+pub const SESSION_LOSS_RETRY_DELAY_MS: u64 = 250u64
+pub const APPROVAL_PENDING_RETRY_DELAY_MS: u64 = 4_000u64
+pub const APPROVAL_PENDING_FAST_RETRIES: u64 = 150u64
+pub const PING_INTERVAL_MS: u64 = 5_000u64
+pub const PING_TIMEOUT_MS: u64 = 15_000u64
+pub const DEFAULT_ACK_WINDOW: u64 = 4u64
+pub const MAX_ACK_WINDOW: u64 = 4u64
+
+@derive(Eq, Show, Copy)
+pub enum Phase {
+    Available,
+    Connecting,
+    Connected,
+    Backoff,
+    Stopped,
+}
+
+pub struct SupervisorConfig {
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub reset_after_ms: u64,
+    pub ping_interval_ms: u64,
+    pub ping_timeout_ms: u64,
+}
+
+pub fn SupervisorConfig.default() -> SupervisorConfig {
+    SupervisorConfig {
+        base_delay_ms: RETRY_BASE_DELAY_MS,
+        max_delay_ms: RETRY_MAX_DELAY_MS,
+        reset_after_ms: BACKOFF_RESET_AFTER_MS,
+        ping_interval_ms: PING_INTERVAL_MS,
+        ping_timeout_ms: PING_TIMEOUT_MS,
+    }
+}
+
+pub struct RetryPlan {
+    pub retry: bool,
+    pub delay_ms: u64,
+    pub retry_at_ms: u64,
+    pub ladder_index: u64,
+}
+
+pub struct TickResult {
+    pub should_connect: bool,
+    pub send_ping: bool,
+    pub ping_timeout: bool,
+    pub generation: u64,
+}
+
+pub struct ConnectionSupervisor {
+    pub config: SupervisorConfig,
+    pub desired: bool,
+    pub phase: Phase,
+    pub generation: u64,
+    pub failure_count: u64,
+    pub backoff_failures: u64,
+    pub approval_waits: u64,
+    pub connected_since_ms: Option<u64>,
+    pub retry_at_ms: Option<u64>,
+    pub last_delay_ms: Option<u64>,
+    pub last_inbound_ms: Option<u64>,
+    pub ping_sent_at_ms: Option<u64>,
+}
+
+pub fn ConnectionSupervisor.new(config: SupervisorConfig) -> ConnectionSupervisor {
+    ConnectionSupervisor {
+        config: config.clone(),
+        desired: false,
+        phase: Phase.Available,
+        generation: 0u64,
+        failure_count: 0u64,
+        backoff_failures: 0u64,
+        approval_waits: 0u64,
+        connected_since_ms: Option.None,
+        retry_at_ms: Option.None,
+        last_delay_ms: Option.None,
+        last_inbound_ms: Option.None,
+        ping_sent_at_ms: Option.None,
+    }
+}
+
+/// `round(ceiling / 2 + (ceiling / 2) * random)` where
+/// `ceiling = min(max_delay, base_delay * 2^(ladder_index + 1))`.
+pub fn retry_delay_ms(config: SupervisorConfig, ladder_index: u64, random: f64) -> u64 {
+    let ceiling: u64 = config.base_delay_ms
+    let step: u64 = 0u64
+    let target: u64 = ladder_index + 1u64
+    while step < target && ceiling < config.max_delay_ms {
+        if ceiling > config.max_delay_ms / 2u64 {
+            ceiling = config.max_delay_ms
+            break
+        }
+        ceiling *= 2u64
+        step += 1u64
+    }
+    if ceiling > config.max_delay_ms { ceiling = config.max_delay_ms }
+    let r: f64 = if random < 0.0f64 { 0.0f64 } else if random > 0.999999f64 { 0.999999f64 } else { random }
+    let half: f64 = (ceiling / 2u64).to_f64()
+    let raw: f64 = half + half * r
+    let rounded: u64 = (raw + 0.5f64).to_u64()
+    if rounded < ceiling / 2u64 { ceiling / 2u64 } else if rounded > ceiling { ceiling } else { rounded }
+}
+
+/// First loss of a live session retries almost at once: `round(250 * (0.5 + random / 2))`.
+pub fn first_loss_delay_ms(random: f64) -> u64 {
+    let r: f64 = if random < 0.0f64 { 0.0f64 } else if random > 0.999999f64 { 0.999999f64 } else { random }
+    let raw: f64 = SESSION_LOSS_RETRY_DELAY_MS.to_f64() * (0.5f64 + r / 2.0f64)
+    let rounded: u64 = (raw + 0.5f64).to_u64()
+    if rounded < SESSION_LOSS_RETRY_DELAY_MS / 2u64 { SESSION_LOSS_RETRY_DELAY_MS / 2u64 } else if rounded > SESSION_LOSS_RETRY_DELAY_MS { SESSION_LOSS_RETRY_DELAY_MS } else { rounded }
+}
+
+/// Requests a connection attempt; returns true when the caller should dial now.
+pub fn ConnectionSupervisor.connect(mut s: ConnectionSupervisor, now_ms: u64) -> bool {
+    if s.desired && (s.phase is Phase.Connecting || s.phase is Phase.Connected) { return false }
+    s.desired = true
+    s.phase = Phase.Connecting
+    s.generation += 1u64
+    s.retry_at_ms = Option.None
+    s.connected_since_ms = Option.None
+    s.last_inbound_ms = Option.Some(now_ms)
+    s.ping_sent_at_ms = Option.None
+    true
+}
+
+/// Requests disconnect; returns true when a socket was open or connecting.
+pub fn ConnectionSupervisor.disconnect(mut s: ConnectionSupervisor) -> bool {
+    let had_socket: bool = s.phase is Phase.Connected || s.phase is Phase.Connecting
+    s.desired = false
+    s.phase = Phase.Available
+    s.retry_at_ms = Option.None
+    s.connected_since_ms = Option.None
+    s.last_inbound_ms = Option.None
+    s.ping_sent_at_ms = Option.None
+    had_socket
+}
+
+/// Explicit retry: dials immediately from Available or Backoff without resetting the ladder.
+pub fn ConnectionSupervisor.retry_now(mut s: ConnectionSupervisor, now_ms: u64) -> bool {
+    if s.phase is Phase.Connecting || s.phase is Phase.Connected { return false }
+    s.desired = true
+    s.phase = Phase.Connecting
+    s.generation += 1u64
+    s.retry_at_ms = Option.None
+    s.connected_since_ms = Option.None
+    s.last_inbound_ms = Option.Some(now_ms)
+    s.ping_sent_at_ms = Option.None
+    true
+}
+
+/// Marks the current attempt connected; returns true when still desired.
+pub fn ConnectionSupervisor.on_attempt_succeeded(mut s: ConnectionSupervisor, now_ms: u64) -> bool {
+    if !s.desired {
+        s.phase = Phase.Available
+        return false
+    }
+    s.phase = Phase.Connected
+    s.connected_since_ms = Option.Some(now_ms)
+    s.failure_count = 0u64
+    s.approval_waits = 0u64
+    s.retry_at_ms = Option.None
+    s.ping_sent_at_ms = Option.None
+    s.last_inbound_ms = Option.Some(now_ms)
+    true
+}
+
+/// Records a failed attempt and computes the next backoff delay.
+pub fn ConnectionSupervisor.on_attempt_failed(mut s: ConnectionSupervisor, now_ms: u64, reason: str, established: bool, random: f64) -> RetryPlan {
+    if !s.desired {
+        s.phase = Phase.Available
+        return RetryPlan { retry: false, delay_ms: 0u64, retry_at_ms: 0u64, ladder_index: 0u64 }
+    }
+    let first_loss: bool = established && s.failure_count == 0u64
+    s.failure_count += 1u64
+    let approval_reason: bool = reason == "approval-pending"
+    if approval_reason { s.approval_waits += 1u64 }
+    let awaiting_approval: bool = approval_reason && s.approval_waits <= APPROVAL_PENDING_FAST_RETRIES
+    if !awaiting_approval { s.backoff_failures += 1u64 }
+    let ladder_index: u64 = if s.backoff_failures == 0u64 { 0u64 } else { s.backoff_failures - 1u64 }
+    let delay: u64 = if awaiting_approval {
+        APPROVAL_PENDING_RETRY_DELAY_MS
+    } else if first_loss {
+        first_loss_delay_ms(random)
+    } else if approval_reason {
+        let exp: u64 = retry_delay_ms(s.config, ladder_index, random)
+        if exp > APPROVAL_PENDING_RETRY_DELAY_MS { exp } else { APPROVAL_PENDING_RETRY_DELAY_MS }
+    } else {
+        retry_delay_ms(s.config, ladder_index, random)
+    }
+    s.phase = Phase.Backoff
+    s.connected_since_ms = Option.None
+    s.ping_sent_at_ms = Option.None
+    s.last_inbound_ms = Option.None
+    let retry_at: u64 = now_ms + delay
+    s.retry_at_ms = Option.Some(retry_at)
+    s.last_delay_ms = Option.Some(delay)
+    RetryPlan { retry: true, delay_ms: delay, retry_at_ms: retry_at, ladder_index }
+}
+
+/// Records the loss of an established connection (involuntary close): first loss backs off
+/// ~125–250ms with jitter, then the ladder climbs on repeated failures.
+pub fn ConnectionSupervisor.on_connection_lost(mut s: ConnectionSupervisor, now_ms: u64, reason: str, random: f64) -> RetryPlan {
+    let was_connected: bool = s.phase is Phase.Connected
+    if !was_connected && (s.phase is Phase.Backoff) {
+        return RetryPlan { retry: s.desired, delay_ms: 0u64, retry_at_ms: s.retry_at_ms ?? 0u64, ladder_index: if s.backoff_failures == 0u64 { 0u64 } else { s.backoff_failures - 1u64 } }
+    }
+    ConnectionSupervisor.on_attempt_failed(mut s, now_ms, reason, true, random)
+}
+
+/// Advances timers: reconnects due backoffs, resets the ladder after a stable connection, and
+/// drives idle-only pings with a ping-timeout liveness deadline.
+pub fn ConnectionSupervisor.tick(mut s: ConnectionSupervisor, now_ms: u64, random: f64) -> TickResult {
+    if s.phase is Phase.Backoff {
+        match s.retry_at_ms {
+            .Some(at) => if now_ms >= at {
+                s.phase = Phase.Connecting
+                s.generation += 1u64
+                s.retry_at_ms = Option.None
+                s.connected_since_ms = Option.None
+                s.last_inbound_ms = Option.Some(now_ms)
+                s.ping_sent_at_ms = Option.None
+                return TickResult { should_connect: true, send_ping: false, ping_timeout: false, generation: s.generation }
+            },
+            .None => (),
+        }
+        return TickResult { should_connect: false, send_ping: false, ping_timeout: false, generation: s.generation }
+    }
+    if s.phase is Phase.Connected {
+        match s.connected_since_ms {
+            .Some(since) => if now_ms >= since + s.config.reset_after_ms { s.backoff_failures = 0u64 },
+            .None => (),
+        }
+        if s.config.ping_interval_ms == 0u64 || s.config.ping_timeout_ms == 0u64 {
+            return TickResult { should_connect: false, send_ping: false, ping_timeout: false, generation: s.generation }
+        }
+        match s.ping_sent_at_ms {
+            .Some(sent) => if now_ms >= sent + s.config.ping_timeout_ms {
+                return TickResult { should_connect: false, send_ping: false, ping_timeout: true, generation: s.generation }
+            },
+            .None => match s.last_inbound_ms {
+                .Some(last) => if now_ms >= last + s.config.ping_interval_ms {
+                    s.ping_sent_at_ms = Option.Some(now_ms)
+                    return TickResult { should_connect: false, send_ping: true, ping_timeout: false, generation: s.generation }
+                },
+                .None => (),
+            },
+        }
+    }
+    TickResult { should_connect: false, send_ping: false, ping_timeout: false, generation: s.generation }
+}
+
+/// Any inbound frame counts as liveness and clears an outstanding ping.
+pub fn ConnectionSupervisor.on_frame_received(mut s: ConnectionSupervisor, now_ms: u64) {
+    if s.phase is Phase.Connected {
+        s.last_inbound_ms = Option.Some(now_ms)
+        s.ping_sent_at_ms = Option.None
+    }
+}
+
+pub fn ConnectionSupervisor.on_pong(mut s: ConnectionSupervisor, now_ms: u64) {
+    ConnectionSupervisor.on_frame_received(mut s, now_ms)
+}
+
+pub fn ConnectionSupervisor.phase(s: ConnectionSupervisor) -> Phase {
+    s.phase
+}
+
+pub fn ConnectionSupervisor.generation(s: ConnectionSupervisor) -> u64 {
+    s.generation
+}
+
+pub fn ConnectionSupervisor.retry_at_ms(s: ConnectionSupervisor) -> Option<u64> {
+    s.retry_at_ms
+}
+
+pub fn ConnectionSupervisor.backoff_failures(s: ConnectionSupervisor) -> u64 {
+    s.backoff_failures
+}
+
+pub fn ConnectionSupervisor.failure_count(s: ConnectionSupervisor) -> u64 {
+    s.failure_count
+}
+
+pub fn clamp_ack_window(window: u64) -> u64 {
+    if window < 1u64 { 1u64 } else if window > MAX_ACK_WINDOW { MAX_ACK_WINDOW } else { window }
+}
+
+/// Port of `parseSocketAckWindow`: default 1, clamp 1..=4, invalid/missing → 1.
+pub fn parse_ack_window(value: Option<str>) -> u64 {
+    match value {
+        .None => 1u64,
+        .Some(text) => {
+            let trimmed: str = text.trim()
+            if trimmed.len() == 0u64 { return 1u64 }
+            let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(trimmed)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => clamp_ack_window(n),
+                .None => 1u64,
+            }
+        },
+    }
+}
+
+/// Builds the ws RPC URL with `orchestrationProtocol=2` and the clamped `ackWindow` query
+/// parameter (matching t3code's socket URL parameters).
+pub fn build_ws_url(base: str, ack_window: u64) -> str {
+    let w: u64 = clamp_ack_window(ack_window)
+    let sep: str = if base.contains("?") { "&" } else { "?" }
+    "${base}${sep}orchestrationProtocol=2&ackWindow=${w}"
+}

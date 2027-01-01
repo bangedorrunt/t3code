@@ -1,0 +1,125 @@
+/// Outbox policy + queue tests (state/threadOutbox.ts, errors/transport.ts).
+namespace client_runtime.outbox
+
+priv fn jv(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null }
+}
+
+test "thread_outbox_retry_delay_ms exponential capped at 16s" {
+    assert thread_outbox_retry_delay_ms(0u64) == 1_000u64
+    assert thread_outbox_retry_delay_ms(1u64) == 1_000u64
+    assert thread_outbox_retry_delay_ms(2u64) == 2_000u64
+    assert thread_outbox_retry_delay_ms(3u64) == 4_000u64
+    assert thread_outbox_retry_delay_ms(4u64) == 8_000u64
+    assert thread_outbox_retry_delay_ms(5u64) == 16_000u64
+    assert thread_outbox_retry_delay_ms(6u64) == 16_000u64
+    assert thread_outbox_retry_delay_ms(50u64) == 16_000u64
+}
+
+test "resolve_thread_outbox_delivery_action matrix" {
+    // Creations: remove when thread exists; send only when connected and shell is live.
+    assert resolve_thread_outbox_delivery_action(true, true, "stale", false, Option.None) is DeliveryAction.Remove
+    assert resolve_thread_outbox_delivery_action(true, false, "live", true, Option.None) is DeliveryAction.Send
+    assert resolve_thread_outbox_delivery_action(true, false, "stale", true, Option.None) is DeliveryAction.Wait
+    assert resolve_thread_outbox_delivery_action(true, false, "live", false, Option.None) is DeliveryAction.Wait
+    // Non-creations missing from the shell: remove only on a live settled shell.
+    assert resolve_thread_outbox_delivery_action(false, false, "live", true, Option.None) is DeliveryAction.Remove
+    assert resolve_thread_outbox_delivery_action(false, false, "live", true, Option.Some("settled")) is DeliveryAction.Remove
+    assert resolve_thread_outbox_delivery_action(false, false, "live", true, Option.Some("partial")) is DeliveryAction.Wait
+    assert resolve_thread_outbox_delivery_action(false, false, "stale", true, Option.None) is DeliveryAction.Wait
+    // Existing thread: send when connected, otherwise wait.
+    assert resolve_thread_outbox_delivery_action(false, true, "live", true, Option.None) is DeliveryAction.Send
+    assert resolve_thread_outbox_delivery_action(false, true, "live", false, Option.None) is DeliveryAction.Wait
+}
+
+test "should_retry_thread_outbox_delivery classifies typed and transport errors" {
+    assert !should_retry_thread_outbox_delivery(jv("{\"_tag\":\"OrchestrationDispatchCommandError\",\"message\":\"bad\"}"))
+    assert !should_retry_thread_outbox_delivery(jv("{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"denied\"}"))
+    assert should_retry_thread_outbox_delivery(jv("{\"_tag\":\"ConnectionTransientError\",\"message\":\"x\"}"))
+    assert should_retry_thread_outbox_delivery(jv("{\"_tag\":\"RpcClientError\",\"message\":\"x\"}"))
+    assert should_retry_thread_outbox_delivery(jv("{\"_tag\":\"EnvironmentRpcUnavailableError\",\"message\":\"x\"}"))
+    assert should_retry_thread_outbox_delivery(jv("{\"_tag\":\"EnvironmentNotRegisteredError\",\"message\":\"x\"}"))
+    assert should_retry_thread_outbox_delivery(jv("{\"_tag\":\"AttachmentUploadError\",\"cause\":{\"_tag\":\"RpcClientError\",\"message\":\"x\"}}"))
+    assert !should_retry_thread_outbox_delivery(jv("{\"_tag\":\"AttachmentUploadError\",\"cause\":{\"_tag\":\"EnvironmentAuthorizationError\"}}"))
+    // Unknown tags fall back to transport message classification.
+    assert should_retry_thread_outbox_delivery(jv("{\"_tag\":\"Weird\",\"message\":\"Socket is not connected\"}"))
+    assert !should_retry_thread_outbox_delivery(jv("{\"_tag\":\"Weird\",\"message\":\"validation failed\"}"))
+    assert !should_retry_thread_outbox_delivery(std.json.Value.Null)
+}
+
+test "is_transport_connection_message ports errors/transport.ts patterns" {
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("The operation couldn't be completed. Socket is not connected"))
+    let hint: str = client_runtime.errors.NETWORK_BLOCKING_HINT
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("Relay environment disconnected. ${hint}"))
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("Relay environment stopped responding. ${hint}"))
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("Relay environment could not establish a WebSocket connection. ${hint}"))
+    assert !client_runtime.errors.is_transport_connection_message(Option.Some("Your ChatGPT connection expired or was disconnected. Sign in again."))
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("ping timeout"))
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("SocketOpenError: dial failed"))
+    assert client_runtime.errors.is_transport_connection_message(Option.Some("Host stopped responding for 15s. ${client_runtime.errors.UNRESPONSIVE_HOST_HINT}"))
+    assert !client_runtime.errors.is_transport_connection_message(Option.Some(""))
+    assert !client_runtime.errors.is_transport_connection_message(Option.None)
+    assert client_runtime.errors.sanitize_thread_error_message(Option.Some("SocketCloseError")) is .None
+    assert client_runtime.errors.sanitize_thread_error_message(Option.Some("bad request")) == Option.Some("bad request")
+}
+
+test "outbox queue enqueue due ack retry and non-retryable removal" {
+    let o: Outbox = Outbox.new()
+    assert Outbox.enqueue(mut o, "d1", "t1", false, jv("{\"text\":\"hi\"}"))
+    assert !Outbox.enqueue(mut o, "d1", "t1", false, jv("{\"text\":\"dup\"}"))
+    assert Outbox.enqueue(mut o, "d2", "t1", true, jv("{\"text\":\"create\"}"))
+    assert Outbox.enqueue(mut o, "d3", "t2", false, jv("{}"))
+    assert Outbox.len(o) == 3u64
+    assert Outbox.pending_for(o, "t1").len() == 2u64
+    assert Outbox.due_entries(o, 0u64).len() == 3u64
+    // Retryable failure schedules exponential backoff and hides until due.
+    let f1: FailOutcome = Outbox.fail(mut o, "d1", true, 1_000u64)
+    assert f1 is FailOutcome.RetryScheduled { delay_ms: 1_000u64, next_retry_ms: 2_000u64 }
+    assert Outbox.get(o, "d1") is .Some(OutboxEntry { attempts: 1u64, status: OutboxStatus.Retrying, .. })
+    assert Outbox.due_entries(o, 1_999u64).len() == 2u64
+    assert Outbox.due_entries(o, 2_000u64).len() == 3u64
+    let f2: FailOutcome = Outbox.fail(mut o, "d1", true, 2_000u64)
+    assert f2 is FailOutcome.RetryScheduled { delay_ms: 2_000u64, next_retry_ms: 4_000u64 }
+    // Non-retryable failure removes the entry (payload invalidated).
+    assert Outbox.fail(mut o, "d2", false, 2_100u64) is FailOutcome.Removed
+    assert Outbox.get(o, "d2") is .None
+    // Ack removes an entry.
+    assert Outbox.ack(mut o, "d3")
+    assert !Outbox.ack(mut o, "d3")
+    assert Outbox.len(o) == 1u64
+    assert Outbox.remove_thread(mut o, "t1") == 1u64
+    assert Outbox.len(o) == 0u64
+}
+
+test "outbox plan_thread sends only the head and removes already-existing creations" {
+    let o: Outbox = Outbox.new()
+    let _ = Outbox.enqueue(mut o, "c1", "t1", true, jv("{}"))
+    let _ = Outbox.enqueue(mut o, "m1", "t1", false, jv("{}"))
+    let plan: Vec<PlannedDelivery> = Outbox.plan_thread(o, "t1", false, "live", true, Option.None)
+    assert plan.len() == 2u64
+    assert plan[0].action is DeliveryAction.Send
+    assert plan[1].action is DeliveryAction.Wait
+    // Creation already exists on the server -> head removed; next entry waits.
+    let plan2: Vec<PlannedDelivery> = Outbox.plan_thread(o, "t1", true, "live", true, Option.None)
+    assert plan2[0].action is DeliveryAction.Remove
+    assert plan2[1].action is DeliveryAction.Wait
+}
+
+test "pending_thread_creation_shell builds the optimistic shell" {
+    let input: std.json.Value = jv("{\"environmentId\":\"env-1\",\"threadId\":\"th-1\",\"createdAt\":\"2026-04-10T00:00:00.000Z\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-a\"},\"creation\":{\"projectId\":\"p1\",\"branch\":\"dev\",\"workspaceMode\":\"worktree\",\"worktreePath\":\"/tmp/wt\"}}")
+    let shell: std.json.Value = pending_thread_creation_shell(input, "New thread")
+    assert (contracts.json_value.get_str(shell.clone(), "id") ?? "") == "th-1"
+    assert (contracts.json_value.get_str(shell.clone(), "title") ?? "") == "New thread"
+    assert (contracts.json_value.get_str(shell.clone(), "status") ?? "") == "preparing"
+    assert (contracts.json_value.get_str(shell.clone(), "runtimeMode") ?? "") == "full-access"
+    assert (contracts.json_value.get_str(shell.clone(), "interactionMode") ?? "") == "default"
+    assert (contracts.json_value.get_str(shell.clone(), "projectId") ?? "") == "p1"
+    assert contracts.json_value.get(shell.clone(), "worktreePath") is .Some(std.json.Value.Null)
+    assert contracts.json_value.get(shell.clone(), "branchPullRequest") is .Some(std.json.Value.Null)
+    assert contracts.json_value.get(shell.clone(), "lineage") is .Some(std.json.Value.Object { .. })
+    let local_input: std.json.Value = jv("{\"environmentId\":\"env-1\",\"threadId\":\"th-2\",\"createdAt\":\"2026-04-10T00:00:00.000Z\",\"modelSelection\":{\"instanceId\":\"codex\"},\"runtimeMode\":\"read-only\",\"interactionMode\":\"plan\",\"creation\":{\"projectId\":\"p1\",\"branch\":null,\"workspaceMode\":\"local\",\"worktreePath\":\"/repo\"}}")
+    let local: std.json.Value = pending_thread_creation_shell(local_input, "Local")
+    assert (contracts.json_value.get_str(local.clone(), "runtimeMode") ?? "") == "read-only"
+    assert (contracts.json_value.get_str(local.clone(), "interactionMode") ?? "") == "plan"
+    assert (contracts.json_value.get_str(local.clone(), "worktreePath") ?? "") == "/repo"
+}

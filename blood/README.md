@@ -22,6 +22,9 @@ blood/
       package.blood            Package { name: "ws", deps: contracts, http, tls }
       src/                     session.blood, rpc.blood, live.blood, main.blood + session_tests.blood, live_tests.blood
       interop/                 node_ws_interop.mjs (Node 26 WebSocket interop + 10k benchmark)
+    client-runtime/            Client runtime core (C0 slice 3): state, query cache, selectors, subscription multiplexer, outbox/command queue, RPC client bridge, connection supervisor
+      package.blood            Package { name: "client_runtime", deps: contracts, http, tls; test_deps: ws }
+      src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
     shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
       package.blood            Package { name: "shared", deps: contracts, md, html, regex }
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
@@ -587,6 +590,110 @@ req/s). The Blood `WsConn` soak test also passed 10,000 echo round trips (4 clie
   encoding, extended-length header offset, control-frame constraints, Close code validity).
   Random client masks in the Node interop harness caught this: masked bytes can themselves be
   valid UTF-8, which made an invalid payload intermittently report `1002` instead of `1007`.
+
+## Client runtime core (`packages/client-runtime`, C0 slice 3)
+
+Blood-native state primitives, typed Effect RPC client bridge over the parity
+`contracts.rpc_definitions` method table (281 methods, 4 telemetry-stripped methods rejected),
+and a WebSocket connection supervisor tested live against the `ws` demo server. Pure modules
+have no host capabilities; only the live transport and demo client touch `http.WsConn` / sockets.
+
+| Blood source | Contents |
+| --- | --- |
+| `src/state.blood` | `Store<T>` (`Shared<Mutex<StoreState<T>>>` with value + monotonic revision), JSON helpers `json_get`/`json_snapshot`, structural equality `same_data`/`same_data_ignoring`, and VCS status revision digests `working_tree_status_revision`/`branch_changes_status_revision` (`state/revisionedQuery.ts`, `state/sameData.ts`). |
+| `src/query_cache.blood` | Revisioned query cache (`QueryCache`, `ReadOptions`, `ReadDecision`, `ReadAction`, `Overtaken`): refetch when the workspace revision or detail revision changes, one overtaken restart/owed follow-up, subscription reads never wait, failures are not cached, explicit invalidation (`state/revisionedQuery.ts`). |
+| `src/selectors.blood` | Memoized `SelectorCache`/`select` keyed by structural input equality and thread ordering: RFC3339 timestamps, activity/settled resolution, `sort_threads`/`sort_settled_threads`, `get_latest_thread_for_project` (`state/threadSort.ts`). |
+| `src/subscriptions.blood` | `Multiplexer`: one live run per canonical `method:payload` key (key-order independent `subscription_key`), refcounted readers, latest-value replay, idle TTL expiry, failed-run invalidation with generation bump (`state/sharedSubscriptions.ts`). |
+| `src/errors.blood` | Transport/connection message classification and network blocking hints (`errors/transport.ts`, `errors/network.ts`). |
+| `src/outbox.blood` | Thread outbox delivery policy: exponential retry delay (1s→16s cap), `resolve_thread_outbox_delivery_action`, retryability classification, optimistic `pending_thread_creation_shell`, and the `Outbox` queue (enqueue/due/ack/retry/remove/plan) (`state/threadOutbox.ts`). |
+| `src/command_queue.blood` | Per-(environment, thread) serial command lanes, optimistic `PendingUpdate` patches, accept/confirm/rewind cursor semantics, `apply_pending_thread_updates`, `pending_thread_ids`, `snapshot_sequence_of` (`state/threadCommandQueue.ts`). |
+| `src/rpc_codec.blood` | Effect RPC JSON wire codec + typed method bridge: `RpcRequestId`, method lookup over `contracts.rpc_definitions` (281 known, 4 stripped rejected as `StrippedMethod`), payload/success/chunk/error validation through `contracts.schema_runtime`, client frame builders (`Request`/`Ack`/`Acks`/`Interrupt`/`Ping`/`Eof`), server message parser (`Chunk`/`Exit`/`Defect`/`Pong` + batch arrays), and `RpcError` mapping/retry classification (`rpc/client.ts`, `ws/rpc.blood` wire shapes). |
+| `src/rpc_client.blood` | Sans-I/O `RpcClientCore`: request id allocation (`r<n>`), typed/raw begin, response correlation, typed decode of chunks/success/errors, windowed stream ack batching (JSON array frame), timeouts with `Interrupt` frames, cancel/cancel-all, defect and batch handling. |
+| `src/connection.blood` | `ConnectionSupervisor` state machine: exponential backoff ladder with jitter, fast first session-loss retry (125–250ms), 30s stable-connection ladder reset, approval-pending 4s cadence (150 fast retries), idle-only Ping/Pong heartbeat with 15s timeout, generation bumps, `retry_now`/`disconnect`, ack-window parsing and `build_ws_url` (`orchestrationProtocol=2&ackWindow=1..4`). |
+| `src/live_connection.blood` | `LiveConnection`: dials `http.WsConn`, drives the core + multiplexer, reconnects with backoff and resubscribes active typed/raw streams with new request ids, idle TTL expiry with `Interrupt`, transport-loss handling (`transport_lost`), queued `LiveEvent`s, typed/raw unary `call`/`call_raw`, typed/raw `subscribe`/`subscribe_raw`, `unsubscribe`, `tick`/`pump`/`poll_once`, clean `close`. |
+| `src/demo_client.blood` | Runnable demo client (`blood run client_runtime.main`): connects to the ws demo server, runs `server.probe`, `demo.echo`, `demo.fail`, `subscribeAuthAccess` (ack window 4), and a `demo.subscribeRoom`/`demo.say` broadcast round trip. |
+| `src/story_specs.blood` | Registry of the 14 `packages/client-runtime/stories/*.story.ts` suites: 216 static scenarios (matching `catalog.json` `clientStories`), 30 `Ported`, 1 `Live`, 185 `Deferred` with reasons. |
+| `src/story_tests.blood` | 30 ported story scenarios named with the exact TS scenario titles plus a registry integrity test, exercising the state/query/mux/outbox/queue/rpc/connection primitives. |
+
+Tests (94 in `packages/client-runtime`, all green in `blood test`):
+
+| Test file | Tests | Coverage |
+| --- | --- | --- |
+| `state_tests.blood` | 5 | Store revision/value, JSON snapshots, structural equality, sameDataIgnoring, status revision digests. |
+| `query_cache_tests.blood` | 7 | Revisioned read decisions, overtaken/restart/owed follow-ups, subscription reads, failures, invalidation, detail revisions. |
+| `selectors_tests.blood` | 7 | Selector memoization, RFC3339 parsing, activity/settled timestamps, sort orders, latest thread per project. |
+| `subscriptions_tests.blood` | 5 | Shared runs, late reader latest value, failed-run invalidation, TTL expiry, canonical keys, completion. |
+| `outbox_tests.blood` | 7 | Retry delay ladder, delivery-action matrix, retryable errors, transport messages, queue retry/ack/remove, plan_thread, creation shell. |
+| `command_queue_tests.blood` | 4 | Lane serialization, optimistic patch overlay/confirm, failure cleanup, rewind. |
+| `rpc_codec_tests.blood` | 7 | 281/4 method table, payload/success/error schema validation, frames, batch parse, failure causes, error tags/messages/retry. |
+| `rpc_client_tests.blood` | 8 | Typed unary, validation errors, raw calls, typed failure decoding, windowed ack batching, timeouts/cancel, defects/batches. |
+| `connection_tests.blood` | 7 | Backoff ladder/jitter, connect/success/disconnect/retry_now, failed attempts, first-loss fast retry + 30s reset, approval-pending cadence, heartbeat, URL/ack-window helpers. |
+| `live_tests.blood` | 5 | Real loopback `BoundServer` + `WsExchange` + `ws_event_loop`: typed probe/raw echo/fail/validation/timeout; typed stream ack window + multiplexed readers + interrupt; raw room broadcast between two connections; heartbeat Pong + transport loss reconnect/resubscribe; dial failure backoff. |
+| `story_tests.blood` | 31 | 30 ported story scenarios + story registry integrity (14 stories / 216 scenarios). |
+
+Run checks:
+
+```sh
+export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+cd blood
+blood check
+blood test packages/client-runtime
+blood test -k client_runtime
+# demo client against the ws demo server:
+PORT=17878 blood run ws.main
+# in another shell:
+CLIENT_RUNTIME_URL=ws://127.0.0.1:17878/ws blood run client_runtime.main
+```
+
+The demo client was verified live against `ws.main`: `connected: generation=1`, `server.probe`,
+`demo.echo`, `demo.fail` (mapped to `Failure` with `DemoFailure`), `subscribeAuthAccess` snapshot +
+clientRemoved chunks with revision progress (ack window 4), `demo.say delivered=1`, and the
+`demo.subscribeRoom` broadcast message.
+
+### Client runtime decisions and limitations
+
+- **`ws` is a `test_deps` dependency, not a library `deps` dependency.** The wire codec defines
+  its own `client_runtime.rpc_codec.RpcRequestId` (`Str | Num` with `dup`/`to_json`/`same`)
+  matching the ws package's id shape. Adding `ws` to `deps` made the compiler treat `ws` as a
+  member in another package's deps and refuse `blood run ws.main` ("a non-root package's `main`
+  cannot carry `needs` as a binary entry"); keeping `ws` in `test_deps` leaves `blood run ws.main`
+  and `blood run client_runtime.main` both working and gives live tests access to the demo server.
+- **Ack batching sends a JSON array of `Ack` messages.** The ws demo server releases one unacked
+  slot per `Ack` message (and allows up to `ackWindow` unacked chunks), while the TS client batches
+  acks by `wsAckWindow`. `encode_acks(id, count)` emits one Ack object for 1 and a JSON array frame
+  of `count` Ack objects otherwise; the server's inbound parser accepts array batches, so the
+  window stays full without per-chunk frames.
+- **`WsConn.next_event` timeout is idle, not loss.** `http.WsConn.next_event` fails with
+  `WsConnError.Transport(FetchError.Timeout)` when the poll deadline elapses; `poll_once` treats
+  only that error as "no event" and marks transport loss on real read errors/Closed frames.
+- **Subscription idle TTL.** `Multiplexer.unsubscribe` keeps an idle run until `subscription_idle_ttl_ms`
+  expires; `LiveConnection.unsubscribe` stops the wire subscription immediately when the TTL is 0
+  (default `LiveConfig` uses 60s), and `tick` expires idle runs and sends their `Interrupt` frames.
+- **Plaintext `ws://` only** for the same reason as the ws package (`pkg/http` rejects upgrades on
+  TLS sessions); the supervisor's URL builder still accepts `wss://` base URLs.
+- **Story coverage.** The 14 client-runtime story suites are 216 static scenarios in total; 30
+  core scenarios are ported as named tests in `story_tests.blood`, 1 clean-close scenario is
+  verified live in `live_tests.blood`, and 185 scenarios from domains outside this slice
+  (DPoP/relay authorization, onboarding, pull requests, command permissions, environment HTTP auth,
+  boot-service updates, VCS commands, shell handshake/cache origins, deferred-turn runs, platform
+  activity cadence, usage persistence) are recorded as `Deferred` with reasons in
+  `story_specs.blood`. Telemetry/tracing scenarios are deferred as stripped by policy.
+
+### Client runtime gotchas found while porting
+
+- Blood 0.0.28 cannot store capturing closures in locals or forward them through wrapper
+  parameters; `select` takes the compute closure inline at each call site, and `Shared.with_mutex`
+  closures are written at the call site.
+- Struct literals take commas between fields (`Name { a: 1, b: 2 }`) while function parameter
+  lists do not; `Vec` literals are written `[]` then `push` (or `[a, b]` without trailing commas).
+- Linear `Option<http.WsConn>` fields are moved out with `std.mem.replace` and put back after use;
+  `LiveConnection` is linear and consumed by `LiveConnection.close(move lc)`.
+- Integer literals used in arithmetic should stay within `i64` range: multiplying by a u64
+  constant above `2^63` trapped `integer_overflow` in native tests, so backoff jitter seeds use
+  small multipliers.
+- `std.sys.Stdio.eprintln`/`write_out` require `std.sys.Stdio`; non-entry helper functions cannot
+  provide `std.sys.Net.Live`-style layers, so the live loopback harness provides them in the test
+  body and forks the server loop and client suite inside a `scope { ... }` block.
 
 ## Telemetry stripped
 

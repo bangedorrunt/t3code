@@ -1,0 +1,752 @@
+/// Live WebSocket connection supervisor: dials `http.WsConn`, runs the RPC client core and
+/// subscription multiplexer, reconnects with the backoff ladder, resubscribes active streams
+/// and drives the idle-only Ping/Pong heartbeat. Tested live against the ws demo server.
+namespace client_runtime.live_connection
+
+pub struct LiveConfig {
+    pub base_url: str,
+    pub ack_window: u64,
+    pub supervisor: client_runtime.connection.SupervisorConfig,
+    pub request_timeout_ms: u64,
+    pub poll_slice_ms: u64,
+    pub dial_timeout_ms: u64,
+    pub subscription_idle_ttl_ms: u64,
+}
+
+pub fn LiveConfig.new(base_url: str) -> LiveConfig {
+    LiveConfig {
+        base_url: base_url.clone(),
+        ack_window: client_runtime.connection.DEFAULT_ACK_WINDOW,
+        supervisor: client_runtime.connection.SupervisorConfig.default(),
+        request_timeout_ms: 15_000u64,
+        poll_slice_ms: 20u64,
+        dial_timeout_ms: 5_000u64,
+        subscription_idle_ttl_ms: 60_000u64,
+    }
+}
+
+pub struct ActiveSub {
+    pub key: str,
+    pub method: str,
+    pub payload: std.json.Value,
+    pub request_id: u64,
+    pub typed: bool,
+}
+
+pub enum LiveEvent {
+    Connected { generation: u64 },
+    Disconnected { reason: str },
+    Backoff { retry_at_ms: u64, delay_ms: u64 },
+    Chunk { key: str, method: str, request_id: u64, value: std.json.Value },
+    StreamEnded { key: str, method: str, request_id: u64, value: std.json.Value },
+    StreamFailed { key: str, method: str, request_id: u64, error: client_runtime.rpc_codec.RpcError },
+    Response { id: u64, tag: str, value: std.json.Value },
+    CallFailed { id: u64, tag: str, error: client_runtime.rpc_codec.RpcError },
+    Pong,
+    Defect { defect: str },
+    Invalid { defect: str },
+    HeartbeatTimeout,
+}
+
+pub struct SubscribeHandle {
+    pub key: str,
+    pub method: str,
+    pub request_id: u64,
+    pub started: bool,
+}
+
+pub struct LiveConnection {
+    pub config: LiveConfig,
+    pub supervisor: client_runtime.connection.ConnectionSupervisor,
+    pub core: client_runtime.rpc_client.RpcClientCore,
+    pub mux: client_runtime.subscriptions.Multiplexer,
+    conn: Option<http.WsConn>,
+    subs: Vec<ActiveSub>,
+    queue: Vec<LiveEvent>,
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn rand_unit(seed: u64) -> f64 {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    rng.unit()
+}
+
+pub fn LiveConnection.new(config: LiveConfig) -> LiveConnection {
+    let ack: u64 = client_runtime.connection.clamp_ack_window(config.ack_window)
+    LiveConnection {
+        supervisor: client_runtime.connection.ConnectionSupervisor.new(config.supervisor.clone()),
+        core: client_runtime.rpc_client.RpcClientCore.with_ack_window(ack),
+        mux: client_runtime.subscriptions.Multiplexer.new(config.subscription_idle_ttl_ms),
+        config: config.clone(),
+        conn: Option.None,
+        subs: [],
+        queue: [],
+    }
+}
+
+pub fn LiveConnection.is_connected(lc: LiveConnection) -> bool {
+    lc.conn is .Some(_)
+}
+
+pub fn LiveConnection.generation(lc: LiveConnection) -> u64 {
+    client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor)
+}
+
+pub fn LiveConnection.phase(lc: LiveConnection) -> client_runtime.connection.Phase {
+    client_runtime.connection.ConnectionSupervisor.phase(lc.supervisor)
+}
+
+pub fn LiveConnection.active_sub_count(lc: LiveConnection) -> u64 {
+    lc.subs.len()
+}
+
+pub fn LiveConnection.drain_events(mut lc: LiveConnection) -> Vec<LiveEvent> {
+    std.mem.replace<Vec<LiveEvent>>(mut lc.queue, [])
+}
+
+pub fn LiveConnection.queue_len(lc: LiveConnection) -> u64 {
+    lc.queue.len()
+}
+
+priv fn push_queue(mut lc: LiveConnection, move ev: LiveEvent) {
+    lc.queue.push(move ev)
+}
+
+priv fn find_sub_index(lc: LiveConnection, key: str) -> Option<u64> {
+    for i in 0..lc.subs.len() {
+        if lc.subs[i].key == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn find_sub_by_request(lc: LiveConnection, request_id: u64) -> Option<u64> {
+    for i in 0..lc.subs.len() {
+        if lc.subs[i].request_id == request_id { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn remove_sub(mut lc: LiveConnection, idx: u64) -> ActiveSub {
+    let taken: Option<ActiveSub> = try { Option.Some(lc.subs.remove(idx)?) } catch { std.NotFound { .. } => Option.None }
+    match taken {
+        .Some(s) => s,
+        .None => ActiveSub { key: "", method: "", payload: std.json.Value.Null, request_id: 0u64, typed: false },
+    }
+}
+
+priv fn dial(config: LiveConfig, ack_window: u64) -> Result<http.WsConn, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let url: str = client_runtime.connection.build_ws_url(config.base_url.clone(), ack_window)
+    let cfg: http.WsDialConfig = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: config.dial_timeout_ms,
+    }
+    let res: Result<http.WsConn, http.WsConnError> = try {
+        .Ok(http.WsConn.connect(url, [], Option.None, cfg)?)
+    } catch {
+        e => .Err(e),
+    }
+    match res {
+        .Ok(c) => .Ok(c),
+        .Err(_) => .Err(client_runtime.rpc_codec.RpcError.Unavailable { reason: "WebSocket dial failed" }),
+    }
+}
+
+priv fn send_text_on(mut conn: http.WsConn, text: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let res: Result<(), http.WsConnError> = try {
+        conn.send_text(text, deadline)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    res is .Ok
+}
+
+priv fn send_frames(mut conn: http.WsConn, frames: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for i in 0..frames.len() {
+        if !send_text_on(mut conn, frames[i].clone(), 2_000u64) { return false }
+    }
+    true
+}
+
+priv fn send_frame(mut lc: LiveConnection, frame: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let taken: Option<http.WsConn> = std.mem.replace<Option<http.WsConn>>(mut lc.conn, Option.None)
+    match taken {
+        .None => false,
+        .Some(conn) => {
+            let ok: bool = send_text_on(mut conn, frame, 2_000u64)
+            put_conn(mut lc, move conn)
+            ok
+        },
+    }
+}
+
+/// Re-sends every active subscription on a fresh socket (same keys/payloads, new request ids).
+priv fn resubscribe(mut lc: LiveConnection, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for i in 0..lc.subs.len() {
+        let sub: ActiveSub = lc.subs[i].clone()
+        if sub.typed {
+            match lc.core.begin_typed(sub.method.clone(), sub.payload.clone(), now, 0u64) {
+                .Ok(begin) => {
+                    if !begin.stream { continue }
+                    let updated: ActiveSub = sub
+                    updated.request_id = begin.id
+                    lc.subs[i] = move updated
+                    if !send_frame(mut lc, begin.frame) { return false }
+                },
+                .Err(_) => (),
+            }
+        } else {
+            let begin: client_runtime.rpc_client.BeginResult = lc.core.begin_raw(sub.method.clone(), sub.payload.clone(), true, now, 0u64)
+            let updated: ActiveSub = sub
+            updated.request_id = begin.id
+            lc.subs[i] = move updated
+            if !send_frame(mut lc, begin.frame) { return false }
+        }
+    }
+    true
+}
+
+/// Opens the connection (first connect): dials, transitions the supervisor to Connected and
+/// re-subscribes any active streams.
+pub fn LiveConnection.open(mut lc: LiveConnection, now: u64) -> Result<u64, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if lc.conn is .Some(_) { return .Ok(client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor)) }
+    let should_dial: bool = client_runtime.connection.ConnectionSupervisor.connect(mut lc.supervisor, now)
+    if !should_dial && !(client_runtime.connection.ConnectionSupervisor.phase(lc.supervisor) is client_runtime.connection.Phase.Connecting) {
+        return .Ok(client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor))
+    }
+    let dialed: Result<http.WsConn, client_runtime.rpc_codec.RpcError> = dial(lc.config.clone(), lc.config.ack_window)
+    match dialed {
+        .Err(err) => {
+            let seed: u64 = now ^ (client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor) * 1_000_003u64)
+            let plan: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_attempt_failed(mut lc.supervisor, now, "transport", false, rand_unit(seed))
+            push_queue(mut lc, LiveEvent.Backoff { retry_at_ms: plan.retry_at_ms, delay_ms: plan.delay_ms })
+            .Err(err)
+        },
+        .Ok(conn) => {
+            put_conn(mut lc, move conn)
+            let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut lc.supervisor, now)
+            let gen: u64 = client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor)
+            if !resubscribe(mut lc, now) {
+                drop_conn(mut lc)
+                let _ = client_runtime.connection.ConnectionSupervisor.on_connection_lost(mut lc.supervisor, now, "transport", rand_unit(now))
+                return .Err(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "resubscribe send failed" })
+            }
+            .Ok(gen)
+        },
+    }
+}
+
+/// Explicit retry: dials immediately from Available/Backoff without resetting the backoff ladder.
+pub fn LiveConnection.retry_now(mut lc: LiveConnection, now: u64) -> Result<u64, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if lc.conn is .Some(_) { return .Ok(client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor)) }
+    let _ = client_runtime.connection.ConnectionSupervisor.retry_now(mut lc.supervisor, now)
+    let dialed: Result<http.WsConn, client_runtime.rpc_codec.RpcError> = dial(lc.config.clone(), lc.config.ack_window)
+    match dialed {
+        .Err(err) => {
+            let seed: u64 = now ^ 6_161_519u64
+            let plan: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_attempt_failed(mut lc.supervisor, now, "transport", false, rand_unit(seed))
+            push_queue(mut lc, LiveEvent.Backoff { retry_at_ms: plan.retry_at_ms, delay_ms: plan.delay_ms })
+            .Err(err)
+        },
+        .Ok(conn) => {
+            put_conn(mut lc, move conn)
+            let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut lc.supervisor, now)
+            let gen: u64 = client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor)
+            if !resubscribe(mut lc, now) {
+                drop_conn(mut lc)
+                let _ = client_runtime.connection.ConnectionSupervisor.on_connection_lost(mut lc.supervisor, now, "transport", rand_unit(now))
+                return .Err(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "resubscribe send failed" })
+            }
+            .Ok(gen)
+        },
+    }
+}
+
+priv fn put_conn(mut lc: LiveConnection, move conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let old: Option<http.WsConn> = std.mem.replace<Option<http.WsConn>>(mut lc.conn, Option.Some(move conn))
+    match old {
+        .Some(c) => c.abort(),
+        .None => (),
+    }
+}
+
+priv fn drop_conn(mut lc: LiveConnection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let taken: Option<http.WsConn> = std.mem.replace<Option<http.WsConn>>(mut lc.conn, Option.None)
+    match taken {
+        .Some(conn) => conn.abort(),
+        .None => (),
+    }
+}
+
+/// Records transport loss: aborts the socket, fails in-flight unary calls with
+/// `TransportClosed`, and schedules the next backoff retry. Active subscriptions stay registered
+/// and are re-sent on the next successful connect.
+priv fn mark_lost(mut lc: LiveConnection, now: u64, reason: str) -> Vec<LiveEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    drop_conn(mut lc)
+    let events: Vec<LiveEvent> = []
+    let ids: Vec<u64> = lc.core.pending_ids()
+    for i in 0..ids.len() {
+        let id: u64 = ids[i]
+        let tag: str = lc.core.pending_tag(id) ?? ""
+        match find_sub_by_request(lc, id) {
+            .Some(_) => (),
+            .None => events.push(LiveEvent.CallFailed { id, tag, error: client_runtime.rpc_codec.RpcError.TransportClosed { reason: reason.clone() } }),
+        }
+    }
+    lc.core.clear_pending()
+    let seed: u64 = now ^ (client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor) * 7_919_999u64)
+    let plan: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_connection_lost(mut lc.supervisor, now, reason.clone(), rand_unit(seed))
+    events.push(LiveEvent.Disconnected { reason: reason.clone() })
+    if plan.retry {
+        events.push(LiveEvent.Backoff { retry_at_ms: plan.retry_at_ms, delay_ms: plan.delay_ms })
+    }
+    events
+}
+
+/// Records an involuntary transport loss (socket drop): fails in-flight unary calls, schedules
+/// the fast backoff retry and keeps active subscriptions for resubscription on reconnect.
+pub fn LiveConnection.transport_lost(mut lc: LiveConnection, now: u64, reason: str) -> Vec<LiveEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    mark_lost(mut lc, now, reason)
+}
+
+priv fn error_json(err: client_runtime.rpc_codec.RpcError) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("_tag", contracts.json_value.str_value(client_runtime.rpc_codec.rpc_error_tag(err.clone())))
+    o.append("message", contracts.json_value.str_value(client_runtime.rpc_codec.rpc_error_message(err)))
+    o.to_value()
+}
+
+priv fn map_core_events(mut lc: LiveConnection, core_events: Vec<client_runtime.rpc_client.RpcEvent>) -> Vec<LiveEvent> {
+    let events: Vec<LiveEvent> = []
+    for i in 0..core_events.len() {
+        match core_events[i].clone() {
+            .Chunk { id, tag, value } => match find_sub_by_request(lc, id) {
+                .Some(idx) => {
+                    let key: str = lc.subs[idx].key.clone()
+                    let method: str = lc.subs[idx].method.clone()
+                    let _ = client_runtime.subscriptions.Multiplexer.publish(mut lc.mux, key.clone(), value.clone())
+                    events.push(LiveEvent.Chunk { key, method, request_id: id, value })
+                },
+                .None => events.push(LiveEvent.Chunk { key: "", method: tag, request_id: id, value }),
+            },
+            .Success { id, tag, value } => match find_sub_by_request(lc, id) {
+                .Some(idx) => {
+                    let sub: ActiveSub = remove_sub(mut lc, idx)
+                    let _ = client_runtime.subscriptions.Multiplexer.complete(mut lc.mux, sub.key.clone())
+                    events.push(LiveEvent.StreamEnded { key: sub.key, method: sub.method, request_id: id, value })
+                },
+                .None => events.push(LiveEvent.Response { id, tag, value }),
+            },
+            .Failed { id, tag, error } => match find_sub_by_request(lc, id) {
+                .Some(idx) => {
+                    let sub: ActiveSub = remove_sub(mut lc, idx)
+                    let _ = client_runtime.subscriptions.Multiplexer.fail(mut lc.mux, sub.key.clone(), error_json(error.clone()))
+                    events.push(LiveEvent.StreamFailed { key: sub.key, method: sub.method, request_id: id, error })
+                },
+                .None => events.push(LiveEvent.CallFailed { id, tag, error }),
+            },
+            .Defect { defect } => events.push(LiveEvent.Defect { defect }),
+            .Pong => events.push(LiveEvent.Pong),
+            .Invalid { defect } => events.push(LiveEvent.Invalid { defect }),
+            .Timeout { id, tag, timeout_ms } => match find_sub_by_request(lc, id) {
+                .Some(idx) => {
+                    let sub: ActiveSub = remove_sub(mut lc, idx)
+                    let err: client_runtime.rpc_codec.RpcError = client_runtime.rpc_codec.RpcError.Timeout { tag: tag.clone(), timeout_ms }
+                    let _ = client_runtime.subscriptions.Multiplexer.fail(mut lc.mux, sub.key.clone(), error_json(err.clone()))
+                    events.push(LiveEvent.StreamFailed { key: sub.key, method: sub.method, request_id: id, error: err })
+                },
+                .None => {
+                    let err: client_runtime.rpc_codec.RpcError = client_runtime.rpc_codec.RpcError.Timeout { tag: tag.clone(), timeout_ms }
+                    events.push(LiveEvent.CallFailed { id, tag, error: err })
+                },
+            },
+            .Unexpected { request_id: _ } => (),
+        }
+    }
+    events
+}
+
+/// Drives supervisor timers: backoff retries (dial + resubscribe), stable-ladder reset, idle
+/// pings and ping-timeout liveness failure. Returns events produced.
+pub fn LiveConnection.tick(mut lc: LiveConnection, now: u64) -> Vec<LiveEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let events: Vec<LiveEvent> = []
+    let expired_keys: Vec<str> = client_runtime.subscriptions.Multiplexer.expire(mut lc.mux, now)
+    for i in 0..expired_keys.len() {
+        match find_sub_index(lc, expired_keys[i].clone()) {
+            .Some(idx) => {
+                let sub: ActiveSub = remove_sub(mut lc, idx)
+                match lc.core.cancel(sub.request_id) {
+                    .Some(frame) => {
+                        let _ = send_frame(mut lc, frame)
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let seed: u64 = now ^ (client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor) * 3_333_331u64)
+    let tick: client_runtime.connection.TickResult = client_runtime.connection.ConnectionSupervisor.tick(mut lc.supervisor, now, rand_unit(seed))
+    if tick.ping_timeout {
+        events.push(LiveEvent.HeartbeatTimeout)
+        let lost: Vec<LiveEvent> = mark_lost(mut lc, now, "ping timeout")
+        for j in 0..lost.len() { events.push(lost[j].clone()) }
+        return events
+    }
+    if tick.should_connect {
+        match dial(lc.config.clone(), lc.config.ack_window) {
+            .Ok(conn) => {
+                put_conn(mut lc, move conn)
+                let _ = client_runtime.connection.ConnectionSupervisor.on_attempt_succeeded(mut lc.supervisor, now)
+                let gen: u64 = client_runtime.connection.ConnectionSupervisor.generation(lc.supervisor)
+                if !resubscribe(mut lc, now) {
+                    let lost: Vec<LiveEvent> = mark_lost(mut lc, now, "resubscribe send failed")
+                    for j in 0..lost.len() { events.push(lost[j].clone()) }
+                    return events
+                }
+                events.push(LiveEvent.Connected { generation: gen })
+            },
+            .Err(_) => {
+                let plan: client_runtime.connection.RetryPlan = client_runtime.connection.ConnectionSupervisor.on_attempt_failed(mut lc.supervisor, now, "transport", false, rand_unit(seed))
+                events.push(LiveEvent.Backoff { retry_at_ms: plan.retry_at_ms, delay_ms: plan.delay_ms })
+            },
+        }
+        return events
+    }
+    if tick.send_ping {
+        if !send_frame(mut lc, client_runtime.rpc_codec.encode_ping()) {
+            let lost: Vec<LiveEvent> = mark_lost(mut lc, now, "ping send failed")
+            for j in 0..lost.len() { events.push(lost[j].clone()) }
+        }
+    }
+    events
+}
+
+/// Polls the socket for at most one event within `timeout_ms` (no reconnect dialing), processes
+/// frames through the core (sending acks/pongs) and returns the resulting events.
+pub fn LiveConnection.poll_once(mut lc: LiveConnection, timeout_ms: u64, now: u64) -> Vec<LiveEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let events: Vec<LiveEvent> = []
+    let taken: Option<http.WsConn> = std.mem.replace<Option<http.WsConn>>(mut lc.conn, Option.None)
+    match taken {
+        .None => return events,
+        .Some(conn) => {
+            let deadline: u64 = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+            let next: Result<Option<http.WsEvent>, http.WsConnError> = try {
+                .Ok(conn.next_event(deadline)?)
+            } catch {
+                e => .Err(e),
+            }
+            match next {
+                .Err(err) => {
+                    let timed_out: bool = match err {
+                        http.WsConnError.Transport(http.FetchError.Timeout { .. }) => true,
+                        _ => false,
+                    }
+                    if timed_out {
+                        put_conn(mut lc, move conn)
+                        return events
+                    }
+                    conn.abort()
+                    let lost: Vec<LiveEvent> = mark_lost(mut lc, now, "socket read failed")
+                    for j in 0..lost.len() { events.push(lost[j].clone()) }
+                    return events
+                },
+                .Ok(Option.None) => {
+                    put_conn(mut lc, move conn)
+                    return events
+                },
+                .Ok(Option.Some(ev)) => {
+                    match move ev {
+                        http.WsEvent.Opened { protocol: _ } => {
+                            put_conn(mut lc, move conn)
+                        },
+                        http.WsEvent.Message(http.WsMessage.Text(text)) => {
+                            client_runtime.connection.ConnectionSupervisor.on_frame_received(mut lc.supervisor, now)
+                            let result: client_runtime.rpc_client.HandleResult = lc.core.handle_frame(text, now)
+                            let mut_sent_ok: bool = true
+                            if result.send.len() > 0u64 {
+                                mut_sent_ok = send_frames(mut conn, result.send)
+                            }
+                            let mapped: Vec<LiveEvent> = map_core_events(mut lc, result.events)
+                            if !mut_sent_ok {
+                                conn.abort()
+                                let lost: Vec<LiveEvent> = mark_lost(mut lc, now, "ack send failed")
+                                for j in 0..mapped.len() { events.push(mapped[j].clone()) }
+                                for j in 0..lost.len() { events.push(lost[j].clone()) }
+                                return events
+                            }
+                            put_conn(mut lc, move conn)
+                            for j in 0..mapped.len() { events.push(mapped[j].clone()) }
+                        },
+                        http.WsEvent.Message(http.WsMessage.Binary(_)) => {
+                            events.push(LiveEvent.Invalid { defect: "binary frame from server" })
+                            put_conn(mut lc, move conn)
+                        },
+                        http.WsEvent.Ping(data) => {
+                            let dl: u64 = http.read_deadline(std.sys.Clock.now(), 2_000u64)
+                            let _ = try { conn.send_pong(data, dl)?; true } catch { _ => false }
+                            client_runtime.connection.ConnectionSupervisor.on_frame_received(mut lc.supervisor, now)
+                            put_conn(mut lc, move conn)
+                        },
+                        http.WsEvent.Pong(_) => {
+                            client_runtime.connection.ConnectionSupervisor.on_pong(mut lc.supervisor, now)
+                            events.push(LiveEvent.Pong)
+                            put_conn(mut lc, move conn)
+                        },
+                        http.WsEvent.Closed(closed) => {
+                            conn.abort()
+                            let reason: str = match closed {
+                                .Clean(_) => "server closed connection",
+                                .Abnormal => "socket closed abnormally",
+                            }
+                            let lost: Vec<LiveEvent> = mark_lost(mut lc, now, reason)
+                            for j in 0..lost.len() { events.push(lost[j].clone()) }
+                        },
+                    }
+                },
+            }
+        },
+    }
+    events
+}
+
+/// Pumps the connection: drains queued events, runs supervisor timers (ping/reconnect) and
+/// reads at most one socket event within `timeout_ms`.
+pub fn LiveConnection.pump(mut lc: LiveConnection, timeout_ms: u64) -> Vec<LiveEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let events: Vec<LiveEvent> = lc.drain_events()
+    let now: u64 = now_ms()
+    let ticked: Vec<LiveEvent> = lc.tick(now)
+    for i in 0..ticked.len() { events.push(ticked[i].clone()) }
+    if lc.conn is .Some(_) {
+        let polled: Vec<LiveEvent> = lc.poll_once(timeout_ms, now_ms())
+        for i in 0..polled.len() { events.push(polled[i].clone()) }
+    }
+    events
+}
+
+priv fn ensure_open(mut lc: LiveConnection, now: u64) -> Result<(), client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    if lc.conn is .Some(_) { return .Ok(()) }
+    let opened: Result<u64, client_runtime.rpc_codec.RpcError> = lc.open(now)
+    match opened {
+        .Ok(_) => .Ok(()),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Sends a typed unary request and waits for its correlated response (handling acks, pongs and
+/// other subscriptions' events along the way). Enforces `timeout_ms`.
+pub fn LiveConnection.call(mut lc: LiveConnection, tag: str, payload: std.json.Value, timeout_ms: u64) -> Result<std.json.Value, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let now: u64 = now_ms()
+    match ensure_open(mut lc, now) {
+        .Err(err) => return .Err(err),
+        .Ok(_) => (),
+    }
+    let begin: Result<client_runtime.rpc_client.BeginResult, client_runtime.rpc_codec.RpcError> = lc.core.begin_typed(tag.clone(), payload, now, timeout_ms)
+    let started: client_runtime.rpc_client.BeginResult = match begin {
+        .Err(err) => return .Err(err),
+        .Ok(b) => b,
+    }
+    if started.stream {
+        let _ = lc.core.cancel(started.id)
+        return .Err(client_runtime.rpc_codec.RpcError.Unavailable { reason: "stream method requires subscribe" })
+    }
+    if !send_frame(mut lc, started.frame) {
+        let lost: Vec<LiveEvent> = mark_lost(mut lc, now_ms(), "request send failed")
+        for j in 0..lost.len() { push_queue(mut lc, lost[j].clone()) }
+        return .Err(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "request send failed" })
+    }
+    let deadline: u64 = if timeout_ms == 0u64 { std.u64.MAX } else { now + timeout_ms }
+    let id: u64 = started.id
+    loop {
+        let current: u64 = now_ms()
+        if current >= deadline {
+            let expired: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.expire_timeouts(mut lc.core, current)
+            let _ = send_frames_opt(mut lc, expired.send)
+            let mapped: Vec<LiveEvent> = map_core_events(mut lc, expired.events)
+            for j in 0..mapped.len() { push_queue(mut lc, mapped[j].clone()) }
+            return .Err(client_runtime.rpc_codec.RpcError.Timeout { tag: tag.clone(), timeout_ms })
+        }
+        let ticked: Vec<LiveEvent> = lc.tick(current)
+        for j in 0..ticked.len() { push_queue(mut lc, ticked[j].clone()) }
+        let polled: Vec<LiveEvent> = lc.poll_once(lc.config.poll_slice_ms, current)
+        for j in 0..polled.len() {
+            let ev: LiveEvent = polled[j].clone()
+            match ev.clone() {
+                .Response { id: rid, tag: _, value } => if rid == id { return .Ok(value) } else { push_queue(mut lc, ev) },
+                .CallFailed { id: rid, tag: _, error } => if rid == id { return .Err(error) } else { push_queue(mut lc, ev) },
+                _ => push_queue(mut lc, ev),
+            }
+        }
+    }
+}
+
+priv fn send_frames_opt(mut lc: LiveConnection, frames: Vec<str>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for i in 0..frames.len() {
+        if !send_frame(mut lc, frames[i].clone()) { return false }
+    }
+    true
+}
+
+/// Sends an untyped unary request (demo/extension methods) and waits for its response.
+pub fn LiveConnection.call_raw(mut lc: LiveConnection, tag: str, payload: std.json.Value, timeout_ms: u64) -> Result<std.json.Value, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let now: u64 = now_ms()
+    match ensure_open(mut lc, now) {
+        .Err(err) => return .Err(err),
+        .Ok(_) => (),
+    }
+    let started: client_runtime.rpc_client.BeginResult = lc.core.begin_raw(tag.clone(), payload, false, now, timeout_ms)
+    if !send_frame(mut lc, started.frame) {
+        let lost: Vec<LiveEvent> = mark_lost(mut lc, now_ms(), "request send failed")
+        for j in 0..lost.len() { push_queue(mut lc, lost[j].clone()) }
+        return .Err(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "request send failed" })
+    }
+    let deadline: u64 = if timeout_ms == 0u64 { std.u64.MAX } else { now + timeout_ms }
+    let id: u64 = started.id
+    loop {
+        let current: u64 = now_ms()
+        if current >= deadline {
+            let expired: client_runtime.rpc_client.HandleResult = client_runtime.rpc_client.RpcClientCore.expire_timeouts(mut lc.core, current)
+            let _ = send_frames_opt(mut lc, expired.send)
+            let mapped: Vec<LiveEvent> = map_core_events(mut lc, expired.events)
+            for j in 0..mapped.len() { push_queue(mut lc, mapped[j].clone()) }
+            return .Err(client_runtime.rpc_codec.RpcError.Timeout { tag: tag.clone(), timeout_ms })
+        }
+        let ticked: Vec<LiveEvent> = lc.tick(current)
+        for j in 0..ticked.len() { push_queue(mut lc, ticked[j].clone()) }
+        let polled: Vec<LiveEvent> = lc.poll_once(lc.config.poll_slice_ms, current)
+        for j in 0..polled.len() {
+            let ev: LiveEvent = polled[j].clone()
+            match ev.clone() {
+                .Response { id: rid, tag: _, value } => if rid == id { return .Ok(value) } else { push_queue(mut lc, ev) },
+                .CallFailed { id: rid, tag: _, error } => if rid == id { return .Err(error) } else { push_queue(mut lc, ev) },
+                _ => push_queue(mut lc, ev),
+            }
+        }
+    }
+}
+
+/// Subscribes to a typed stream method (multiplexed: the same method+payload shares one wire
+/// subscription across readers; the first reader starts it, later readers join).
+pub fn LiveConnection.subscribe(mut lc: LiveConnection, method: str, payload: std.json.Value) -> Result<SubscribeHandle, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let now: u64 = now_ms()
+    match ensure_open(mut lc, now) {
+        .Err(err) => return .Err(err),
+        .Ok(_) => (),
+    }
+    let key: str = client_runtime.subscriptions.subscription_key(method.clone(), payload.clone())
+    let joined: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut lc.mux, key.clone(), now)
+    if !joined.started {
+        match find_sub_index(lc, key.clone()) {
+            .Some(idx) => return .Ok(SubscribeHandle { key, method: method.clone(), request_id: lc.subs[idx].request_id, started: false }),
+            .None => (),
+        }
+    }
+    let begin: Result<client_runtime.rpc_client.BeginResult, client_runtime.rpc_codec.RpcError> = lc.core.begin_typed(method.clone(), payload.clone(), now, 0u64)
+    let started: client_runtime.rpc_client.BeginResult = match begin {
+        .Err(err) => {
+            let _ = client_runtime.subscriptions.Multiplexer.unsubscribe(mut lc.mux, key, now)
+            return .Err(err)
+        },
+        .Ok(b) => b,
+    }
+    if !started.stream {
+        let _ = lc.core.cancel(started.id)
+        let _ = client_runtime.subscriptions.Multiplexer.unsubscribe(mut lc.mux, key, now)
+        return .Err(client_runtime.rpc_codec.RpcError.Unavailable { reason: "method is not a stream" })
+    }
+    if !send_frame(mut lc, started.frame) {
+        let _ = lc.core.cancel(started.id)
+        let lost: Vec<LiveEvent> = mark_lost(mut lc, now_ms(), "subscribe send failed")
+        for j in 0..lost.len() { push_queue(mut lc, lost[j].clone()) }
+        return .Err(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "subscribe send failed" })
+    }
+    lc.subs.push(ActiveSub { key: key.clone(), method: method.clone(), payload: payload.clone(), request_id: started.id, typed: true })
+    .Ok(SubscribeHandle { key, method: method.clone(), request_id: started.id, started: true })
+}
+
+/// Subscribes to an untyped stream method (demo room subscriptions).
+pub fn LiveConnection.subscribe_raw(mut lc: LiveConnection, method: str, payload: std.json.Value) -> Result<SubscribeHandle, client_runtime.rpc_codec.RpcError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let now: u64 = now_ms()
+    match ensure_open(mut lc, now) {
+        .Err(err) => return .Err(err),
+        .Ok(_) => (),
+    }
+    let key: str = client_runtime.subscriptions.subscription_key(method.clone(), payload.clone())
+    let joined: client_runtime.subscriptions.SubscribeResult = client_runtime.subscriptions.Multiplexer.subscribe(mut lc.mux, key.clone(), now)
+    if !joined.started {
+        match find_sub_index(lc, key.clone()) {
+            .Some(idx) => return .Ok(SubscribeHandle { key, method: method.clone(), request_id: lc.subs[idx].request_id, started: false }),
+            .None => (),
+        }
+    }
+    let started: client_runtime.rpc_client.BeginResult = lc.core.begin_raw(method.clone(), payload.clone(), true, now, 0u64)
+    if !send_frame(mut lc, started.frame) {
+        let _ = lc.core.cancel(started.id)
+        let lost: Vec<LiveEvent> = mark_lost(mut lc, now_ms(), "subscribe send failed")
+        for j in 0..lost.len() { push_queue(mut lc, lost[j].clone()) }
+        return .Err(client_runtime.rpc_codec.RpcError.TransportClosed { reason: "subscribe send failed" })
+    }
+    lc.subs.push(ActiveSub { key: key.clone(), method: method.clone(), payload: payload.clone(), request_id: started.id, typed: false })
+    .Ok(SubscribeHandle { key, method: method.clone(), request_id: started.id, started: true })
+}
+
+/// Releases one reader of a subscription; when the last reader leaves, interrupts the wire
+/// subscription and removes it from the reconnect set.
+pub fn LiveConnection.unsubscribe(mut lc: LiveConnection, handle: SubscribeHandle) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let now: u64 = now_ms()
+    let result: client_runtime.subscriptions.UnsubscribeResult = client_runtime.subscriptions.Multiplexer.unsubscribe(mut lc.mux, handle.key.clone(), now)
+    if result.stopped {
+        match find_sub_index(lc, handle.key.clone()) {
+            .Some(idx) => {
+                let sub: ActiveSub = remove_sub(mut lc, idx)
+                match lc.core.cancel(sub.request_id) {
+                    .Some(frame) => {
+                        let _ = send_frame(mut lc, frame)
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    result.stopped
+}
+
+/// Closes the connection cleanly: interrupts pending streams, closes the socket and marks the
+/// supervisor disconnected. Consumes the linear connection.
+pub fn LiveConnection.close(move lc: LiveConnection) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let LiveConnection { config: _, supervisor: _, core, mux: _, conn, subs: _, queue: _ } = move lc
+    let interrupts: Vec<str> = client_runtime.rpc_client.RpcClientCore.cancel_all(mut core)
+    match move conn {
+        .Some(c) => {
+            let mut_c: http.WsConn = c
+            for i in 0..interrupts.len() {
+                let _ = send_text_on(mut mut_c, interrupts[i].clone(), 200u64)
+            }
+            mut_c.close(http.WsClose.normal(), 200u64)
+        },
+        .None => (),
+    }
+}
+
+/// Explicit disconnect: closes the socket and clears active subscriptions.
+pub fn LiveConnection.disconnect(mut lc: LiveConnection, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let _ = client_runtime.connection.ConnectionSupervisor.disconnect(mut lc.supervisor)
+    let interrupts: Vec<str> = lc.core.cancel_all()
+    if lc.conn is .Some(_) {
+        let _ = send_frames_opt(mut lc, interrupts)
+    }
+    drop_conn(mut lc)
+    let keys: Vec<str> = []
+    for i in 0..lc.subs.len() { keys.push(lc.subs[i].key.clone()) }
+    for i in 0..keys.len() {
+        let _ = client_runtime.subscriptions.Multiplexer.complete(mut lc.mux, keys[i].clone())
+    }
+    lc.subs = []
+    let _ = now
+}

@@ -1,0 +1,300 @@
+/// Thread outbox: retry/backoff policy, delivery-action resolution, retry classification and a
+/// FIFO outbox state machine with pending-creation shells (port of `state/threadOutbox.ts`).
+namespace client_runtime.outbox
+
+pub const MAX_RETRY_DELAY_MS: u64 = 16_000u64
+
+/// `min(1000 * 2^(attempt - 1), 16000)` (port of `threadOutboxRetryDelayMs`).
+pub fn thread_outbox_retry_delay_ms(attempt: u64) -> u64 {
+    let delay: u64 = 1_000u64
+    let i: u64 = 1u64
+    while i < attempt && delay < MAX_RETRY_DELAY_MS {
+        delay *= 2u64
+        i += 1u64
+    }
+    if delay > MAX_RETRY_DELAY_MS { MAX_RETRY_DELAY_MS } else { delay }
+}
+
+@derive(Eq, Show, Copy)
+pub enum DeliveryAction {
+    Wait,
+    Remove,
+    Send,
+}
+
+/// Port of `resolveThreadOutboxDeliveryAction`: decides what to do with a queued delivery
+/// given whether it creates the thread and the current shell/environment state.
+pub fn resolve_thread_outbox_delivery_action(is_creation: bool, thread_exists: bool, shell_status: str, environment_connected: bool, family_read: Option<str>) -> DeliveryAction {
+    if is_creation {
+        if thread_exists { return DeliveryAction.Remove }
+        if environment_connected && shell_status == "live" { return DeliveryAction.Send }
+        return DeliveryAction.Wait
+    }
+    if !thread_exists {
+        let settled_ok: bool = match family_read {
+            .None => true,
+            .Some(r) => r == "settled",
+        }
+        if shell_status == "live" && settled_ok { return DeliveryAction.Remove }
+        return DeliveryAction.Wait
+    }
+    if environment_connected { DeliveryAction.Send } else { DeliveryAction.Wait }
+}
+
+/// Port of `shouldRetryThreadOutboxDelivery`: dispatch/auth rejections invalidate payloads;
+/// transport/typed availability failures retry.
+pub fn should_retry_thread_outbox_delivery(error: std.json.Value) -> bool {
+    if contracts.json_value.is_object(error.clone()) {
+        match contracts.json_value.get_str(error.clone(), "_tag") {
+            .Some(tag) => {
+                if tag == "OrchestrationDispatchCommandError" || tag == "EnvironmentAuthorizationError" {
+                    return false
+                }
+                if tag == "ConnectionTransientError" || tag == "RpcClientError" || tag == "EnvironmentRpcUnavailableError" || tag == "EnvironmentNotRegisteredError" {
+                    return true
+                }
+                if tag == "AttachmentUploadError" {
+                    match contracts.json_value.get(error.clone(), "cause") {
+                        .Some(cause) => return should_retry_thread_outbox_delivery(cause),
+                        .None => return false,
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let message: Option<str> = match error.clone() {
+        .Str { value } => Option.Some(value),
+        _ => contracts.json_value.get_str(error.clone(), "message"),
+    }
+    client_runtime.errors.is_transport_connection_message(message)
+}
+
+/// The thread shell a queued creation lists as until the server reports its own
+/// (port of `pendingThreadCreationShell`).
+pub fn pending_thread_creation_shell(input: std.json.Value, title: str) -> std.json.Value {
+    let environment_id: str = contracts.json_value.get_str(input.clone(), "environmentId") ?? ""
+    let thread_id: str = contracts.json_value.get_str(input.clone(), "threadId") ?? ""
+    let created_at: str = contracts.json_value.get_str(input.clone(), "createdAt") ?? ""
+    let model_selection: std.json.Value = contracts.json_value.get(input.clone(), "modelSelection") ?? std.json.Value.Null
+    let instance_id: std.json.Value = contracts.json_value.get(model_selection.clone(), "instanceId") ?? std.json.Value.Null
+    let runtime_mode: str = match contracts.json_value.get_str(input.clone(), "runtimeMode") {
+        .Some(m) => m,
+        .None => contracts.provider_policy.default_runtime_mode(),
+    }
+    let interaction_mode: str = match contracts.json_value.get_str(input.clone(), "interactionMode") {
+        .Some(m) => m,
+        .None => contracts.provider_policy.default_provider_interaction_mode(),
+    }
+    let creation: std.json.Value = contracts.json_value.get(input.clone(), "creation") ?? std.json.Value.Null
+    let project_id: std.json.Value = contracts.json_value.get(creation.clone(), "projectId") ?? std.json.Value.Null
+    let branch: std.json.Value = contracts.json_value.get(creation.clone(), "branch") ?? std.json.Value.Null
+    let workspace_mode: str = contracts.json_value.get_str(creation.clone(), "workspaceMode") ?? "local"
+    let worktree_path_raw: std.json.Value = contracts.json_value.get(creation.clone(), "worktreePath") ?? std.json.Value.Null
+    let worktree_path: std.json.Value = if workspace_mode == "worktree" { std.json.Value.Null } else { worktree_path_raw }
+    let lineage: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    lineage.append("rootThreadId", contracts.json_value.str_value(thread_id.clone()))
+    lineage.append("parentThreadId", std.json.Value.Null)
+    lineage.append("relationshipToParent", std.json.Value.Null)
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("environmentId", contracts.json_value.str_value(environment_id))
+    o.append("id", contracts.json_value.str_value(thread_id))
+    o.append("projectId", project_id)
+    o.append("title", contracts.json_value.str_value(title))
+    o.append("providerInstanceId", instance_id)
+    o.append("modelSelection", model_selection)
+    o.append("runtimeMode", contracts.json_value.str_value(runtime_mode))
+    o.append("interactionMode", contracts.json_value.str_value(interaction_mode))
+    o.append("branch", branch)
+    o.append("pullRequests", contracts.json_value.empty_list())
+    o.append("worktreePath", worktree_path)
+    o.append("linkedPullRequest", std.json.Value.Null)
+    o.append("branchPullRequest", std.json.Value.Null)
+    o.append("lineage", lineage.to_value())
+    o.append("forkedFrom", std.json.Value.Null)
+    o.append("createdBy", contracts.json_value.str_value("user"))
+    o.append("creationSource", contracts.json_value.str_value("mobile"))
+    o.append("activeProviderThreadId", std.json.Value.Null)
+    o.append("latestRunId", std.json.Value.Null)
+    o.append("activeRunId", std.json.Value.Null)
+    o.append("status", contracts.json_value.str_value("preparing"))
+    o.append("pendingRuntimeRequest", std.json.Value.Null)
+    o.append("latestVisibleMessage", std.json.Value.Null)
+    o.append("latestUserMessageAt", contracts.json_value.str_value(created_at.clone()))
+    o.append("hasActionableProposedPlan", std.json.Value.Bool { value: false })
+    o.append("itemCount", std.json.Value.from_i64(0i64))
+    o.append("visibleItemCount", std.json.Value.from_i64(0i64))
+    o.append("createdAt", contracts.json_value.str_value(created_at.clone()))
+    o.append("updatedAt", contracts.json_value.str_value(created_at))
+    o.append("archivedAt", std.json.Value.Null)
+    o.append("settledOverride", std.json.Value.Null)
+    o.append("settledAt", std.json.Value.Null)
+    o.append("unsettledAt", std.json.Value.Null)
+    o.append("snoozedUntil", std.json.Value.Null)
+    o.append("snoozedAt", std.json.Value.Null)
+    o.append("pinnedAt", std.json.Value.Null)
+    o.append("pinOrderKey", std.json.Value.Null)
+    o.append("activeOrderKey", std.json.Value.Null)
+    o.append("deletedAt", std.json.Value.Null)
+    o.to_value()
+}
+
+// ── Outbox queue state machine ────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show, Copy)
+pub enum OutboxStatus {
+    Pending,
+    Retrying,
+}
+
+pub struct OutboxEntry {
+    pub id: str,
+    pub thread_id: str,
+    pub is_creation: bool,
+    pub payload: std.json.Value,
+    pub attempts: u64,
+    pub next_retry_ms: Option<u64>,
+    pub status: OutboxStatus,
+}
+
+pub struct Outbox {
+    entries: Vec<OutboxEntry>,
+}
+
+pub fn Outbox.new() -> Outbox {
+    Outbox { entries: [] }
+}
+
+/// Appends a delivery to the outbox; ids are unique within the outbox.
+pub fn Outbox.enqueue(mut o: Outbox, id: str, thread_id: str, is_creation: bool, payload: std.json.Value) -> bool {
+    for i in 0..o.entries.len() {
+        if o.entries[i].id == id { return false }
+    }
+    o.entries.push(OutboxEntry {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        is_creation,
+        payload: payload.clone(),
+        attempts: 0u64,
+        next_retry_ms: Option.None,
+        status: OutboxStatus.Pending,
+    })
+    true
+}
+
+pub fn Outbox.len(o: Outbox) -> u64 {
+    o.entries.len()
+}
+
+pub fn Outbox.get(o: Outbox, id: str) -> Option<OutboxEntry> {
+    for i in 0..o.entries.len() {
+        if o.entries[i].id == id { return Option.Some(o.entries[i].clone()) }
+    }
+    Option.None
+}
+
+/// Entries of one thread in FIFO order.
+pub fn Outbox.pending_for(o: Outbox, thread_id: str) -> Vec<OutboxEntry> {
+    let out: Vec<OutboxEntry> = []
+    for i in 0..o.entries.len() {
+        if o.entries[i].thread_id == thread_id { out.push(o.entries[i].clone()) }
+    }
+    out
+}
+
+/// Entries ready to send at `now_ms` (never attempted, or retry time reached), FIFO order.
+pub fn Outbox.due_entries(o: Outbox, now_ms: u64) -> Vec<OutboxEntry> {
+    let out: Vec<OutboxEntry> = []
+    for i in 0..o.entries.len() {
+        let e: OutboxEntry = o.entries[i].clone()
+        let due: bool = match e.next_retry_ms {
+            .Some(at) => now_ms >= at,
+            .None => true,
+        }
+        if due { out.push(e) }
+    }
+    out
+}
+
+/// Removes an acknowledged delivery.
+pub fn Outbox.ack(mut o: Outbox, id: str) -> bool {
+    for i in 0..o.entries.len() {
+        if o.entries[i].id == id {
+            let _ = try { o.entries.remove(i)?; true } catch { std.NotFound { .. } => false }
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show, Copy)
+pub enum FailOutcome {
+    Removed,
+    RetryScheduled { delay_ms: u64, next_retry_ms: u64 },
+}
+
+/// Records a delivery failure: retryable failures schedule an exponential backoff (capped at
+/// 16s), non-retryable ones invalidate and remove the payload.
+pub fn Outbox.fail(mut o: Outbox, id: str, retryable: bool, now_ms: u64) -> FailOutcome {
+    for i in 0..o.entries.len() {
+        if o.entries[i].id == id {
+            if !retryable {
+                let _ = try { o.entries.remove(i)?; true } catch { std.NotFound { .. } => false }
+                return FailOutcome.Removed
+            }
+            let e: OutboxEntry = o.entries[i].clone()
+            e.attempts += 1u64
+            let delay: u64 = thread_outbox_retry_delay_ms(e.attempts)
+            let next_at: u64 = now_ms + delay
+            e.next_retry_ms = Option.Some(next_at)
+            e.status = OutboxStatus.Retrying
+            o.entries[i] = move e
+            return FailOutcome.RetryScheduled { delay_ms: delay, next_retry_ms: next_at }
+        }
+    }
+    FailOutcome.Removed
+}
+
+/// Drops every queued delivery of `thread_id` (thread removed / environment removed).
+pub fn Outbox.remove_thread(mut o: Outbox, thread_id: str) -> u64 {
+    let removed: u64 = 0u64
+    let keep: Vec<OutboxEntry> = []
+    for i in 0..o.entries.len() {
+        if o.entries[i].thread_id == thread_id {
+            removed += 1u64
+        } else {
+            keep.push(o.entries[i].clone())
+        }
+    }
+    o.entries = move keep
+    removed
+}
+
+/// One planned delivery for a thread's FIFO queue.
+pub struct PlannedDelivery {
+    pub id: str,
+    pub action: DeliveryAction,
+}
+
+/// Applies [[resolve_thread_outbox_delivery_action]] to each queued entry of `thread_id`.
+/// Only the head is ever `Send` when the thread exists (later entries wait behind it).
+pub fn Outbox.plan_thread(o: Outbox, thread_id: str, thread_exists: bool, shell_status: str, environment_connected: bool, family_read: Option<str>) -> Vec<PlannedDelivery> {
+    let out: Vec<PlannedDelivery> = []
+    let entries: Vec<OutboxEntry> = Outbox.pending_for(o, thread_id)
+    let head_action: DeliveryAction = if entries.len() == 0u64 {
+        DeliveryAction.Wait
+    } else {
+        resolve_thread_outbox_delivery_action(entries[0].is_creation, thread_exists, shell_status.clone(), environment_connected, family_read.clone())
+    }
+    for i in 0..entries.len() {
+        let action: DeliveryAction = if i == 0u64 {
+            head_action
+        } else if head_action is DeliveryAction.Send || head_action is DeliveryAction.Remove {
+            if entries[i].is_creation && thread_exists { DeliveryAction.Remove } else { DeliveryAction.Wait }
+        } else {
+            DeliveryAction.Wait
+        }
+        out.push(PlannedDelivery { id: entries[i].id.clone(), action })
+    }
+    out
+}
