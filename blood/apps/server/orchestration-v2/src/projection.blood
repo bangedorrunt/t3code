@@ -1,0 +1,1294 @@
+namespace orchestration_v2.projection
+
+// Pure projection reducer and shell/settlement derivations from
+// apps/server/src/orchestration-v2/ProjectionStore.ts and ThreadSettlementService.ts.
+// Projections are std.json.Value objects matching OrchestrationV2ThreadProjection JSON.
+
+pub const PROJECTION_SCHEMA_VERSION: u64 = 2u64
+pub const DELETED_THREAD_TITLE: str = "Deleted thread"
+pub const DAY_MS: i64 = 86_400_000i64
+pub const QUEUED_TURN_START_GRACE_MS: i64 = 120_000i64
+
+pub const DELETED_THREAD_CONTENT_TABLES: [str; 11] = [
+    "orchestration_v2_turn_item_positions",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_nodes",
+    "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_context_handoffs",
+    "orchestration_v2_projection_runtime_requests",
+    "orchestration_v2_projection_plans",
+    "mcp_app_model_context",
+    "projection_thread_messages",
+]
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn jstr_or_null(v: std.json.Value, key: str) -> str {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => match x {
+            .Str { value } => value.clone(),
+            _ => "null".clone(),
+        },
+        .None => "null".clone(),
+    }
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.get_bool(v, key) ?? false
+}
+
+fn jhas(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.has_key(v, key)
+}
+
+fn jtime(v: std.json.Value, key: str) -> Option<i64> {
+    orchestration_v2.support.parse_time_field(v, key)
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+pub fn empty_projection(thread: std.json.Value, occurred_at: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("thread", thread.clone())
+    o.push("runs", orchestration_v2.support.list_val([]))
+    o.push("attempts", orchestration_v2.support.list_val([]))
+    o.push("nodes", orchestration_v2.support.list_val([]))
+    o.push("subagents", orchestration_v2.support.list_val([]))
+    o.push("providerSessions", orchestration_v2.support.list_val([]))
+    o.push("providerThreads", orchestration_v2.support.list_val([]))
+    o.push("providerTurns", orchestration_v2.support.list_val([]))
+    o.push("runtimeRequests", orchestration_v2.support.list_val([]))
+    o.push("messages", orchestration_v2.support.list_val([]))
+    o.push("plans", orchestration_v2.support.list_val([]))
+    o.push("turnItems", orchestration_v2.support.list_val([]))
+    o.push("checkpointScopes", orchestration_v2.support.list_val([]))
+    o.push("checkpoints", orchestration_v2.support.list_val([]))
+    o.push("contextHandoffs", orchestration_v2.support.list_val([]))
+    o.push("contextTransfers", orchestration_v2.support.list_val([]))
+    o.push("visibleTurnItems", orchestration_v2.support.list_val([]))
+    o.push("updatedAt", strv(occurred_at))
+    o.finish()
+}
+
+fn pending_background_tasks_need_stamps(tasks: Vec<std.json.Value>) -> bool {
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        if !jhas(task.clone(), "runId") || orchestration_v2.support.is_null(jget(task.clone(), "runId")) {
+            return true
+        }
+        if jbool(task.clone(), "needsUserAction") && !jhas(task.clone(), "needsUserActionAt") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn projection_reads_stored_row(event: std.json.Value) -> bool {
+    let t = jstr(event.clone(), "type")
+    if t == "thread.pull-request-link-updated" || t == "thread.visit-recorded" { return true }
+    if t == "provider-thread.updated" {
+        let payload = jget(event, "payload")
+        let tasks = orchestration_v2.support.get_list(payload, "pendingBackgroundTasks")
+        if pending_background_tasks_need_stamps(tasks) { return true }
+        return false
+    }
+    if t == "provider-turn.updated" {
+        let payload = jget(event, "payload")
+        if !jhas(payload, "tokenUsage") { return true }
+        return orchestration_v2.support.is_null(jget(payload, "tokenUsage"))
+    }
+    false
+}
+
+fn attribute_pending_background_tasks(next: std.json.Value, previous: Option<std.json.Value>, event: std.json.Value) -> std.json.Value {
+    let tasks = orchestration_v2.support.get_list(next.clone(), "pendingBackgroundTasks")
+    if !pending_background_tasks_need_stamps(tasks.clone()) { return next.clone() }
+    let event_run_id: Option<str> = match orchestration_v2.support.get(event.clone(), "runId") {
+        .Some(v) => orchestration_v2.support.as_str(v),
+        .None => .None,
+    }
+    let event_occurred_at = jstr(event, "occurredAt")
+    let updated_tasks: Vec<std.json.Value> = []
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        let task_id = jstr(task.clone(), "taskId")
+        let prior: Option<std.json.Value> = match previous {
+            .Some(prev) => {
+                let prev_tasks = orchestration_v2.support.get_list(prev, "pendingBackgroundTasks")
+                orchestration_v2.support.find_by_id(prev_tasks, task_id)
+            },
+            .None => .None,
+        }
+        let prior_run: Option<str> = match prior {
+            .Some(p) => match orchestration_v2.support.get(p.clone(), "runId") {
+                .Some(v) => orchestration_v2.support.as_str(v),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let task_run: Option<str> = match orchestration_v2.support.get(task.clone(), "runId") {
+            .Some(v) => match v {
+                .Null => .None,
+                _ => orchestration_v2.support.as_str(v),
+            },
+            .None => .None,
+        }
+        let owner: Option<str> = match task_run {
+            .Some(r) => .Some(r),
+            .None => match prior_run {
+                .Some(r) => .Some(r),
+                .None => event_run_id.clone(),
+            },
+        }
+        let mut_task = task.clone()
+        match owner {
+            .Some(r) => { mut_task = set(mut_task, "runId", strv(r)) },
+            .None => (),
+        }
+        if jbool(task.clone(), "needsUserAction") {
+            let marked: Option<str> = match orchestration_v2.support.get(task.clone(), "needsUserActionAt") {
+                .Some(v) => orchestration_v2.support.as_str(v),
+                .None => .None,
+            }
+            let from_prior: Option<str> = match prior {
+                .Some(p) => {
+                    if jbool(p.clone(), "needsUserAction") {
+                        match orchestration_v2.support.get(p, "needsUserActionAt") {
+                            .Some(v) => orchestration_v2.support.as_str(v),
+                            .None => .None,
+                        }
+                    } else { .None }
+                },
+                .None => .None,
+            }
+            let final_mark: Option<str> = match marked {
+                .Some(m) => .Some(m),
+                .None => match from_prior {
+                    .Some(m) => .Some(m),
+                    .None => .Some(event_occurred_at.clone()),
+                },
+            }
+            match final_mark {
+                .Some(m) => { mut_task = set(mut_task, "needsUserActionAt", strv(m)) },
+                .None => (),
+            }
+        }
+        updated_tasks.push(mut_task)
+    }
+    set(next, "pendingBackgroundTasks", orchestration_v2.support.list_val(move updated_tasks))
+}
+
+fn preserve_run_recorded_fields(current: Option<std.json.Value>, next: std.json.Value) -> std.json.Value {
+    match current {
+        .None => next,
+        .Some(cur) => {
+            let out = next.clone()
+            let keep = ["delegatedCompletion".clone(), "restartCancelledBackgroundWork".clone(), "explicitQueue".clone()]
+            for k in 0..keep.len() {
+                let key = keep[k].clone()
+                let next_missing = !jhas(next.clone(), key.clone()) || orchestration_v2.support.is_null(jget(next.clone(), key.clone()))
+                let cur_present = jhas(cur.clone(), key.clone()) && !orchestration_v2.support.is_null(jget(cur.clone(), key.clone()))
+                if next_missing && cur_present {
+                    out = set(out, key.clone(), jget(cur.clone(), key))
+                }
+            }
+            if jbool(cur.clone(), "restartNoteRead") {
+                out = set(out, "restartNoteRead", std.json.Value.Bool { value: true })
+            }
+            if jhas(cur.clone(), "output") {
+                out = set(out, "output", jget(cur.clone(), "output"))
+            }
+            out
+        },
+    }
+}
+
+fn preserve_completion_delivery(current: Option<std.json.Value>, next: std.json.Value) -> std.json.Value {
+    match current {
+        .None => next,
+        .Some(cur) => {
+            let next_has = jhas(next.clone(), "completionDelivery") && !orchestration_v2.support.is_null(jget(next.clone(), "completionDelivery"))
+            let cur_has = jhas(cur.clone(), "completionDelivery") && !orchestration_v2.support.is_null(jget(cur.clone(), "completionDelivery"))
+            if !next_has && cur_has {
+                set(next, "completionDelivery", jget(cur, "completionDelivery"))
+            } else {
+                next
+            }
+        },
+    }
+}
+
+fn with_stored_handoff_body(current: Option<std.json.Value>, next: std.json.Value) -> std.json.Value {
+    let body_omitted = jbool(next.clone(), "bodyOmitted")
+    let record = orchestration_v2.support.remove_key(next, "bodyOmitted")
+    if !body_omitted { return record }
+    match current {
+        .None => record,
+        .Some(cur) => {
+            let out = set(record, "summaryText", jget(cur.clone(), "summaryText"))
+            if jhas(cur.clone(), "history") && !orchestration_v2.support.is_null(jget(cur.clone(), "history")) {
+                set(out, "history", jget(cur, "history"))
+            } else {
+                out
+            }
+        },
+    }
+}
+
+fn pull_request_key(link: std.json.Value) -> str {
+    let host = orchestration_v2.support.get_str(link.clone(), "host") ?? ""
+    let repository = orchestration_v2.support.get_str(link.clone(), "repository") ?? ""
+    let number = orchestration_v2.support.get_i64(link, "number") ?? 0i64
+    "${host.trim().lower()}/${repository.trim().lower()}#${number}"
+}
+
+fn host_from_url(url: str) -> str {
+    let idx = url.find("://") ?? std.u64.MAX
+    if idx == std.u64.MAX { return "unknown".clone() }
+    let start = idx + 3u64
+    let rest = url[start..]
+    let slash = rest.find("/") ?? std.u64.MAX
+    let host = if slash == std.u64.MAX { rest } else { rest[0..slash] }
+    host.lower()
+}
+
+/// Legacy linkedPullRequest -> one manual link (threadPullRequestsOf fallback).
+fn thread_pull_requests_of(thread: std.json.Value) -> Vec<std.json.Value> {
+    if jhas(thread.clone(), "pullRequests") {
+        let prs = jget(thread.clone(), "pullRequests")
+        if !orchestration_v2.support.is_null(prs) {
+            return orchestration_v2.support.as_list(prs)
+        }
+    }
+    let linked = jget(thread.clone(), "linkedPullRequest")
+    if orchestration_v2.support.is_null(linked) { return [] }
+    let url = orchestration_v2.support.get_str(linked.clone(), "url") ?? ""
+    let link = orchestration_v2.support.obj_with([
+        ("host", strv(host_from_url(url.clone()))),
+        ("repository", strv(orchestration_v2.support.get_str(linked.clone(), "repository") ?? "")),
+        ("number", std.json.Value.from_i64(orchestration_v2.support.get_i64(linked.clone(), "number") ?? 0i64)),
+        ("url", strv(url)),
+        ("source", strv("manual")),
+        ("linkedAt", strv("1970-01-01T00:00:00.000Z")),
+        ("snapshot", std.json.Value.Null),
+        ("stack", std.json.Value.Null),
+    ])
+    [link]
+}
+
+pub fn apply_thread_pull_request_link_update(thread: std.json.Value, updated: std.json.Value) -> std.json.Value {
+    let links = thread_pull_requests_of(thread.clone())
+    let updated_key = pull_request_key(updated.clone())
+    let out: Vec<std.json.Value> = []
+    let replaced = false
+    for i in 0..links.len() {
+        let link = links[i].clone()
+        if pull_request_key(link.clone()) != updated_key {
+            out.push(link)
+        } else if !replaced {
+            replaced = true
+            out.push(updated.clone())
+        }
+    }
+    set(thread, "pullRequests", orchestration_v2.support.list_val(move out))
+}
+
+pub fn apply_thread_visit(thread: std.json.Value, visit: std.json.Value) -> std.json.Value {
+    let out = set(thread, "lastVisitedAt", jget(visit.clone(), "lastVisitedAt"))
+    if jhas(visit.clone(), "opens") && !orchestration_v2.support.is_null(jget(visit, "opens")) {
+        set(out, "opens", jget(visit, "opens"))
+    } else {
+        out
+    }
+}
+
+fn with_local_visible_turn_items(projection: std.json.Value) -> std.json.Value {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let attempts = orchestration_v2.support.get_list(projection.clone(), "attempts")
+    let items = orchestration_v2.support.get_list(projection.clone(), "turnItems")
+    let vis = orchestration_v2.timeline.create_visibility(runs, attempts, items.clone())
+    let visible: Vec<std.json.Value> = []
+    let position: i64 = 0i64
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if orchestration_v2.timeline.is_visible(vis.clone(), item.clone()) {
+            let row = orchestration_v2.support.obj_with([
+                ("position", std.json.Value.from_i64(position)),
+                ("visibility", strv("local")),
+                ("sourceThreadId", strv(jstr(item.clone(), "threadId"))),
+                ("sourceItemId", strv(jstr(item.clone(), "id"))),
+                ("item", item),
+            ])
+            visible.push(row)
+            position += 1i64
+        }
+    }
+    set(projection, "visibleTurnItems", orchestration_v2.support.list_val(move visible))
+}
+
+/// Port of applyToProjection: pure reducer over OrchestrationV2DomainEvent JSON.
+pub fn apply_to_projection(projection: std.json.Value, event: std.json.Value) -> std.json.Value {
+    let cleanup = jbool(event.clone(), "cleanup")
+    let occurred_at = strv(jstr(event.clone(), "occurredAt"))
+    let base = if cleanup {
+        projection.clone()
+    } else {
+        let thread = set(jget(projection.clone(), "thread"), "updatedAt", occurred_at.clone())
+        let out = set(projection.clone(), "thread", thread)
+        set(out, "updatedAt", occurred_at.clone())
+    }
+    let event_type = jstr(event.clone(), "type")
+    let payload = jget(event.clone(), "payload")
+
+    if event_type == "thread.pull-request-link-updated" {
+        let thread = apply_thread_pull_request_link_update(jget(projection.clone(), "thread"), payload)
+        return set(projection, "thread", thread)
+    }
+    if event_type == "thread.visited" || event_type == "thread.marked-unread" {
+        return set(projection, "thread", payload)
+    }
+    if event_type == "thread.visit-recorded" {
+        let thread = apply_thread_visit(jget(projection.clone(), "thread"), payload)
+        return set(projection, "thread", thread)
+    }
+    // Events that replace the thread row wholesale.
+    let replaces_thread = event_type == "thread.created"
+        || event_type == "thread.archived"
+        || event_type == "thread.unarchived"
+        || event_type == "thread.deleted"
+        || event_type == "thread.settled"
+        || event_type == "thread.unsettled"
+        || event_type == "thread.snoozed"
+        || event_type == "thread.unsnoozed"
+        || event_type == "thread.auto-settle-set"
+        || event_type == "thread.pinned"
+        || event_type == "thread.unpinned"
+        || event_type == "thread.pin-reordered"
+        || event_type == "thread.metadata-updated"
+        || event_type == "thread.runtime-mode-updated"
+        || event_type == "thread.interaction-mode-updated"
+        || event_type == "thread.model-selection-updated"
+        || event_type == "thread.provider-switched"
+        || event_type == "thread.guest-share-updated"
+    if replaces_thread {
+        return set(base, "thread", payload)
+    }
+    // Reordering and PR refreshes preserve the orchestrator's activity timestamp.
+    let updates_activity = event_type == "thread.active-reordered"
+        || event_type == "thread.tags-updated"
+        || event_type == "thread.tool-overrides-updated"
+        || event_type == "thread.pull-request-synced"
+        || event_type == "thread.issue-synced"
+    if updates_activity {
+        let out = set(base, "thread", payload.clone())
+        return set(out, "updatedAt", jget(payload, "updatedAt"))
+    }
+    if event_type == "run.created" || event_type == "run.updated" {
+        let runs = orchestration_v2.support.get_list(base.clone(), "runs")
+        let current = orchestration_v2.support.find_by_id(runs.clone(), jstr(payload.clone(), "id"))
+        let next = preserve_run_recorded_fields(current, payload)
+        let out = set(base, "runs", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(runs, next)))
+        return with_local_visible_turn_items(out)
+    }
+    if event_type == "run.background-work-cancelled" {
+        let runs = orchestration_v2.support.get_list(base.clone(), "runs")
+        let run_id = jstr(payload.clone(), "runId")
+        let updated: Vec<std.json.Value> = []
+        for i in 0..runs.len() {
+            let run = runs[i].clone()
+            if jstr(run.clone(), "id") == run_id {
+                updated.push(set(run, "restartCancelledBackgroundWork", jget(payload.clone(), "restartCancelledBackgroundWork")))
+            } else {
+                updated.push(run)
+            }
+        }
+        return set(base, "runs", orchestration_v2.support.list_val(move updated))
+    }
+    if event_type == "run.output-submitted" {
+        let runs = orchestration_v2.support.get_list(base.clone(), "runs")
+        let run_id = jstr(payload.clone(), "runId")
+        let updated: Vec<std.json.Value> = []
+        for i in 0..runs.len() {
+            let run = runs[i].clone()
+            if jstr(run.clone(), "id") == run_id {
+                updated.push(set(run, "output", jget(payload.clone(), "output")))
+            } else {
+                updated.push(run)
+            }
+        }
+        return set(base, "runs", orchestration_v2.support.list_val(move updated))
+    }
+    if event_type == "run-attempt.created" || event_type == "run-attempt.updated" {
+        let attempts = orchestration_v2.support.get_list(base.clone(), "attempts")
+        let out = set(base, "attempts", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(attempts, payload)))
+        return with_local_visible_turn_items(out)
+    }
+    if event_type == "node.updated" {
+        let nodes = orchestration_v2.support.get_list(base.clone(), "nodes")
+        return set(base, "nodes", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(nodes, payload)))
+    }
+    if event_type == "subagent.updated" {
+        let subagents = orchestration_v2.support.get_list(base.clone(), "subagents")
+        let current = orchestration_v2.support.find_by_id(subagents.clone(), jstr(payload.clone(), "id"))
+        let next = preserve_completion_delivery(current, payload)
+        return set(base, "subagents", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(subagents, next)))
+    }
+    // A session is a provider process; opening or stopping one is not work on the thread.
+    if event_type == "provider-session.attached" || event_type == "provider-session.updated" {
+        let sessions = orchestration_v2.support.get_list(projection.clone(), "providerSessions")
+        return set(projection, "providerSessions", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(sessions, payload)))
+    }
+    if event_type == "provider-session.detached" {
+        let sessions = orchestration_v2.support.get_list(projection.clone(), "providerSessions")
+        let detached_id = jstr(payload, "providerSessionId")
+        let kept: Vec<std.json.Value> = []
+        for i in 0..sessions.len() {
+            if jstr(sessions[i].clone(), "id") != detached_id {
+                kept.push(sessions[i].clone())
+            }
+        }
+        return set(projection, "providerSessions", orchestration_v2.support.list_val(move kept))
+    }
+    if event_type == "provider-thread.updated" {
+        let thread = jget(base.clone(), "thread")
+        let placeholder = contracts.orchestration_v2_pure.is_queued_provider_thread_placeholder(payload.clone())
+        let next_thread = if !cleanup && jstr(payload.clone(), "appThreadId") == jstr(thread.clone(), "id") && !placeholder {
+            set(thread, "activeProviderThreadId", jget(payload.clone(), "id"))
+        } else {
+            thread
+        }
+        let provider_threads = orchestration_v2.support.get_list(base.clone(), "providerThreads")
+        let current = orchestration_v2.support.find_by_id(provider_threads.clone(), jstr(payload.clone(), "id"))
+        let attributed = attribute_pending_background_tasks(payload, current, event)
+        let out = set(base, "thread", next_thread)
+        return set(out, "providerThreads", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(provider_threads, attributed)))
+    }
+    if event_type == "provider-turn.updated" {
+        let turns = orchestration_v2.support.get_list(base.clone(), "providerTurns")
+        let next = orchestration_v2.timeline.with_previous_provider_turn_usage(turns.clone(), payload)
+        return set(base, "providerTurns", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(turns, next)))
+    }
+    if event_type == "runtime-request.updated" {
+        let requests = orchestration_v2.support.get_list(base.clone(), "runtimeRequests")
+        return set(base, "runtimeRequests", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(requests, payload)))
+    }
+    if event_type == "message.updated" {
+        let messages = orchestration_v2.support.get_list(base.clone(), "messages")
+        return set(base, "messages", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(messages, payload)))
+    }
+    if event_type == "turn-item.updated" {
+        let items = orchestration_v2.support.get_list(base.clone(), "turnItems")
+        let out = set(base, "turnItems", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(items, payload)))
+        return with_local_visible_turn_items(out)
+    }
+    if event_type == "plan.updated" {
+        let plans = orchestration_v2.support.get_list(base.clone(), "plans")
+        return set(base, "plans", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(plans, payload)))
+    }
+    if event_type == "checkpoint-scope.created" {
+        let scopes = orchestration_v2.support.get_list(base.clone(), "checkpointScopes")
+        return set(base, "checkpointScopes", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(scopes, payload)))
+    }
+    if event_type == "checkpoint.captured" {
+        let checkpoints = orchestration_v2.support.get_list(base.clone(), "checkpoints")
+        return set(base, "checkpoints", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(checkpoints, payload)))
+    }
+    if event_type == "context-handoff.updated" {
+        let handoffs = orchestration_v2.support.get_list(base.clone(), "contextHandoffs")
+        let current = orchestration_v2.support.find_by_id(handoffs.clone(), jstr(payload.clone(), "id"))
+        let next = with_stored_handoff_body(current, payload)
+        return set(base, "contextHandoffs", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(handoffs, next)))
+    }
+    if event_type == "context-transfer.created" || event_type == "context-transfer.updated" {
+        let transfers = orchestration_v2.support.get_list(base.clone(), "contextTransfers")
+        return set(base, "contextTransfers", orchestration_v2.support.list_val(orchestration_v2.support.upsert_by_id(transfers, payload)))
+    }
+    base
+}
+
+/// Match client effectiveSnoozed so agents and sidebar agree.
+pub fn is_snoozed(thread: std.json.Value, now_ms: i64) -> bool {
+    let snoozed_until = jtime(thread.clone(), "snoozedUntil")
+    match snoozed_until {
+        .Some(until) => if until <= now_ms { return false },
+        .None => return false,
+    }
+    let guest_count = orchestration_v2.support.get_i64(thread.clone(), "pendingGuestMessageCount") ?? 0i64
+    if guest_count > 0i64 { return false }
+    let snoozed_at = jtime(thread.clone(), "snoozedAt")
+    let pending_request = jget(thread.clone(), "pendingRuntimeRequest")
+    if !orchestration_v2.support.is_null(pending_request.clone()) {
+        let kind = jstr(pending_request.clone(), "kind")
+        let created_at = jtime(pending_request, "createdAt")
+        let snoozed_at_ms = match snoozed_at {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+        let created_ms = match created_at {
+            .Some(v) => v,
+            .None => 0i64,
+        }
+        if kind != "user_input" || snoozed_at == .None || created_ms > snoozed_at_ms {
+            return false
+        }
+    }
+    let tasks = orchestration_v2.support.get_list(thread.clone(), "pendingBackgroundTasks")
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        if !jbool(task.clone(), "needsUserAction") { continue }
+        let marked = jtime(task, "needsUserActionAt")
+        let snoozed_at_ms = match snoozed_at {
+            .Some(v) => v,
+            .None => -1i64,
+        }
+        let ok = match marked {
+            .Some(m) => snoozed_at != .None && m <= snoozed_at_ms,
+            .None => false,
+        }
+        if !ok { return false }
+    }
+    let completed_at = jtime(thread.clone(), "latestRunCompletedAt")
+    let status = jstr(thread.clone(), "status")
+    let woke_on_error = status == "failed" && (snoozed_at == .None || match completed_at {
+        .Some(c) => match snoozed_at {
+            .Some(s) => c > s,
+            .None => true,
+        },
+        .None => false,
+    })
+    !woke_on_error
+}
+
+fn is_rolled_back_before_fork(run: std.json.Value, fork_created_at_ms: i64) -> bool {
+    if jstr(run.clone(), "status") != "rolled_back" { return false }
+    match jtime(run, "completedAt") {
+        .Some(at) => at < fork_created_at_ms,
+        .None => false,
+    }
+}
+
+/// Run ids and ordinals a fork inherits (excluding runs rolled back before the fork).
+pub fn fork_inherited_run_ordinals(runs: Vec<std.json.Value>, fork_created_at_ms: i64) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if is_rolled_back_before_fork(run.clone(), fork_created_at_ms) { continue }
+        out.push((jstr(run.clone(), "id"), orchestration_v2.support.get_i64(run, "ordinal") ?? 0i64))
+    }
+    out
+}
+
+pub fn is_silent_run_for_shell(run: std.json.Value, projection: std.json.Value) -> bool {
+    if jstr(run.clone(), "status") == "failed" { return false }
+    let user_message_id = jstr(run.clone(), "userMessageId")
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let mut_compaction = false
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "id") == user_message_id {
+            let compact = contracts.orchestration_v2_pure.idle_compaction_of(message)
+            if !orchestration_v2.support.is_null(compact) { mut_compaction = true }
+        }
+    }
+    if !mut_compaction { return false }
+    let items = orchestration_v2.support.get_list(projection, "turnItems")
+    let run_id = jstr(run, "id")
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if jstr(item.clone(), "runId") == run_id && jstr(item.clone(), "type") == "compaction" && jstr(item.clone(), "status") == "failed" {
+            return false
+        }
+    }
+    true
+}
+
+fn outlived_before_start(run: std.json.Value, runs: Vec<std.json.Value>) -> bool {
+    if jstr(run.clone(), "status") != "cancelled" { return false }
+    if !orchestration_v2.support.is_null(jget(run.clone(), "startedAt")) { return false }
+    let completed = jtime(run.clone(), "completedAt")
+    match completed {
+        .None => false,
+        .Some(cancelled_at) => {
+            let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+            for i in 0..runs.len() {
+                let earlier = runs[i].clone()
+                let earlier_ordinal = orchestration_v2.support.get_i64(earlier.clone(), "ordinal") ?? 0i64
+                if earlier_ordinal >= ordinal { continue }
+                if jstr(earlier.clone(), "status") == "queued" { continue }
+                let outlives = match jtime(earlier, "completedAt") {
+                    .None => true,
+                    .Some(ec) => ec >= cancelled_at,
+                }
+                if outlives { return true }
+            }
+            false
+        },
+    }
+}
+
+/// Port of latestUnheldRun: newest run not held or outlived before it started.
+pub fn latest_unheld_run(runs: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let mut_best: Option<std.json.Value> = .None
+    let mut_best_ordinal: i64 = -9_000_000_000i64
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if jstr(run.clone(), "status") == "queued" && jbool(run.clone(), "queueHeld") { continue }
+        if outlived_before_start(run.clone(), runs.clone()) { continue }
+        let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        if ordinal > mut_best_ordinal {
+            mut_best_ordinal = ordinal
+            mut_best = .Some(run)
+        }
+    }
+    mut_best
+}
+
+pub fn background_work_holds_completion(tasks: Vec<std.json.Value>) -> bool {
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        if jbool(task.clone(), "awaited") { return true }
+        let kind = jstr(task.clone(), "kind")
+        if kind == "subagent" || kind == "background_task" { return true }
+    }
+    false
+}
+
+pub fn is_pull_request_watch_task(task: std.json.Value) -> bool {
+    let task_id = jstr(task, "taskId")
+    task_id.starts_with("pull-request-watch:")
+}
+
+fn is_work_active(status: str) -> bool {
+    status == "pending" || status == "running" || status == "waiting"
+}
+
+fn provider_threads_for_thread(projection: std.json.Value) -> Vec<std.json.Value> {
+    let thread_id = jstr(jget(projection.clone(), "thread"), "id")
+    let active_id = jstr(jget(projection.clone(), "thread"), "activeProviderThreadId")
+    let all = orchestration_v2.support.get_list(projection, "providerThreads")
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() {
+        let pt = all[i].clone()
+        if jstr(pt.clone(), "id") == active_id || jstr(pt.clone(), "appThreadId") == thread_id {
+            out.push(pt)
+        }
+    }
+    out
+}
+
+/// Port of derivePendingBackgroundWork: provider-thread rosters plus active tool/subagent items.
+pub fn derive_pending_background_work(projection: std.json.Value, runs: Vec<std.json.Value>, latest_run: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let thread_id = jstr(jget(projection.clone(), "thread"), "id")
+    let rolled_back_run_ids: Vec<str> = []
+    for i in 0..runs.len() {
+        if jstr(runs[i].clone(), "status") == "rolled_back" {
+            rolled_back_run_ids.push(jstr(runs[i].clone(), "id"))
+        }
+    }
+    let tasks: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    let provider_threads = provider_threads_for_thread(projection.clone())
+    for i in 0..provider_threads.len() {
+        let pt = provider_threads[i].clone()
+        let kept_background = jbool(pt.clone(), "rollbackKeptBackgroundWork")
+        let pt_tasks = orchestration_v2.support.get_list(pt, "pendingBackgroundTasks")
+        for j in 0..pt_tasks.len() {
+            let task = pt_tasks[j].clone()
+            let task_id = jstr(task.clone(), "taskId")
+            let mut_drop = false
+            if !kept_background {
+                let run_id = jstr(task.clone(), "runId")
+                for k in 0..rolled_back_run_ids.len() {
+                    if rolled_back_run_ids[k] == run_id { mut_drop = true }
+                }
+            }
+            if mut_drop { continue }
+            if !seen.contains(task_id.clone()) {
+                seen.push(task_id.clone())
+                let out = set(task.clone(), "taskId", strv(task_id.clone()))
+                let out = if !jhas(out.clone(), "awaited") { set(out, "awaited", std.json.Value.Bool { value: false }) } else { out }
+                let out = if !jhas(out.clone(), "providerInstanceId") && jhas(pt.clone(), "providerInstanceId") {
+                    set(out, "providerInstanceId", jget(pt, "providerInstanceId"))
+                } else { out }
+                tasks.push(out)
+            }
+        }
+    }
+    let items = orchestration_v2.support.get_list(projection.clone(), "turnItems")
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let item_type = jstr(item.clone(), "type")
+        if item_type != "command_execution" && item_type != "dynamic_tool" && item_type != "subagent" { continue }
+        if !is_work_active(jstr(item.clone(), "status")) { continue }
+        let run_id = jstr(item.clone(), "runId")
+        let mut_drop = false
+        for k in 0..rolled_back_run_ids.len() {
+            if rolled_back_run_ids[k] == run_id { mut_drop = true }
+        }
+        if mut_drop { continue }
+        let item_id = jstr(item.clone(), "id")
+        let native_id = match orchestration_v2.support.get(item.clone(), "nativeItemRef") {
+            .Some(refv) => orchestration_v2.support.get_str(refv, "nativeId") ?? item_id.clone(),
+            .None => item_id.clone(),
+        }
+        if seen.contains(native_id.clone()) { continue }
+        seen.push(native_id.clone())
+        let persistent = match orchestration_v2.support.get(item.clone(), "input") {
+            .Some(inp) => jbool(inp, "persistent"),
+            .None => false,
+        }
+        let kind = if item_type == "subagent" { "subagent".clone() }
+            else if item_type == "command_execution" { "command".clone() }
+            else if persistent { "monitor".clone() }
+            else { "background_task".clone() }
+        let task = orchestration_v2.support.obj_with([
+            ("taskId", strv(native_id)),
+            ("kind", strv(kind)),
+            ("awaited", std.json.Value.Bool { value: false }),
+        ])
+        if run_id != "" {
+            task = set(task, "runId", strv(run_id))
+        }
+        if item_type == "dynamic_tool" {
+            task = set(task, "toolName", jget(item.clone(), "toolName"))
+        }
+        if item_type == "command_execution" {
+            task = set(task, "command", jget(item.clone(), "input"))
+        }
+        tasks.push(task)
+    }
+    tasks
+}
+
+fn resuming_message(message: std.json.Value) -> bool {
+    let created_by = jstr(message.clone(), "createdBy")
+    if created_by == "user" { return true }
+    created_by == "agent" && jstr(message, "creationSource") == "mcp"
+}
+
+fn is_tool_reply(item: std.json.Value) -> bool {
+    let tool_name = jstr(item.clone(), "toolName")
+    let is_reply_tool = tool_name == "execute"
+        || tool_name == "send_to_user"
+        || tool_name == "html_render"
+        || tool_name.ends_with("__send_to_user")
+        || tool_name.ends_with("__html_render")
+        || tool_name.ends_with("send_to_user")
+        || tool_name.ends_with("html_render")
+    if !is_reply_tool { return false }
+    match orchestration_v2.support.get(item, "output") {
+        .Some(output) => {
+            if orchestration_v2.support.is_object(output.clone()) {
+                if jbool(output.clone(), "isError") { return false }
+                if jhas(output.clone(), "sentMessage") && !orchestration_v2.support.is_null(jget(output.clone(), "sentMessage")) { return true }
+                if jhas(output.clone(), "htmlRender") && !orchestration_v2.support.is_null(jget(output, "htmlRender")) { return true }
+                false
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Port of isQuietRunForShell: a scheduled task run that completed and said nothing.
+pub fn is_quiet_run_for_shell(run: std.json.Value, projection: std.json.Value) -> bool {
+    if jstr(run.clone(), "status") != "completed" { return false }
+    if jhas(run.clone(), "output") && !orchestration_v2.support.is_null(jget(run.clone(), "output")) { return false }
+    let user_message_id = jstr(run.clone(), "userMessageId")
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let mut_scheduled = false
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "id") == user_message_id
+            && jhas(message.clone(), "scheduledTaskId")
+            && !orchestration_v2.support.is_null(jget(message, "scheduledTaskId")) {
+            mut_scheduled = true
+        }
+    }
+    if !mut_scheduled { return false }
+    let run_id = jstr(run.clone(), "id")
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "runId") != run_id { continue }
+        if jstr(message.clone(), "id") == user_message_id { continue }
+        let text = jstr(message.clone(), "text").trim()
+        let attachments = orchestration_v2.support.get_list(message, "attachments")
+        if text != "" || attachments.len() > 0u64 { return false }
+    }
+    let items = orchestration_v2.support.get_list(projection, "turnItems")
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        if jstr(item.clone(), "runId") != run_id { continue }
+        if jstr(item.clone(), "type") != "dynamic_tool" { continue }
+        if jstr(item.clone(), "status") != "completed" { continue }
+        if is_tool_reply(item) { return false }
+    }
+    true
+}
+
+fn is_interruptible_run(run: std.json.Value) -> bool {
+    let status = jstr(run, "status")
+    status == "preparing" || status == "starting" || status == "running"
+}
+
+fn is_activity_run(run: std.json.Value) -> bool {
+    is_interruptible_run(run.clone()) || jstr(run, "status") == "waiting"
+}
+
+fn pending_runtime_request_summary(request: std.json.Value) -> std.json.Value {
+    if orchestration_v2.support.is_null(request.clone()) { return std.json.Value.Null }
+    let capability = jget(request.clone(), "responseCapability")
+    let blocking = jstr(capability, "type") != "message"
+    orchestration_v2.support.obj_with([
+        ("id", jget(request.clone(), "id")),
+        ("kind", jget(request.clone(), "kind")),
+        ("createdAt", jget(request, "createdAt")),
+        ("blocking", std.json.Value.Bool { value: blocking }),
+    ])
+}
+
+/// Reduced port of threadShellFromProjection: the fields settlement, recovery and the
+/// tests read. Fields that depend on modules outside this slice keep the thread's value.
+pub fn thread_shell_from_projection(projection: std.json.Value) -> std.json.Value {
+    let thread = jget(projection.clone(), "thread")
+    let thread_id = jstr(thread.clone(), "id")
+    let all_runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let runs: Vec<std.json.Value> = []
+    for i in 0..all_runs.len() {
+        if !is_silent_run_for_shell(all_runs[i].clone(), projection.clone()) {
+            runs.push(all_runs[i].clone())
+        }
+    }
+    let latest_run = latest_unheld_run(runs.clone())
+    let mut_active_run: Option<std.json.Value> = .None
+    let mut_activity_run: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        if is_interruptible_run(run.clone()) {
+            match mut_active_run {
+                .Some(cur) => {
+                    let cur_ord = orchestration_v2.support.get_i64(cur.clone(), "ordinal") ?? 0i64
+                    if ordinal > cur_ord { mut_active_run = .Some(run.clone()) }
+                },
+                .None => mut_active_run = .Some(run.clone()),
+            }
+        }
+        if is_activity_run(run.clone()) {
+            match mut_activity_run {
+                .Some(cur) => {
+                    let cur_ord = orchestration_v2.support.get_i64(cur.clone(), "ordinal") ?? 0i64
+                    if ordinal > cur_ord { mut_activity_run = .Some(run.clone()) }
+                },
+                .None => mut_activity_run = .Some(run.clone()),
+            }
+        }
+    }
+    let latest_run_id = match latest_run {
+        .Some(run) => jget(run.clone(), "id"),
+        .None => std.json.Value.Null,
+    }
+    let status = match latest_run.clone() {
+        .Some(run) => jstr(run, "status"),
+        .None => "idle".clone(),
+    }
+    let active_run_id = match mut_active_run.clone() {
+        .Some(run) => jget(run, "id"),
+        .None => std.json.Value.Null,
+    }
+    let activity_status = match mut_activity_run.clone() {
+        .Some(run) => jget(run, "status"),
+        .None => std.json.Value.Null,
+    }
+    let activity_started = std.json.Value.Null
+    match mut_activity_run.clone() {
+        .Some(run) => {
+            match orchestration_v2.support.get(run.clone(), "startedAt") {
+                .Some(v) => if !orchestration_v2.support.is_null(v) { activity_started = v },
+                .None => (),
+            }
+            if orchestration_v2.support.is_null(activity_started.clone()) {
+                activity_started = jget(run, "requestedAt")
+            }
+        },
+        .None => (),
+    }
+
+    // Pending runtime request: non-user_input first, then newest.
+    let requests = orchestration_v2.support.get_list(projection.clone(), "runtimeRequests")
+    let mut_pending_req: Option<std.json.Value> = .None
+    for i in 0..requests.len() {
+        let req = requests[i].clone()
+        if jstr(req.clone(), "status") != "pending" { continue }
+        let rank = if jstr(req.clone(), "kind") == "user_input" { 1i64 } else { 0i64 }
+        let created = jtime(req.clone(), "createdAt") ?? 0i64
+        match mut_pending_req.clone() {
+            .None => mut_pending_req = .Some(req),
+            .Some(cur) => {
+                let cur_rank = if jstr(cur.clone(), "kind") == "user_input" { 1i64 } else { 0i64 }
+                let cur_created = jtime(cur, "createdAt") ?? 0i64
+                if rank < cur_rank || (rank == cur_rank && created > cur_created) {
+                    mut_pending_req = .Some(req)
+                }
+            },
+        }
+    }
+    let pending_request_summary = match mut_pending_req.clone() {
+        .Some(req) => pending_runtime_request_summary(req),
+        .None => std.json.Value.Null,
+    }
+
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let mut_latest_user_message_at: Option<i64> = .None
+    let mut_latest_user_authored_at: Option<i64> = .None
+    let mut_latest_user_message_iso = std.json.Value.Null
+    let mut_latest_user_authored_iso = std.json.Value.Null
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "role") != "user" { continue }
+        if !orchestration_v2.support.is_null(contracts.orchestration_v2_pure.idle_compaction_of(message.clone())) { continue }
+        let updated_ms = jtime(message.clone(), "updatedAt")
+        match updated_ms {
+            .Some(ms) => {
+                match mut_latest_user_message_at {
+                    .None => {
+                        mut_latest_user_message_at = .Some(ms)
+                        mut_latest_user_message_iso = jget(message.clone(), "updatedAt")
+                    },
+                    .Some(cur) => if ms > cur {
+                        mut_latest_user_message_at = .Some(ms)
+                        mut_latest_user_message_iso = jget(message.clone(), "updatedAt")
+                    },
+                }
+                let authored = jstr(message.clone(), "createdBy") == "user"
+                    && !(jhas(message.clone(), "scheduledTaskId") && !orchestration_v2.support.is_null(jget(message.clone(), "scheduledTaskId")))
+                if authored {
+                    match mut_latest_user_authored_at {
+                        .None => {
+                            mut_latest_user_authored_at = .Some(ms)
+                            mut_latest_user_authored_iso = jget(message.clone(), "updatedAt")
+                        },
+                        .Some(cur) => if ms > cur {
+                            mut_latest_user_authored_at = .Some(ms)
+                            mut_latest_user_authored_iso = jget(message, "updatedAt")
+                        },
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+
+    let pending_tasks = derive_pending_background_work(projection.clone(), all_runs.clone(), latest_run.clone())
+    let mut_running_subagents: i64 = 0i64
+    for i in 0..pending_tasks.len() {
+        if jstr(pending_tasks[i].clone(), "kind") == "subagent" { mut_running_subagents += 1i64 }
+    }
+
+    let stop_requested = match latest_run.clone() {
+        .Some(run) => {
+            let run_id = jstr(run, "id")
+            let items = orchestration_v2.support.get_list(projection.clone(), "turnItems")
+            let found = false
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                if jstr(item.clone(), "runId") == run_id && jstr(item.clone(), "type") == "run_interrupt_request" && jstr(item, "status") != "cancelled" {
+                    found = true
+                }
+            }
+            found
+        },
+        .None => false,
+    }
+    let latest_quiet = match latest_run.clone() {
+        .Some(run) => is_quiet_run_for_shell(run, projection.clone()),
+        .None => false,
+    }
+    let latest_permission_denied = match latest_run.clone() {
+        .Some(run) => jstr(run.clone(), "status") == "completed" && jbool(run, "permissionDenied"),
+        .None => false,
+    }
+    let latest_stop_at = match latest_run.clone() {
+        .Some(run) => jget(run.clone(), "completedAt"),
+        .None => std.json.Value.Null,
+    }
+    let latest_requested = match latest_run.clone() {
+        .Some(run) => jget(run.clone(), "requestedAt"),
+        .None => std.json.Value.Null,
+    }
+    let latest_started = match latest_run.clone() {
+        .Some(run) => jget(run, "startedAt"),
+        .None => std.json.Value.Null,
+    }
+
+    let mut_handoff_blocked = false
+    for i in 0..all_runs.len() {
+        let s = jstr(all_runs[i].clone(), "status")
+        if s == "preparing" || s == "queued" || s == "starting" || s == "running" || s == "waiting" {
+            mut_handoff_blocked = true
+        }
+    }
+
+    let mut_has_plan = false
+    let plans = orchestration_v2.support.get_list(projection.clone(), "plans")
+    for i in 0..plans.len() {
+        if jstr(plans[i].clone(), "kind") == "proposed_plan" && jstr(plans[i].clone(), "status") == "active" {
+            mut_has_plan = true
+        }
+    }
+
+    let local_items = orchestration_v2.support.get_list(projection.clone(), "visibleTurnItems")
+    let guest_count = pending_guest_message_count(jget(thread.clone(), "guestShare"))
+    let o = std.json.object()
+    o.push("id", jget(thread.clone(), "id"))
+    o.push("projectId", jget(thread.clone(), "projectId"))
+    o.push("title", jget(thread.clone(), "title"))
+    o.push("providerInstanceId", jget(thread.clone(), "providerInstanceId"))
+    o.push("modelSelection", jget(thread.clone(), "modelSelection"))
+    o.push("runtimeMode", jget(thread.clone(), "runtimeMode"))
+    o.push("interactionMode", jget(thread.clone(), "interactionMode"))
+    o.push("branch", jget(thread.clone(), "branch"))
+    o.push("worktreePath", jget(thread.clone(), "worktreePath"))
+    o.push("lineage", jget(thread.clone(), "lineage"))
+    o.push("forkedFrom", jget(thread.clone(), "forkedFrom"))
+    o.push("activeProviderThreadId", jget(thread.clone(), "activeProviderThreadId"))
+    o.push("pullRequests", jget(thread.clone(), "pullRequests"))
+    o.push("latestRunId", latest_run_id)
+    o.push("latestRunRequestedAt", latest_requested)
+    o.push("latestRunStartedAt", latest_started)
+    o.push("latestRunCompletedAt", latest_stop_at)
+    o.push("latestRunStopRequested", std.json.Value.Bool { value: stop_requested })
+    o.push("latestRunQuiet", std.json.Value.Bool { value: latest_quiet })
+    o.push("latestRunPermissionDenied", std.json.Value.Bool { value: latest_permission_denied })
+    o.push("activeRunId", active_run_id)
+    o.push("activityRunStatus", activity_status)
+    o.push("activityRunStartedAt", activity_started)
+    o.push("status", strv(status))
+    o.push("handoffBlocked", std.json.Value.Bool { value: mut_handoff_blocked })
+    o.push("pendingRuntimeRequest", pending_request_summary)
+    o.push("pendingGuestMessageCount", std.json.Value.from_i64(guest_count))
+    o.push("latestVisibleMessage", std.json.Value.Null)
+    o.push("latestUserMessageAt", mut_latest_user_message_iso)
+    o.push("latestUserAuthoredMessageAt", mut_latest_user_authored_iso)
+    o.push("hasActionableProposedPlan", std.json.Value.Bool { value: mut_has_plan })
+    o.push("pendingBackgroundTasks", orchestration_v2.support.list_val(move pending_tasks.clone()))
+    o.push("runningSubagentCount", std.json.Value.from_i64(mut_running_subagents))
+    o.push("itemCount", std.json.Value.from_i64(local_items.len().to_i64()))
+    o.push("visibleItemCount", std.json.Value.from_i64(local_items.len().to_i64()))
+    o.push("createdAt", jget(thread.clone(), "createdAt"))
+    o.push("updatedAt", jget(thread.clone(), "updatedAt"))
+    o.push("archivedAt", jget(thread.clone(), "archivedAt"))
+    o.push("settledOverride", jget(thread.clone(), "settledOverride"))
+    o.push("settledAt", jget(thread.clone(), "settledAt"))
+    o.push("unsettledAt", jget(thread.clone(), "unsettledAt"))
+    o.push("snoozedUntil", jget(thread.clone(), "snoozedUntil"))
+    o.push("snoozedAt", jget(thread.clone(), "snoozedAt"))
+    o.push("pinnedAt", jget(thread.clone(), "pinnedAt"))
+    o.push("autoSettleDisabledAt", jget(thread.clone(), "autoSettleDisabledAt"))
+    o.push("lastSnoozeWakeAt", jget(thread.clone(), "lastSnoozeWakeAt"))
+    o.push("settleOnMerge", jget(thread.clone(), "settleOnMerge"))
+    o.push("lastVisitedAt", jget(thread.clone(), "lastVisitedAt"))
+    o.push("deletedAt", jget(thread.clone(), "deletedAt"))
+    o.push("createdBy", jget(thread.clone(), "createdBy"))
+    o.push("creationSource", jget(thread.clone(), "creationSource"))
+    o.push("lastResultAt", jget(thread.clone(), "lastResultAt"))
+    o.push("opens", jget(thread.clone(), "opens"))
+    o.push("titleRegeneration", jget(thread.clone(), "titleRegeneration"))
+    o.push("lastTitleRegeneration", jget(thread.clone(), "lastTitleRegeneration"))
+    o.push("limitRecovery", jget(thread.clone(), "limitRecovery"))
+    o.push("guestShare", jget(thread, "guestShare"))
+    o.finish()
+}
+
+pub fn pending_guest_message_count(share: std.json.Value) -> i64 {
+    if orchestration_v2.support.is_null(share.clone()) { return 0i64 }
+    let messages = orchestration_v2.support.get_list(share, "messages")
+    let count: i64 = 0i64
+    for i in 0..messages.len() {
+        if jstr(messages[i].clone(), "status") == "pending" { count += 1i64 }
+    }
+    count
+}
+
+/// Port of threadHasQueuedTurnStart (absolute age bounds clock skew).
+pub fn thread_has_queued_turn_start(thread: std.json.Value, now_ms: i64) -> bool {
+    let message_at = jtime(thread.clone(), "latestUserMessageAt")
+    let message_ms = match message_at {
+        .Some(ms) => ms,
+        .None => return false,
+    }
+    if jstr(thread.clone(), "status") == "failed" { return false }
+    let age = now_ms - message_ms
+    if age > QUEUED_TURN_START_GRACE_MS || age < -QUEUED_TURN_START_GRACE_MS { return false }
+    let latest_run_id = jget(thread.clone(), "latestRunId")
+    if orchestration_v2.support.is_null(latest_run_id) { return true }
+    let candidates: [Option<i64>; 3] = [
+        jtime(thread.clone(), "latestRunRequestedAt"),
+        jtime(thread.clone(), "latestRunStartedAt"),
+        jtime(thread.clone(), "latestRunCompletedAt"),
+    ]
+    for i in 0..3u64 {
+        match candidates[i] {
+            .Some(ms) => if ms >= message_ms { return false },
+            .None => (),
+        }
+    }
+    true
+}
+
+/// Port of isAutoSettlementCandidate (latestResumingMessageAt excluded, like the TS type).
+pub fn is_auto_settlement_candidate(thread: std.json.Value, now_ms: i64) -> bool {
+    if !orchestration_v2.support.is_null(jget(thread.clone(), "archivedAt")) { return false }
+    let settled_override = jstr(thread.clone(), "settledOverride")
+    if settled_override == "settled" { return false }
+    if settled_override == "active" {
+        let has_snoozed_at = jtime(thread.clone(), "snoozedAt").is_some()
+        if !has_snoozed_at || !is_snoozed(thread.clone(), now_ms) { return false }
+    }
+    if !orchestration_v2.support.is_null(jget(thread.clone(), "pinnedAt")) { return false }
+    if !orchestration_v2.support.is_null(jget(thread.clone(), "autoSettleDisabledAt")) { return false }
+    if !orchestration_v2.support.is_null(jget(thread.clone(), "pendingRuntimeRequest")) { return false }
+    if jbool(thread.clone(), "hasUnseenPermissionDenial") && !contracts.orchestration_v2_pure.is_delegated_app_thread(thread.clone()) {
+        return false
+    }
+    let guest_count = orchestration_v2.support.get_i64(thread.clone(), "pendingGuestMessageCount") ?? 0i64
+    if guest_count > 0i64 { return false }
+    if !orchestration_v2.support.is_null(jget(thread.clone(), "activityRunStatus")) { return false }
+    let pending_tasks = orchestration_v2.support.get_list(thread.clone(), "pendingBackgroundTasks")
+    if background_work_holds_completion(pending_tasks.clone()) { return false }
+    for i in 0..pending_tasks.len() {
+        if is_pull_request_watch_task(pending_tasks[i].clone()) { return false }
+    }
+    !thread_has_queued_turn_start(thread, now_ms)
+}
+
+pub fn thread_activity_at_ms(thread: std.json.Value) -> i64 {
+    let candidates: [Option<i64>; 4] = [
+        jtime(thread.clone(), "latestUserMessageAt"),
+        jtime(thread.clone(), "latestRunRequestedAt"),
+        jtime(thread.clone(), "latestRunStartedAt"),
+        jtime(thread.clone(), "latestRunCompletedAt"),
+    ]
+    let best = orchestration_v2.support.max_time(candidates.to_vec())
+    match best {
+        .Some(v) => v,
+        .None => jtime(thread, "createdAt") ?? 0i64,
+    }
+}
+
+/// Port of resolveAutoSettlementAt without a live pull-request lookup (pure inactivity path
+/// plus saved-link terminal states).
+pub fn resolve_auto_settlement_at(thread: std.json.Value, now_ms: i64, auto_settle_after_days: Option<i64>, auto_settle_on_merge: bool, auto_settle_keep_pull_requests: bool) -> Option<i64> {
+    if !is_auto_settlement_candidate(thread.clone(), now_ms) { return .None }
+    let links = orchestration_v2.support.get_list(thread.clone(), "pullRequests")
+    let mut_has_unfinished = false
+    for i in 0..links.len() {
+        let link = links[i].clone()
+        if jstr(link.clone(), "source") == "stack-dismissed" { continue }
+        let snapshot = jget(link, "snapshot")
+        if orchestration_v2.support.is_null(snapshot.clone()) {
+            mut_has_unfinished = true
+        } else if jstr(snapshot.clone(), "state") == "open" {
+            mut_has_unfinished = true
+        }
+    }
+    let mut_terminal_at: Option<i64> = .None
+    if !mut_has_unfinished {
+        for i in 0..links.len() {
+            let link = links[i].clone()
+            if jstr(link.clone(), "source") == "stack-dismissed" { continue }
+            let snapshot = jget(link, "snapshot")
+            if orchestration_v2.support.is_null(snapshot.clone()) { continue }
+            let state = jstr(snapshot.clone(), "state")
+            if state == "merged" && !auto_settle_on_merge { continue }
+            let terminal: Option<i64> = if state == "merged" { jtime(snapshot.clone(), "mergedAt") } else if state == "closed" { jtime(snapshot.clone(), "closedAt") } else { .None }
+            match terminal {
+                .Some(at) => {
+                    let user_anchor = orchestration_v2.support.max_time([
+                        jtime(thread.clone(), "createdAt"),
+                        jtime(thread.clone(), "latestResumingMessageAt"),
+                        if jstr(thread.clone(), "settledOverride") == "active" { jtime(thread.clone(), "snoozedAt") } else { .None },
+                    ].to_vec())
+                    match user_anchor {
+                        .Some(anchor) => if at >= anchor {
+                            match mut_terminal_at {
+                                .None => mut_terminal_at = .Some(at),
+                                .Some(cur) => if at > cur { mut_terminal_at = .Some(at) },
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let activity_at = thread_activity_at_ms(thread.clone())
+    match mut_terminal_at {
+        .Some(_) => return .Some(activity_at),
+        .None => (),
+    }
+    if is_snoozed(thread.clone(), now_ms) { return .None }
+    let has_pull_request = links.len() > 0u64
+        || !orchestration_v2.support.is_null(jget(thread.clone(), "linkedPullRequest"))
+        || !orchestration_v2.support.is_null(jget(thread.clone(), "branchPullRequest"))
+    if auto_settle_keep_pull_requests && has_pull_request { return .None }
+    let days = match auto_settle_after_days {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let snoozed_until = jtime(thread.clone(), "snoozedUntil")
+    let timer_wake_at: Option<i64> = match snoozed_until {
+        .Some(u) => if u <= now_ms { Option.Some(u) } else { Option.None },
+        .None => Option.None,
+    }
+    let inactivity_at = orchestration_v2.support.max_time([
+        Option.Some(activity_at),
+        jtime(thread.clone(), "lastSnoozeWakeAt"),
+        timer_wake_at,
+    ].to_vec()) ?? activity_at
+    if inactivity_at < now_ms - days * DAY_MS {
+        .Some(inactivity_at)
+    } else {
+        .None
+    }
+}
+
+/// Whether the presented (unheld, non-silent) run shows an unseen permission denial.
+pub fn has_unseen_permission_denial(thread: std.json.Value, latest_run: Option<std.json.Value>) -> bool {
+    match latest_run {
+        .None => false,
+        .Some(run) => {
+            if jstr(run.clone(), "status") != "completed" || !jbool(run.clone(), "permissionDenied") {
+                return false
+            }
+            let completed = jtime(run, "completedAt")
+            let visited = jtime(thread, "lastVisitedAt")
+            match visited {
+                .Some(v) => match completed {
+                    .Some(c) => v < c,
+                    .None => true,
+                },
+                .None => true,
+            }
+        },
+    }
+}

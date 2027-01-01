@@ -1,0 +1,1186 @@
+namespace orchestration_v2.event_sink
+
+// Port of apps/server/src/orchestration-v2/EventSink.ts (in-memory slice):
+// write/writeWithEffects, guarded run-current and provider-thread-owner writes,
+// unchanged-row guards, command receipts with idempotent replay and rejected commands,
+// project command receipts, outbox enqueue/cancellation, and replay/reactor streams.
+// SQL-only mechanics (provider commit batching, turn-item positions, live PubSub backpressure,
+// wire projection, streaming text links) stay in the persistence/streaming slices and are
+// listed in blood/README.md.
+
+@derive(std.Show)
+pub struct EventSinkError {
+    pub operation: str,
+    pub detail: str,
+}
+
+fn sink_error(operation: str, detail: str) -> EventSinkError {
+    EventSinkError { operation: operation.clone(), detail: detail.clone() }
+}
+
+pub struct WriteInput {
+    pub events: Vec<std.json.Value>,
+    pub command_id: Option<str> = Option.None,
+    pub effects: Vec<orchestration_v2.effect_outbox.PendingEffect> = [],
+    pub guard_pending_request_cancellations: bool = false,
+    pub keep_stored_context_usage: bool = false,
+    pub update_delegated_completion_only: bool = false,
+    pub only_if: bool = true,
+    pub unless_native_thread_owned: Option<std.json.Value> = Option.None,
+}
+
+pub fn write_input(events: Vec<std.json.Value>) -> WriteInput {
+    WriteInput { events: events.clone() }
+}
+
+pub struct RunCurrentInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub active_attempt_id: str,
+    pub expected_status: str,
+    pub events: Vec<std.json.Value>,
+    pub effects: Vec<orchestration_v2.effect_outbox.PendingEffect> = [],
+    pub command_id: Option<str> = Option.None,
+    pub guard_pending_request_cancellations: bool = false,
+    pub keep_stored_context_usage: bool = false,
+    pub unless_interrupt_requested: Option<(str, str)> = Option.None,
+    pub while_provider_turns_stopped: Vec<str> = [],
+    pub keep_ended_provider_turns: bool = false,
+    pub loaded_from_background_tasks: Option<Vec<std.json.Value>> = Option.None,
+    pub cancel_unsettled_effect_types: Option<Vec<str>> = Option.None,
+    pub cancel_reason: str = "cancelled",
+}
+
+pub fn run_current_input(thread_id: str, run_id: str, active_attempt_id: str, expected_status: str, events: Vec<std.json.Value>) -> RunCurrentInput {
+    RunCurrentInput {
+        thread_id: thread_id.clone(),
+        run_id: run_id.clone(),
+        active_attempt_id: active_attempt_id.clone(),
+        expected_status: expected_status.clone(),
+        events: events.clone(),
+    }
+}
+
+pub struct OwnerInput {
+    pub provider_thread_id: str,
+    pub run_id: str,
+    pub active_attempt_id: str,
+    pub expected_last_run_ordinal: i64,
+    pub events: Vec<std.json.Value>,
+    pub command_id: Option<str> = Option.None,
+    pub guard_pending_request_cancellations: bool = false,
+}
+
+pub fn owner_input(provider_thread_id: str, run_id: str, active_attempt_id: str, expected_last_run_ordinal: i64, events: Vec<std.json.Value>) -> OwnerInput {
+    OwnerInput {
+        provider_thread_id: provider_thread_id.clone(),
+        run_id: run_id.clone(),
+        active_attempt_id: active_attempt_id.clone(),
+        expected_last_run_ordinal,
+        events: events.clone(),
+    }
+}
+
+pub struct CommandInput {
+    pub command_id: str,
+    pub thread_id: str,
+    pub command_type: str,
+    pub accepted_at: str,
+    pub events: Vec<std.json.Value>,
+    pub effects: Vec<orchestration_v2.effect_outbox.PendingEffect> = [],
+    pub update_delegated_completion_only_run_id: Option<str> = Option.None,
+    pub cancel_unsettled_effect_types: Option<Vec<str>> = Option.None,
+    pub cancel_reason: str = "cancelled",
+}
+
+pub fn command_input(command_id: str, thread_id: str, command_type: str, accepted_at: str, events: Vec<std.json.Value>, effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> CommandInput {
+    CommandInput {
+        command_id: command_id.clone(),
+        thread_id: thread_id.clone(),
+        command_type: command_type.clone(),
+        accepted_at: accepted_at.clone(),
+        events: events.clone(),
+        effects: effects.clone(),
+    }
+}
+
+pub struct RejectedCommandInput {
+    pub command_id: str,
+    pub thread_id: str,
+    pub command_type: str,
+    pub rejected_at: str,
+    pub error: str,
+}
+
+pub struct ProjectCommandInput {
+    pub command_id: str,
+    pub project_id: str,
+    pub command_type: str,
+    pub accepted_at: str,
+    pub event: std.json.Value,
+}
+
+pub struct RejectedProjectCommandInput {
+    pub command_id: str,
+    pub project_id: str,
+    pub command_type: str,
+    pub rejected_at: str,
+    pub error: str,
+}
+
+pub struct GuardResult {
+    pub committed: bool,
+    pub stored_events: Vec<orchestration_v2.event_store.StoredEvent>,
+}
+
+pub struct RunCurrentResult {
+    pub committed: bool,
+    pub stored_events: Vec<orchestration_v2.event_store.StoredEvent>,
+    pub cancelled_effect_ids: Vec<str>,
+}
+
+pub struct CommandResult {
+    pub receipt: orchestration_v2.command_receipt_store.CommandReceipt,
+    pub stored_events: Vec<orchestration_v2.event_store.StoredEvent>,
+    pub committed: bool,
+    pub cancelled_effect_ids: Vec<str>,
+}
+
+pub struct ProjectCommandResult {
+    pub receipt: orchestration_v2.command_receipt_store.ProjectCommandReceipt,
+    pub committed: bool,
+}
+
+pub struct StreamInput {
+    pub thread_id: Option<str> = Option.None,
+    pub after_sequence: u64 = 0u64,
+    pub event_type: Option<str> = Option.None,
+    pub through_sequence: Option<u64> = Option.None,
+    pub reactor: Option<str> = Option.None,
+}
+
+pub fn stream_input() -> StreamInput { StreamInput {} }
+
+pub trait EventSink {
+    fn write(mut this: Self, input: WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError }
+    fn write_with_effects(mut this: Self, input: WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError }
+    fn write_if_run_current(mut this: Self, input: RunCurrentInput) -> RunCurrentResult fails { EventSinkError }
+    fn write_if_provider_thread_owner(mut this: Self, input: OwnerInput) -> GuardResult fails { EventSinkError }
+    fn write_if_provider_thread_unchanged(mut this: Self, expected: std.json.Value, events: Vec<std.json.Value>) -> GuardResult fails { EventSinkError }
+    fn write_if_turn_item_unchanged(mut this: Self, expected: std.json.Value, events: Vec<std.json.Value>) -> GuardResult fails { EventSinkError }
+    fn write_if_subagent_unchanged(mut this: Self, expected: std.json.Value, events: Vec<std.json.Value>) -> GuardResult fails { EventSinkError }
+    fn commit_command(mut this: Self, input: CommandInput) -> CommandResult fails { EventSinkError }
+    fn commit_rejected_command(mut this: Self, input: RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt fails { EventSinkError }
+    fn commit_project_command(mut this: Self, input: ProjectCommandInput) -> ProjectCommandResult fails { EventSinkError }
+    fn commit_rejected_project_command(mut this: Self, input: RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt fails { EventSinkError }
+    fn stream(this: Self, input: StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError }
+    fn latest_sequence(this: Self, thread_id: Option<str>) -> u64 fails { EventSinkError }
+    fn read_by_command_id(this: Self, command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError }
+}
+
+pub struct MemoryEventSink {
+    pub events: orchestration_v2.event_store.MemoryEventStore,
+    pub receipts: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore,
+    pub outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox,
+    pub projections: orchestration_v2.projection_store.MemoryProjectionStore,
+}
+
+pub fn MemoryEventSink.new(now_ms: i64) -> MemoryEventSink {
+    MemoryEventSink {
+        events: orchestration_v2.event_store.MemoryEventStore.new(),
+        receipts: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore.new(),
+        outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox.new(now_ms),
+        projections: orchestration_v2.projection_store.MemoryProjectionStore.new(),
+    }
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn jhas(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.has_key(v, key)
+}
+
+fn is_null(v: std.json.Value) -> bool {
+    orchestration_v2.support.is_null(v)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn arr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    orchestration_v2.support.get_list(v, key)
+}
+
+fn event_type(event: std.json.Value) -> str {
+    jstr(event.clone(), "type")
+}
+
+fn payload_of(event: std.json.Value) -> std.json.Value {
+    jget(event, "payload")
+}
+
+fn event_thread_id(event: std.json.Value) -> str {
+    jstr(event, "threadId")
+}
+
+fn copy_stored(stored: Vec<orchestration_v2.event_store.StoredEvent>) -> Vec<orchestration_v2.event_store.StoredEvent> {
+    let out: Vec<orchestration_v2.event_store.StoredEvent> = []
+    for i in 0..stored.len() {
+        out.push(orchestration_v2.event_store.stored_event(
+            stored[i].sequence,
+            stored[i].command_id.clone(),
+            stored[i].event.clone(),
+        ))
+    }
+    out
+}
+
+fn find_provider_thread(store: orchestration_v2.projection_store.MemoryProjectionStore, id: str) -> Option<std.json.Value> {
+    for i in 0..store.projections.len() {
+        let pts = arr(store.projections[i].clone(), "providerThreads")
+        match orchestration_v2.support.find_by_id(pts, id.clone()) {
+            .Some(v) => return .Some(v),
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn find_turn_item(store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str, item_id: str) -> Option<std.json.Value> {
+    match orchestration_v2.projection_store.find_projection_index(store.projections.clone(), thread_id) {
+        .Some(idx) => orchestration_v2.support.find_by_id(arr(store.projections[idx].clone(), "turnItems"), item_id),
+        .None => .None,
+    }
+}
+
+fn find_runtime_request(store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str, request_id: str) -> Option<std.json.Value> {
+    match orchestration_v2.projection_store.find_projection_index(store.projections.clone(), thread_id) {
+        .Some(idx) => orchestration_v2.support.find_by_id(arr(store.projections[idx].clone(), "runtimeRequests"), request_id),
+        .None => .None,
+    }
+}
+
+fn find_run(store: orchestration_v2.projection_store.MemoryProjectionStore, thread_id: str, run_id: str) -> Option<std.json.Value> {
+    match orchestration_v2.projection_store.find_projection_index(store.projections.clone(), thread_id) {
+        .Some(idx) => orchestration_v2.support.find_by_id(arr(store.projections[idx].clone(), "runs"), run_id),
+        .None => .None,
+    }
+}
+
+fn find_provider_turn(store: orchestration_v2.projection_store.MemoryProjectionStore, turn_id: str) -> Option<std.json.Value> {
+    for i in 0..store.projections.len() {
+        let turns = arr(store.projections[i].clone(), "providerTurns")
+        match orchestration_v2.support.find_by_id(turns, turn_id.clone()) {
+            .Some(v) => return .Some(v),
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn keep_recorded_answer(store: orchestration_v2.projection_store.MemoryProjectionStore, event: std.json.Value) -> std.json.Value {
+    let t = event_type(event.clone())
+    let thread_id = event_thread_id(event.clone())
+    if t == "runtime-request.updated" {
+        let payload = payload_of(event.clone())
+        if jstr(payload.clone(), "kind") == "user_input" && !jhas(payload.clone(), "answers") {
+            match find_runtime_request(store, thread_id, jstr(payload.clone(), "id")) {
+                .Some(stored) => {
+                    if jhas(stored.clone(), "answers") && !is_null(jget(stored.clone(), "answers")) {
+                        let next_payload = set(payload, "answers", jget(stored, "answers"))
+                        return set(event, "payload", next_payload)
+                    }
+                },
+                .None => (),
+            }
+        }
+        return event.clone()
+    }
+    if t == "turn-item.updated" {
+        let payload = payload_of(event.clone())
+        if jstr(payload.clone(), "type") == "user_input_request" && !jhas(payload.clone(), "questionAnswer") {
+            match find_turn_item(store, thread_id, jstr(payload.clone(), "id")) {
+                .Some(current) => {
+                    if jstr(current.clone(), "type") == "user_input_request" {
+                        let qa = jget(current.clone(), "questionAnswer")
+                        if !is_null(qa.clone()) && jstr(qa.clone(), "requestId") == jstr(payload.clone(), "requestId") {
+                            let next_payload = set(payload, "questionAnswer", qa)
+                            return set(event, "payload", next_payload)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    event.clone()
+}
+
+fn keep_newer_context_usage(store: orchestration_v2.projection_store.MemoryProjectionStore, event: std.json.Value, keep_stored: bool) -> std.json.Value {
+    if event_type(event.clone()) != "provider-thread.updated" { return event.clone() }
+    let run_id = jget(event.clone(), "runId")
+    if !keep_stored && is_null(run_id) { return event.clone() }
+    let payload = payload_of(event.clone())
+    let pt_id = jstr(payload.clone(), "id")
+    let stored = match find_provider_thread(store, pt_id) {
+        .Some(v) => v,
+        .None => return event.clone(),
+    }
+    let stored_updated_ms = orchestration_v2.support.parse_time_field(stored.clone(), "updatedAt")
+    let event_updated_ms = orchestration_v2.support.parse_time_field(payload.clone(), "updatedAt")
+    let older_snapshot = match stored_updated_ms.clone() {
+        .Some(s_ms) => match event_updated_ms {
+            .Some(e_ms) => s_ms > e_ms,
+            .None => false,
+        },
+        .None => false,
+    }
+    if !keep_stored && !older_snapshot { return event.clone() }
+    let mut_payload = set(payload.clone(), "contextUsage", jget(stored.clone(), "contextUsage"))
+    // deliveredInstructions: stored null drops the snapshot's copy; stored value wins.
+    let stored_meta = jget(stored.clone(), "nativeMetadata")
+    let stored_instructions = jget(stored_meta.clone(), "deliveredInstructions")
+    let mut_meta = jget(payload.clone(), "nativeMetadata")
+    if !is_null(mut_meta.clone()) || !is_null(stored_instructions.clone()) {
+        if !is_null(mut_meta.clone()) {
+            mut_meta = orchestration_v2.support.remove_key(mut_meta, "deliveredInstructions")
+        }
+        if !is_null(stored_instructions.clone()) {
+            if is_null(mut_meta.clone()) { mut_meta = orchestration_v2.support.empty_obj() }
+            mut_meta = set(mut_meta, "deliveredInstructions", stored_instructions)
+        }
+        mut_payload = set(mut_payload, "nativeMetadata", mut_meta)
+    }
+    if older_snapshot && !is_null(jget(stored.clone(), "updatedAt")) {
+        mut_payload = set(mut_payload, "updatedAt", jget(stored, "updatedAt"))
+    }
+    set(event, "payload", mut_payload)
+}
+
+fn keep_stored_goal(store: orchestration_v2.projection_store.MemoryProjectionStore, event: std.json.Value) -> std.json.Value {
+    if event_type(event.clone()) != "provider-thread.updated" { return event.clone() }
+    let payload = payload_of(event.clone())
+    if is_null(jget(payload.clone(), "goal")) { return event.clone() }
+    let pt_id = jstr(payload.clone(), "id")
+    match find_provider_thread(store, pt_id) {
+        .Some(stored) => {
+            let next_payload = set(payload, "goal", jget(stored, "goal"))
+            set(event, "payload", next_payload)
+        },
+        .None => event.clone(),
+    }
+}
+
+fn task_ids(tasks: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..tasks.len() {
+        out.push(jstr(tasks[i].clone(), "taskId"))
+    }
+    out
+}
+
+fn keep_stored_background_tasks(store: orchestration_v2.projection_store.MemoryProjectionStore, event: std.json.Value, loaded_from: Option<Vec<std.json.Value>>) -> std.json.Value {
+    if event_type(event.clone()) != "provider-thread.updated" { return event.clone() }
+    let payload = payload_of(event.clone())
+    let loaded = arr(payload.clone(), "pendingBackgroundTasks")
+    let pt_id = jstr(payload.clone(), "id")
+    let stored = match find_provider_thread(store, pt_id) {
+        .Some(v) => v,
+        .None => return event.clone(),
+    }
+    let stored_tasks = arr(stored.clone(), "pendingBackgroundTasks")
+    if loaded.len() == 0u64 && stored_tasks.len() == 0u64 { return event.clone() }
+    let before = match loaded_from.clone() {
+        .Some(tasks) => task_ids(tasks),
+        .None => task_ids(loaded.clone()),
+    }
+    let loaded_ids = task_ids(loaded.clone())
+    let stored_ids = task_ids(stored_tasks.clone())
+    let merged: Vec<std.json.Value> = []
+    for i in 0..stored_tasks.len() {
+        let task = stored_tasks[i].clone()
+        let id = jstr(task.clone(), "taskId")
+        let in_before = orchestration_v2.support.contains_str(before.clone(), id.clone())
+        let in_loaded = orchestration_v2.support.contains_str(loaded_ids.clone(), id.clone())
+        if !in_before || in_loaded { merged.push(task) }
+    }
+    for i in 0..loaded.len() {
+        let task = loaded[i].clone()
+        let id = jstr(task.clone(), "taskId")
+        let in_before = orchestration_v2.support.contains_str(before.clone(), id.clone())
+        let in_stored = orchestration_v2.support.contains_str(stored_ids.clone(), id.clone())
+        if !in_before && !in_stored { merged.push(task) }
+    }
+    let next_payload = set(payload, "pendingBackgroundTasks", orchestration_v2.support.list_val(merged))
+    set(event, "payload", next_payload)
+}
+
+fn guard_request_cancellations(store: orchestration_v2.projection_store.MemoryProjectionStore, events: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let stale_requests: Vec<str> = []
+    let stale_nodes: Vec<str> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if event_type(event.clone()) != "runtime-request.updated" { continue }
+        let payload = payload_of(event.clone())
+        if jstr(payload.clone(), "status") != "cancelled" { continue }
+        let thread_id = event_thread_id(event.clone())
+        let current = find_runtime_request(store, thread_id, jstr(payload.clone(), "id"))
+        let mut_stale = true
+        match current {
+            .Some(cur) => {
+                let cap = jget(cur.clone(), "responseCapability")
+                let same = jstr(cur.clone(), "status") == "pending"
+                    && jstr(cur.clone(), "kind") == jstr(payload.clone(), "kind")
+                    && jstr(cur.clone(), "providerTurnId") == jstr(payload.clone(), "providerTurnId")
+                    && jstr(cap, "type") != "message"
+                if same { mut_stale = false }
+            },
+            .None => (),
+        }
+        if mut_stale {
+            stale_requests.push(jstr(payload.clone(), "id"))
+            stale_nodes.push(jstr(payload.clone(), "nodeId"))
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        let t = event_type(event.clone())
+        let payload = payload_of(event.clone())
+        if t == "runtime-request.updated" {
+            if jstr(payload.clone(), "status") == "cancelled" && orchestration_v2.support.contains_str(stale_requests.clone(), jstr(payload.clone(), "id")) {
+                continue
+            }
+            out.push(event)
+        } else if t == "node.updated" {
+            if jstr(payload.clone(), "status") == "cancelled" && orchestration_v2.support.contains_str(stale_nodes.clone(), jstr(payload.clone(), "id")) {
+                continue
+            }
+            out.push(event)
+        } else if t == "turn-item.updated" {
+            let item_type = jstr(payload.clone(), "type")
+            if (item_type == "user_input_request" || item_type == "approval_request")
+                && jstr(payload.clone(), "status") == "cancelled"
+                && orchestration_v2.support.contains_str(stale_requests.clone(), jstr(payload.clone(), "requestId")) {
+                continue
+            }
+            out.push(event)
+        } else {
+            out.push(event)
+        }
+    }
+    out
+}
+
+fn update_delegated_completion_only(store: orchestration_v2.projection_store.MemoryProjectionStore, events: Vec<std.json.Value>, only_run_id: Option<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if event_type(event.clone()) != "run.updated" { out.push(event); continue }
+        let payload = payload_of(event.clone())
+        let run_id = jstr(payload.clone(), "id")
+        let included = match only_run_id.clone() {
+            .Some(only) => only == run_id,
+            .None => true,
+        }
+        if !included { out.push(event); continue }
+        match find_run(store, event_thread_id(event.clone()), run_id) {
+            .Some(current) => {
+                let next_payload = set(current, "delegatedCompletion", jget(payload, "delegatedCompletion"))
+                out.push(set(event, "payload", next_payload))
+            },
+            .None => out.push(event),
+        }
+    }
+    out
+}
+
+fn is_stored_provider_turn_ended(store: orchestration_v2.projection_store.MemoryProjectionStore, turn_id: str) -> bool {
+    match find_provider_turn(store, turn_id) {
+        .Some(turn) => {
+            let s = jstr(turn, "status")
+            s != "pending" && s != "running"
+        },
+        .None => false,
+    }
+}
+
+fn validate_effects(effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () fails { EventSinkError } {
+    for i in 0..effects.len() {
+        let effect_type = orchestration_v2.support.get_str(effects[i].request.clone(), "type") ?? ""
+        if !orchestration_v2.effect_outbox.is_known_effect_type(effect_type.clone()) {
+            fail sink_error("write", "unknown effect type ${effect_type}")
+        }
+    }
+}
+
+fn normalize_events(
+    store: orchestration_v2.projection_store.MemoryProjectionStore,
+    events: Vec<std.json.Value>,
+    keep_stored_context_usage: bool,
+) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        let event = keep_recorded_answer(store, events[i].clone())
+        let event = keep_newer_context_usage(store, event, keep_stored_context_usage)
+        out.push(event)
+    }
+    out
+}
+
+fn notify_outbox(mut outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox, effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () {
+    if effects.len() == 0u64 { return }
+    let requests: Vec<std.json.Value> = []
+    for i in 0..effects.len() {
+        requests.push(effects[i].request.clone())
+    }
+    let lanes = orchestration_v2.effect_outbox.lanes_for_requests(requests)
+    outbox.notify_available(lanes, effects.len())
+}
+
+fn append_events(mut store: orchestration_v2.event_store.MemoryEventStore, command_id: Option<str>, events: Vec<std.json.Value>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, orchestration_v2.event_store.EventStoreError> = try { .Ok(store.append(command_id.clone(), events.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(stored) => stored,
+        .Err(err) => fail sink_error("append", err.detail.clone()),
+    }
+}
+
+fn read_events(this: orchestration_v2.event_store.MemoryEventStore, after: u64, through: Option<u64>, thread_id: Option<str>, event_type: Option<str>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, orchestration_v2.event_store.EventStoreError> = try { .Ok(this.read(after, through.clone(), thread_id.clone(), event_type.clone(), Option.None)?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(stored) => stored,
+        .Err(err) => fail sink_error("read", err.detail.clone()),
+    }
+}
+
+fn read_by_command(this: orchestration_v2.event_store.MemoryEventStore, command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, orchestration_v2.event_store.EventStoreError> = try { .Ok(this.read_by_command_id(command_id.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(stored) => stored,
+        .Err(err) => fail sink_error("read", err.detail.clone()),
+    }
+}
+
+fn latest_sequence_of(this: orchestration_v2.event_store.MemoryEventStore, thread_id: Option<str>) -> u64 fails { EventSinkError } {
+    let outcome: Result<u64, orchestration_v2.event_store.EventStoreError> = try { .Ok(this.latest_sequence(thread_id.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(seq) => seq,
+        .Err(err) => fail sink_error("latest_sequence", err.detail.clone()),
+    }
+}
+
+fn latest_application_sequence_of(this: orchestration_v2.event_store.MemoryEventStore) -> u64 fails { EventSinkError } {
+    let outcome: Result<u64, orchestration_v2.event_store.EventStoreError> = try { .Ok(this.latest_application_sequence()?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(seq) => seq,
+        .Err(err) => fail sink_error("latest_application_sequence", err.detail.clone()),
+    }
+}
+
+fn append_project_event_to(mut store: orchestration_v2.event_store.MemoryEventStore, event: std.json.Value) -> orchestration_v2.event_store.ProjectStoredEvent fails { EventSinkError } {
+    let outcome: Result<orchestration_v2.event_store.ProjectStoredEvent, orchestration_v2.event_store.EventStoreError> = try { .Ok(store.append_project_event(event.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(stored) => stored,
+        .Err(err) => fail sink_error("append_project_event", err.detail.clone()),
+    }
+}
+
+fn apply_projection_events(mut store: orchestration_v2.projection_store.MemoryProjectionStore, stored: Vec<orchestration_v2.event_store.StoredEvent>) -> () fails { EventSinkError } {
+    let outcome: Result<(), orchestration_v2.projection_store.ProjectionStoreError> = try { .Ok(store.apply_stored_events(copy_stored(stored.clone()))?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(err) => fail sink_error("apply_projection", err.detail.clone()),
+    }
+}
+
+fn enqueue_effects(mut outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox, effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () fails { EventSinkError } {
+    let outcome: Result<(), orchestration_v2.effect_outbox.OutboxError> = try { .Ok(outbox.enqueue(effects.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(err) => fail sink_error("enqueue", err.detail.clone()),
+    }
+}
+
+fn receipt_by_command(this: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore, command_id: str) -> Option<orchestration_v2.command_receipt_store.CommandReceipt> fails { EventSinkError } {
+    let outcome: Result<Option<orchestration_v2.command_receipt_store.CommandReceipt>, orchestration_v2.command_receipt_store.ReceiptStoreError> = try { .Ok(this.get_by_command_id(command_id.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(err) => fail sink_error("receipt", err.detail.clone()),
+    }
+}
+
+fn project_receipt_by_command(this: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore, command_id: str) -> Option<orchestration_v2.command_receipt_store.ProjectCommandReceipt> fails { EventSinkError } {
+    let outcome: Result<Option<orchestration_v2.command_receipt_store.ProjectCommandReceipt>, orchestration_v2.command_receipt_store.ReceiptStoreError> = try { .Ok(this.get_project_by_command_id(command_id.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(err) => fail sink_error("receipt", err.detail.clone()),
+    }
+}
+
+fn insert_receipt(mut store: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore, receipt: orchestration_v2.command_receipt_store.CommandReceipt) -> bool fails { EventSinkError } {
+    let outcome: Result<bool, orchestration_v2.command_receipt_store.ReceiptStoreError> = try { .Ok(store.insert_if_absent_thread(receipt.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(err) => fail sink_error("receipt", err.detail.clone()),
+    }
+}
+
+fn upsert_receipt(mut store: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore, receipt: orchestration_v2.command_receipt_store.CommandReceipt) -> () fails { EventSinkError } {
+    let outcome: Result<(), orchestration_v2.command_receipt_store.ReceiptStoreError> = try { .Ok(store.upsert_thread(receipt.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(err) => fail sink_error("receipt", err.detail.clone()),
+    }
+}
+
+fn insert_project_receipt(mut store: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore, receipt: orchestration_v2.command_receipt_store.ProjectCommandReceipt) -> bool fails { EventSinkError } {
+    let outcome: Result<bool, orchestration_v2.command_receipt_store.ReceiptStoreError> = try { .Ok(store.insert_if_absent_project(receipt.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(err) => fail sink_error("receipt", err.detail.clone()),
+    }
+}
+
+fn upsert_project_receipt(mut store: orchestration_v2.command_receipt_store.MemoryCommandReceiptStore, receipt: orchestration_v2.command_receipt_store.ProjectCommandReceipt) -> () fails { EventSinkError } {
+    let outcome: Result<(), orchestration_v2.command_receipt_store.ReceiptStoreError> = try { .Ok(store.upsert_project(receipt.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(err) => fail sink_error("receipt", err.detail.clone()),
+    }
+}
+
+fn publish_stored(mut this: MemoryEventSink, stored: Vec<orchestration_v2.event_store.StoredEvent>) -> () {
+    if stored.len() == 0u64 { return }
+    this.events.publish_committed(copy_stored(stored))
+}
+
+impl EventSink for MemoryEventSink {
+    fn write(mut this: Self, input: WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+        if !input.only_if { return [] }
+        if input.events.len() == 0u64 {
+            validate_effects(input.effects.clone())?
+            return []
+        }
+        validate_effects(input.effects.clone())?
+        let thread_id = event_thread_id(input.events[0].clone())
+        // Return no events if another thread owns this native session at commit time.
+        match input.unless_native_thread_owned.clone() {
+            .Some(imported) => {
+                let ref_value = jget(imported.clone(), "nativeThreadRef")
+                if !is_null(ref_value.clone()) {
+                    let native_id = jstr(ref_value, "nativeId")
+                    let app_thread_id = jstr(imported.clone(), "appThreadId")
+                    for i in 0..this.projections.projections.len() {
+                        let pts = arr(this.projections.projections[i].clone(), "providerThreads")
+                        for j in 0..pts.len() {
+                            let pt = pts[j].clone()
+                            if jstr(pt.clone(), "driver") == jstr(imported.clone(), "driver")
+                                && jstr(pt.clone(), "providerInstanceId") == jstr(imported.clone(), "providerInstanceId")
+                                && jstr(pt.clone(), "threadId") != app_thread_id
+                                && jstr(jget(pt.clone(), "nativeThreadRef"), "nativeId") == native_id {
+                                return []
+                            }
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        let snapshot_projections = this.projections.projections.clone()
+        let snapshot_sequences = this.projections.sequences.clone()
+        let snapshot_events = copy_stored(this.events.events.clone())
+        let snapshot_next_sequence = this.events.next_sequence
+        let snapshot_published = copy_stored(this.events.published.clone())
+        let snapshot_outbox_rows = this.outbox.rows.clone()
+        let snapshot_outbox_next_rowid = this.outbox.next_rowid
+        let snapshot_notifications = this.outbox.notifications.clone()
+
+        let events = if input.update_delegated_completion_only {
+            update_delegated_completion_only(this.projections, input.events.clone(), Option.None)
+        } else {
+            input.events.clone()
+        }
+        let guarded = if input.guard_pending_request_cancellations {
+            guard_request_cancellations(this.projections, events)
+        } else {
+            events
+        }
+        let normalized = normalize_events(this.projections, guarded, input.keep_stored_context_usage)
+        let stored = append_events(mut this.events, input.command_id.clone(), normalized)?
+        let enqueued: Result<(), EventSinkError> = try { enqueue_effects(mut this.outbox, input.effects.clone())?; .Ok(()) } catch { e => .Err(e) }
+        match enqueued {
+            .Err(err) => {
+                this.projections.projections = snapshot_projections
+                this.projections.sequences = snapshot_sequences
+                this.events.events = snapshot_events
+                this.events.next_sequence = snapshot_next_sequence
+                this.events.published = snapshot_published
+                this.outbox.rows = snapshot_outbox_rows
+                this.outbox.next_rowid = snapshot_outbox_next_rowid
+                this.outbox.notifications = snapshot_notifications
+                fail err
+            },
+            .Ok(_) => (),
+        }
+        let applied: Result<(), EventSinkError> = try { apply_projection_events(mut this.projections, copy_stored(stored.clone()))?; .Ok(()) } catch { e => .Err(e) }
+        match applied {
+            .Err(err) => {
+                this.projections.projections = snapshot_projections
+                this.projections.sequences = snapshot_sequences
+                this.events.events = snapshot_events
+                this.events.next_sequence = snapshot_next_sequence
+                this.events.published = snapshot_published
+                this.outbox.rows = snapshot_outbox_rows
+                this.outbox.next_rowid = snapshot_outbox_next_rowid
+                this.outbox.notifications = snapshot_notifications
+                fail err
+            },
+            .Ok(_) => (),
+        }
+        publish_stored(mut this, copy_stored(stored.clone()))
+        notify_outbox(mut this.outbox, input.effects.clone())
+        let _ = thread_id
+        stored
+    }
+
+    fn write_with_effects(mut this: Self, input: WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+        let stored = this.write(input)?
+        stored
+    }
+
+    fn write_if_run_current(mut this: Self, input: RunCurrentInput) -> RunCurrentResult fails { EventSinkError } {
+        validate_effects(input.effects.clone())?
+        let refused = RunCurrentResult { committed: false, stored_events: [], cancelled_effect_ids: [] }
+        let current = match find_run(this.projections, input.thread_id.clone(), input.run_id.clone()) {
+            .Some(run) => run,
+            .None => return refused,
+        }
+        let active_attempt = orchestration_v2.support.get_str(current.clone(), "activeAttemptId") ?? ""
+        if jstr(current.clone(), "status") != input.expected_status || active_attempt != input.active_attempt_id {
+            return refused
+        }
+        match input.unless_interrupt_requested.clone() {
+            .Some(pair) => {
+                let (request_id, result_id) = pair.clone()
+                let has_request = find_turn_item(this.projections, input.thread_id.clone(), request_id.clone()).is_some()
+                let has_result = find_turn_item(this.projections, input.thread_id.clone(), result_id.clone()).is_some()
+                if has_request && !has_result { return refused }
+            },
+            .None => (),
+        }
+        if input.while_provider_turns_stopped.len() > 0u64 {
+            for i in 0..input.while_provider_turns_stopped.len() {
+                match find_provider_turn(this.projections, input.while_provider_turns_stopped[i].clone()) {
+                    .Some(turn) => {
+                        let s = jstr(turn, "status")
+                        if s != "cancelled" && s != "interrupted" { return refused }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        let requested: Vec<std.json.Value> = []
+        for i in 0..input.events.len() {
+            let event = input.events[i].clone()
+            if input.keep_ended_provider_turns && event_type(event.clone()) == "provider-turn.updated" {
+                if is_stored_provider_turn_ended(this.projections, jstr(payload_of(event.clone()), "id")) { continue }
+            }
+            requested.push(event)
+        }
+        let loaded_from: Option<Vec<std.json.Value>> = if input.expected_status == "starting" { input.loaded_from_background_tasks.clone() } else { Option.None }
+        let events = if input.expected_status == "starting" {
+            let out: Vec<std.json.Value> = []
+            for i in 0..requested.len() {
+                out.push(keep_stored_background_tasks(this.projections, requested[i].clone(), loaded_from.clone()))
+            }
+            out
+        } else {
+            requested
+        }
+        let guarded = if input.guard_pending_request_cancellations {
+            guard_request_cancellations(this.projections, events)
+        } else {
+            events
+        }
+        let normalized = normalize_events(this.projections, guarded, input.keep_stored_context_usage)
+        let stored = append_events(mut this.events, input.command_id.clone(), normalized)?
+        let mut_cancelled: Vec<str> = []
+        match input.cancel_unsettled_effect_types.clone() {
+            .Some(types) => {
+                let cancelled = this.outbox.cancel_unsettled(input.thread_id.clone(), [], types, input.cancel_reason.clone())
+                mut_cancelled = cancelled.clone()
+                enqueue_effects(mut this.outbox, input.effects.clone())?
+                this.outbox.signal_cancellations(cancelled)
+            },
+            .None => {
+                enqueue_effects(mut this.outbox, input.effects.clone())?
+            },
+        }
+        apply_projection_events(mut this.projections, copy_stored(stored.clone()))?
+        publish_stored(mut this, copy_stored(stored.clone()))
+        notify_outbox(mut this.outbox, input.effects.clone())
+        RunCurrentResult { committed: true, stored_events: stored, cancelled_effect_ids: mut_cancelled }
+    }
+
+    fn write_if_provider_thread_owner(mut this: Self, input: OwnerInput) -> GuardResult fails { EventSinkError } {
+        let refused = GuardResult { committed: false, stored_events: [] }
+        let provider_thread = match find_provider_thread(this.projections, input.provider_thread_id.clone()) {
+            .Some(pt) => pt,
+            .None => return refused,
+        }
+        let pt_thread_id = jstr(provider_thread.clone(), "threadId")
+        let run = match find_run(this.projections, pt_thread_id.clone(), input.run_id.clone()) {
+            .Some(r) => r,
+            .None => return refused,
+        }
+        let active_attempt = orchestration_v2.support.get_str(run.clone(), "activeAttemptId") ?? ""
+        if active_attempt != input.active_attempt_id { return refused }
+        let last_ordinal = orchestration_v2.support.get_i64(provider_thread.clone(), "lastRunOrdinal") ?? 0i64
+        let mut_events: Vec<std.json.Value> = []
+        if last_ordinal == input.expected_last_run_ordinal {
+            mut_events = input.events.clone()
+        } else {
+            // rosterBeforeNewerTurn: while the newer run has no provider turn yet, the older run
+            // may still store its roster, onto the stored provider thread row.
+            let mut_waiting = false
+            if last_ordinal > input.expected_last_run_ordinal {
+                let newer_run = find_run(this.projections, pt_thread_id.clone(), jstr(provider_thread.clone(), "id"))
+                let mut_newer: Option<std.json.Value> = .None
+                let runs = arr(this.projections.projections[orchestration_v2.projection_store.find_projection_index(this.projections.projections.clone(), pt_thread_id.clone()) ?? 0u64].clone(), "runs")
+                for i in 0..runs.len() {
+                    if (orchestration_v2.support.get_i64(runs[i].clone(), "ordinal") ?? 0i64) == last_ordinal {
+                        mut_newer = .Some(runs[i].clone())
+                    }
+                }
+                let _ = newer_run
+                match mut_newer {
+                    .Some(newer) => {
+                        let newer_attempt = orchestration_v2.support.get_str(newer.clone(), "activeAttemptId") ?? ""
+                        let mut_has_turn = false
+                        for i in 0..this.projections.projections.len() {
+                            let turns = arr(this.projections.projections[i].clone(), "providerTurns")
+                            for j in 0..turns.len() {
+                                if (orchestration_v2.support.get_str(turns[j].clone(), "runAttemptId") ?? "") == newer_attempt {
+                                    mut_has_turn = true
+                                }
+                            }
+                        }
+                        if !mut_has_turn { mut_waiting = true }
+                    },
+                    .None => (),
+                }
+            }
+            if mut_waiting {
+                match find_provider_thread(this.projections, input.provider_thread_id.clone()) {
+                    .Some(stored) => {
+                        for i in 0..input.events.len() {
+                            let event = input.events[i].clone()
+                            if event_type(event.clone()) == "provider-thread.updated"
+                                && jstr(payload_of(event.clone()), "id") == jstr(stored.clone(), "id") {
+                                let payload = payload_of(event.clone())
+                                let mut_next = set(stored.clone(), "pendingBackgroundTasks", jget(payload.clone(), "pendingBackgroundTasks"))
+                                mut_next = set(mut_next, "updatedAt", jget(payload, "updatedAt"))
+                                mut_events.push(set(event, "payload", mut_next))
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        if mut_events.len() == 0u64 { return refused }
+        let guarded = if input.guard_pending_request_cancellations {
+            guard_request_cancellations(this.projections, mut_events)
+        } else {
+            mut_events
+        }
+        let normalized = normalize_events(this.projections, guarded, false)
+        let stored = append_events(mut this.events, input.command_id.clone(), normalized)?
+        apply_projection_events(mut this.projections, copy_stored(stored.clone()))?
+        publish_stored(mut this, copy_stored(stored.clone()))
+        GuardResult { committed: true, stored_events: stored }
+    }
+
+    fn write_if_provider_thread_unchanged(mut this: Self, expected: std.json.Value, events: Vec<std.json.Value>) -> GuardResult fails { EventSinkError } {
+        let refused = GuardResult { committed: false, stored_events: [] }
+        let stored = match find_provider_thread(this.projections, jstr(expected.clone(), "id")) {
+            .Some(v) => v,
+            .None => return refused,
+        }
+        if !orchestration_v2.support.json_equal(stored, expected) { return refused }
+        let normalized = normalize_events(this.projections, events, false)
+        let written = append_events(mut this.events, Option.None, normalized)?
+        apply_projection_events(mut this.projections, copy_stored(written.clone()))?
+        publish_stored(mut this, copy_stored(written.clone()))
+        GuardResult { committed: true, stored_events: written }
+    }
+
+    fn write_if_turn_item_unchanged(mut this: Self, expected: std.json.Value, events: Vec<std.json.Value>) -> GuardResult fails { EventSinkError } {
+        let refused = GuardResult { committed: false, stored_events: [] }
+        let expected_id = jstr(expected.clone(), "id")
+        let thread_id = event_thread_id(events[0].clone())
+        let stored = match find_turn_item(this.projections, thread_id, expected_id) {
+            .Some(v) => v,
+            .None => return refused,
+        }
+        if !orchestration_v2.support.json_equal(stored, expected) { return refused }
+        let normalized = normalize_events(this.projections, events, false)
+        let written = append_events(mut this.events, Option.None, normalized)?
+        apply_projection_events(mut this.projections, copy_stored(written.clone()))?
+        publish_stored(mut this, copy_stored(written.clone()))
+        GuardResult { committed: true, stored_events: written }
+    }
+
+    fn write_if_subagent_unchanged(mut this: Self, expected: std.json.Value, events: Vec<std.json.Value>) -> GuardResult fails { EventSinkError } {
+        let refused = GuardResult { committed: false, stored_events: [] }
+        let expected_id = jstr(expected.clone(), "id")
+        let mut_stored: Option<std.json.Value> = .None
+        for i in 0..this.projections.projections.len() {
+            let subagents = arr(this.projections.projections[i].clone(), "subagents")
+            match orchestration_v2.support.find_by_id(subagents, expected_id.clone()) {
+                .Some(v) => mut_stored = .Some(v),
+                .None => (),
+            }
+        }
+        match mut_stored {
+            .Some(stored) => if !orchestration_v2.support.json_equal(stored, expected) { return refused },
+            .None => return refused,
+        }
+        let normalized = normalize_events(this.projections, events, false)
+        let written = append_events(mut this.events, Option.None, normalized)?
+        apply_projection_events(mut this.projections, copy_stored(written.clone()))?
+        publish_stored(mut this, copy_stored(written.clone()))
+        GuardResult { committed: true, stored_events: written }
+    }
+
+    fn commit_command(mut this: Self, input: CommandInput) -> CommandResult fails { EventSinkError } {
+        validate_effects(input.effects.clone())?
+        let existing = receipt_by_command(this.receipts, input.command_id.clone())?
+        match existing {
+            .Some(receipt) => {
+                let stored = read_by_command(this.events, input.command_id.clone())?
+                return CommandResult { receipt, stored_events: stored, committed: false, cancelled_effect_ids: [] }
+            },
+            .None => (),
+        }
+        match project_receipt_by_command(this.receipts, input.command_id.clone())? {
+            .Some(_) => fail sink_error("commit", "Command ${input.command_id} was already used by a project command."),
+            .None => (),
+        }
+        // A fork may reuse a run still shown by another live fork; a merge-back needs a live source.
+        if input.command_type == "thread.fork" || input.command_type == "thread.merge_back" {
+            for i in 0..input.events.len() {
+                let event = input.events[i].clone()
+                let mut_source_id = "".clone()
+                let mut_fork_run_id: Option<str> = Option.None
+                if input.command_type == "thread.fork" {
+                    if event_type(event.clone()) == "thread.created" {
+                        let forked = jget(payload_of(event.clone()), "forkedFrom")
+                        if jstr(forked.clone(), "type") == "run" {
+                            mut_source_id = jstr(forked.clone(), "threadId")
+                            mut_fork_run_id = orchestration_v2.support.get_str(forked, "runId")
+                        }
+                    }
+                } else {
+                    if event_type(event.clone()) == "context-transfer.created" {
+                        let payload = payload_of(event.clone())
+                        if jstr(payload.clone(), "type") == "merge_back" {
+                            mut_source_id = jstr(payload, "sourceThreadId")
+                        }
+                    }
+                }
+                if mut_source_id == "" { continue }
+                let source_live = match orchestration_v2.projection_store.find_projection_index(this.projections.projections.clone(), mut_source_id.clone()) {
+                    .Some(idx) => is_null(jget(jget(this.projections.projections[idx].clone(), "thread"), "deletedAt")),
+                    .None => false,
+                }
+                let mut_shown = false
+                if !source_live {
+                    match mut_fork_run_id.clone() {
+                        .Some(run_id) => mut_shown = this.projections.is_run_shown_by_live_fork(mut_source_id.clone(), run_id),
+                        .None => (),
+                    }
+                }
+                if !source_live && !mut_shown {
+                    let sequence = latest_sequence_of(this.events, Option.Some(input.thread_id.clone()))?
+                    let error_text = if input.command_type == "thread.fork" {
+                        "Cannot fork a missing or deleted thread.".clone()
+                    } else {
+                        "Cannot merge back from a missing or deleted thread.".clone()
+                    }
+                    let receipt = orchestration_v2.command_receipt_store.CommandReceipt {
+                        command_id: input.command_id.clone(),
+                        thread_id: input.thread_id.clone(),
+                        command_type: input.command_type.clone(),
+                        accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+                        result_sequence: sequence,
+                        status: "rejected".clone(),
+                        error: Option.Some(error_text),
+                    }
+                    upsert_receipt(mut this.receipts, receipt.clone())?
+                    return CommandResult { receipt, stored_events: [], committed: false, cancelled_effect_ids: [] }
+                }
+            }
+        }
+        let events = if input.command_type == "thread.background-work.settle" {
+            let out: Vec<std.json.Value> = []
+            for i in 0..input.events.len() {
+                out.push(keep_stored_goal(this.projections, input.events[i].clone()))
+            }
+            out
+        } else {
+            input.events.clone()
+        }
+        let events = update_delegated_completion_only(this.projections, events, input.update_delegated_completion_only_run_id.clone())
+        let normalized = normalize_events(this.projections, events, false)
+        let stored = append_events(mut this.events, Option.Some(input.command_id.clone()), normalized)?
+        let mut_sequence: Option<u64> = .None
+        if stored.len() > 0u64 { mut_sequence = .Some(stored[stored.len() - 1u64].sequence) }
+        if mut_sequence.is_none() && input.effects.len() > 0u64 {
+            mut_sequence = .Some(latest_sequence_of(this.events, Option.Some(input.thread_id.clone()))?)
+        }
+        let sequence = match mut_sequence {
+            .Some(v) => v,
+            .None => fail sink_error("commit", "Command ${input.command_id} produced no orchestration events."),
+        }
+        let receipt = orchestration_v2.command_receipt_store.CommandReceipt {
+            command_id: input.command_id.clone(),
+            thread_id: input.thread_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+            result_sequence: sequence,
+            status: "accepted".clone(),
+            error: Option.None,
+        }
+        let mut_cancelled: Vec<str> = []
+        match input.cancel_unsettled_effect_types.clone() {
+            .Some(types) => {
+                mut_cancelled = this.outbox.cancel_unsettled(input.thread_id.clone(), [], types, input.cancel_reason.clone())
+                enqueue_effects(mut this.outbox, input.effects.clone())?
+                this.outbox.signal_cancellations(mut_cancelled.clone())
+            },
+            .None => {
+                enqueue_effects(mut this.outbox, input.effects.clone())?
+            },
+        }
+        upsert_receipt(mut this.receipts, receipt.clone())?
+        apply_projection_events(mut this.projections, copy_stored(stored.clone()))?
+        publish_stored(mut this, copy_stored(stored.clone()))
+        notify_outbox(mut this.outbox, input.effects.clone())
+        CommandResult { receipt, stored_events: stored, committed: true, cancelled_effect_ids: mut_cancelled }
+    }
+
+    fn commit_rejected_command(mut this: Self, input: RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt fails { EventSinkError } {
+        let sequence = latest_sequence_of(this.events, Option.Some(input.thread_id.clone()))?
+        let receipt = orchestration_v2.command_receipt_store.CommandReceipt {
+            command_id: input.command_id.clone(),
+            thread_id: input.thread_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.rejected_at.clone()) ?? 0i64,
+            result_sequence: sequence,
+            status: "rejected".clone(),
+            error: Option.Some(input.error.clone()),
+        }
+        let inserted = insert_receipt(mut this.receipts, receipt.clone())?
+        if inserted { return receipt }
+        match receipt_by_command(this.receipts, input.command_id.clone())? {
+            .Some(existing) => existing,
+            .None => receipt,
+        }
+    }
+
+    fn commit_project_command(mut this: Self, input: ProjectCommandInput) -> ProjectCommandResult fails { EventSinkError } {
+        let reserved = orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+            command_id: input.command_id.clone(),
+            project_id: input.project_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+            result_sequence: 0u64,
+            status: "accepted".clone(),
+            error: Option.None,
+        }
+        let inserted = insert_project_receipt(mut this.receipts, reserved.clone())?
+        if !inserted {
+            match project_receipt_by_command(this.receipts, input.command_id.clone())? {
+                .Some(existing) => return ProjectCommandResult { receipt: existing, committed: false },
+                .None => fail sink_error("commit", "Command ${input.command_id} was already used by a thread command."),
+            }
+        }
+        let project_event = append_project_event_to(mut this.events, input.event.clone())?
+        let receipt = orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+            command_id: input.command_id.clone(),
+            project_id: input.project_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+            result_sequence: project_event.sequence,
+            status: "accepted".clone(),
+            error: Option.None,
+        }
+        upsert_project_receipt(mut this.receipts, receipt.clone())?
+        this.events.publish_committed([orchestration_v2.event_store.stored_event(project_event.sequence, Option.None, project_event.event.clone())])
+        ProjectCommandResult { receipt, committed: true }
+    }
+
+    fn commit_rejected_project_command(mut this: Self, input: RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt fails { EventSinkError } {
+        let sequence = latest_application_sequence_of(this.events)?
+        let receipt = orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+            command_id: input.command_id.clone(),
+            project_id: input.project_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.rejected_at.clone()) ?? 0i64,
+            result_sequence: sequence,
+            status: "rejected".clone(),
+            error: Option.Some(input.error.clone()),
+        }
+        let inserted = insert_project_receipt(mut this.receipts, receipt.clone())?
+        if inserted { return receipt }
+        match project_receipt_by_command(this.receipts, input.command_id.clone())? {
+            .Some(existing) => existing,
+            .None => fail sink_error("commit", "Command ${input.command_id} was already used by a thread command."),
+        }
+    }
+
+    fn stream(this: Self, input: StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+        let stored = read_events(this.events, input.after_sequence, input.through_sequence.clone(), input.thread_id.clone(), input.event_type.clone())?
+        let out: Vec<orchestration_v2.event_store.StoredEvent> = []
+        for i in 0..stored.len() {
+            let item = stored[i].clone()
+            let t = orchestration_v2.event_store.stored_event_type(item.clone())
+            let mut_keep = true
+            match input.reactor.clone() {
+                .Some(reactor) => {
+                    if t == "message.updated" || t == "node.updated" { mut_keep = false }
+                    if reactor == "lifecycle" && t == "turn-item.updated" { mut_keep = false }
+                },
+                .None => (),
+            }
+            if mut_keep { out.push(item) }
+        }
+        out
+    }
+
+    fn latest_sequence(this: Self, thread_id: Option<str>) -> u64 fails { EventSinkError } {
+        let seq = latest_sequence_of(this.events, thread_id)?
+        seq
+    }
+
+    fn read_by_command_id(this: Self, command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { EventSinkError } {
+        let stored = read_by_command(this.events, command_id)?
+        stored
+    }
+}

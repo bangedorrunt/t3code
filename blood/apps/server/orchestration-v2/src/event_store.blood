@@ -1,0 +1,192 @@
+namespace orchestration_v2.event_store
+
+// Port of apps/server/src/orchestration-v2/EventStore.ts: the EventStoreV2 seam over the
+// persistence OrchestrationEventStore. MemoryEventStore mirrors the append/read/sequence
+// semantics the TS unit tests exercise; the persistence-backed implementation (TCOD-19
+// OrchestrationEventStore) satisfies the same trait.
+
+@derive(std.Show)
+pub struct EventStoreError {
+    pub operation: str,
+    pub event_count: u64,
+    pub detail: str,
+}
+
+pub struct StoredEvent {
+    pub sequence: u64,
+    pub command_id: Option<str>,
+    pub event: std.json.Value,
+}
+
+pub struct ProjectStoredEvent {
+    pub sequence: u64,
+    pub event: std.json.Value,
+}
+
+pub fn stored_event(sequence: u64, command_id: Option<str>, event: std.json.Value) -> StoredEvent {
+    StoredEvent { sequence, command_id: command_id.clone(), event: event.clone() }
+}
+
+pub fn stored_sequence(stored: StoredEvent) -> u64 { stored.sequence }
+
+pub fn stored_command_id(stored: StoredEvent) -> Option<str> { stored.command_id.clone() }
+
+pub fn stored_event_type(stored: StoredEvent) -> str {
+    orchestration_v2.support.get_str(stored.event.clone(), "type") ?? ""
+}
+
+pub fn stored_thread_id(stored: StoredEvent) -> str {
+    orchestration_v2.support.get_str(stored.event.clone(), "threadId") ?? ""
+}
+
+pub trait EventStore {
+    fn append(mut this: Self, command_id: Option<str>, events: Vec<std.json.Value>) -> Vec<StoredEvent> fails { EventStoreError }
+    fn append_project_event(mut this: Self, event: std.json.Value) -> ProjectStoredEvent fails { EventStoreError }
+    fn read(this: Self, after_sequence: u64, through_sequence: Option<u64>, thread_id: Option<str>, event_type: Option<str>, limit: Option<u64>) -> Vec<StoredEvent> fails { EventStoreError }
+    fn read_by_command_id(this: Self, command_id: str) -> Vec<StoredEvent> fails { EventStoreError }
+    fn latest_sequence(this: Self, thread_id: Option<str>) -> u64 fails { EventStoreError }
+    fn latest_application_sequence(this: Self) -> u64 fails { EventStoreError }
+    fn publish_committed(mut this: Self, events: Vec<StoredEvent>) -> ()
+}
+
+pub struct MemoryEventStore {
+    pub events: Vec<StoredEvent>,
+    pub next_sequence: u64 = 1u64,
+    pub project_events: Vec<ProjectStoredEvent>,
+    pub next_application_sequence: u64 = 1u64,
+    pub published: Vec<StoredEvent>,
+}
+
+pub fn MemoryEventStore.new() -> MemoryEventStore {
+    MemoryEventStore {
+        events: [],
+        next_sequence: 1u64,
+        project_events: [],
+        next_application_sequence: 1u64,
+        published: [],
+    }
+}
+
+impl EventStore for MemoryEventStore {
+    fn append(mut this: Self, command_id: Option<str>, events: Vec<std.json.Value>) -> Vec<StoredEvent> fails { EventStoreError } {
+        let out: Vec<StoredEvent> = []
+        for i in 0..events.len() {
+            let sequence = this.next_sequence
+            this.next_sequence += 1u64
+            let stored = StoredEvent { sequence, command_id: command_id.clone(), event: events[i].clone() }
+            this.events.push(stored.clone())
+            out.push(stored)
+        }
+        out
+    }
+
+    fn append_project_event(mut this: Self, event: std.json.Value) -> ProjectStoredEvent fails { EventStoreError } {
+        let sequence = this.next_application_sequence
+        this.next_application_sequence += 1u64
+        let stored = ProjectStoredEvent { sequence, event: event.clone() }
+        this.project_events.push(stored.clone())
+        stored
+    }
+
+    fn read(this: Self, after_sequence: u64, through_sequence: Option<u64>, thread_id: Option<str>, event_type: Option<str>, limit: Option<u64>) -> Vec<StoredEvent> fails { EventStoreError } {
+        let out: Vec<StoredEvent> = []
+        for i in 0..this.events.len() {
+            let stored = this.events[i].clone()
+            if stored.sequence <= after_sequence { continue }
+            match through_sequence {
+                .Some(through) => if stored.sequence > through { continue },
+                .None => (),
+            }
+            match thread_id {
+                .Some(tid) => if stored_thread_id(stored.clone()) != tid { continue },
+                .None => (),
+            }
+            match event_type {
+                .Some(et) => if stored_event_type(stored.clone()) != et { continue },
+                .None => (),
+            }
+            match limit {
+                .Some(max) => if out.len() >= max { break },
+                .None => (),
+            }
+            out.push(stored)
+        }
+        out
+    }
+
+    fn read_by_command_id(this: Self, command_id: str) -> Vec<StoredEvent> fails { EventStoreError } {
+        let out: Vec<StoredEvent> = []
+        for i in 0..this.events.len() {
+            let stored = this.events[i].clone()
+            match stored.command_id.clone() {
+                .Some(cid) => if cid == command_id { out.push(stored) },
+                .None => (),
+            }
+        }
+        out
+    }
+
+    fn latest_sequence(this: Self, thread_id: Option<str>) -> u64 fails { EventStoreError } {
+        let latest: u64 = 0u64
+        for i in 0..this.events.len() {
+            let stored = this.events[i].clone()
+            match thread_id {
+                .Some(tid) => if stored_thread_id(stored.clone()) != tid { continue },
+                .None => (),
+            }
+            if stored.sequence > latest { latest = stored.sequence }
+        }
+        latest
+    }
+
+    fn latest_application_sequence(this: Self) -> u64 fails { EventStoreError } {
+        if this.project_events.len() == 0u64 { return 0u64 }
+        this.project_events[this.project_events.len() - 1u64].sequence
+    }
+
+    fn publish_committed(mut this: Self, events: Vec<StoredEvent>) -> () {
+        for i in 0..events.len() {
+            this.published.push(events[i].clone())
+        }
+    }
+}
+
+/// Removes events with the given sequences (ProjectionMaintenance event-log pruning).
+pub fn delete_sequences(mut store: MemoryEventStore, sequences: Vec<u64>) -> u64 {
+    let kept: Vec<StoredEvent> = []
+    let deleted: u64 = 0u64
+    for i in 0..store.events.len() {
+        let stored = store.events[i].clone()
+        let remove = false
+        for j in 0..sequences.len() {
+            if sequences[j] == stored.sequence { remove = true }
+        }
+        if remove { deleted += 1u64 } else { kept.push(stored) }
+    }
+    store.events = kept
+    deleted
+}
+
+/// Replaces one stored event payload in place (tombstone rewrite during thread purge).
+pub fn rewrite_event(mut store: MemoryEventStore, sequence: u64, event: std.json.Value) -> bool {
+    for i in 0..store.events.len() {
+        if store.events[i].sequence == sequence {
+            store.events[i].event = event.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// Sets the stored event's type/payload (head row becomes the thread tombstone).
+pub fn rewrite_event_fields(mut store: MemoryEventStore, sequence: u64, event_type: str, payload: std.json.Value) -> bool {
+    for i in 0..store.events.len() {
+        if store.events[i].sequence == sequence {
+            let updated = orchestration_v2.support.set_key(store.events[i].event.clone(), "type", orchestration_v2.support.str_val(event_type))
+            let updated = orchestration_v2.support.set_key(updated, "payload", payload.clone())
+            store.events[i].event = updated
+            return true
+        }
+    }
+    false
+}

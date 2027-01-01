@@ -1,0 +1,503 @@
+namespace orchestration_v2.effect_outbox_tests
+
+// Ported from apps/server/src/orchestration-v2/EffectOutbox.test.ts (outbox-only cases).
+
+fn pending(id: str, command_id: str, thread_id: str, request_json: str) -> orchestration_v2.effect_outbox.PendingEffect {
+    let req = std.json.Value.parse(request_json) ?? std.json.Value.Null
+    orchestration_v2.effect_outbox.pending_effect(id, command_id, thread_id, req)
+}
+
+fn turn_start(id: str, command_id: str, thread_id: str, run_id: str) -> orchestration_v2.effect_outbox.PendingEffect {
+    let req = orchestration_v2.support.obj_with([
+        ("type", orchestration_v2.support.str_val("provider-turn.start")),
+        ("runId", orchestration_v2.support.str_val(run_id)),
+    ])
+    orchestration_v2.effect_outbox.pending_effect(id, command_id, thread_id, req)
+}
+
+fn cleanup(id: str, command_id: str, thread_id: str, effect_type: str) -> orchestration_v2.effect_outbox.PendingEffect {
+    let req = orchestration_v2.support.obj_with([
+        ("type", orchestration_v2.support.str_val(effect_type)),
+    ])
+    orchestration_v2.effect_outbox.pending_effect(id, command_id, thread_id, req)
+}
+
+fn status_of(outbox: orchestration_v2.effect_outbox.MemoryEffectOutbox, id: str) -> str {
+    match outbox.get(id) {
+        .Some(row) => row.status.clone(),
+        .None => "missing".clone(),
+    }
+}
+
+test "allows only one worker to claim an available effect and settles waiters" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([
+        turn_start("effect:exclusive", "command:exclusive", "thread:exclusive", "run:exclusive"),
+    ])?
+    let first = outbox.claim_next("worker-a", .None, false)
+    let second = outbox.claim_next("worker-b", .None, false)
+    assert first.is_some()
+    assert second.is_none()
+    match first {
+        .Some(claimed) => {
+            assert claimed.attempt_count == 1u64
+            assert claimed.lease_owner == .Some("worker-a".clone())
+            assert outbox.succeed(claimed.id.clone(), "worker-a")?
+            assert !outbox.succeed(claimed.id.clone(), "worker-b")?
+            assert status_of(outbox, claimed.id.clone()) == "succeeded"
+        },
+        .None => assert false,
+    }
+
+    outbox.enqueue([
+        pending("effect:await-settled", "command:await-settled", "thread:await-settled", "{\"type\":\"provider-runtime.continue\",\"sourceRunId\":\"run:await\"}"),
+    ])?
+    assert !outbox.is_settled("effect:await-settled")
+    let claimed = outbox.claim_next("settle-worker", .None, false)
+    assert claimed.is_some()
+    assert !outbox.is_settled("effect:await-settled")
+    let _ = outbox.succeed("effect:await-settled", "settle-worker")?
+    assert outbox.is_settled("effect:await-settled")
+}
+
+test "fails an effect type this build does not know from the housekeeping lane" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    let req = orchestration_v2.support.obj_with([
+        ("type", orchestration_v2.support.str_val("future.effect")),
+    ])
+    orchestration_v2.effect_outbox.insert_raw(mut outbox, orchestration_v2.effect_outbox.pending_effect(
+        "effect:unknown-type", "command:unknown-type", "thread:unknown-type", req,
+    ))
+    assert outbox.claim_next("unknown-type", .Some(.Housekeeping), false).is_none()
+    match outbox.get("effect:unknown-type") {
+        .Some(row) => {
+            assert row.status == "failed"
+            assert (row.last_error ?? "") == "This server build cannot decode the future.effect effect."
+        },
+        .None => assert false,
+    }
+}
+
+test "prunes settled effects past retention in batches and keeps the rest" {
+    let now: i64 = 1_000_000_000i64
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(now)
+    let retention = orchestration_v2.effect_outbox.SETTLED_EFFECT_RETENTION_MS
+    let old_completed = now - retention - 60_000i64
+    let recent_completed = now - retention + 60_000i64
+    let rows: Vec<orchestration_v2.effect_outbox.EffectRecord> = []
+    let i: u64 = 1u64
+    while i <= 1201u64 {
+        rows.push(orchestration_v2.effect_outbox.EffectRecord {
+            id: "succeeded-old:${i}", command_id: "command:prune", thread_id: "thread:prune",
+            request: std.json.Value.parse("{\"type\":\"terminal.cleanup\"}") ?? std.json.Value.Null,
+            status: "succeeded".clone(), attempt_count: 1u64, available_at: now, lease_owner: .None,
+            created_at: now, updated_at: now, completed_at: .Some(old_completed),
+            last_error: .None, deleted_thread_cleanup: false, rowid: i,
+        })
+        i += 1u64
+    }
+    let j: u64 = 1u64
+    while j <= 2u64 {
+        rows.push(orchestration_v2.effect_outbox.EffectRecord {
+            id: "cancelled-old:${j}", command_id: "command:prune", thread_id: "thread:prune",
+            request: std.json.Value.parse("{\"type\":\"terminal.cleanup\"}") ?? std.json.Value.Null,
+            status: "cancelled".clone(), attempt_count: 1u64, available_at: now, lease_owner: .None,
+            created_at: now, updated_at: now, completed_at: .Some(old_completed),
+            last_error: .None, deleted_thread_cleanup: false, rowid: 1200u64 + j,
+        })
+        j += 1u64
+    }
+    rows.push(orchestration_v2.effect_outbox.EffectRecord {
+        id: "succeeded-recent:1", command_id: "command:prune", thread_id: "thread:prune",
+        request: std.json.Value.parse("{\"type\":\"terminal.cleanup\"}") ?? std.json.Value.Null,
+        status: "succeeded".clone(), attempt_count: 1u64, available_at: now, lease_owner: .None,
+        created_at: now, updated_at: now, completed_at: .Some(recent_completed),
+        last_error: .None, deleted_thread_cleanup: false, rowid: 1203u64,
+    })
+    rows.push(orchestration_v2.effect_outbox.EffectRecord {
+        id: "failed-old:1", command_id: "command:prune", thread_id: "thread:prune",
+        request: std.json.Value.parse("{\"type\":\"terminal.cleanup\"}") ?? std.json.Value.Null,
+        status: "failed".clone(), attempt_count: 1u64, available_at: now, lease_owner: .None,
+        created_at: now, updated_at: now, completed_at: .Some(old_completed),
+        last_error: .Some("boom".clone()), deleted_thread_cleanup: false, rowid: 1204u64,
+    })
+    rows.push(orchestration_v2.effect_outbox.EffectRecord {
+        id: "pending:1", command_id: "command:prune", thread_id: "thread:prune",
+        request: std.json.Value.parse("{\"type\":\"terminal.cleanup\"}") ?? std.json.Value.Null,
+        status: "pending".clone(), attempt_count: 0u64, available_at: now, lease_owner: .None,
+        created_at: now, updated_at: now, completed_at: .None,
+        last_error: .None, deleted_thread_cleanup: false, rowid: 1205u64,
+    })
+    rows.push(orchestration_v2.effect_outbox.EffectRecord {
+        id: "running:1", command_id: "command:prune", thread_id: "thread:prune",
+        request: std.json.Value.parse("{\"type\":\"terminal.cleanup\"}") ?? std.json.Value.Null,
+        status: "running".clone(), attempt_count: 1u64, available_at: now, lease_owner: .Some("w".clone()),
+        created_at: now, updated_at: now, completed_at: .None,
+        last_error: .None, deleted_thread_cleanup: false, rowid: 1206u64,
+    })
+    outbox.rows = rows
+    outbox.next_rowid = 2000u64
+    let pruned = outbox.prune_settled()?
+    assert pruned == 1203u64
+    let remaining: Vec<str> = []
+    for k in 0..outbox.rows.len() {
+        remaining.push(outbox.rows[k].id.clone())
+    }
+    // Sorted check: memory keeps insertion order (failed, pending, running, recent).
+    assert remaining.len() == 4u64
+    assert remaining.contains("failed-old:1".clone())
+    assert remaining.contains("pending:1".clone())
+    assert remaining.contains("running:1".clone())
+    assert remaining.contains("succeeded-recent:1".clone())
+    assert outbox.prune_settled()? == 0u64
+}
+
+test "wakes claimers when cancellation unblocks same-thread work" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([
+        turn_start("effect:wakeup:a-running", "command:wakeup", "thread:wakeup", "run:wakeup"),
+        cleanup("effect:wakeup:b-pending", "command:wakeup", "thread:wakeup", "terminal.cleanup"),
+    ])?
+    let running = outbox.claim_next("wakeup-worker", .None, false)
+    match running {
+        .Some(r) => assert (orchestration_v2.support.get_str(r.request, "type") ?? "") == "provider-turn.start",
+        .None => assert false,
+    }
+    let cancelled = outbox.cancel_unsettled("thread:wakeup", [], ["provider-turn.start"], "Test cancellation wakeup.")
+    assert cancelled.len() == 1u64
+    outbox.signal_cancellations(cancelled)
+    assert outbox.take_available(.Housekeeping)
+    let unblocked = outbox.claim_next("wakeup-worker", .None, false)
+    match unblocked {
+        .Some(u) => {
+            assert (orchestration_v2.support.get_str(u.request, "type") ?? "") == "terminal.cleanup"
+            assert outbox.succeed(u.id.clone(), "wakeup-worker")?
+        },
+        .None => assert false,
+    }
+}
+
+test "claims other threads' work ahead of a deleted thread's cleanup" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([
+        cleanup("effect:deleted:a-0-scheduled-tasks.cleanup", "command:delete", "thread:deleted", "scheduled-tasks.cleanup"),
+        cleanup("effect:deleted:a-1-terminal.cleanup", "command:delete", "thread:deleted", "terminal.cleanup"),
+        cleanup("effect:deleted:a-2-thread-content.purge", "command:delete", "thread:deleted", "thread-content.purge"),
+    ])?
+    outbox.enqueue([
+        cleanup("effect:deleted:b-archive-cleanup", "command:archive", "thread:archived", "terminal.cleanup"),
+        turn_start("effect:deleted:c-turn-start", "command:turn", "thread:live", "run:deleted-cleanup"),
+    ])?
+    let claimed: Vec<str> = []
+    while true {
+        let next = outbox.claim_next("deleted-cleanup-worker", .None, false)
+        match next {
+            .None => break,
+            .Some(row) => {
+                claimed.push(row.id.clone())
+                let _ = outbox.succeed(row.id.clone(), "deleted-cleanup-worker")?
+            },
+        }
+    }
+    assert claimed.len() == 5u64
+    assert claimed[0] == "effect:deleted:b-archive-cleanup"
+    assert claimed[1] == "effect:deleted:c-turn-start"
+    assert claimed[2] == "effect:deleted:a-0-scheduled-tasks.cleanup"
+    assert claimed[3] == "effect:deleted:a-1-terminal.cleanup"
+    assert claimed[4] == "effect:deleted:a-2-thread-content.purge"
+}
+
+test "keeps later thread effects behind an earlier effect waiting to retry" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    let rollback_req = orchestration_v2.support.obj_with([
+        ("type", orchestration_v2.support.str_val("provider-thread.rollback")),
+        ("providerThreadId", orchestration_v2.support.str_val("provider-thread:retry-order")),
+        ("checkpointId", orchestration_v2.support.str_val("checkpoint:retry-order")),
+        ("scopeId", orchestration_v2.support.str_val("scope:retry-order")),
+    ])
+    outbox.enqueue([
+        orchestration_v2.effect_outbox.pending_effect("effect:retry-order:z-rollback", "command:retry-order", "thread:retry-order", rollback_req),
+    ])?
+    let rollback = outbox.claim_next("retry-order-worker", .None, false)
+    match rollback {
+        .Some(r) => {
+            assert outbox.retry(r.id.clone(), "retry-order-worker", "rollback failed once", 60_000i64)?
+            assert outbox.next_claimable_at(.None) == .Some(61_000i64)
+        },
+        .None => assert false,
+    }
+    outbox.enqueue([
+        turn_start("effect:retry-order:a-start", "command:retry-order:start", "thread:retry-order", "run:retry-order"),
+        orchestration_v2.effect_outbox.pending_effect(
+            "effect:retry-order:b-title", "command:retry-order:title", "thread:retry-order",
+            orchestration_v2.support.obj_with([
+                ("type", orchestration_v2.support.str_val("thread-title.generate")),
+                ("kind", orchestration_v2.support.obj_with([("type", orchestration_v2.support.str_val("regenerate"))])),
+            ]),
+        ),
+    ])?
+    let title = outbox.claim_next("retry-order-worker", .None, false)
+    match title {
+        .Some(t) => assert t.id == "effect:retry-order:b-title",
+        .None => assert false,
+    }
+    assert outbox.claim_next("retry-order-worker", .None, false).is_none()
+    match outbox.get("effect:retry-order:z-rollback") {
+        .Some(row) => {
+            match outbox.next_claimable_at(.None) {
+                .Some(at) => assert at == row.available_at,
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+    let _ = outbox.cancel_unsettled("thread:retry-order", [], ["provider-thread.rollback"], "Test cleanup.")
+    let start = outbox.claim_next("retry-order-worker", .None, false)
+    match start {
+        .Some(s) => {
+            assert s.id == "effect:retry-order:a-start"
+            assert outbox.succeed("effect:retry-order:a-start", "retry-order-worker")?
+            assert outbox.succeed("effect:retry-order:b-title", "retry-order-worker")?
+        },
+        .None => assert false,
+    }
+    assert outbox.next_claimable_at(.None).is_none()
+}
+
+test "keeps only each effect's own delay when the clock is set back" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(0i64)
+    let two_hours: i64 = 7_200_000i64
+    outbox.set_now_ms(two_hours)
+    outbox.enqueue([
+        turn_start("effect:clock:retry-a", "command:clock:a", "thread:clock:a", "run:clock:a"),
+        turn_start("effect:clock:retry-b", "command:clock:b", "thread:clock:b", "run:clock:b"),
+    ])?
+    let a = outbox.claim_next("clock-worker", .None, false)
+    match a {
+        .Some(row) => {
+            assert row.id == "effect:clock:retry-a"
+            assert outbox.retry(row.id.clone(), "clock-worker", "failed once", 10_250i64)?
+        },
+        .None => assert false,
+    }
+    let b = outbox.claim_next("clock-worker", .None, false)
+    match b {
+        .Some(row) => {
+            assert row.id == "effect:clock:retry-b"
+            assert outbox.retry(row.id.clone(), "clock-worker", "failed once", 10_250i64)?
+        },
+        .None => assert false,
+    }
+    outbox.enqueue([
+        turn_start("effect:clock:due", "command:clock:due", "thread:clock:due", "run:clock:due"),
+    ])?
+    outbox.set_now_ms(0i64)
+    let due = outbox.claim_next("clock-worker", .None, false)
+    match due {
+        .Some(row) => assert row.id == "effect:clock:due",
+        .None => assert false,
+    }
+    outbox.set_now_ms(10_249i64)
+    assert outbox.claim_next("clock-worker", .None, false).is_none()
+    outbox.set_now_ms(10_250i64)
+    let first = outbox.claim_next("clock-worker", .None, false)
+    let second = outbox.claim_next("clock-worker", .None, false)
+    match first {
+        .Some(row) => assert row.id == "effect:clock:retry-a",
+        .None => assert false,
+    }
+    match second {
+        .Some(row) => assert row.id == "effect:clock:retry-b",
+        .None => assert false,
+    }
+}
+
+test "finds waiting effects when the clock was set back before the first claim" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(0i64)
+    let two_hours: i64 = 7_200_000i64
+    outbox.set_now_ms(two_hours)
+    outbox.enqueue([
+        turn_start("effect:clock:restart", "command:clock:restart", "thread:clock:restart", "run:clock:restart"),
+    ])?
+    outbox.set_now_ms(0i64)
+    assert outbox.claim_next("restart-worker", .None, false).is_none()
+    assert outbox.next_claimable_at(.None) == .Some(0i64)
+    match outbox.claim_next("restart-worker", .None, false) {
+        .Some(row) => assert row.id == "effect:clock:restart",
+        .None => assert false,
+    }
+}
+
+test "serializes effects within a thread while other threads claim freely" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([
+        turn_start("effect:conc:a1", "command:conc", "thread:conc:a", "run:conc:a1"),
+        turn_start("effect:conc:a2", "command:conc", "thread:conc:a", "run:conc:a2"),
+        turn_start("effect:conc:b1", "command:conc", "thread:conc:b", "run:conc:b1"),
+    ])?
+    let a1 = outbox.claim_next("concurrency-worker", .None, false)
+    let b1 = outbox.claim_next("concurrency-worker", .None, false)
+    let a2_blocked = outbox.claim_next("concurrency-worker", .None, false)
+    match a1 {
+        .Some(row) => assert row.id == "effect:conc:a1",
+        .None => assert false,
+    }
+    match b1 {
+        .Some(row) => assert row.id == "effect:conc:b1",
+        .None => assert false,
+    }
+    assert a2_blocked.is_none()
+    let _ = outbox.succeed("effect:conc:a1", "concurrency-worker")?
+    let a2 = outbox.claim_next("concurrency-worker", .None, false)
+    match a2 {
+        .Some(row) => assert row.id == "effect:conc:a2",
+        .None => assert false,
+    }
+}
+
+test "routes lanes and keeps title work from starving turns" {
+    let types: Vec<str> = ["thread-title.generate".clone(), "provider-turn.start".clone(), "thread-title.generate".clone(), "terminal.cleanup".clone()]
+    let lanes = orchestration_v2.effect_outbox.lanes_for_effect_types(types)
+    assert lanes.len() == 3u64
+    assert lanes[0] == .Titles
+    assert lanes[1] == .Turns
+    assert lanes[2] == .Housekeeping
+    assert orchestration_v2.effect_outbox.lane_by_type("provider-turn.interrupt") == .Control
+    assert orchestration_v2.effect_outbox.lane_by_type("unknown.future") == .Housekeeping
+    assert orchestration_v2.effect_outbox.retry_delay_ms(1u64) == 100i64
+    assert orchestration_v2.effect_outbox.retry_delay_ms(2u64) == 200i64
+    assert orchestration_v2.effect_outbox.retry_delay_ms(9u64) == 25_600i64
+    assert orchestration_v2.effect_outbox.retry_delay_ms(10u64) == 30_000i64
+    assert orchestration_v2.effect_outbox.retry_delay_ms(30u64) == 30_000i64
+
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    let title_req = orchestration_v2.support.obj_with([
+        ("type", orchestration_v2.support.str_val("thread-title.generate")),
+        ("kind", orchestration_v2.support.obj_with([("type", orchestration_v2.support.str_val("regenerate"))])),
+    ])
+    outbox.enqueue([
+        orchestration_v2.effect_outbox.pending_effect("effect:title-starvation:0-title", "command:t", "thread:t:a", title_req.clone()),
+        orchestration_v2.effect_outbox.pending_effect("effect:title-starvation:1-title", "command:t", "thread:t:b", title_req.clone()),
+        orchestration_v2.effect_outbox.pending_effect("effect:title-starvation:2-title", "command:t", "thread:t:c", title_req.clone()),
+        turn_start("effect:title-starvation:turn:0", "command:t", "thread:t:a", "run:t:a"),
+        turn_start("effect:title-starvation:turn:1", "command:t", "thread:t:b", "run:t:b"),
+    ])?
+    // Every title slot wedged: the turns lane still claims both turn starts.
+    let t0 = outbox.claim_next("title-worker", .Some(.Titles), false)
+    let t1 = outbox.claim_next("title-worker", .Some(.Titles), false)
+    let t2 = outbox.claim_next("title-worker", .Some(.Titles), false)
+    assert t0.is_some() && t1.is_some() && t2.is_some()
+    let s0 = outbox.claim_next("turn-worker", .Some(.Turns), false)
+    let s1 = outbox.claim_next("turn-worker", .Some(.Turns), false)
+    assert s0.is_some() && s1.is_some()
+    assert outbox.claim_next("turn-worker", .Some(.Turns), false).is_none()
+}
+
+test "preserves per-thread FIFO across lanes and wakes turns when housekeeping settles" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    let capture_req = orchestration_v2.support.obj_with([
+        ("type", orchestration_v2.support.str_val("checkpoint.capture")),
+        ("runId", orchestration_v2.support.str_val("run:cross-lane")),
+        ("scopeId", orchestration_v2.support.str_val("scope:cross-lane")),
+    ])
+    outbox.enqueue([
+        orchestration_v2.effect_outbox.pending_effect("effect:cross-lane:capture", "command:cross-lane:capture", "thread:cross-lane", capture_req),
+        turn_start("effect:cross-lane:turn", "command:cross-lane:turn", "thread:cross-lane", "run:cross-lane:turn"),
+    ])?
+    let capture = outbox.claim_next("cross-lane-worker", .Some(.Housekeeping), false)
+    match capture {
+        .Some(row) => assert row.id == "effect:cross-lane:capture",
+        .None => assert false,
+    }
+    assert outbox.claim_next("cross-lane-worker", .Some(.Turns), false).is_none()
+    match outbox.get("effect:cross-lane:turn") {
+        .Some(row) => assert row.status == "pending",
+        .None => assert false,
+    }
+    let _ = outbox.succeed("effect:cross-lane:capture", "cross-lane-worker")?
+    assert outbox.take_available(.Turns)
+    let turn = outbox.claim_next("cross-lane-worker", .Some(.Turns), false)
+    match turn {
+        .Some(row) => {
+            assert row.id == "effect:cross-lane:turn"
+            assert outbox.succeed(row.id.clone(), "cross-lane-worker")?
+        },
+        .None => assert false,
+    }
+}
+
+test "gates restart continuations until activation and reconciles live vs durable effects on process loss" {
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(1000i64)
+    outbox.enqueue([
+        pending("effect:activation-a-restart", "command:activation", "thread:activation", "{\"type\":\"provider-runtime.continue\",\"sourceRunId\":\"run:activation\"}"),
+        cleanup("effect:activation-b-cleanup", "command:activation", "thread:activation", "terminal.cleanup"),
+    ])?
+    let cleanup_claimed = outbox.claim_next("recovery", .None, true)
+    match cleanup_claimed {
+        .Some(row) => {
+            assert (orchestration_v2.support.get_str(row.request, "type") ?? "") == "terminal.cleanup"
+            assert outbox.succeed(row.id.clone(), "recovery")?
+        },
+        .None => assert false,
+    }
+    assert outbox.claim_next("recovery", .None, true).is_none()
+    assert status_of(outbox, "effect:activation-a-restart") == "pending"
+    let resumed = outbox.claim_next("activated", .None, false)
+    match resumed {
+        .Some(row) => {
+            assert (orchestration_v2.support.get_str(row.request, "type") ?? "") == "provider-runtime.continue"
+            assert outbox.succeed(row.id.clone(), "activated")?
+        },
+        .None => assert false,
+    }
+
+    outbox.enqueue([
+        turn_start("effect:reclaim-a-provider-start", "command:reclaim", "thread:reclaim-start", "run:reclaim"),
+        cleanup("effect:reclaim-b-cleanup", "command:reclaim", "thread:reclaim-cleanup", "terminal.cleanup"),
+    ])?
+    assert outbox.claim_next("crashed-worker", .None, false).is_some()
+    assert outbox.claim_next("crashed-worker", .None, false).is_some()
+    let (requeued, cancelled) = outbox.reconcile_after_process_loss()
+    assert requeued == 1u64
+    assert cancelled == 1u64
+    assert status_of(outbox, "effect:reclaim-a-provider-start") == "cancelled"
+    let reclaimed = outbox.claim_next("recovery-worker", .None, false)
+    match reclaimed {
+        .Some(row) => {
+            assert (orchestration_v2.support.get_str(row.request, "type") ?? "") == "terminal.cleanup"
+            assert row.attempt_count == 2u64
+            assert outbox.succeed(row.id.clone(), "recovery-worker")?
+        },
+        .None => assert false,
+    }
+}
+
+test "retains live restart-continuation receipts past settled retention" {
+    let now: i64 = 1_000_000_000i64
+    let outbox = orchestration_v2.effect_outbox.MemoryEffectOutbox.new(now)
+    let retention = orchestration_v2.effect_outbox.SETTLED_EFFECT_RETENTION_MS
+    outbox.enqueue([
+        pending("effect:continue-live", "command:c1", "thread:c", "{\"type\":\"provider-runtime.continue\",\"sourceRunId\":\"run:src\"}"),
+        pending("effect:continue-dead", "command:c2", "thread:d", "{\"type\":\"provider-runtime.continue\",\"sourceRunId\":\"run:dead\"}"),
+        cleanup("effect:cleanup-old", "command:c3", "thread:e", "terminal.cleanup"),
+    ])?
+    while true {
+        let next = outbox.claim_next("w", .None, false)
+        match next {
+            .None => break,
+            .Some(row) => {
+                let _ = outbox.succeed(row.id.clone(), "w")?
+            },
+        }
+    }
+    outbox.live_recovery_runs.push(("thread:c".clone(), "run:src".clone()))
+    outbox.set_now_ms(now + retention + 60_000i64)
+    assert status_of(outbox, "effect:continue-live") == "succeeded"
+    assert status_of(outbox, "effect:continue-dead") == "succeeded"
+    assert status_of(outbox, "effect:cleanup-old") == "succeeded"
+    let pruned = outbox.prune_settled()?
+    assert pruned == 2u64
+    assert outbox.get("effect:continue-live").is_some()
+    assert outbox.get("effect:continue-dead").is_none()
+    assert outbox.get("effect:cleanup-old").is_none()
+}
