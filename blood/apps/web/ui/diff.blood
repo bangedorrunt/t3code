@@ -1,0 +1,819 @@
+/// Pure diff + checkpoint model for the turn review screen: unified git patch parsing
+/// (files, hunks, line numbers, statuses, binary), side-by-side split rows, changed-files
+/// tree rows, checkpoint summaries derived from `OrchestrationV2ThreadProjection`, and the
+/// user-message -> turn map used by "edit earlier prompt".
+namespace t3web.diffview
+
+@derive(Eq, Show, web.Wire)
+pub struct DiffLine {
+    pub kind: str
+    pub old_no: i64
+    pub new_no: i64
+    pub text: str
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct Hunk {
+    pub header: str
+    pub old_start: i64
+    pub old_count: i64
+    pub new_start: i64
+    pub new_count: i64
+    pub lines: Vec<DiffLine>
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct FileDiff {
+    pub key: str
+    pub path: str
+    pub old_path: str
+    pub status: str
+    pub additions: i64
+    pub deletions: i64
+    pub binary: bool
+    pub hunks: Vec<Hunk>
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct SplitRow {
+    pub old_kind: str
+    pub old_no: i64
+    pub old_text: str
+    pub new_kind: str
+    pub new_no: i64
+    pub new_text: str
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct TreeRow {
+    pub label: str
+    pub path: str
+    pub depth: u64
+    pub is_dir: bool
+    pub file_key: str
+    pub status: str
+    pub additions: i64
+    pub deletions: i64
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct CheckpointFileRow {
+    pub path: str
+    pub kind: str
+    pub additions: i64
+    pub deletions: i64
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct CheckpointRow {
+    pub id: str
+    pub scope_id: str
+    pub run_id: str
+    pub turn: i64
+    pub ordinal: i64
+    pub status: str
+    pub conversation_only: bool
+    pub baseline: bool
+    pub files_count: u64
+    pub additions: i64
+    pub deletions: i64
+    pub captured_at: str
+    pub message_id: str
+    pub message_text: str
+    pub files: Vec<CheckpointFileRow>
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct MessageTurn {
+    pub message_id: str
+    pub turn: i64
+    pub run_id: str
+}
+
+// ── JSON helpers ────────────────────────────────────────────────────────────────────────────
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn ji64(v: std.json.Value, key: str) -> Option<i64> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.as_i64(x),
+        .None => .None,
+    }
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> bool {
+    contracts.json_value.get_bool(v, key) ?? false
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.list_items(x) ?? [],
+        .None => [],
+    }
+}
+
+// ── patch parsing ───────────────────────────────────────────────────────────────────────────
+
+priv fn parse_uint_at(s: str, start: u64) -> (i64, u64) {
+    let i = start
+    let n = s.len()
+    let value: i64 = 0i64
+    while i < n {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { break }
+        value = value * 10i64 + (b - '0').to_i64()
+        i += 1u64
+    }
+    (value, i)
+}
+
+priv fn skip_to(s: str, from: u64, ch: u8) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == ch { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Parses `@@ -oldStart[,oldCount] +newStart[,newCount] @@ optional context`.
+pub fn parse_hunk_header(header: str) -> (i64, i64, i64, i64) {
+    let n = header.len()
+    let neg = skip_to(header, 0u64, '-')
+    if neg >= n { return (0i64, 1i64, 0i64, 1i64) }
+    let (old_start, pos1) = parse_uint_at(header, neg + 1u64)
+    let old_count = if pos1 < n && header.byte(pos1) == ',' {
+        let (c, _) = parse_uint_at(header, pos1 + 1u64)
+        c
+    } else { 1i64 }
+    let plus = skip_to(header, pos1, '+')
+    if plus >= n { return (old_start, old_count, 0i64, 1i64) }
+    let (new_start, pos2) = parse_uint_at(header, plus + 1u64)
+    let new_count = if pos2 < n && header.byte(pos2) == ',' {
+        let (c, _) = parse_uint_at(header, pos2 + 1u64)
+        c
+    } else { 1i64 }
+    (old_start, old_count, new_start, new_count)
+}
+
+priv fn strip_prefix_path(raw: str) -> str {
+    let s = raw.trim()
+    if s == "/dev/null" { return "".clone() }
+    if s.starts_with("a/") || s.starts_with("b/") {
+        return s[2u64..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_diff_git_paths(rest: str) -> (str, str) {
+    // `a/<old> b/<new>`: split at the first " b/" after the a/ prefix.
+    let marker = rest.find(" b/") ?? rest.len()
+    if marker >= rest.len() { return ("".clone(), rest.trim().clone()) }
+    let old_raw = rest[0u64..marker].clone()
+    let new_raw = rest[marker + 1u64..rest.len()].clone()
+    (strip_prefix_path(old_raw), strip_prefix_path(new_raw))
+}
+
+priv struct PatchBuilder {
+    pub files: Vec<FileDiff>
+    pub active: bool
+    pub path: str
+    pub old_path: str
+    pub status: str
+    pub additions: i64
+    pub deletions: i64
+    pub binary: bool
+    pub hunks: Vec<Hunk>
+    pub hunk: Option<Hunk>
+    pub old_no: i64
+    pub new_no: i64
+}
+
+priv fn PatchBuilder.new() -> PatchBuilder {
+    PatchBuilder {
+        files: [], active: false, path: "", old_path: "", status: "modified".clone(),
+        additions: 0i64, deletions: 0i64, binary: false, hunks: [], hunk: .None,
+        old_no: 0i64, new_no: 0i64,
+    }
+}
+
+priv fn PatchBuilder.flush_hunk(mut b: PatchBuilder) {
+    match b.hunk.clone() {
+        .Some(h) => {
+            b.hunks.push(h)
+            b.hunk = .None
+        },
+        .None => (),
+    }
+}
+
+priv fn PatchBuilder.flush_file(mut b: PatchBuilder) {
+    if !b.active { return }
+    b.flush_hunk()
+    let final_path = if !b.path.is_empty() { b.path.clone() } else { b.old_path.clone() }
+    let final_old = if !b.old_path.is_empty() { b.old_path.clone() } else { final_path.clone() }
+    let key = "f${b.files.len()}"
+    b.files.push(FileDiff {
+        key: key,
+        path: final_path,
+        old_path: final_old,
+        status: b.status.clone(),
+        additions: b.additions,
+        deletions: b.deletions,
+        binary: b.binary,
+        hunks: b.hunks.clone(),
+    })
+    b.active = false
+    b.path = "".clone()
+    b.old_path = "".clone()
+    b.status = "modified".clone()
+    b.additions = 0i64
+    b.deletions = 0i64
+    b.binary = false
+    b.hunks = []
+    b.hunk = .None
+    b.old_no = 0i64
+    b.new_no = 0i64
+}
+
+priv fn PatchBuilder.line(mut b: PatchBuilder, line: str) {
+    // Outside a hunk: file headers.
+    let in_hunk = b.hunk is .Some(_)
+    if line.starts_with("diff --git ") {
+        b.flush_file()
+        b.active = true
+        let (old_p, new_p) = parse_diff_git_paths(line[11u64..line.len()].clone())
+        b.path = new_p
+        b.old_path = old_p
+        return
+    }
+    if line.starts_with("new file mode") {
+        if b.active { b.status = "added".clone() }
+        return
+    }
+    if line.starts_with("deleted file mode") {
+        if b.active { b.status = "deleted".clone() }
+        return
+    }
+    if line.starts_with("rename from ") {
+        if b.active {
+            b.status = "renamed".clone()
+            b.old_path = line[12u64..line.len()].clone()
+        }
+        return
+    }
+    if line.starts_with("rename to ") {
+        if b.active {
+            b.status = "renamed".clone()
+            b.path = line[10u64..line.len()].clone()
+        }
+        return
+    }
+    if line.starts_with("Binary files ") || line == "GIT binary patch" {
+        if b.active { b.binary = true }
+        return
+    }
+    if line.starts_with("--- ") {
+        let old_p = strip_prefix_path(line[4u64..line.len()].clone())
+        if !in_hunk {
+            if !b.active {
+                b.active = true
+                b.old_path = old_p.clone()
+                if !old_p.is_empty() { b.path = old_p }
+            } else if old_p.is_empty() {
+                b.status = "added".clone()
+            } else {
+                if b.old_path.is_empty() || b.status == "modified".clone() {
+                    b.old_path = old_p.clone()
+                    if b.path.is_empty() { b.path = old_p }
+                }
+            }
+        }
+        return
+    }
+    if line.starts_with("+++ ") {
+        let new_p = strip_prefix_path(line[4u64..line.len()].clone())
+        if !in_hunk {
+            if !b.active {
+                b.active = true
+                b.path = new_p
+            } else if new_p.is_empty() {
+                if b.status != "renamed".clone() { b.status = "deleted".clone() }
+            } else {
+                if b.status != "renamed".clone() { b.path = new_p }
+            }
+        }
+        return
+    }
+    if line.starts_with("@@ ") {
+        if !b.active {
+            b.active = true
+        }
+        b.flush_hunk()
+        let (os, oc, ns, nc) = parse_hunk_header(line.clone())
+        b.old_no = os
+        b.new_no = ns
+        b.hunk = .Some(Hunk {
+            header: line.clone(),
+            old_start: os,
+            old_count: oc,
+            new_start: ns,
+            new_count: nc,
+            lines: [],
+        })
+        return
+    }
+    if !in_hunk { return }
+    if line.starts_with("\\ No newline") { return }
+    match b.hunk.clone() {
+        .Some(h0) => {
+            let h = h0.clone()
+            if line.starts_with("+") {
+                let text = if line.len() > 1u64 { line[1u64..line.len()].clone() } else { "".clone() }
+                h.lines.push(DiffLine { kind: "add".clone(), old_no: -1i64, new_no: b.new_no, text: text })
+                b.new_no += 1i64
+                b.additions += 1i64
+            } else if line.starts_with("-") {
+                let text = if line.len() > 1u64 { line[1u64..line.len()].clone() } else { "".clone() }
+                h.lines.push(DiffLine { kind: "del".clone(), old_no: b.old_no, new_no: -1i64, text: text })
+                b.old_no += 1i64
+                b.deletions += 1i64
+            } else if line.starts_with(" ") {
+                let text = if line.len() > 1u64 { line[1u64..line.len()].clone() } else { "".clone() }
+                h.lines.push(DiffLine { kind: "ctx".clone(), old_no: b.old_no, new_no: b.new_no, text: text })
+                b.old_no += 1i64
+                b.new_no += 1i64
+            } else if line.is_empty() {
+                let used_old = 0i64
+                let used_new = 0i64
+                for k in 0..h.lines.len() {
+                    let lk = h.lines[k].kind.clone()
+                    if lk != "add".clone() { used_old += 1i64 }
+                    if lk != "del".clone() { used_new += 1i64 }
+                }
+                if used_old >= h.old_count && used_new >= h.new_count {
+                    b.hunk = .Some(h)
+                    b.flush_hunk()
+                    return
+                }
+                h.lines.push(DiffLine { kind: "ctx".clone(), old_no: b.old_no, new_no: b.new_no, text: "".clone() })
+                b.old_no += 1i64
+                b.new_no += 1i64
+            } else {
+                // A non-diff line ends the hunk (e.g. a stray header).
+                b.hunk = .Some(h)
+                b.flush_hunk()
+                return
+            }
+            b.hunk = .Some(h)
+        },
+        .None => (),
+    }
+}
+
+/// Parses a unified git patch into per-file diffs (status, hunks, numbered lines, binary flag).
+pub fn parse_patch(patch: str) -> Vec<FileDiff> {
+    let b = PatchBuilder.new()
+    let n = patch.len()
+    let pos = 0u64
+    while pos <= n {
+        let nl = std.text.find_from(patch, "\n", pos) ?? n
+        let line = patch[pos..nl].clone()
+        if !line.is_empty() || b.hunk is .Some(_) {
+            b.line(line)
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+        if pos == n { break }
+    }
+    b.flush_file()
+    b.files.clone()
+}
+
+// ── split (side-by-side) rows ───────────────────────────────────────────────────────────────
+
+pub fn split_hunk(h: Hunk) -> Vec<SplitRow> {
+    let rows: Vec<SplitRow> = []
+    let n = h.lines.len()
+    let i = 0u64
+    while i < n {
+        let kind = h.lines[i].kind.clone()
+        if kind == "del" {
+            let dels: Vec<DiffLine> = []
+            while i < n && h.lines[i].kind == "del" {
+                dels.push(h.lines[i].clone())
+                i += 1u64
+            }
+            let adds: Vec<DiffLine> = []
+            while i < n && h.lines[i].kind == "add" {
+                adds.push(h.lines[i].clone())
+                i += 1u64
+            }
+            let maxn = if dels.len() > adds.len() { dels.len() } else { adds.len() }
+            for k in 0..maxn {
+                let has_old = k < dels.len()
+                let has_new = k < adds.len()
+                rows.push(SplitRow {
+                    old_kind: if has_old { "del".clone() } else { "empty".clone() },
+                    old_no: if has_old { dels[k].old_no } else { -1i64 },
+                    old_text: if has_old { dels[k].text.clone() } else { "".clone() },
+                    new_kind: if has_new { "add".clone() } else { "empty".clone() },
+                    new_no: if has_new { adds[k].new_no } else { -1i64 },
+                    new_text: if has_new { adds[k].text.clone() } else { "".clone() },
+                })
+            }
+        } else if kind == "add" {
+            rows.push(SplitRow {
+                old_kind: "empty".clone(),
+                old_no: -1i64,
+                old_text: "".clone(),
+                new_kind: "add".clone(),
+                new_no: h.lines[i].new_no,
+                new_text: h.lines[i].text.clone(),
+            })
+            i += 1u64
+        } else {
+            rows.push(SplitRow {
+                old_kind: "ctx".clone(),
+                old_no: h.lines[i].old_no,
+                old_text: h.lines[i].text.clone(),
+                new_kind: "ctx".clone(),
+                new_no: h.lines[i].new_no,
+                new_text: h.lines[i].text.clone(),
+            })
+            i += 1u64
+        }
+    }
+    rows
+}
+
+// ── line windowing (large-diff perf) ────────────────────────────────────────────────────────
+
+pub fn count_hunk_lines(hunks: Vec<Hunk>) -> u64 {
+    let total = 0u64
+    for i in 0..hunks.len() { total += hunks[i].lines.len() }
+    total
+}
+
+/// Returns the first `limit` lines across `hunks` and whether more lines remain.
+pub fn window_hunks(hunks: Vec<Hunk>, limit: u64) -> (Vec<Hunk>, bool) {
+    let out: Vec<Hunk> = []
+    let remaining = limit
+    let truncated = false
+    for i in 0..hunks.len() {
+        if remaining == 0u64 {
+            truncated = true
+            break
+        }
+        let h = hunks[i].clone()
+        if h.lines.len() <= remaining {
+            let used = h.lines.len()
+            out.push(h)
+            remaining -= used
+        } else {
+            let lines: Vec<DiffLine> = []
+            for k in 0..remaining { lines.push(h.lines[k].clone()) }
+            out.push(Hunk {
+                header: h.header, old_start: h.old_start, old_count: h.old_count,
+                new_start: h.new_start, new_count: h.new_count, lines: lines,
+            })
+            truncated = true
+            remaining = 0u64
+        }
+    }
+    (out, truncated)
+}
+
+// ── stats, status + language helpers ────────────────────────────────────────────────────────
+
+pub fn diff_stats(files: Vec<FileDiff>) -> (i64, i64) {
+    let add = 0i64
+    let del = 0i64
+    for i in 0..files.len() {
+        add += files[i].additions
+        del += files[i].deletions
+    }
+    (add, del)
+}
+
+pub fn status_letter(status: str) -> str {
+    match status {
+        "added" | "add" | "create" | "created" => "A".clone(),
+        "deleted" | "delete" | "deleted" => "D".clone(),
+        "renamed" | "rename" => "R".clone(),
+        "modified" | "edit" | "modified" => "M".clone(),
+        _ => "M".clone(),
+    }
+}
+
+pub fn status_slug(raw: str) -> str {
+    match raw {
+        "added" | "add" | "create" | "created" => "added".clone(),
+        "deleted" | "delete" => "deleted".clone(),
+        "renamed" | "rename" => "renamed".clone(),
+        _ => "modified".clone(),
+    }
+}
+
+pub fn status_label(locale: str, status: str) -> str {
+    let _ = locale;
+    match status_slug(status) {
+        "added" => "Added".clone(),
+        "deleted" => "Deleted".clone(),
+        "renamed" => "Renamed".clone(),
+        _ => "Modified".clone(),
+    }
+}
+
+pub fn lang_for_path(path: str) -> str {
+    let lower = std.text.lower(path.clone())
+    if lower.ends_with(".blood") { return "blood".clone() }
+    if lower.ends_with(".rs") { return "rust".clone() }
+    if lower.ends_with(".ts") || lower.ends_with(".tsx") { return "typescript".clone() }
+    if lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".mjs") { return "javascript".clone() }
+    if lower.ends_with(".py") { return "python".clone() }
+    if lower.ends_with(".json") { return "json".clone() }
+    if lower.ends_with(".css") { return "css".clone() }
+    if lower.ends_with(".html") { return "html".clone() }
+    if lower.ends_with(".md") { return "markdown".clone() }
+    if lower.ends_with(".sh") || lower.ends_with(".bash") { return "shell".clone() }
+    if lower.ends_with(".toml") { return "toml".clone() }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return "yaml".clone() }
+    if lower.ends_with(".go") { return "go".clone() }
+    "text".clone()
+}
+
+// ── changed-files tree ──────────────────────────────────────────────────────────────────────
+
+priv fn slash_count(s: str) -> u64 {
+    let count = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '/' { count += 1u64 }
+    }
+    count
+}
+
+priv fn last_slash(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn path_basename(path: str) -> str {
+    let idx = match last_slash(path.clone()) {
+        .Some(i) => i + 1u64,
+        .None => 0u64,
+    }
+    if idx >= path.len() { path.clone() } else { path[idx..path.len()].clone() }
+}
+
+priv fn dir_basename(dir: str) -> str {
+    let trimmed = if dir.ends_with("/") { dir[0u64..dir.len() - 1u64].clone() } else { dir.clone() }
+    let idx = match last_slash(trimmed.clone()) {
+        .Some(i) => i + 1u64,
+        .None => 0u64,
+    }
+    if idx >= trimmed.len() { trimmed.clone() } else { trimmed[idx..trimmed.len()].clone() }
+}
+
+priv fn dir_totals(files: Vec<FileDiff>, dir: str) -> (i64, i64) {
+    let add = 0i64
+    let del = 0i64
+    for i in 0..files.len() {
+        let p = if files[i].path.is_empty() { files[i].old_path.clone() } else { files[i].path.clone() }
+        if p.starts_with(dir.clone()) {
+            add += files[i].additions
+            del += files[i].deletions
+        }
+    }
+    (add, del)
+}
+
+/// Flattens changed files into ordered tree rows: directory rows (with aggregate +/- counts)
+/// first when first encountered, then file rows carrying status and per-file counts.
+pub fn build_tree(files: Vec<FileDiff>) -> Vec<TreeRow> {
+    let rows: Vec<TreeRow> = []
+    let emitted: Vec<str> = []
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        let path = if f.path.is_empty() { f.old_path.clone() } else { f.path.clone() }
+        let pos = 0u64
+        loop {
+            let slash = std.text.find_from(path, "/", pos) ?? path.len()
+            if slash >= path.len() { break }
+            let dir = path[0u64..slash + 1u64].clone()
+            let seen = for k in 0..emitted.len() {
+                if emitted[k] == dir { break true }
+            } else { false }
+            if !seen {
+                emitted.push(dir.clone())
+                let (da, dd) = dir_totals(files.clone(), dir.clone())
+                rows.push(TreeRow {
+                    label: dir_basename(dir.clone()),
+                    path: dir.clone(),
+                    depth: if slash_count(dir.clone()) > 0u64 { slash_count(dir) - 1u64 } else { 0u64 },
+                    is_dir: true,
+                    file_key: "".clone(),
+                    status: "".clone(),
+                    additions: da,
+                    deletions: dd,
+                })
+            }
+            pos = slash + 1u64
+        }
+        rows.push(TreeRow {
+            label: path_basename(path.clone()),
+            path: path.clone(),
+            depth: slash_count(path),
+            is_dir: false,
+            file_key: f.key.clone(),
+            status: f.status.clone(),
+            additions: f.additions,
+            deletions: f.deletions,
+        })
+    }
+    rows
+}
+
+pub fn file_matches_query(f: FileDiff, query_lower: str) -> bool {
+    if query_lower.is_empty() { return true }
+    let p = std.text.lower(f.path.clone())
+    if p.contains(query_lower.clone()) { return true }
+    let o = std.text.lower(f.old_path)
+    o.contains(query_lower)
+}
+
+// ── checkpoints + message turns ─────────────────────────────────────────────────────────────
+
+pub fn parse_checkpoints(projection: std.json.Value) -> Vec<CheckpointRow> {
+    let out: Vec<CheckpointRow> = []
+    let cps = jlist(projection.clone(), "checkpoints")
+    let msgs = jlist(projection, "messages")
+    for i in 0..cps.len() {
+        let c = cps[i].clone()
+        let id = jstr(c.clone(), "id")
+        if id.is_empty() { continue }
+        let scope_id = jstr(c.clone(), "scopeId")
+        let run_id = jstr(c.clone(), "runId")
+        let app_ord = ji64(c.clone(), "appRunOrdinal")
+        let ordinal = ji64(c.clone(), "ordinalWithinScope") ?? 0i64
+        let baseline = app_ord is .None
+        let turn = match app_ord {
+            .Some(n) => n,
+            .None => ordinal,
+        }
+        let status = jstr(c.clone(), "status")
+        let conversation_only = jbool(c.clone(), "conversationOnly")
+        let files_list = jlist(c.clone(), "files")
+        let files: Vec<CheckpointFileRow> = []
+        let add = 0i64
+        let del = 0i64
+        for k in 0..files_list.len() {
+            let f = files_list[k].clone()
+            let fa = ji64(f.clone(), "additions") ?? 0i64
+            let fd = ji64(f.clone(), "deletions") ?? 0i64
+            add += fa
+            del += fd
+            files.push(CheckpointFileRow {
+                path: jstr(f.clone(), "path"),
+                kind: jstr(f, "kind"),
+                additions: fa,
+                deletions: fd,
+            })
+        }
+        let files_total = match contracts.json_value.get(c.clone(), "filesTotal") {
+            .Some(ft) => files_total_count(ft) ?? 0u64,
+            .None => files.len(),
+        }
+        let count = if files_total > 0u64 { files_total } else { files.len() }
+        // Associate the user message that started this checkpoint's run.
+        let mut_msg_id = "".clone()
+        let mut_msg_text = "".clone()
+        if !run_id.is_empty() {
+            for k in 0..msgs.len() {
+                let m = msgs[k].clone()
+                if jstr(m.clone(), "role") != "user" { continue }
+                if jstr(m.clone(), "runId") == run_id {
+                    mut_msg_id = jstr(m.clone(), "id")
+                    mut_msg_text = jstr(m, "text")
+                    break
+                }
+            }
+        }
+        out.push(CheckpointRow {
+            id: id,
+            scope_id: scope_id,
+            run_id: run_id,
+            turn: turn,
+            ordinal: ordinal,
+            status: status,
+            conversation_only: conversation_only,
+            baseline: baseline,
+            files_count: count,
+            additions: add,
+            deletions: del,
+            captured_at: jstr(c, "capturedAt"),
+            message_id: mut_msg_id,
+            message_text: mut_msg_text,
+            files: files,
+        })
+    }
+    out
+}
+
+priv fn files_total_count(ft: std.json.Value) -> Option<u64> {
+    match ji64(ft, "count") {
+        .Some(n) => if n < 0i64 { Option.Some(0u64) } else { Option.Some(n.to_u64()) },
+        .None => .None,
+    }
+}
+
+pub fn latest_turn(checkpoints: Vec<CheckpointRow>) -> i64 {
+    let max_turn = 0i64
+    for i in 0..checkpoints.len() {
+        let cp = checkpoints[i].clone()
+        if cp.baseline || cp.status == "stale" { continue }
+        if cp.turn > max_turn { max_turn = cp.turn }
+    }
+    max_turn
+}
+
+pub fn checkpoint_listed(cp: CheckpointRow) -> bool {
+    !cp.baseline && cp.turn >= 1i64 && cp.status != "stale"
+}
+
+/// Finds the checkpoint a rewind to `target_turn` restores: turn 0 uses the thread-start baseline
+/// (or a conversation-only ordinal 0 checkpoint); turn N uses the turn-N checkpoint.
+pub fn find_rewind_checkpoint(checkpoints: Vec<CheckpointRow>, target_turn: i64) -> Option<CheckpointRow> {
+    let mut_found: Option<CheckpointRow> = .None
+    for i in 0..checkpoints.len() {
+        let cp = checkpoints[i].clone()
+        if cp.status == "stale" { continue }
+        if target_turn <= 0i64 {
+            if cp.turn == 0i64 && (cp.baseline || cp.conversation_only) { mut_found = .Some(cp) }
+        } else if !cp.baseline && cp.turn == target_turn {
+            mut_found = .Some(cp)
+        }
+    }
+    mut_found
+}
+
+pub fn checkpoint_can_restore(cp: CheckpointRow) -> bool {
+    !cp.conversation_only && cp.status == "ready"
+}
+
+pub fn checkpoint_turn_label(cp: CheckpointRow) -> str {
+    if cp.turn <= 0i64 { "Thread start".clone() } else { "Turn ${cp.turn}" }
+}
+
+/// Maps user messages to 1-based app turn ordinals. With checkpoints, messages match by `runId`
+/// (slash-command/user messages without a run are skipped); without checkpoints (fixtures or
+/// checkpoint-less providers) user messages map sequentially in order.
+pub fn message_turn_map(projection: std.json.Value) -> Vec<MessageTurn> {
+    let cps = parse_checkpoints(projection.clone())
+    let mut_has_cp = false
+    for i in 0..cps.len() {
+        if !cps[i].baseline && cps[i].status != "stale" && cps[i].turn >= 1i64 {
+            mut_has_cp = true
+            break
+        }
+    }
+    let out: Vec<MessageTurn> = []
+    let msgs = jlist(projection, "messages")
+    let counter = 0i64
+    for i in 0..msgs.len() {
+        let m = msgs[i].clone()
+        if jstr(m.clone(), "role") != "user" { continue }
+        let id = jstr(m.clone(), "id")
+        let rid = jstr(m.clone(), "runId")
+        if mut_has_cp {
+            if rid.is_empty() { continue }
+            let mut_turn = -1i64
+            for k in 0..cps.len() {
+                if !cps[k].baseline && cps[k].status != "stale" && cps[k].run_id == rid {
+                    mut_turn = cps[k].turn
+                }
+            }
+            if mut_turn >= 1i64 {
+                out.push(MessageTurn { message_id: id, turn: mut_turn, run_id: rid })
+            }
+        } else {
+            counter += 1i64
+            out.push(MessageTurn { message_id: id, turn: counter, run_id: rid })
+        }
+    }
+    out
+}
+
+pub fn turn_for_message(turns: Vec<MessageTurn>, message_id: str) -> Option<i64> {
+    for i in 0..turns.len() {
+        if turns[i].message_id == message_id { return .Some(turns[i].turn) }
+    }
+    .None
+}
