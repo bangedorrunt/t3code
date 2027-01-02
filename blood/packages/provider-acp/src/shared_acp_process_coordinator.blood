@@ -1,0 +1,611 @@
+namespace provider_acp.shared_acp_process_coordinator
+
+// Bounded synchronous port of the SharedAcpProcess multi-connection routing tables
+// (packages/provider-acp/src/server/SharedAcpProcess.ts): handshake dedup, per-connection
+// request id rewriting, session ownership, unclaimed session/new/fork updates, close
+// confirmation and last-disconnect shutdown. Async waits (ownership release up to 20s,
+// close timeout 5s) are represented by immediate busy errors / explicit close confirmations.
+
+pub const INVALID_PARAMS: i64 = -32602
+pub const AUTH_REQUIRED: i64 = -32000
+pub const RESOURCE_NOT_FOUND: i64 = -32002
+pub const UNOWNED_MESSAGE: str = "No client has this session open"
+pub const BUSY_MESSAGE: str = "Another client has this session open"
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn i64_value(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+fn response_success(id: effect_acp.errors.AcpRequestId, result: std.json.Value) -> std.json.Value {
+    obj([("id".clone(), id.to_json()), ("result".clone(), result.clone())])
+}
+
+fn response_error(id: effect_acp.errors.AcpRequestId, code: i64, message: str) -> std.json.Value {
+    obj([
+        ("id".clone(), id.to_json()),
+        ("error".clone(), obj([("code".clone(), i64_value(code)), ("message".clone(), s(message))])),
+    ])
+}
+
+fn replace_id(message: std.json.Value, id: effect_acp.errors.AcpRequestId) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match message.clone() {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] != "id" && keys[i] != "jsonrpc" { o.set(keys[i].clone(), values[i].clone()) }
+            }
+        },
+        _ => (),
+    }
+    o.set("id".clone(), id.to_json())
+    o.to_value()
+}
+
+fn request_id_of(message: std.json.Value) -> Option<effect_acp.errors.AcpRequestId> {
+    match provider_acp.support.get(message, "id".clone()) {
+        .Some(value) => effect_acp.errors.request_id_of_json(value),
+        .None => Option.None,
+    }
+}
+
+pub enum SharedPendingKind {
+    Handshake { key: str },
+    Close { session_id: str },
+    Forwarded {
+        connection_id: str,
+        connection_id_json: effect_acp.errors.AcpRequestId,
+        method: str,
+        session_id: Option<str>,
+        claimed: bool,
+    },
+}
+
+pub struct SharedPending {
+    pub agent_id: effect_acp.errors.AcpRequestId,
+    pub kind: SharedPendingKind,
+}
+
+pub struct SharedHandshake {
+    pub key: str,
+    pub method: str,
+    pub result: Option<std.json.Value> = Option.None,
+    pub waiting: Vec<(str, effect_acp.errors.AcpRequestId)> = [],
+}
+
+pub struct SharedUnclaimed {
+    pub session_id: str,
+    pub id: Option<effect_acp.errors.AcpRequestId>,
+    pub line: str,
+}
+
+pub struct SharedDisconnectOutcome {
+    pub stop: bool = false,
+    pub close_request_ids: Vec<effect_acp.errors.AcpRequestId> = [],
+}
+
+pub struct SharedAcpProcessCoordinator {
+    pub connections: Vec<str> = [],
+    pub owners: Vec<(str, str)> = [],
+    pub handshakes: Vec<SharedHandshake> = [],
+    pub pending: Vec<SharedPending> = [],
+    pub unclaimed: Vec<SharedUnclaimed> = [],
+    pub next_id: u64 = 1u64,
+    pub closed: bool = false,
+    pub stop_requested: bool = false,
+    pub agent_lines: Vec<str> = [],
+    pub connection_lines: Vec<(str, str)> = [],
+    pub session_claims: Vec<(str, str)> = [],
+    pub close_confirmations: Vec<(str, bool)> = [],
+    pub released_sessions: Vec<str> = [],
+    pub rejected_unowned: u64 = 0u64,
+}
+
+pub fn SharedAcpProcessCoordinator.new() -> SharedAcpProcessCoordinator {
+    SharedAcpProcessCoordinator {}
+}
+
+fn SharedAcpProcessCoordinator.is_connected(this: SharedAcpProcessCoordinator, connection_id: str) -> bool {
+    for i in 0..this.connections.len() {
+        if this.connections[i] == connection_id { return true }
+    }
+    false
+}
+
+fn SharedAcpProcessCoordinator.next_agent_id(mut this: SharedAcpProcessCoordinator) -> effect_acp.errors.AcpRequestId {
+    let id: effect_acp.errors.AcpRequestId = effect_acp.errors.AcpRequestId.Num { value: this.next_id.to_i64() }
+    this.next_id = this.next_id + 1u64
+    id
+}
+
+fn SharedAcpProcessCoordinator.write_agent_raw(mut this: SharedAcpProcessCoordinator, line: str) {
+    this.agent_lines.push(line.clone())
+}
+
+fn SharedAcpProcessCoordinator.write_agent_message(mut this: SharedAcpProcessCoordinator, message: std.json.Value) {
+    this.agent_lines.push(provider_acp.shared_acp_process.encode_message(message))
+}
+
+fn SharedAcpProcessCoordinator.deliver_message(mut this: SharedAcpProcessCoordinator, connection_id: str, message: std.json.Value) {
+    this.connection_lines.push((connection_id.clone(), provider_acp.shared_acp_process.encode_message(message)))
+}
+
+fn SharedAcpProcessCoordinator.deliver_line(mut this: SharedAcpProcessCoordinator, connection_id: str, line: str) {
+    this.connection_lines.push((connection_id.clone(), line.clone()))
+}
+
+fn SharedAcpProcessCoordinator.broadcast_line(mut this: SharedAcpProcessCoordinator, line: str) {
+    for i in 0..this.connections.len() {
+        this.connection_lines.push((this.connections[i].clone(), line.clone()))
+    }
+}
+
+pub fn SharedAcpProcessCoordinator.owner_of(this: SharedAcpProcessCoordinator, session_id: str) -> Option<str> {
+    for i in 0..this.owners.len() {
+        if this.owners[i].0 == session_id { return .Some(this.owners[i].1.clone()) }
+    }
+    Option.None
+}
+
+fn SharedAcpProcessCoordinator.own(mut this: SharedAcpProcessCoordinator, connection_id: str, session_id: str) {
+    let updated: Vec<(str, str)> = []
+    for i in 0..this.owners.len() {
+        if this.owners[i].0 != session_id { updated.push(this.owners[i].clone()) }
+    }
+    updated.push((session_id.clone(), connection_id.clone()))
+    this.owners = updated
+}
+
+fn SharedAcpProcessCoordinator.release(mut this: SharedAcpProcessCoordinator, connection_id: str, session_id: str) {
+    let kept: Vec<(str, str)> = []
+    let released: bool = false
+    for i in 0..this.owners.len() {
+        if this.owners[i].0 == session_id && this.owners[i].1 == connection_id {
+            released = true
+        } else {
+            kept.push(this.owners[i].clone())
+        }
+    }
+    if released {
+        this.owners = kept
+        this.released_sessions.push(session_id.clone())
+    }
+}
+
+fn SharedAcpProcessCoordinator.release_session(mut this: SharedAcpProcessCoordinator, session_id: str) {
+    let kept: Vec<(str, str)> = []
+    let released: bool = false
+    for i in 0..this.owners.len() {
+        if this.owners[i].0 == session_id {
+            released = true
+        } else {
+            kept.push(this.owners[i].clone())
+        }
+    }
+    if released {
+        this.owners = kept
+        this.released_sessions.push(session_id.clone())
+    }
+}
+
+fn SharedAcpProcessCoordinator.has_pending_open(this: SharedAcpProcessCoordinator) -> bool {
+    for i in 0..this.pending.len() {
+        match this.pending[i].kind.clone() {
+            .Forwarded { method, .. } => {
+                if method == "session/new" || method == "session/fork" { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn SharedAcpProcessCoordinator.reject_unowned(mut this: SharedAcpProcessCoordinator, id: effect_acp.errors.AcpRequestId) {
+    this.rejected_unowned = this.rejected_unowned + 1u64
+    this.write_agent_message(response_error(id, INVALID_PARAMS, UNOWNED_MESSAGE.clone()))
+}
+
+fn SharedAcpProcessCoordinator.send_request(
+    mut this: SharedAcpProcessCoordinator,
+    message: std.json.Value,
+    kind: SharedPendingKind,
+) -> effect_acp.errors.AcpRequestId {
+    let agent_id: effect_acp.errors.AcpRequestId = this.next_agent_id()
+    this.pending.push(SharedPending { agent_id: agent_id.clone(), kind: kind.clone() })
+    this.write_agent_message(replace_id(message, agent_id.clone()))
+    agent_id
+}
+
+fn SharedAcpProcessCoordinator.send_close_request(
+    mut this: SharedAcpProcessCoordinator,
+    session_id: str,
+) -> effect_acp.errors.AcpRequestId {
+    let message: std.json.Value = obj([
+        ("method".clone(), s("session/close".clone())),
+        ("params".clone(), obj([("sessionId".clone(), s(session_id.clone()))])),
+    ])
+    this.send_request(message, SharedPendingKind.Close { session_id: session_id.clone() })
+}
+
+fn SharedAcpProcessCoordinator.settle_unclaimed(
+    mut this: SharedAcpProcessCoordinator,
+    connection_id: str,
+    opened: Option<str>,
+) {
+    let waiting: bool = this.has_pending_open()
+    let messages: Vec<SharedUnclaimed> = this.unclaimed.clone()
+    this.unclaimed = []
+    for i in 0..messages.len() {
+        let message: SharedUnclaimed = messages[i].clone()
+        let mine: bool = match opened.clone() {
+            .Some(session_id) => message.session_id == session_id,
+            .None => false,
+        }
+        if mine && this.is_connected(connection_id.clone()) {
+            this.deliver_line(connection_id.clone(), message.line.clone())
+        } else if waiting && !mine {
+            this.unclaimed.push(message.clone())
+        } else {
+            match message.id.clone() {
+                .Some(id) => this.reject_unowned(id),
+                .None => (),
+            }
+        }
+    }
+}
+
+fn SharedAcpProcessCoordinator.handshake_from_connection(
+    mut this: SharedAcpProcessCoordinator,
+    connection_id: str,
+    id: effect_acp.errors.AcpRequestId,
+    method: str,
+    message: std.json.Value,
+) {
+    let params: std.json.Value = provider_acp.support.get(message.clone(), "params".clone()).unwrap_or(std.json.Value.Null)
+    let key: str = provider_acp.shared_acp_process.handshake_key(method.clone(), .Some(params))
+    let existing: Option<u64> = {
+        let found: Option<u64> = Option.None
+        for i in 0..this.handshakes.len() {
+            if this.handshakes[i].key == key { found = .Some(i); break }
+        }
+        found
+    }
+    match existing {
+        .Some(index) => {
+            match this.handshakes[index].result.clone() {
+                .Some(result) => {
+                    this.deliver_message(connection_id, response_success(id, result))
+                },
+                .None => {
+                    this.handshakes[index].waiting.push((connection_id.clone(), id.clone()))
+                },
+            }
+        },
+        .None => {
+            this.handshakes.push(SharedHandshake {
+                key: key.clone(),
+                method: method.clone(),
+                result: Option.None,
+                waiting: [(connection_id.clone(), id.clone())],
+            })
+            let _agent_id: effect_acp.errors.AcpRequestId = this.send_request(message, SharedPendingKind.Handshake { key: key })
+        },
+    }
+}
+
+pub fn SharedAcpProcessCoordinator.connect(
+    mut this: SharedAcpProcessCoordinator,
+    connection_id: str,
+) -> bool {
+    if this.closed { return false }
+    if !this.is_connected(connection_id.clone()) { this.connections.push(connection_id.clone()) }
+    true
+}
+
+pub fn SharedAcpProcessCoordinator.from_connection(
+    mut this: SharedAcpProcessCoordinator,
+    connection_id: str,
+    line: str,
+) {
+    if !this.is_connected(connection_id.clone()) { return }
+    let parsed: Option<std.json.Value> = provider_acp.shared_acp_process.parse_message(line.clone())
+    let message: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => {
+            this.write_agent_raw(line)
+            return
+        },
+    }
+    let method: str = provider_acp.support.get_str(message.clone(), "method".clone()) ?? "".clone()
+    let id: Option<effect_acp.errors.AcpRequestId> = request_id_of(message.clone())
+    if method.len == 0u64 || id.is_none() {
+        this.write_agent_raw(line)
+        return
+    }
+    let request_id: effect_acp.errors.AcpRequestId = id.unwrap_or(effect_acp.errors.AcpRequestId.Num { value: 0i64 })
+    if method == "initialize" || method == "authenticate" {
+        this.handshake_from_connection(connection_id, request_id, method, message)
+        return
+    }
+    let params: std.json.Value = provider_acp.support.get(message.clone(), "params".clone()).unwrap_or(std.json.Value.Null)
+    let session_id: Option<str> = provider_acp.shared_acp_process.session_id_of(params)
+    let claimed: bool = false
+    if session_id.is_some() && (method == "session/load" || method == "session/resume") {
+        let sid: str = session_id.clone().unwrap_or("".clone())
+        match this.owner_of(sid.clone()) {
+            .None => {
+                this.own(connection_id.clone(), sid.clone())
+                claimed = true
+                this.session_claims.push((connection_id.clone(), sid))
+            },
+            .Some(owner) => {
+                if owner != connection_id {
+                    this.deliver_message(connection_id.clone(), response_error(request_id, INVALID_PARAMS, BUSY_MESSAGE.clone()))
+                    return
+                }
+            },
+        }
+    }
+    let _agent_id: effect_acp.errors.AcpRequestId = this.send_request(
+        message,
+        SharedPendingKind.Forwarded {
+            connection_id: connection_id.clone(),
+            connection_id_json: request_id,
+            method: method,
+            session_id: session_id,
+            claimed: claimed,
+        },
+    )
+}
+
+fn SharedAcpProcessCoordinator.settle_handshake(
+    mut this: SharedAcpProcessCoordinator,
+    key: str,
+    failed: bool,
+    message: std.json.Value,
+) {
+    let index: Option<u64> = {
+        let found: Option<u64> = Option.None
+        for i in 0..this.handshakes.len() {
+            if this.handshakes[i].key == key { found = .Some(i); break }
+        }
+        found
+    }
+    let handshake_index: u64 = match index {
+        .Some(value) => value,
+        .None => return,
+    }
+    if failed {
+        let kept: Vec<SharedHandshake> = []
+        for i in 0..this.handshakes.len() {
+            if i != handshake_index { kept.push(this.handshakes[i].clone()) }
+        }
+        let waiters: Vec<(str, effect_acp.errors.AcpRequestId)> = this.handshakes[handshake_index].waiting.clone()
+        this.handshakes = kept
+        let error_value: std.json.Value = provider_acp.support.get(message, "error".clone()).unwrap_or(obj([]))
+        for i in 0..waiters.len() {
+            let conn: str = waiters[i].0.clone()
+            if this.is_connected(conn.clone()) {
+                this.deliver_message(conn, obj([
+                    ("id".clone(), waiters[i].1.to_json()),
+                    ("error".clone(), error_value.clone()),
+                ]))
+            }
+        }
+        return
+    }
+    let result: std.json.Value = provider_acp.support.get(message, "result".clone()).unwrap_or(std.json.Value.Null)
+    this.handshakes[handshake_index].result = .Some(result.clone())
+    let waiters: Vec<(str, effect_acp.errors.AcpRequestId)> = this.handshakes[handshake_index].waiting.clone()
+    this.handshakes[handshake_index].waiting = []
+    for i in 0..waiters.len() {
+        let conn: str = waiters[i].0.clone()
+        if this.is_connected(conn.clone()) {
+            this.deliver_message(conn, response_success(waiters[i].1.clone(), result.clone()))
+        }
+    }
+}
+
+fn SharedAcpProcessCoordinator.settle_request(
+    mut this: SharedAcpProcessCoordinator,
+    agent_id: effect_acp.errors.AcpRequestId,
+    message: std.json.Value,
+) {
+    let index: Option<u64> = {
+        let found: Option<u64> = Option.None
+        for i in 0..this.pending.len() {
+            if this.pending[i].agent_id == agent_id { found = .Some(i); break }
+        }
+        found
+    }
+    let pending_index: u64 = match index {
+        .Some(value) => value,
+        .None => return,
+    }
+    let pending: SharedPending = this.pending[pending_index].clone()
+    let kept: Vec<SharedPending> = []
+    for i in 0..this.pending.len() {
+        if i != pending_index { kept.push(this.pending[i].clone()) }
+    }
+    this.pending = kept
+    let failed: bool = provider_acp.support.has_key(message.clone(), "error".clone())
+    let error_code: Option<i64> = provider_acp.shared_acp_process.error_code_of(message.clone())
+    if error_code == .Some(AUTH_REQUIRED) {
+        let remaining: Vec<SharedHandshake> = []
+        for i in 0..this.handshakes.len() {
+            let handshake: SharedHandshake = this.handshakes[i].clone()
+            if handshake.method == "authenticate" && handshake.result.is_some() {
+                continue
+            }
+            remaining.push(handshake)
+        }
+        this.handshakes = remaining
+    }
+    match pending.kind.clone() {
+        .Close { session_id } => {
+            let gone: bool = !failed || error_code == .Some(RESOURCE_NOT_FOUND)
+            if gone { this.release_session(session_id.clone()) }
+            this.close_confirmations.push((session_id, gone))
+        },
+        .Handshake { key } => {
+            this.settle_handshake(key, failed, message)
+        },
+        .Forwarded { connection_id, connection_id_json, method, session_id, claimed } => {
+            let result_value: std.json.Value = provider_acp.support.get(message.clone(), "result".clone()).unwrap_or(std.json.Value.Null)
+            let opened: Option<str> = if method == "session/new" || method == "session/fork" {
+                provider_acp.shared_acp_process.session_id_of(result_value)
+            } else {
+                Option.None
+            }
+            match opened.clone() {
+                .Some(opened_id) => {
+                    this.own(connection_id.clone(), opened_id.clone())
+                    if this.is_connected(connection_id.clone()) {
+                        this.session_claims.push((connection_id.clone(), opened_id.clone()))
+                    } else {
+                        let _close_id: effect_acp.errors.AcpRequestId = this.send_close_request(opened_id.clone())
+                    }
+                },
+                .None => match session_id.clone() {
+                    .Some(sid) => {
+                        let ended: bool = if method == "session/close" { !failed } else { claimed && failed }
+                        if ended { this.release(connection_id.clone(), sid) }
+                    },
+                    .None => (),
+                },
+            }
+            this.settle_unclaimed(connection_id.clone(), opened)
+            if this.is_connected(connection_id.clone()) {
+                let response: std.json.Value = if failed {
+                    obj([
+                        ("id".clone(), connection_id_json.to_json()),
+                        ("error".clone(), provider_acp.support.get(message, "error".clone()).unwrap_or(obj([]))),
+                    ])
+                } else {
+                    obj([
+                        ("id".clone(), connection_id_json.to_json()),
+                        ("result".clone(), result_value),
+                    ])
+                }
+                this.deliver_message(connection_id, response)
+            }
+        },
+    }
+}
+
+pub fn SharedAcpProcessCoordinator.from_agent(
+    mut this: SharedAcpProcessCoordinator,
+    line: str,
+) {
+    let parsed: Option<std.json.Value> = provider_acp.shared_acp_process.parse_message(line.clone())
+    let message: std.json.Value = match parsed {
+        .Some(value) => value,
+        .None => {
+            this.broadcast_line(line)
+            return
+        },
+    }
+    let method: str = provider_acp.support.get_str(message.clone(), "method".clone()) ?? "".clone()
+    if method.len == 0u64 {
+        match request_id_of(message.clone()) {
+            .Some(agent_id) => this.settle_request(agent_id, message),
+            .None => this.broadcast_line(line),
+        }
+        return
+    }
+    let params: std.json.Value = provider_acp.support.get(message.clone(), "params".clone()).unwrap_or(std.json.Value.Null)
+    let session_id: Option<str> = provider_acp.shared_acp_process.session_id_of(params)
+    let message_id: Option<effect_acp.errors.AcpRequestId> = request_id_of(message)
+    match session_id {
+        .Some(sid) => {
+            match this.owner_of(sid.clone()) {
+                .Some(owner) => {
+                    if this.is_connected(owner.clone()) {
+                        this.deliver_line(owner, line)
+                    } else {
+                        match message_id {
+                            .Some(id) => this.reject_unowned(id),
+                            .None => (),
+                        }
+                    }
+                },
+                .None => {
+                    if this.has_pending_open() {
+                        this.unclaimed.push(SharedUnclaimed { session_id: sid, id: message_id, line: line.clone() })
+                    } else {
+                        match message_id {
+                            .Some(id) => this.reject_unowned(id),
+                            .None => (),
+                        }
+                    }
+                },
+            }
+        },
+        .None => match message_id {
+            .Some(id) => this.reject_unowned(id),
+            .None => this.broadcast_line(line),
+        },
+    }
+}
+
+pub fn SharedAcpProcessCoordinator.disconnect(
+    mut this: SharedAcpProcessCoordinator,
+    connection_id: str,
+) -> SharedDisconnectOutcome {
+    let outcome: SharedDisconnectOutcome = SharedDisconnectOutcome {}
+    if !this.is_connected(connection_id.clone()) { return outcome }
+    let remaining: Vec<str> = []
+    for i in 0..this.connections.len() {
+        if this.connections[i] != connection_id { remaining.push(this.connections[i].clone()) }
+    }
+    this.connections = remaining
+    if this.connections.len() == 0u64 {
+        this.closed = true
+        this.stop_requested = true
+        outcome.stop = true
+        return outcome
+    }
+    // Drop handshake waiters for this connection.
+    for i in 0..this.handshakes.len() {
+        let waiters: Vec<(str, effect_acp.errors.AcpRequestId)> = []
+        for j in 0..this.handshakes[i].waiting.len() {
+            if this.handshakes[i].waiting[j].0 != connection_id { waiters.push(this.handshakes[i].waiting[j].clone()) }
+        }
+        this.handshakes[i].waiting = waiters
+    }
+    // Requests that never claimed a session are abandoned; claimed/opening ones settle later.
+    let kept_pending: Vec<SharedPending> = []
+    for i in 0..this.pending.len() {
+        match this.pending[i].kind.clone() {
+            .Forwarded { connection_id: owner, method, claimed, .. } => {
+                let opens: bool = method == "session/new" || method == "session/fork"
+                if owner == connection_id && !claimed && !opens { continue }
+                kept_pending.push(this.pending[i].clone())
+            },
+            _ => kept_pending.push(this.pending[i].clone()),
+        }
+    }
+    this.pending = kept_pending
+    // Close sessions owned by this connection.
+    let sessions: Vec<str> = []
+    for i in 0..this.owners.len() {
+        if this.owners[i].1 == connection_id { sessions.push(this.owners[i].0.clone()) }
+    }
+    for i in 0..sessions.len() {
+        let close_id: effect_acp.errors.AcpRequestId = this.send_close_request(sessions[i].clone())
+        outcome.close_request_ids.push(close_id)
+    }
+    outcome
+}
+
+pub fn SharedAcpProcessCoordinator.take_agent_lines(mut this: SharedAcpProcessCoordinator) -> Vec<str> {
+    let out: Vec<str> = this.agent_lines.clone()
+    this.agent_lines = []
+    out
+}
+
+pub fn SharedAcpProcessCoordinator.take_connection_lines(mut this: SharedAcpProcessCoordinator) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = this.connection_lines.clone()
+    this.connection_lines = []
+    out
+}

@@ -1,0 +1,320 @@
+namespace provider_acp.client_terminals
+
+// Port of packages/provider-acp/src/server/clientTerminals.ts: output buffering, environment
+// merging, command assembly, and embedded terminal content resolution. The process-backed
+// terminal manager (spawner/pumps/deferred exit) is tracked separately.
+
+pub const MAX_LIVE_TERMINALS: u64 = 16
+pub const MAX_UNRELEASED_TERMINALS: u64 = 64
+pub const MAX_RETAINED_TERMINALS: u64 = 32
+pub const MAX_RETAINED_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+pub const DEFAULT_OUTPUT_BYTE_LIMIT: u64 = 4 * 1024 * 1024
+pub const MAX_OUTPUT_BYTE_LIMIT: u64 = 8 * 1024 * 1024
+
+pub fn unknown_terminal_message(operation: str, terminal_id: str) -> str {
+    "ACP ${operation} received an unknown terminal ID '${terminal_id}'.".clone()
+}
+
+pub fn unreleased_limit_message() -> str {
+    "ACP terminal/create exceeded the limit of ${MAX_UNRELEASED_TERMINALS} unreleased terminals.".clone()
+}
+
+pub fn live_limit_message() -> str {
+    "ACP terminal/create exceeded the limit of ${MAX_LIVE_TERMINALS} concurrent terminals.".clone()
+}
+
+pub fn could_not_start_message(command: str) -> str {
+    "Could not start terminal command '${command}'.".clone()
+}
+
+pub fn output_byte_limit(requested: Option<u64>) -> u64 {
+    let value: u64 = requested ?? DEFAULT_OUTPUT_BYTE_LIMIT
+    std.num.min(value, MAX_OUTPUT_BYTE_LIMIT)
+}
+
+@derive(std.Show)
+pub struct AcpTerminalOutputBuffer {
+    pub chunks: Vec<Vec<u8>> = [],
+    pub start: u64 = 0u64,
+    pub bytes: u64 = 0u64,
+    pub truncated: bool = false,
+    pub limit: u64 = DEFAULT_OUTPUT_BYTE_LIMIT,
+}
+
+pub fn AcpTerminalOutputBuffer.new(limit: u64) -> AcpTerminalOutputBuffer {
+    AcpTerminalOutputBuffer { chunks: [], start: 0u64, bytes: 0u64, truncated: false, limit: limit }
+}
+
+pub fn AcpTerminalOutputBuffer.trim_start(mut this: AcpTerminalOutputBuffer, bytes: u64) {
+    let remaining: u64 = std.num.min(bytes, this.bytes)
+    while remaining > 0u64 && this.start < this.chunks.len() {
+        let head: Vec<u8> = this.chunks[this.start].clone()
+        let head_len: u64 = head.len()
+        if head_len <= remaining {
+            this.chunks[this.start] = []
+            this.bytes = this.bytes - head_len
+            remaining = remaining - head_len
+            this.start = this.start + 1u64
+        } else {
+            let tail: Vec<u8> = []
+            for i in remaining..head_len { tail.push(head[i]) }
+            this.chunks[this.start] = tail
+            this.bytes = this.bytes - remaining
+            remaining = 0u64
+        }
+        this.truncated = true
+    }
+    if this.start * 2u64 >= this.chunks.len() {
+        let sliced: Vec<Vec<u8>> = []
+        let i: u64 = this.start
+        while i < this.chunks.len() {
+            sliced.push(this.chunks[i].clone())
+            i = i + 1u64
+        }
+        this.chunks = sliced
+        this.start = 0u64
+    }
+}
+
+pub fn AcpTerminalOutputBuffer.append(mut this: AcpTerminalOutputBuffer, chunk: Vec<u8>) {
+    this.chunks.push(chunk.clone())
+    this.bytes = this.bytes + chunk.len()
+    if this.bytes > this.limit {
+        this.trim_start(this.bytes - this.limit)
+    }
+}
+
+/// UTF-8 decode of the retained bytes, dropping a leading partial code point after truncation.
+pub fn AcpTerminalOutputBuffer.read(this: AcpTerminalOutputBuffer) -> str {
+    let combined: Vec<u8> = []
+    let i: u64 = this.start
+    while i < this.chunks.len() {
+        let chunk: Vec<u8> = this.chunks[i].clone()
+        for j in 0..chunk.len() { combined.push(chunk[j]) }
+        i = i + 1u64
+    }
+    let start: u64 = 0u64
+    if this.truncated {
+        while start < combined.len() && (combined[start] & 0xc0u8) == 0x80u8 {
+            start = start + 1u64
+        }
+    }
+    let retained: Vec<u8> = []
+    let k: u64 = start
+    while k < combined.len() {
+        retained.push(combined[k])
+        k = k + 1u64
+    }
+    std.text.from_utf8_lossy(retained)
+}
+
+pub fn AcpTerminalOutputBuffer.snapshot_json(this: AcpTerminalOutputBuffer) -> std.json.Value {
+    provider_acp.support.obj_with([
+        ("output", provider_acp.support.str_val(this.read())),
+        ("truncated", provider_acp.support.bool_val(this.truncated)),
+    ])
+}
+
+/// Extracts `signal: 'SIGTERM'` from a child-process failure message.
+pub fn terminal_exit_signal(message: str) -> Option<str> {
+    provider_acp.support.regex_capture(message, "signal: '([^']+)'".clone(), 1u64)
+}
+
+fn ascii_upper(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let c: u8 = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            std.text.push_byte(mut out, c - 32u8)
+        } else {
+            std.text.push_byte(mut out, c)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Case-insensitive environment merge on Windows; later layers replace earlier values in place.
+pub fn merge_environments(is_windows: bool, layers: Vec<Vec<(str, str)>>) -> Vec<(str, str)> {
+    let keys: Vec<str> = []
+    let names: Vec<str> = []
+    let values: Vec<str> = []
+    for li in 0..layers.len() {
+        let layer: Vec<(str, str)> = layers[li].clone()
+        for i in 0..layer.len() {
+            let name: str = layer[i].0.clone()
+            let key: str = if is_windows { ascii_upper(name.clone()) } else { name.clone() }
+            let found: Option<u64> = Option.None
+            for k in 0..keys.len() {
+                if keys[k] == key { found = .Some(k) }
+            }
+            match found {
+                .Some(index) => {
+                    names[index] = name
+                    values[index] = layer[i].1.clone()
+                },
+                .None => {
+                    keys.push(key)
+                    names.push(name)
+                    values.push(layer[i].1.clone())
+                },
+            }
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..names.len() { out.push((names[i].clone(), values[i].clone())) }
+    out
+}
+
+/// Drops thread credentials and identity from the environment a terminal inherits.
+pub fn filter_inherited_environment(entries: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..entries.len() {
+        let upper: str = ascii_upper(entries[i].0.clone())
+        let is_mcp: bool = upper.len >= 11u64 && upper[0u64..11u64].clone() == "T3_ACP_MCP_".clone()
+        if !is_mcp && upper != "T3CODE_THREAD_ID" {
+            out.push((entries[i].0.clone(), entries[i].1.clone()))
+        }
+    }
+    out
+}
+
+@derive(std.Show)
+pub struct AcpTerminalCommandSpec {
+    pub command: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub env: Vec<(str, str)>,
+    pub shell: bool,
+}
+
+/// Builds the spawn arguments for an ACP terminal/create request.
+pub fn acp_terminal_command(
+    request_command: str,
+    request_args: Vec<str>,
+    request_cwd: Option<str>,
+    default_cwd: str,
+    environment: Vec<(str, str)>,
+    shell_commands: bool,
+    posix_shell: Option<str>,
+) -> AcpTerminalCommandSpec {
+    let cwd: str = match request_cwd {
+        .Some(value) => value.clone(),
+        .None => default_cwd.clone(),
+    }
+    let is_shell_source: bool = shell_commands && request_args.len() == 0u64
+    match posix_shell {
+        .Some(shell) => {
+            if is_shell_source {
+                return AcpTerminalCommandSpec {
+                    command: shell.clone(),
+                    args: ["-c".clone(), "chcp.com 65001 >/dev/null 2>&1\n${request_command}".clone()],
+                    cwd: cwd,
+                    env: environment.clone(),
+                    shell: false,
+                }
+            }
+        },
+        .None => (),
+    }
+    AcpTerminalCommandSpec {
+        command: request_command.clone(),
+        args: request_args.clone(),
+        cwd: cwd,
+        env: environment.clone(),
+        shell: is_shell_source,
+    }
+}
+
+pub const LISTENER_OWNER_ENV: str = "T3CODE_LISTENER_OWNER"
+
+pub fn listener_owner(provider_session_id: str) -> str {
+    "provider-instance:${shared.text.js_encode_uri_component(provider_session_id)}".clone()
+}
+
+/// Full environment for a terminal request: inherited (filtered), session, request, owner last.
+pub fn terminal_environment(
+    is_windows: bool,
+    inherited: Vec<(str, str)>,
+    session: Option<Vec<(str, str)>>,
+    request_env: Vec<(str, str)>,
+    provider_session_id: str,
+) -> Vec<(str, str)> {
+    let layers: Vec<Vec<(str, str)>> = [filter_inherited_environment(inherited)]
+    match session {
+        .Some(entries) => layers.push(entries.clone()),
+        .None => (),
+    }
+    layers.push(request_env.clone())
+    layers.push([(LISTENER_OWNER_ENV.clone(), listener_owner(provider_session_id))])
+    merge_environments(is_windows, layers)
+}
+
+@derive(std.Show)
+pub struct AcpTerminalOutputSnapshot {
+    pub output: str,
+    pub truncated: bool = false,
+    pub exit_status: Option<std.json.Value> = Option.None,
+}
+
+pub trait TerminalSnapshotReader {
+    fn read_output_snapshot(this: Self, session_id: str, terminal_id: str) -> Option<AcpTerminalOutputSnapshot>
+}
+
+pub struct MapTerminalSnapshots {
+    pub snapshots: Vec<(str, str, AcpTerminalOutputSnapshot)>,
+}
+
+impl TerminalSnapshotReader for MapTerminalSnapshots {
+    fn read_output_snapshot(this: Self, session_id: str, terminal_id: str) -> Option<AcpTerminalOutputSnapshot> {
+        for i in 0..this.snapshots.len() {
+            if this.snapshots[i].0 == session_id && this.snapshots[i].1 == terminal_id {
+                return .Some(this.snapshots[i].2.clone())
+            }
+        }
+        Option.None
+    }
+}
+
+/// Rewrites `terminal` tool-call content entries into text from buffered terminal output.
+pub fn resolve_embedded_terminal_content<R: TerminalSnapshotReader>(
+    notification: std.json.Value,
+    reader: R,
+) -> std.json.Value {
+    let update: std.json.Value = provider_acp.support.get(notification.clone(), "update".clone()) ?? provider_acp.support.obj_with([])
+    let session_update: str = provider_acp.support.get_str(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if session_update != "tool_call" && session_update != "tool_call_update" {
+        return notification.clone()
+    }
+    let content: Vec<std.json.Value> = provider_acp.support.get_list(update.clone(), "content".clone())
+    if content.len() == 0u64 { return notification.clone() }
+    let has_terminal: bool = false
+    for i in 0..content.len() {
+        if (provider_acp.support.get_str(content[i].clone(), "type".clone()) ?? "".clone()) == "terminal" { has_terminal = true }
+    }
+    if !has_terminal { return notification.clone() }
+    let session_id: str = provider_acp.support.get_str(notification.clone(), "sessionId".clone()) ?? "".clone()
+    let mapped: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let entry: std.json.Value = content[i].clone()
+        if (provider_acp.support.get_str(entry.clone(), "type".clone()) ?? "".clone()) != "terminal" {
+            mapped.push(entry)
+            continue
+        }
+        let terminal_id: str = provider_acp.support.get_str(entry, "terminalId".clone()) ?? "".clone()
+        let text: str = match reader.read_output_snapshot(session_id.clone(), terminal_id.clone()) {
+            .Some(snapshot) => snapshot.output.clone(),
+            .None => "[terminal ${terminal_id}]".clone(),
+        }
+        mapped.push(provider_acp.support.obj_with([
+            ("type", provider_acp.support.str_val("content".clone())),
+            ("content", provider_acp.support.obj_with([
+                ("type", provider_acp.support.str_val("text".clone())),
+                ("text", provider_acp.support.str_val(text)),
+            ])),
+        ]))
+    }
+    let next_update: std.json.Value = provider_acp.support.set_key(update, "content".clone(), provider_acp.support.list_from(mapped))
+    provider_acp.support.set_key(notification, "update".clone(), next_update)
+}

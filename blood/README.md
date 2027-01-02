@@ -27,14 +27,30 @@ blood/
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
     p2p/                       Remote R1 transport adapter: T3 Connect identity, relay signaling, p2p_conn endpoint runtime, stream bridge, pairing, client supervisor
       package.blood            Package { name: "p2p", deps: crypto, http, tls + pinned blood-p2p @86eaf735 pure packages }
-      src/                     identity, close, session, streams, relay, endpoint, pairing, bridge, supervisor, interop_peer + *_tests.blood
+      src/                     identity, close, session, streams, relay, endpoint, pairing, bridge, supervisor + *_tests.blood
       interop/                 ts_sdk_peer.ts + README (Bun FFI SDK <-> Blood endpoint live relay ping/pong)
+    p2p-interop/               Runnable TS SDK interop peer entry (`blood run p2p_interop.peer.main`)
+      package.blood            Package { name: "p2p_interop", entry: "p2p_interop.peer.main", deps: p2p, crypto, http, tls }
+      src/                     peer.blood (moved from p2p/src/interop_peer.blood so p2p stays a pure library)
+    connect/                   Remote R2 slice 1: self-hosted T3 Connect replacement core (directory, host runtime, devices, pairing, CLI)
+      package.blood            Package { name: "connect", entry: "connect.cli.main", deps: p2p, crypto, http, tls, p2p_core, p2p_conn, t3.server.persistence, bsqlite }
+      src/                     config, state, directory, registry, devices, pairing_protocol, client, host, sql_auth, cli + unit_tests, sql_cli_tests, loopback_tests
     provider-core/             @t3tools/provider-core (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
       src/                     slice 1 provider framework/pure surface + slice 2 Effect-service state machines, handoff/subagent/text-generation/usage logic, MCP sessions, snapshot/auth/maintenance + *_tests.blood
     provider-testing/          @t3tools/provider-testing helpers (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_testing", caps: [], test_caps: [.Env, .Fs, .Process], deps: contracts, shared, provider_core, regex }
       src/                     replay gate/transcript/workspace + git checkpoint fixtures, fake CLI plan, TestProviderHost config helpers, adapter harness/contract helpers + *_tests.blood
+    effect-acp/                @t3tools/effect-acp generated schema/runtime + live peer helpers (Phase 3 ACP slices 3/2)
+      package.blood            Package { name: "effect_acp", caps: [], test_caps: [.Fs], deps: contracts, regex }
+      src/                     schema runtime + generated v1/v2 descriptors, meta, errors, protocol, client normalization + *_tests.blood
+      fixtures/                acp_schema_vectors.json + generate_schemas.mts (Effect 4.2 AST -> Blood descriptors)
+    provider-acp/              @t3tools/provider-acp ACP runtime pure layer + live runtime/terminals/harness (Phase 3 ACP slices 3/2)
+      package.blood            Package { name: "provider_acp", caps: [.Fs, .Env], test_caps: [.Env, .Fs], deps: contracts, shared, provider_core, effect_acp, regex }
+      src/                     runtime model, session config, elicitation forms, client policy, tool activity, terminals/bridge/process pure helpers + *_tests.blood
+    provider-acp-registry/     @t3tools/provider-acp-registry support/flavor helpers (Phase 3 ACP slice 3)
+      package.blood            Package { name: "provider_acp_registry", caps: [.Fs, .Env], test_caps: [.Env, .Fs], deps: contracts, shared, provider_core, effect_acp, provider_acp, regex }
+      src/                     registry settings/search/distribution, session pages, auth state, flavor forms/subagents, MCP transport + *_tests.blood
     shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
       package.blood            Package { name: "shared", deps: contracts, md, html, regex }
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
@@ -55,11 +71,13 @@ blood/
       package.blood            Package { name: "t3.server.orchestration-v2", caps: [], test_caps: [.Fs], deps: contracts }
       src/                     .blood sources + *_tests.blood (see orchestration-v2 core slice below)
   parity/
+    acp_unnamed/               agnogad blood-anything parity unit (not a workspace member)
     agent_tools/               agnogad blood-anything parity unit (not a workspace member)
     cli_args/                  agnogad blood-anything parity unit (not a workspace member)
     managed_policy/            agnogad blood-anything parity unit (not a workspace member)
     markdown_frontmatter/      agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2/          agnogad blood-anything parity unit (not a workspace member)
+    orchestration_v2_cjk_search/  agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_core/     agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_notification_mailbox/  agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_was_cut_owing_output/  agnogad blood-anything parity unit (not a workspace member)
@@ -69,10 +87,12 @@ blood/
 ```
 
 `parity/` is intentionally outside the workspace members so the agnogad units' standalone
-packages (`parity/agent_tools/blood/agent_tools/`, `parity/cli_args/blood/cli_args/`,
+packages (`parity/acp_unnamed/blood/acp_unnamed/`, `parity/agent_tools/blood/agent_tools/`,
+`parity/cli_args/blood/cli_args/`,
 `parity/managed_policy/blood/managed_policy/`,
 `parity/markdown_frontmatter/blood/markdown_frontmatter/`,
 `parity/orchestration_v2/blood/orchestration_v2/`,
+`parity/orchestration_v2_cjk_search/blood/orchestration_v2_cjk_search/`,
 `parity/orchestration_v2_core/blood/orchestration_v2_core/`,
 `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/`,
 `parity/orchestration_v2_was_cut_owing_output/blood/orchestration_v2_was_cut_owing_output/`,
@@ -609,7 +629,10 @@ agent-feedback telemetry.
 | `src/pairing.blood` | `p2p_pair` 128-bit token pairing host/joiner state machines, token issue/claim/respond/accept, `PairStream` message framing |
 | `src/bridge.blood` | Authenticated stream codec (auth as first stream message), typed text/binary/close frames, HTTP/1.1 over stream (`HttpStream`, request/response builders, frame splitter) |
 | `src/supervisor.blood` | Client peer supervisor: connect/connected/path change/close/dial-failure transitions, backoff ladder, direct-upgrade state, relay failover, retry/stop |
-| `src/interop_peer.blood` | Runnable live-relay peer (`blood run p2p.interop_peer.main`) used by the TS SDK interop script |
+
+The runnable interop peer moved to `packages/p2p-interop` (`blood run p2p_interop.peer.main`)
+because a package consumed as a dependency cannot carry a `provide`-based `main`; `p2p` stays a
+pure library.
 
 ### Tests and live relay
 
@@ -633,8 +656,9 @@ Loopback throughput recorded on 0.0.30 (Mikasa, loopback, DTLS/SCTP inside):
 
 ### Interop and R1 scope
 
-- `interop/ts_sdk_peer.ts` spawns the Blood endpoint peer and dials it with the pinned
-  `@anomaly/p2p` Bun FFI SDK over the live relay (`t3code/ws/1`, stream `ping` → `pong`).
+- `interop/ts_sdk_peer.ts` spawns the Blood endpoint peer (`blood run p2p_interop.peer.main` from
+  `packages/p2p-interop`) and dials it with the pinned `@anomaly/p2p` Bun FFI SDK over the live
+  relay (`t3code/ws/1`, stream `ping` → `pong`).
   Verified on 0.0.30 (`mode=relay reply=pong`). Upstream SDK suite: 42 pass / 4 skip / 1 fail
   (`test/sdk.test.ts:554`, a TS SDK close-reason reporting mismatch for malformed `authed`);
   see `interop/README.md`.
@@ -642,6 +666,119 @@ Loopback throughput recorded on 0.0.30 (Mikasa, loopback, DTLS/SCTP inside):
   sessions, and the client supervisor. Deferred to R2+: self-hosted relay deployment, cloud/tunnel
   replacement, peer/guest services, routes/identity UI integration, and TS server wiring.
 
+
+## Self-hosted T3 Connect replacement (`packages/connect`, Remote R2 slice 1)
+
+Additive replacement core for t3code's hosted T3 Connect control plane: a self-hosted `p2p-relay`
+(pinned blood-p2p rev `86eaf73502f3d351ded9b5ffea060f25c247b1b5`) plus a stateless directory HTTP
+service, host runtime, keys-only device authority, pairing protocol, scoped WS stream auth, and the
+`t3 connect` / `t3 pair` CLI skeleton. Cloudflare Worker, Clerk, T3 Chat billing, Axiom telemetry
+and install identity are not ported — no telemetry is emitted.
+
+| Source | Symbols / behavior |
+| --- | --- |
+| `src/config.blood` | `RelayConfig` from CLI flags / `T3_CONNECT_*` env (`from_env`, `from_env_lenient`), URL validation/normalization, endpoint config, `default_home_dir` |
+| `src/state.blood` | JSON file persistence under `T3_CONNECT_HOME` (`identity.seed`, `authority.json`, `state.json`, `session.json`) for authority/links/devices/sessions, host registration state, device session, repair state |
+| `src/directory.blood` | Stateless in-memory directory service and HTTP client: `GET /health`, `POST /v1/environments/register`, `POST /v1/environments/heartbeat`, `POST /v1/environments/unlink`, `GET /v1/environments`, `GET /v1/environments/{id}`; TTL expiry, seq bump, `DirectoryExchange.Live` layer |
+| `src/registry.blood` | Host registration state machine (`waiting_relay` → `registering` → `registered` → `outage` / `unlinking` → `unlinked`), heartbeat cadence, TTL expiry, backoff, register/heartbeat payloads, `HostStatus` snapshot |
+| `src/devices.blood` | Keys-only `ConnectAuthority`: pairing links (one-time token, approval-aware connect credential, trusted-device link), claim/pending/approve-by-code, device trust, scoped sessions, stream authentication, revoke/revoke-other/logout, unlink semantics, outage renewal decision (23 h cap), verification codes |
+| `src/pairing_protocol.blood` | `t3code://pair` QR payload encode/parse, pair claim/result framing, enrolled/pending/error results, verification code formatting |
+| `src/client.blood` | Device-side `PairProbe` (`join_pair`) and `DeviceProbe` (WS stream auth + text roundtrip) over the pinned endpoint runtime |
+| `src/host.blood` | `HostRuntime` reactor: relay auth → directory register/heartbeat, outage/reconnect, pair-link claim handling (single-use conn, aborted after result), stream open/auth/text/binary, device revoke closing active conns with `CloseReason.Revoked`, unlink |
+| `src/sql_auth.blood` | Persistence-backed auth wiring over `t3.server.persistence` (`AuthPairingLinks`, `AuthConnectDevices`, `AuthSessions`): approve-by-code, link/device/session sync, issue connect credential, credential verification |
+| `src/cli.blood` | `connect.cli.main` / `run_cli`: `t3 connect status|serve|unlink|logout`, `t3 pair create|list|status|approve|revoke|join|disconnect`, `--json`, `--version`, `--help`, flag/env resolution |
+| `src/loopback_tests.blood` | 3 real-relay loopback tests (see below) |
+
+### Relay and directory recipe
+
+The directory is served in-process by `connect.directory.DirectoryExchange.Live`; the relay is the
+pinned `p2p-relay` binary from `anomalyco/blood-p2p` (build from the pinned rev; the loopback tests
+look for `P2P_RELAY_BIN`, then `/tmp/t3code-p2p-relay-bin`, then
+`$HOME/.capy/work/blood-p2p-study/blood-p2p/.build/p2p-relay`).
+
+`p2p-relay` environment contract used by the loopback tests:
+
+```sh
+INFERNO_PUBLIC_IP=127.0.0.1 \
+TURN_AUTH_SECRET=<64 hex> TURN_NONCE_SECRET=<64 hex> \
+HTTP_LISTEN_ADDR=127.0.0.1:28080 \
+TURN_BIND_IP=127.0.0.1 TURN_PORT=28081 TURN_PORT_MIN=28082 TURN_PORT_MAX=28089 \
+MAX_CONNS=256 RELAY_MAX_DATA_TX_BYTES=1048576 \
+RELAY_RATE_PER_SEC=100000 RELAY_RATE_BURST=100000 RELAY_STATS_INTERVAL_SECS=0 \
+p2p-relay
+```
+
+`GET http://127.0.0.1:28080/health` returns `ok`; the relay WebSocket path is `/ws`
+(`ws://127.0.0.1:28080/ws`).
+
+Host/CLI configuration (CLI flags override env):
+
+| Env / flag | Default | Meaning |
+| --- | --- | --- |
+| `T3_CONNECT_RELAY_URLS` / `T3_CONNECT_RELAY_URL` / `P2P_RELAY_URL` / `--relay` | none | Comma-separated relay WS URLs (wss/https in production; ws/http allowed for loopback) |
+| `T3_CONNECT_DIRECTORY_URL` / `--directory` | `https://connect.t3code.dev` (normalized; loopback http allowed by tests) | Directory base URL |
+| `T3_CONNECT_ENVIRONMENT_ID` / `--env-id` | derived from peer key (`env_<hash>`) | Environment registration id |
+| `T3_CONNECT_LABEL` / `--label` | `t3code` | Environment label |
+| `T3_CONNECT_HOME` / `--home` | `$HOME/.t3code/connect` | CLI state dir (`identity.seed`, `authority.json`, `state.json`, `session.json`) |
+| `T3_CONNECT_HEARTBEAT_MS` | 15000 | Heartbeat interval |
+| `T3_CONNECT_REGISTRATION_TTL_MS` | 45000 | Directory registration TTL |
+| `T3_CONNECT_RELAY_KEEPALIVE_MS` | 15000 | Relay keepalive |
+| `T3_CONNECT_BACKOFF_MIN_MS` / `_MAX_MS` | 250 / 16000 | Relay reconnect backoff |
+| `T3_CONNECT_PAIR_TTL_SECS` | 300 | Pairing link TTL |
+| `T3_CONNECT_CONNECT_TTL_SECS` | 600 | Approval-aware connect credential TTL |
+| `T3_CONNECT_REQUIRE_APPROVAL` | off | Default approval requirement |
+
+### Tests and loopback measurements
+
+`blood test packages/connect` runs 17 tests: 10 pure unit tests (`unit_tests.blood`), 2 SQL/CLI
+tests (`sql_cli_tests.blood`), and 3 real-relay loopback tests (`loopback_tests.blood`, skipped
+when no relay binary is available). The loopback suite starts the real `p2p-relay` and an
+in-process directory server and covers:
+
+1. registration, heartbeat refresh, relay outage → TTL expiry, relay restart → reconnect and
+   re-registration, trusted device session surviving the outage;
+2. two-peer pairing (QR payload roundtrip, claim → enrolled), WS stream auth and text roundtrip
+   over the relay, 32 KiB text throughput both ways, approval flow (pending → approve by code →
+   enroll), revoke while connected (peer sees `CloseReason.Revoked`, session rejected on re-dial),
+   revoked pairing link rejection (`unavailable`), and unlink;
+3. CLI end-to-end: `t3 pair create` → `t3 connect serve` registers with the directory →
+   `t3 pair join` enrolls and saves the device session → `connect status` / `pair disconnect` →
+   serve shutdown → `connect unlink` → `connect logout` clears devices.
+
+Loopback measurements recorded on 0.0.30 (Mikasa, real `p2p-relay`, loopback):
+
+| Flow | Bytes | Time | Throughput |
+| --- | --- | --- | --- |
+| register | 0 | 3.7 ms | — |
+| heartbeat | 0 | 280 ms | — |
+| outage detect | 0 | 5.7 ms | — |
+| outage → directory TTL expiry | 0 | 1.50 s | — |
+| outage → reconnect + re-register | 0 | 152 ms | — |
+| pair claim | 0 | 41.9 ms | — |
+| WS stream auth | 0 | 32.5 ms | — |
+| WS text device → host | 32,768 | 10.5 ms | ~3.1 MB/s |
+| WS text host → device | 32,768 | 10.6 ms | ~3.1 MB/s |
+| approval pending / enroll | 0 | 41.7 / 41.6 ms | — |
+
+Measurements are appended to `/tmp/t3code-connect-bench.txt` on each run.
+
+### R2 slice 1 decisions and gaps
+
+- Keys-only identity: the p2p Ed25519 peer key (64 hex) is the proof key; there is no account,
+  billing, or hosted control plane. Relay and directory are self-hosted.
+- The directory is stateless in-memory for slice 1 (restart loses registrations; hosts
+  re-register via heartbeat/backoff).
+- CLI state is JSON files under `T3_CONNECT_HOME`; cross-process live sharing with the SQL auth
+  stores (`connect.sql_auth`) and the desktop/web clients is slice 2 work.
+- `pair create` defaults to a single-use token with no approval; `--require-approval` / `--for HEX`
+  issues an approval-aware 10-minute pending connect credential that is reused on retry; trusted
+  devices get a 2-minute non-approval link; approved pending links cannot be revoked.
+- The host closes the pair-link connection right after sending the claim result; stale peer
+  connections left open by a vanished client are cleared by the pinned endpoint's idle timeout
+  (or by revoke/unlink), so a reconnecting peer with a different protocol should retry `busy`
+  closes with backoff.
+- Outage renewal (known trusted device during relay loss / TTL expiry) is allowed up to 23 hours
+  (`OUTAGE_RENEWAL_CAP_MS = 82_800_000`).
 
 ## Orchestration-v2 persistence integration slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
 
@@ -703,6 +840,64 @@ expose services + layers instead because Blood trait `impl` ops cannot declare `
   event sequences, so the golden cross-check is L1 canonical `DomainEventJson` roundtrip through
   the SQL store plus the L5 migration-head schema used by every SQL test.
 
+## Orchestration-v2 persistence integration slice 2 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive persistence integration of the remaining orchestration-v2 persistence surfaces over
+`t3.server.persistence` SQLite (`bsqlite`; verified on Blood 0.0.30): the SQL-backed
+`ProjectionStore` apply/reads/recovery/settlement, `EffectOutbox`, `ProjectionMaintenance`
+prune/rebuild/verify, the `CommandOutputHub` live tail/subscribers/frame throttling, and
+`EventSink` commit/replay/stream wiring. **33 new tests** (4 new test files plus the extended
+`command_output_hub_tests.blood`; 38 test files in the package, **218 tests total** in
+`apps/server/orchestration-v2`). Telemetry remains stripped.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `EffectOutbox.ts` | `src/sql_effect_outbox.blood` | SQL effect rows + `enqueue`, `get`, `list_by_command_id`, `cancel_unsettled`, `succeed`, `retry`, `fail`, `prune_settled`, `next_claimable_at`, `set_resend_waiting`, `claim_next` (lane serialization, housekeeping/unknown-effect failure, deleted-cleanup priority), `reschedule_after_clock_set_back`, `reconcile_after_process_loss`, steer/checkpoint/restart read helpers; `SqlEffectOutboxV2` service + Memory/Live(path) layers |
+| `ProjectionStore.ts` | `src/sql_projection_store.blood` | `apply_event` across projection tables (threads, runs, attempts, nodes, subagents, provider sessions/bindings/threads/turns/runtime requests, messages, plans, turn items, checkpoint scopes/checkpoints, context handoffs/transfers), `thread_touch`, `finish_progress`, `apply_stored_events`, `load_projection`, `get_thread`/`find_thread`/`get_thread_projection`/`get_thread_snapshot`/`get_run`/`get_turn_item`/`get_runtime_request`/`get_messages_by_id`/`get_next_turn_item_ordinal`/`get_thread_records`, `get_held_queued_runs`, `get_inherited_background_turn_items`, `get_running_turn_context`, `get_provider_control_context`/`get_thread_provider_context`/`get_runtime_response_context`, `get_thread_shell`/`get_shell_snapshot`, `count_threads`/`list_thread_ids`, `is_node_stored`, live-fork helpers, `get_settlement_candidates`, `get_recovery_thread_ids` (6 kinds), `end_deleted_thread_provider_work`, `get_unreadable_thread_ids`, `cjk_search_pairs`, `is_inline_work_output`; `SqlProjectionStoreV2` service + Memory/Live(path) layers |
+| `CommandOutputHub.ts` | `src/command_output_hub.blood` (extended) | Live hub state: bounded tails (64 live / 16 finished), subscribers, `hub_append`, `hub_finish`, `hub_with_live_output`, `hub_subscribe`, `hub_next_frame` (replace/append/pending/ended frames), 100 ms frame / 500 ms replace throttling, event polling through `sql_event_store.read`, initial-item validation (`No such command.`), snapshot-only streams, finished-tail fallback and eviction recovery; `CommandOutputHubV2` service + Memory/Live(path) layers |
+| `EventSink.ts` | `src/sql_event_sink.blood`, `src/event_sink.blood` (helpers exposed `pub`) | `write`/`write_with_effects`, `commit_command` (idempotent receipt replay, project command conflict, fork/merge-back source deleted/missing rejection, background-work settle `keep_stored_goal`, delegated completion update, normalized events, one `BEGIN IMMEDIATE` transaction across event log + outbox + receipts + projection apply + `turn_item_positions`, rollback restores the `EventLogState` snapshot), `commit_rejected_command`, `commit_project_command`, `commit_rejected_project_command`, `stream` (reactor/lifecycle filters), `latest_sequence`, `read_by_command_id`; `SqlEventSinkV2` service + Memory/Live(path) layers |
+| `ProjectionMaintenance.ts`, `StepRetention.ts`, `ProjectionReplay.ts` | `src/sql_projection_maintenance.blood` | `purge_deleted_thread` (tombstone payload/lifecycle/head, content-table deletes, stream/outbox/legacy cleanup, fork-source cascade), `prune_event_store` (metadata marks, 1-day retained history, prompt-sequence anchors, stream heads, running `run.updated`, legacy v1 events/receipts, reclaimable bytes), `rebuild_projections` (17 tables + positions, 500-event pages), `verify_projections` (expected/actual thread ids, unreadable threads, schema/sequence vs `latest_sequence`); `SqlProjectionMaintenanceV2` service + Memory/Live(path) layers |
+
+### Wired vs remaining
+
+Wired (SQL-backed + tests): effect outbox enqueue/idempotency, claim serialization/lanes and
+housekeeping unknown-effect failure, deleted cleanup priority, retries, clock set back,
+process-loss reconciliation, pruning and steer/checkpoint/restart helpers; projection apply of
+all domain event types with FTS trigger fallback, CJK bigrams, control reads, reconstruction,
+shell/snapshot, record filters, held queued runs, inherited background items, settlement
+candidates, live-fork handling, six recovery kinds, deleted-thread provider cleanup and
+unreadable threads; command output hub live append/finish/subscribe/frames, throttling,
+snapshot-only/ended/evicted fallbacks and restart persistence; event sink atomic command commit,
+idempotent replay, rollback on failing effect, planned fork rejection, project/rejected command
+receipts, stream filters and live restart visibility; projection maintenance purge tombstone and
+content cleanup, fork retention/cascade, covered-history pruning with marks/anchors/heads/legacy
+cleanup, rebuild/verify parity and corruption repair.
+
+Remaining (not in this slice): the remaining `ProjectionStore.ts` reads outside the surface
+above; EventSink guarded conditional writes (`write_if_run_current`,
+`write_if_provider_thread_owner`, unchanged-row guards) and provider batching/live pubsub stay on
+the in-memory sink; FTS virtual tables cannot be queried through bsqlite, so tests assert
+projection rows and the CJK bigram column instead of `MATCH` queries.
+
+### bsqlite / Blood notes
+
+- bsqlite 0.0.30 lacks `WITH RECURSIVE` and correlated subqueries, so the outbox claim/prune
+  decisions, maintenance shown-thread closure, fork-source cascade, prune scans and rebuild
+  pages are evaluated iteratively in Blood over simple indexed queries and written back by key.
+- `CommandOutputHub` live streams are modelled with explicit subscription handles and
+  `hub_next_frame(sub_id, now_ms)` polling the SQL event log; the caller supplies the clock for
+  the 100 ms/500 ms throttle instead of Effect streams/queues.
+- `SqlEventSinkV2` runs normalization/guards against a `MemoryProjectionStore` loaded from the
+  projection tables, then projects and writes events/outbox/receipts inside one transaction.
+- FTS virtual-table queries are unsupported via bsqlite; `search_text` is stored `NULL` so the
+  schema triggers fall back to the payload text, and CJK bigrams are computed in Blood.
+- `cjk_search_pairs` matches the TS `cjkSearchPairs` implementation; the
+  `orchestration_v2_cjk_search` agnogad parity unit passes its gate (40/40 replay, 16/16
+  held-out differential, 30/30 fuzz), including JS `String()` coercion for non-string protocol
+  arguments.
+
 ## Running checks
 
 ```sh
@@ -712,14 +907,15 @@ blood check
 blood test
 ```
 
-`blood test` runs **740** tests across the workspace (35 in `packages/contracts`, 19 in
-`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 8 in `packages/i18n`,
+`blood test` runs **958** tests across the workspace (35 in `packages/contracts`, 19 in
+`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 17 in `packages/connect`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 31 in `apps/web/ui`, 3 in
 `apps/web/ui` live stream-item reducer tests (`t3web.live_tests`), 10 in `apps/web/ui` composer
 store tests (`t3web.composer_tests`), 16 in `apps/web/server` (mock backend), 5 in
-`apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 185 in
-`apps/server/orchestration-v2`, 190 in `packages/provider-core`, and 26 in
-`packages/provider-testing`). The
+`apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 218 in
+`apps/server/orchestration-v2`, 190 in `packages/provider-core`, 26 in
+`packages/provider-testing`, 25 in `packages/effect-acp`, 121 in `packages/provider-acp`, and 22
+in `packages/provider-acp-registry`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
@@ -742,7 +938,7 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (185 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1)
+The orchestration-v2 suite (218 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1 + 33 from persistence integration slice 2)
 covers the effect outbox/worker, event sink/receipts, projection store/settlement, maintenance
 pruning, startup recovery, queued-run ordering, dispatch-mode limits, command policy, project
 commands, guest-share decisions, thread fork/deletion planning, shell change logs/stream
@@ -751,7 +947,9 @@ pending settle scripts, run outcome accounting, subagent projection, runtime-pol
 run-output schema/command helpers, restart background notes, imported-history/thread-import
 planning, thread-management run/provenance helpers, thread tags, and the persistence-backed event
 store, command receipts, project store, pending settle scripts, turn item positions, run metrics
-lineage, and persisted command output.
+lineage, persisted command output, SQL projection store apply/reads/recovery, SQL effect outbox,
+command output hub live tail/frames, SQL event sink commit/replay/stream, and projection
+maintenance purge/prune/rebuild/verify.
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
@@ -1234,6 +1432,147 @@ verified, `blood check`, `blood build` and `blood test` passed; `drift` 28/28 un
 - `McpProviderSessions` startup-failure `load` object identity is modeled with explicit `load_id:
   Option<u64>` plus `end_load(state, id)` rather than a shared mutable object.
 
+## ACP runtime slice 3 (`packages/effect-acp`, `packages/provider-acp`, `packages/provider-acp-registry`, Phase 3 ACP slice 3)
+
+`blood/packages/{effect-acp,provider-acp,provider-acp-registry}` port the generic ACP runtime
+surface to Blood 0.0.30 (additive under `blood/`, no upstream TS changes). The workspace baseline
+was 760 tests; the three new packages add **120** tests (20 + 78 + 22), bringing the workspace to 880.
+
+### `effect-acp` (20 tests in slice 3; 25 total after slice 2)
+
+Package `name: "effect_acp"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts` and `regex`
+(`.Blood`).
+
+| TS source | Blood module | Coverage |
+| --- | --- | --- |
+| `schema.ts`, `_generated/schema.gen.ts`, `_generated/schema-v1.gen.ts` | `src/schema_runtime.blood`, `src/schema_v1.blood` (272 schemas), `src/schema_v2.blood` (265 schemas), `src/schema_tests.blood` | JSON descriptor runtime (Bool/Null/Json/Str/Int/Num/Literal*/Array/Record/Struct/Union/Ref, struct key order, unknown-key dropping, rest/optionalKey, first-match unions, protocol errors preserve `data: null`); 265 v2 + 272 v1 valid decode byte-for-byte, 632 invalid rejected, 15 curated vectors (incl. antigravity v1 initialize) |
+| `fixtures` | `fixtures/generate_schemas.mts`, `fixtures/acp_schema_vectors.json` | Node 26 generator reads Effect 4.2 ASTs from the TS package and emits the Blood descriptor tables + TS-oracle vectors (v2 265 valid / 316 invalid, v1 272 valid / 316 invalid, 0 skipped, 15 curated); rerun with temporary `node_modules` symlinks to an Effect install, then remove them |
+| `meta.ts`, `errors.ts`, `protocol.ts` | `src/meta.blood`, `src/errors.blood`, `src/protocol.blood`, `src/protocol_tests.blood` | protocol constants/method tables, request IDs, error constructors/to-protocol mapping, wire decode, `acpRequestIdentity` (`$t3:jsonrpc:`), effect RPC id predicate, NdJsonFramer, outgoing frame normalization, RawNotificationBuffer caps |
+| `client.ts` | `src/client_normalize.blood`, `src/client_normalize_tests.blood` | pure v1/v2 normalization (content blocks, tool call content/update, config options, session updates, MCP server/resume/fork/initialize request+response, permission requests, notice updates) |
+
+### `provider-acp` (78 tests in slice 3; 121 total after slice 2)
+
+Package `name: "provider_acp"`, `caps: [.Fs, .Env]`, `test_caps: [.Env, .Fs]`, deps `contracts`,
+`shared`, `provider_core`, `effect_acp`, `regex`.
+
+| TS source | Blood module | Coverage |
+| --- | --- | --- |
+| `runtimeModel.ts` | `src/runtime_model.blood`, `src/runtime_model_tests.blood` (20 tests) | terminal chunks/base64 snapshots/tail trimming, content text bounds, tool-call state merge, model/session config options, MCP tool identity conventions (codex/antigravity/kiro/T3/goose/xd/mcp__/proxy/heredoc), embedded terminal IDs, tracked permissions/changed paths, unread updates, plan/usage/session-info/notice/compaction/unknown events, permission request parsing |
+| `sessionConfig.ts` | `src/session_config.blood`, `src/session_config_tests.blood` | session mode parsing, empty/opaque choice IDs (UTF-16 length 256), thought-level option, select choice flattening, provider option descriptors |
+| `stderr.ts` | `src/stderr.blood`, `src/stderr_tests.blood` | 4096-char UTF-16 stderr tail, home/secret env sanitization |
+| `elicitationForm.ts` | `src/elicitation_form.blood`, `src/elicitation_form_tests.blood` | form parsing, choice fields, optional choices, responder parsing/echo keys, question form respond, number text formatting |
+| `clientPolicy.ts` | `src/client_policy.blood`, `src/client_policy_tests.blood` | permission disposition Allow/Ask/Deny, changed-path merging (cap 256), raw input path keys, MCP approval elicitation policy, client execute disposition, grant records |
+| `shared/toolActivity.ts` subset | `src/tool_activity.blood`, `src/tool_activity_tests.blood` | file/search path extraction, dynamic tool titles, tool activity classification/merge, command notification labels, file-change/command descriptions, presentation derivation |
+| `capabilities.ts` | `src/capabilities.blood` | exact ACP provider capability map |
+| `nativeLogging.ts` | `src/native_logging.blood`, `src/native_logging_tests.blood` | local-only NDJSON request log payload (secret omitted, method/errorTag/reasonCount); uses `provider_core.native_protocol_logging` |
+| `posixProcessTree.ts` | `src/posix_process_tree.blood`, `src/posix_process_tree_tests.blood` | Linux `/proc/<pid>/stat` identity parsing, zombie check, process-tree controller seam |
+| `adapter.ts` pure helpers | `src/adapter_pure.blood`, `src/adapter_pure_tests.blood` | scoped native IDs, unfinished stop messages, per-turn prompt usage, code-fence detection, self-invocation args, command resolver, MCP context/identity |
+| `clientTerminals.ts` pure layer | `src/client_terminals.blood`, `src/client_terminals_tests.blood` | terminal limits, byte-bounded output buffer/UTF-8 lossy trim, exit-signal regex, environment merge/filter, shell command specs, listener owner, embedded terminal snapshot resolution |
+| `mcpOverAcpBridge.ts` | `src/mcp_over_acp_bridge.blood`, `src/mcp_over_acp_bridge_tests.blood` | JSON-RPC error mapping, connection/session state machine, headers, renegotiation, DELETE 404 retry, limits, transport trait seam |
+| `SharedAcpProcess.ts` pure layer | `src/shared_acp_process.blood`, `src/shared_acp_process_tests.blood` | protocol timeouts/limits, message parse/encode, handshake/session keys, streaming UTF-8 line splitter, close request |
+| `AcpSessionRuntime.ts` pure helpers | `src/session_runtime_pure.blood`, `src/session_runtime_pure_tests.blood` | startup metadata cap, config option value formatting, spawn env, auth method selection/required detection, HTTP MCP acceptance, setup config options, mode update/selection |
+
+**Remaining unported runtime** (Effect/process orchestration): full `AcpSessionRuntime` Effect
+service, `adapter.ts` `makeAcpAdapter` (15k lines; pure helpers only ported here, `acpToolCallDiffPatch`
+needs jsdiff structured/format patch), `SharedAcpProcess` multi-connection process server,
+`clientTerminals` process-backed manager, and `testing.ts` fake runtime. `mcpOverAcpBridge`
+Effect HTTP concurrency/AbortSignal timeouts and `clientTerminals` spawner/pumps are represented
+by the synchronous state machine / pure buffer seams.
+
+### `provider-acp-registry` (22 tests)
+
+Package `name: "provider_acp_registry"`, `caps: [.Fs, .Env]`, `test_caps: [.Env, .Fs]`, deps
+`contracts`, `shared`, `provider_core`, `effect_acp`, `provider_acp` (with `[.Env, .Fs]` caps),
+`regex`.
+
+| TS source | Blood module | Coverage |
+| --- | --- | --- |
+| `settings.ts`, `mcpTransport.ts` | `src/settings.blood`, `src/mcp_transport.blood`, `src/mcp_transport_tests.blood` | registry distribution/source preferences, command executable/entry-point regexes, HTTP MCP transport preference |
+| `AcpRegistrySupport.ts` | `src/support_pure.blood`, `src/support_pure_tests.blood` (7 tests) | agent id/version/package/url validation, registry envelope/agent decode (bounds 512), platform target + windows-aarch64 fallback, npx/uvx spec parsing, package manager candidates, PATH merge/preferred path, archive validation/kind/file name, search ranking, distribution resolution (binary/npx/uvx, command override, musl fallback), launch identity, search metadata projection |
+| `sessionPages.ts` | `src/session_pages.blood`, `src/session_pages_tests.blood` | cursor continuation cache (`t3-sessions-` prefix), expiry/wrong-cwd probe failure, long cursor stripping, bounded eviction, forget |
+| `authenticationState.ts` | `src/authentication_state.blood`, `src/authentication_state_tests.blood` | auth state hash/binding, cache file path, read/write confirmed state, damaged file ignored, binding mismatch persists false |
+| `registry_forms` + `opencodeAcp.ts` | `src/registry_forms.blood`, `src/opencode_acp.blood` | question/option forms, cancel/accept envelopes, attachment suffix regex; OpenCode qN/qN_custom folding, choices required, free-form companion, attachment split, blank cancel, missing skip |
+| `droidAcp.ts`, `ompAcp.ts` | `src/droid_acp.blood`, `src/omp_acp.blood` | Droid question/option + other companion validation, exact/custom/attachment responses; OMP qN/qN__other forms and responses |
+| `subagentSessions.ts` | `src/subagent_sessions.blood` | ACP v2 `subagent_update` state/result/title (null/omitted state leaves status absent, unfinished stop reasons), `session_message` delegation vs message routing, prompt text join |
+| `claudeAcp.ts` | `src/claude_acp.blood` | Claude input decode, provisional subagent tool detection, async tool response meta, subagent update extraction (running/completed/failed/background/async) |
+| `devinAcp.ts` | `src/devin_acp.blood` | Devin session update normalization (subagent context, streaming message id), tool-call inference name fallback, subagent update extraction, skill mention rewrite, permission option filtering |
+
+**Remaining unported registry runtime**: `AcpRegistrySupport.ts` Effect catalog/download/install
+orchestration (archive extraction, package manager execution, binary reservation, lock/retry),
+`driver.ts` (1501 lines), `probe.ts` (1115), `auth.ts` (440), `AcpRegistryRuntimeCoordinator.ts`,
+`learnedModelOptions.ts`, `kimiAcp.ts` watcher, `copilotAcp.ts` routing, `textGeneration.ts`,
+registry `adapter.ts` (513), `testing.ts`. `rewrite_devin_skill_mentions` is a simplified naive
+`$name` replacement (not markdown-code-aware), and `authentication_state` uses direct writes and
+a simplified env sort.
+
+### agnogad gate (`blood/parity/acp_unnamed`)
+
+Standalone agnogad `json-function` unit for `acpUnnamedTextEndsInsideCode` from
+`packages/provider-acp/src/server/adapter.ts` (fence and inline-code state machine, pure
+string -> boolean). Blood 0.0.30 pin; 42 recorded cases (26 manual + 16 generated edge cases),
+16/16 held-out differential, **gate PASS**, `drift` 42/42 unchanged, `canary` 42/42 real answers
+accepted and 42/42 altered outputs/exits rejected. Scratch copy:
+`~/.capy/work/tcod34/agnogad_acp_unnamed`; handoff copy under
+`~/.capy/artifacts/captain-t3code/handoffs/TCOD-34/agnogad_acp_unnamed/`.
+
+## ACP runtime slice 2 (`packages/provider-acp`, `packages/effect-acp`, Phase 3 ACP slice 2)
+
+Additive follow-up to ACP slice 3: the Effect/process runtime surface left unported in slice 3
+now has a synchronous Blood implementation over `std.sys` pipes, plus process-backed terminals,
+a bounded `SharedAcpProcess` coordinator, an in-process fake runtime harness and ACP replay
+fixtures wired through `provider_testing.adapter_contract` checks. No upstream TS changes; no
+telemetry. **48 new tests** (5 `effect-acp` + 43 `provider-acp`), bringing `effect-acp` to 25,
+`provider-acp` to 121 and the workspace to **945** tests.
+
+Package changes: `provider-acp` keeps `caps: [.Fs, .Env]`, adds `.Process`/`.Scheduler` to
+`test_caps`, and adds `provider_testing` to `deps` (for replay contract checks); `effect-acp`
+unchanged (`caps: []`, `test_caps: [.Fs]`).
+
+### `effect-acp` additions (5 tests)
+
+| TS source | Blood module | Coverage |
+| --- | --- | --- |
+| `client.ts` live peer helpers | `src/client_runtime.blood`, `src/client_runtime_tests.blood` | request id allocation from `RPC_REQUEST_ID_START`, frame builders, `AcpJsonRpcPeer` pending correlation, `decode_peer_line` event decoding, wire error wrapping, startup (90s)/cancel (15s)/poll slices, error payload helpers, negotiated generation, idle-state prompt response extraction |
+
+### `provider-acp` additions (43 tests)
+
+| TS source | Blood module | Tests | Coverage |
+| --- | --- | --- | --- |
+| `server/AcpSessionRuntime.ts` spawn helper | `src/acp_process.blood`, `src/acp_process_tests.blood` | 5 | `AcpSpawnInput` env/command resolution, `AcpAgentProcess` over `spawn_io` pipes with process group isolation, NDJSON writes, bounded stdout reads, stderr tail, exit info, SIGTERM/force termination, dispose |
+| `server/AcpSessionRuntime.ts` | `src/acp_session_runtime.blood`, `src/acp_session_runtime_tests.blood` | 13 | live runtime: v1/v2 initialize negotiation, eager auth + auth-required retry, session new/load/resume/fork/list/close/delete, load replay gate + candidate config options, startup metadata buffer/flush, config option validation/writes (boolean/select/unlisted/custom models/resend), modes + `session/set_mode`, model/session-model writes, prompts (v1 response; v2 response + idle `state_update`), cancel token → `session/cancel` + 15s timeout retirement, inbound dispatch (permission, elicitation create + legacy wrapping, fs read/write, mcp connect/message/disconnect, terminal create/output/wait_for_exit/kill/release, unknown ext requests/notifications), events, stderr sanitization + `AcpProcessExitedError`, `AcpSessionHost` trait seam |
+| `server/clientTerminals.ts` process manager | `src/client_terminals_runtime.blood`, `src/client_terminals_runtime_tests.blood` | 7 | process-backed `t3-term-N` terminals, session env override + listener owner, shell source, byte-limit truncation, 30s wait-for-exit pump, SIGTERM/SIGKILL escalation, release keeps bounded snapshot and rejects released handles, foreign-session rejection, embedded terminal content from live snapshots, limits |
+| `testing.ts` fake runtime/controller | `src/testing.blood`, `src/testing_tests.blood` | 4 | synchronous `FakeAcpRuntime` + controller recording prompts/cancels/config/mode/model/session-model/requests/notifications, event emission, inbound request recording, `RuntimeRequestLedger` duplicate-settlement guard |
+| `server/SharedAcpProcess.ts` multi-connection server | `src/shared_acp_process_coordinator.blood`, `src/shared_acp_process_coordinator_tests.blood` | 7 | bounded synchronous coordinator: handshake dedup + auth-required cache clear, per-connection id rewriting, session ownership claim/busy error, agent request routing to owner, unclaimed `session/new`/`fork` updates, unowned rejection, close confirmation (`-32002` gone), disconnect closes owned sessions / last disconnect stops process |
+| `testing.ts` + recorded fixtures + `adapter_contract` | `src/acp_replay_driver.blood`, `src/acp_replay_driver_tests.blood` | 7 | replays NDJSON transcripts through the live runtime + `fixtures/acp/acp-replay-agent.mjs` (plain-JS port of `apps/server/scripts/acp-replay-agent.ts`), projects observed turns to JSON checked by `provider_testing.adapter_contract` (`check_capabilities`, `check_basic_turn`, `check_multi_turn`, `check_interrupted`, `check_runtime_request`) |
+
+### Replay fixtures (`packages/provider-acp/fixtures/acp/`)
+
+- Recorded upstream transcripts copied verbatim: `simple.ndjson`, `multi_turn.ndjson`,
+  `turn_interrupt.ndjson`, `acp_elicitation.ndjson` (from
+  `apps/server/testkit/fixtures/<scenario>/registry_transcript.ndjson`).
+- Hand-authored protocol-semantic fixtures: `permission.ndjson`, `terminal_fs_mcp.ndjson`,
+  `auth_required.ndjson`, `load_session.ndjson`, `config_options.ndjson`,
+  `session_methods.ndjson`, `v2_simple.ndjson`.
+- `acp-replay-agent.mjs` accepts JSON-object or NDJSON transcripts, implements `<any>` /
+  `<workspace>` matching, FIFO per-method client request ids, agent request ids from 1, atomic
+  status writes and mid-transcript `runtime_exit` resume; runs offline via `/usr/bin/env node`.
+
+### Slice 2 differences / remaining
+
+- Runtime RPCs are synchronous single-threaded 5 ms poll loops over `std.sys.IoChild` pipes (no
+  Effect fibers/queues). Cancellation uses `std.tasks.CancelToken`; on cancel the runtime sends
+  `session/cancel` and waits for the prompt response under the 15s cancel timeout.
+- `AcpSessionHost` is a pure trait (no `needs`), so inbound permission/elicitation/fs/mcp
+  handlers respond synchronously; terminal/process operations stay in runtime functions with
+  `needs { std.sys.Process, std.sys.Env }`.
+- `SharedAcpProcess` coordinator replaces the 20s ownership wait with an immediate busy error,
+  represents the 5s close timeout via explicit close confirmations, and does not own the
+  process pool (`makeSharedAcpProcesses`).
+- `testing.ts` fake runtime is synchronous (no Deferred/manualDispatch/handler callbacks).
+- Not ported in this slice: `adapter.ts` `makeAcpAdapter` orchestration (the replay driver feeds
+  `adapter_contract` checks directly), registry runtime/install effects, optional agnogad unit
+  for slice-2 helpers (slice 1 `acp_unnamed` remains the ACP parity unit).
+
 ## Telemetry stripped
 
 Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into Blood
@@ -1309,15 +1648,21 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_position_input`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
+## agnogad parity harness (`parity/acp_unnamed`, `parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_cjk_search`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_position_input`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
 
-Twelve pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Fourteen pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 AG=~/.capy/work/tcod2/agnogad-blood-anything/target/release/blood-anything
+
+cd blood/parity/acp_unnamed
+$AG gate acp_unnamed --json  # PASS: 42/42 replay, 16/16 held-out differential
+$AG drift acp_unnamed        # OK: 42/42 recorded cases unchanged
+$AG canary acp_unnamed       # 42/42 accepted; altered outputs/exits rejected
+$AG fuzz acp_unnamed --iterations 30 --seed 42   # 30/30 matched
 
 cd blood/parity/agent_tools
 $AG gate agent_tools --json  # PASS: 143/143 replay, 16/16 held-out differential
@@ -1348,6 +1693,12 @@ $AG gate orchestration_v2 --json # PASS: 172/172 replay, 16/16 held-out differen
 $AG drift orchestration_v2       # OK: 172/172 recorded cases unchanged
 $AG canary orchestration_v2      # 172/172 accepted; altered outputs/exits rejected
 $AG fuzz orchestration_v2 --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/orchestration_v2_cjk_search
+$AG gate orchestration_v2_cjk_search --json # PASS: 40/40 replay, 16/16 held-out differential
+$AG drift orchestration_v2_cjk_search       # OK: 40/40 recorded cases unchanged
+$AG canary orchestration_v2_cjk_search      # 40/40 accepted; altered outputs/exits rejected
+$AG fuzz orchestration_v2_cjk_search --iterations 30 --seed 42   # 30/30 matched
 
 cd blood/parity/orchestration_v2_core
 $AG gate orchestration_v2_core --json # PASS: 54/54 replay, 16/16 held-out differential
@@ -1392,6 +1743,12 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
 
 ```
 
+- **`acp_unnamed`**: `acpUnnamedTextEndsInsideCode` from `packages/provider-acp/src/server/adapter.ts`
+  (ACP slice 3), pinned to Blood 0.0.30; 42 cases (26 manual + 16 generated edge cases) covering
+  backtick/tilde fences, longer/shorter/wrong-char/mistyped closes, inline single/double/mismatched
+  ticks, escaped backtick/backslash, blank-line and NBSP reset, indented fences/closes, CRLF and
+  trailing inline state, plus V8 `TypeError` envelopes for non-string/missing args. Gate PASS,
+  drift 42/42, canary 42/42 accepted and altered outputs/exits rejected.
 - **`agent_tools`**: the default function is `suggestMcpServerName` from `agentTools.ts`; the
   port also dispatches `isSuggestedMcpServerName`, `mcpServerTransportSummary`, and
   `mcpServerVariableRecord` for manual cases (all 4 pure functions covered). 143 cases = 20
@@ -1433,6 +1790,14 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
   `orchestration_v2.mts` oracle driver and merged into `cases/cases.jsonl`, with
   `recorded-from.json` updated to the resulting case digest and source-tree fingerprint (source
   tree = `orchestration_v2.mts` + `manual_cases.jsonl`; verified by `gate` and `drift`).
+- **`orchestration_v2_cjk_search`**: `cjkSearchPairs` from `messageSearchIndex.ts`; 40 manual
+  cases (`manual_cases.jsonl`) covering ASCII/empty, single and repeated Han runs, dedup,
+  compatibility ideographs, Ext-A, decomposed Hangul/kana NFC composition, prolonged marks,
+  halfwidth kana, punctuation/newline splits, surrogate/Ext-B non-letters and range boundaries.
+  The port mirrors JS `String()` coercion and `MAY_HOLD_CJK`/`text.normalize` TypeError behavior
+  for non-string protocol arguments (`$undefined`, `$num`, `$set`, `$bytes`, arrays, objects,
+  markers). `recorded-from.json` records the 40-case digest and 2-file source fingerprint
+  (`orchestration_v2_cjk_search.mts` + `manual_cases.jsonl`).
 - **`orchestration_v2_core`**: default function `isSnoozed` from `ProjectionStore.ts`; the
   port also dispatches `threadHasQueuedTurnStart`, `isAutoSettlementCandidate`, and
   `lanesForEffects` (EffectOutbox.ts) for manual cases. 54 cases = 17 generated edge cases +
@@ -1497,13 +1862,14 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
   and JS `JSON.stringify` number formatting for pass-through values. `recorded-from.json` records
   the 109-case digest and 2-file source fingerprint (`orchestration_v2_position_input.mts` +
   `manual_cases.jsonl`).
-- Each unit pins its toolchain (`0.0.28`; `orchestration_v2_position_input` pins `0.0.30`, verified
-  on both). See
+- Each unit pins its toolchain (`0.0.28`; `orchestration_v2_cjk_search` pins `0.0.30`, and
+  `orchestration_v2_position_input` pins `0.0.30`, verified on both). See
   `parity/agent_tools/blood/agent_tools/REPORT.md`,
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
   `parity/markdown_frontmatter/blood/markdown_frontmatter/REPORT.md`,
   `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
+  `parity/orchestration_v2_cjk_search/blood/orchestration_v2_cjk_search/REPORT.md`,
   `parity/orchestration_v2_core/blood/orchestration_v2_core/REPORT.md`,
   `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/REPORT.md`,
   `parity/orchestration_v2_position_input/blood/orchestration_v2_position_input/REPORT.md`,

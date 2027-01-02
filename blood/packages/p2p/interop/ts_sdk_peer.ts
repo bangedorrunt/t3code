@@ -1,4 +1,4 @@
-/// TS SDK <-> Blood adapter live relay interop: spawns `blood run p2p.interop_peer` (Blood
+/// TS SDK <-> Blood adapter live relay interop: spawns `blood run p2p_interop.peer.main` (Blood
 /// endpoint A) and dials it with the pinned blood-p2p TS SDK (`@anomaly/p2p/bun`, Bun FFI).
 ///
 /// Usage (from blood/):
@@ -31,7 +31,7 @@ const idA = await identityFromSeed(seedA)
 
 const bloodDir = new URL("../../..", import.meta.url).pathname
 const bloodBin = process.env.BLOOD_BIN ?? "blood"
-const child = Bun.spawn([bloodBin, "run", "p2p.interop_peer.main"], {
+const child = Bun.spawn([bloodBin, "run", "p2p_interop.peer.main"], {
   cwd: bloodDir,
   env: { ...process.env, P2P_RELAY_URL: relayUrl, P2P_PEER_SEED: seedAHex },
   stdout: "pipe",

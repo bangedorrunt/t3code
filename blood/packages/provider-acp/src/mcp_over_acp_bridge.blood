@@ -1,0 +1,410 @@
+namespace provider_acp.mcp_over_acp_bridge
+
+// Port of packages/provider-acp/src/server/mcpOverAcpBridge.ts: JSON-RPC error mapping,
+// connection/session negotiation state, and request/header construction. HTTP/Effect
+// concurrency (AbortSignal, Deferred stop race, timeouts) is represented by a transport seam.
+
+pub const MAX_CONNECTIONS: u64 = 16
+pub const MAX_MESSAGE_BYTES: u64 = 8 * 1024 * 1024
+pub const DISCONNECT_TIMEOUT: str = "5 seconds"
+
+@derive(std.Show)
+pub struct McpRpcError {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<std.json.Value> = Option.None,
+}
+
+@derive(std.Show)
+pub struct AcpMcpOverAcpError {
+    pub message: str,
+    pub rpc_error: Option<McpRpcError> = Option.None,
+    pub cause: Option<std.json.Value> = Option.None,
+}
+
+pub fn AcpMcpOverAcpError.to_acp_request_error(error: AcpMcpOverAcpError) -> effect_acp.errors.AcpRequestError {
+    let code: i64 = match error.rpc_error.clone() {
+        .Some(rpc) => rpc.code,
+        .None => -32603i64,
+    }
+    let data: Option<std.json.Value> = match error.rpc_error {
+        .Some(rpc) => rpc.data,
+        .None => Option.None,
+    }
+    effect_acp.errors.AcpRequestError {
+        code: code,
+        error_message: error.message.clone(),
+        data: data,
+        method: Option.None,
+        request_id: Option.None,
+        operation: Option.None,
+        issue_count: Option.None,
+        issue_kinds: [],
+        maximum_path_depth: Option.None,
+        has_cause: error.cause.is_some(),
+    }
+}
+
+fn as_envelope(value: std.json.Value) -> Option<std.json.Value> {
+    if provider_acp.support.is_object(value.clone()) { .Some(value.clone()) } else { Option.None }
+}
+
+pub fn protocol_version_of(payload: std.json.Value) -> Option<str> {
+    let envelope = match as_envelope(payload) { .Some(v) => v, .None => return Option.None }
+    let result = match provider_acp.support.get(envelope, "result".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if !provider_acp.support.is_object(result.clone()) { return Option.None }
+    let version: Option<str> = provider_acp.support.get_str(result, "protocolVersion".clone())
+    match version {
+        .Some(value) => if value.len > 0u64 { .Some(value) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn error_message(error: std.json.Value) -> str {
+    if !provider_acp.support.is_object(error.clone()) {
+        return "The MCP server returned an error.".clone()
+    }
+    let message: Option<str> = provider_acp.support.get_str(error, "message".clone())
+    match message {
+        .Some(value) => if value.len > 0u64 { value } else { "The MCP server returned an error.".clone() },
+        .None => "The MCP server returned an error.".clone(),
+    }
+}
+
+pub fn decode_rpc_error(error: std.json.Value) -> Option<McpRpcError> {
+    if !provider_acp.support.is_object(error.clone()) { return Option.None }
+    let code_value = match provider_acp.support.get(error.clone(), "code".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let code: Option<i64> = try { .Some(contracts.base_schemas.json_integer(code_value)?) } catch { _ => Option.None }
+    if code.is_none() { return Option.None }
+    let message = match provider_acp.support.get_str(error.clone(), "message".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let data: Option<std.json.Value> = provider_acp.support.get(error, "data".clone())
+    .Some(McpRpcError { code: code ?? 0i64, message: message, data: data })
+}
+
+pub fn rpc_bridge_error(error: std.json.Value, cause: std.json.Value) -> AcpMcpOverAcpError {
+    AcpMcpOverAcpError {
+        message: error_message(error.clone()),
+        rpc_error: decode_rpc_error(error),
+        cause: .Some(cause.clone()),
+    }
+}
+
+pub fn bridge_error(message: str, cause: std.json.Value) -> AcpMcpOverAcpError {
+    AcpMcpOverAcpError { message: message.clone(), rpc_error: Option.None, cause: .Some(cause.clone()) }
+}
+
+pub fn simple_error(message: str) -> AcpMcpOverAcpError {
+    AcpMcpOverAcpError { message: message.clone(), rpc_error: Option.None, cause: Option.None }
+}
+
+pub fn unknown_connection_message(connection_id: str) -> str {
+    "Unknown MCP-over-ACP connection \"${connection_id}\".".clone()
+}
+
+pub fn unknown_server_message(server_id: str) -> str {
+    "Unknown ACP MCP server \"${server_id}\".".clone()
+}
+
+pub fn too_many_connections_message() -> str { "Too many MCP-over-ACP connections.".clone() }
+pub fn message_too_large_message() -> str { "MCP-over-ACP message exceeds 8 MiB.".clone() }
+pub fn stopped_message() -> str { "The MCP call was stopped.".clone() }
+pub fn http_error_message(status: i64) -> str { "T3 Code MCP endpoint responded with HTTP ${status}.".clone() }
+pub fn disconnect_rejected_message(status: i64) -> str { "T3 Code MCP endpoint rejected disconnect with HTTP ${status}.".clone() }
+pub fn no_matching_response_message() -> str { "MCP server did not return a matching response.".clone() }
+
+@derive(std.Show)
+pub struct McpHttpRequest {
+    pub method: str,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct McpHttpResponse {
+    pub status: i64 = 200i64,
+    pub session_id: Option<str> = Option.None,
+    pub payloads: Vec<std.json.Value> = [],
+    pub error_envelope: Option<std.json.Value> = Option.None,
+}
+
+pub fn McpHttpResponse.ok(this: McpHttpResponse) -> bool {
+    this.status >= 200i64 && this.status < 300i64
+}
+
+pub trait McpOverAcpTransport {
+    fn send(this: Self, request: McpHttpRequest) -> Result<McpHttpResponse, str>
+}
+
+@derive(std.Show)
+pub struct AcpMcpConnection {
+    pub connection_id: str,
+    pub session_id: Option<str> = Option.None,
+    pub protocol_version: Option<str> = Option.None,
+    pub generation: u64 = 0u64,
+    pub next_request_id: u64 = 0u64,
+}
+
+@derive(std.Show)
+pub struct AcpMcpOverAcpBridgeState {
+    pub endpoint: str,
+    pub authorization: str,
+    pub tool_exposure: Option<str> = Option.None,
+    pub connections: Vec<AcpMcpConnection> = [],
+}
+
+pub fn AcpMcpOverAcpBridgeState.new(endpoint: str, authorization: str, tool_exposure: Option<str>) -> AcpMcpOverAcpBridgeState {
+    AcpMcpOverAcpBridgeState { endpoint: endpoint.clone(), authorization: authorization.clone(), tool_exposure: tool_exposure.clone(), connections: [] }
+}
+
+fn connection_index(connections: Vec<AcpMcpConnection>, connection_id: str) -> Option<u64> {
+    for i in 0..connections.len() {
+        if connections[i].connection_id == connection_id { return .Some(i) }
+    }
+    Option.None
+}
+
+pub fn AcpMcpOverAcpBridgeState.connect(mut this: AcpMcpOverAcpBridgeState, server_id: str, connection_id: str) -> Result<(), AcpMcpOverAcpError> {
+    if server_id != "t3-code" { return .Err(simple_error(unknown_server_message(server_id))) }
+    if this.connections.len() >= MAX_CONNECTIONS { return .Err(simple_error(too_many_connections_message())) }
+    let connection = AcpMcpConnection { connection_id: connection_id.clone(), session_id: Option.None, protocol_version: Option.None, generation: 0u64, next_request_id: 0u64 }
+    match connection_index(this.connections.clone(), connection_id) {
+        .Some(index) => this.connections[index] = connection,
+        .None => this.connections.push(connection),
+    }
+    .Ok(())
+}
+
+fn message_body(id: Option<u64>, method: str, params: Option<std.json.Value>) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("jsonrpc", provider_acp.support.str_val("2.0".clone()))
+    match id {
+        .Some(value) => o.append("id", std.json.Value.from_i64(value.to_i64())),
+        .None => (),
+    }
+    o.append("method", provider_acp.support.str_val(method.clone()))
+    match params {
+        .Some(value) => if !provider_acp.support.is_null(value.clone()) { o.append("params", value) },
+        .None => (),
+    }
+    o.to_value()
+}
+
+fn post_headers(state: AcpMcpOverAcpBridgeState, connection: AcpMcpConnection) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [
+        ("content-type".clone(), "application/json".clone()),
+        ("accept".clone(), "application/json, text/event-stream".clone()),
+        ("authorization".clone(), state.authorization.clone()),
+    ]
+    match state.tool_exposure {
+        .Some(value) => headers.push((provider_core.mcp_session.MCP_TOOL_EXPOSURE_HEADER.clone(), value.clone())),
+        .None => (),
+    }
+    match connection.session_id {
+        .Some(value) => headers.push(("mcp-session-id".clone(), value.clone())),
+        .None => (),
+    }
+    match connection.protocol_version {
+        .Some(value) => headers.push(("mcp-protocol-version".clone(), value.clone())),
+        .None => (),
+    }
+    headers
+}
+
+fn delete_headers(state: AcpMcpOverAcpBridgeState, connection: AcpMcpConnection) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [
+        ("authorization".clone(), state.authorization.clone()),
+        ("mcp-session-id".clone(), connection.session_id.clone() ?? "".clone()),
+    ]
+    match connection.protocol_version {
+        .Some(value) => headers.push(("mcp-protocol-version".clone(), value.clone())),
+        .None => (),
+    }
+    headers
+}
+
+fn send_raw<T: ?Discard + McpOverAcpTransport>(
+    state: AcpMcpOverAcpBridgeState,
+    transport: T,
+    connection_id: str,
+    method: str,
+    params: Option<std.json.Value>,
+    id: Option<u64>,
+) -> Result<(McpHttpResponse, u64), AcpMcpOverAcpError> {
+    let index: u64 = match connection_index(state.connections.clone(), connection_id.clone()) {
+        .Some(i) => i,
+        .None => return .Err(simple_error(unknown_connection_message(connection_id))),
+    }
+    let mut_conn: AcpMcpConnection = state.connections[index].clone()
+    if method == "initialize" {
+        mut_conn.generation = mut_conn.generation + 1u64
+        mut_conn.session_id = Option.None
+        mut_conn.protocol_version = Option.None
+    }
+    let generation: u64 = mut_conn.generation
+    let headers: Vec<(str, str)> = post_headers(state, mut_conn)
+    let body_value = message_body(id, method.clone(), params)
+    let body: str = provider_acp.support.json_text(body_value)
+    if body.len > MAX_MESSAGE_BYTES {
+        return .Err(simple_error(message_too_large_message()))
+    }
+    let request = McpHttpRequest { method: "POST".clone(), headers: headers, body: .Some(body) }
+    let response: McpHttpResponse = match transport.send(request) {
+        .Ok(value) => value,
+        .Err(cause) => return .Err(bridge_error(cause, std.json.Value.Null)),
+    }
+    .Ok((response, generation))
+}
+
+fn apply_response_metadata(mut state: AcpMcpOverAcpBridgeState, connection_id: str, generation: u64, response: McpHttpResponse) -> AcpMcpOverAcpBridgeState {
+    match connection_index(state.connections.clone(), connection_id) {
+        .Some(index) => {
+            if state.connections[index].generation == generation {
+                match response.session_id {
+                    .Some(value) => state.connections[index].session_id = .Some(value.clone()),
+                    .None => (),
+                }
+                for i in 0..response.payloads.len() {
+                    match protocol_version_of(response.payloads[i].clone()) {
+                        .Some(version) => state.connections[index].protocol_version = .Some(version),
+                        .None => (),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    state.clone()
+}
+
+fn response_error(response: McpHttpResponse) -> AcpMcpOverAcpError {
+    if !response.ok() {
+        match response.error_envelope {
+            .Some(envelope) => {
+                let error_value = provider_acp.support.get(envelope.clone(), "error".clone()) ?? std.json.Value.Null
+                return rpc_bridge_error(error_value, envelope)
+            },
+            .None => return simple_error(http_error_message(response.status)),
+        }
+    }
+    simple_error("".clone())
+}
+
+pub fn AcpMcpOverAcpBridgeState.send_message<T: ?Discard + McpOverAcpTransport>(
+    mut this: AcpMcpOverAcpBridgeState,
+    transport: T,
+    connection_id: str,
+    method: str,
+    params: Option<std.json.Value>,
+) -> Result<std.json.Value, AcpMcpOverAcpError> {
+    let index: u64 = match connection_index(this.connections.clone(), connection_id.clone()) {
+        .Some(i) => i,
+        .None => return .Err(simple_error(unknown_connection_message(connection_id))),
+    }
+    let request_id: u64 = this.connections[index].next_request_id + 1u64
+    this.connections[index].next_request_id = request_id
+    let sent = send_raw(this.clone(), transport, connection_id.clone(), method.clone(), params, .Some(request_id))
+    let (response, generation) = match sent {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    // send_raw resets initialize generation in a copy; recompute on the real state before metadata.
+    if method == "initialize" {
+        let real_index: u64 = match connection_index(this.connections.clone(), connection_id.clone()) {
+            .Some(i) => i,
+            .None => return .Err(simple_error(unknown_connection_message(connection_id))),
+        }
+        this.connections[real_index].generation = generation
+        this.connections[real_index].session_id = Option.None
+        this.connections[real_index].protocol_version = Option.None
+    }
+    let next_state = apply_response_metadata(mut this, connection_id.clone(), generation, response.clone())
+    if !response.ok() {
+        return .Err(response_error(response))
+    }
+    for i in 0..response.payloads.len() {
+        let payload: std.json.Value = response.payloads[i].clone()
+        let envelope = match as_envelope(payload) { .Some(v) => v, .None => continue }
+        let envelope_id = provider_acp.support.as_i64(provider_acp.support.get(envelope.clone(), "id".clone()) ?? std.json.Value.Null)
+        if envelope_id != .Some(request_id.to_i64()) { continue }
+        if provider_acp.support.has_key(envelope.clone(), "error".clone()) {
+            let error_value = provider_acp.support.get(envelope.clone(), "error".clone()) ?? std.json.Value.Null
+            return .Err(rpc_bridge_error(error_value, envelope))
+        }
+        return .Ok(provider_acp.support.get(envelope, "result".clone()) ?? std.json.Value.Null)
+    }
+    .Err(simple_error(no_matching_response_message()))
+}
+
+pub fn AcpMcpOverAcpBridgeState.send_notification<T: ?Discard + McpOverAcpTransport>(
+    mut this: AcpMcpOverAcpBridgeState,
+    transport: T,
+    connection_id: str,
+    method: str,
+    params: Option<std.json.Value>,
+) -> Result<(), AcpMcpOverAcpError> {
+    let sent = send_raw(this.clone(), transport, connection_id.clone(), method.clone(), params, Option.None)
+    let (response, generation) = match sent {
+        .Ok(value) => value,
+        .Err(error) => return .Err(error),
+    }
+    if method == "initialize" {
+        let real_index: u64 = match connection_index(this.connections.clone(), connection_id.clone()) {
+            .Some(i) => i,
+            .None => return .Err(simple_error(unknown_connection_message(connection_id))),
+        }
+        this.connections[real_index].generation = generation
+        this.connections[real_index].session_id = Option.None
+        this.connections[real_index].protocol_version = Option.None
+    }
+    let _ = apply_response_metadata(mut this, connection_id.clone(), generation, response.clone())
+    if !response.ok() { return .Err(response_error(response)) }
+    .Ok(())
+}
+
+pub fn AcpMcpOverAcpBridgeState.disconnect<T: ?Discard + McpOverAcpTransport>(
+    mut this: AcpMcpOverAcpBridgeState,
+    transport: T,
+    connection_id: str,
+) -> Result<std.json.Value, AcpMcpOverAcpError> {
+    let index: u64 = match connection_index(this.connections.clone(), connection_id.clone()) {
+        .Some(i) => i,
+        .None => return .Err(simple_error(unknown_connection_message(connection_id))),
+    }
+    let connection: AcpMcpConnection = this.connections[index].clone()
+    let remaining: Vec<AcpMcpConnection> = []
+    for i in 0..this.connections.len() {
+        if i != index { remaining.push(this.connections[i].clone()) }
+    }
+    this.connections = remaining
+    let session_id: Option<str> = connection.session_id.clone()
+    match session_id {
+        .None => return .Ok(provider_acp.support.obj_with([])),
+        .Some(_) => (),
+    }
+    let request = McpHttpRequest {
+        method: "DELETE".clone(),
+        headers: delete_headers(this.clone(), connection.clone()),
+        body: Option.None,
+    }
+    let response: McpHttpResponse = match transport.send(request) {
+        .Ok(value) => value,
+        .Err(cause) => {
+            this.connections.push(connection)
+            return .Err(bridge_error(cause, std.json.Value.Null))
+        },
+    }
+    if !response.ok() && response.status != 404i64 {
+        this.connections.push(connection)
+        return .Err(simple_error(disconnect_rejected_message(response.status)))
+    }
+    .Ok(provider_acp.support.obj_with([]))
+}

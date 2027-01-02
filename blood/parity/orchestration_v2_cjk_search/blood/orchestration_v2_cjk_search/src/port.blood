@@ -1,0 +1,529 @@
+// Blood port for the agnogad unit orchestration_v2_cjk_search.
+// Function port: cjkSearchPairs (apps/server/src/orchestration-v2/messageSearchIndex.ts).
+// Self-contained (no workspace deps): mirrors the `json-function` protocol envelope, Unicode
+// NFC composition (std.text decompose/compose/combining_class), the CJK letter ranges and the
+// pair dedup/join semantics of the original.
+
+namespace orchestration_v2_cjk_search
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn undefined_marker() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("$$undefined", bool_value(true))
+    obj.finish()
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", bool_value(true))
+    obj.push("value", value)
+    obj.push("stdout", str_value(""))
+    obj.push("stderr", str_value(""))
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", str_value(kind.clone()))
+    err.push("message", str_value(message.clone()))
+    let obj = std.json.object()
+    obj.push("ok", bool_value(false))
+    obj.push("error", err.finish())
+    obj.push("stdout", str_value(""))
+    obj.push("stderr", str_value(""))
+    obj.finish()
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn scalar_len_at(s: str, i: u64) -> u64 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { 1u64 }
+    else if b0 < 0xe0u8 { 2u64 }
+    else if b0 < 0xf0u8 { 3u64 }
+    else { 4u64 }
+}
+
+priv fn scalar_at(s: str, i: u64) -> u32 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return b0.to_u32() }
+    if b0 < 0xe0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        return ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+    }
+    if b0 < 0xf0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        return ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b1 & 0x3fu8).to_u32() << 6u32)
+            | (b2 & 0x3fu8).to_u32()
+    }
+    let b1: u8 = s.byte(i + 1u64)
+    let b2: u8 = s.byte(i + 2u64)
+    let b3: u8 = s.byte(i + 3u64)
+    ((b0 & 0x07u8).to_u32() << 18u32)
+        | ((b1 & 0x3fu8).to_u32() << 12u32)
+        | ((b2 & 0x3fu8).to_u32() << 6u32)
+        | (b3 & 0x3fu8).to_u32()
+}
+
+priv fn scalar_str(cp: u32) -> str {
+    let s: str = ""
+    std.text.push_scalar(mut s, cp)
+    s
+}
+
+priv fn scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < s.len {
+        out.push(scalar_at(s, i))
+        i = i + scalar_len_at(s, i)
+    }
+    out
+}
+
+priv fn canonical_order(cps: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..cps.len() {
+        let cp: u32 = cps[i]
+        let cc: u8 = std.text.combining_class(std.text.Char(cp))
+        if cc == 0u8 {
+            out.push(cp)
+            continue
+        }
+        let at: u64 = out.len()
+        out.push(cp)
+        let pos: u64 = at
+        while pos > 0u64 {
+            let prev_cc: u8 = std.text.combining_class(std.text.Char(out[pos - 1u64]))
+            if prev_cc == 0u8 || prev_cc <= cc { break }
+            let tmp: u32 = out[pos - 1u64]
+            out[pos - 1u64] = out[pos]
+            out[pos] = tmp
+            pos = pos - 1u64
+        }
+    }
+    out
+}
+
+priv fn decompose_into(cp: u32, mut out: Vec<u32>) {
+    match std.text.decompose(std.text.Char(cp)) {
+        .Some(.Single(a)) => decompose_into(a, mut out),
+        .Some(.Pair(a, b)) => {
+            decompose_into(a, mut out)
+            decompose_into(b, mut out)
+        },
+        .None => out.push(cp),
+    }
+}
+
+priv fn nfd_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let cps: Vec<u32> = scalars(s)
+    for cp in cps {
+        decompose_into(cp, mut out)
+    }
+    canonical_order(out)
+}
+
+priv fn nfc(s: str) -> str {
+    let cps: Vec<u32> = nfd_scalars(s)
+    if cps.len() == 0u64 { return "".clone() }
+    let out: Vec<u32> = []
+    out.push(cps[0])
+    let starter: u64 = 0u64
+    let last_cc: u8 = 0u8
+    for i in 1..cps.len() {
+        let cp: u32 = cps[i]
+        let cc: u8 = std.text.combining_class(std.text.Char(cp))
+        let starter_cp: u32 = out[starter]
+        let composed: Option<u32> = match std.text.compose(std.text.Char(starter_cp), std.text.Char(cp)) {
+            .Some(c) => .Some(c),
+            .None => .None,
+        }
+        if composed is .Some(c) && (last_cc == 0u8 || last_cc < cc) {
+            out[starter] = c
+        } else {
+            if cc == 0u8 {
+                starter = out.len()
+                last_cc = 0u8
+            } else {
+                last_cc = cc
+            }
+            out.push(cp)
+        }
+    }
+    let result: str = ""
+    for cp in out {
+        std.text.push_scalar(mut result, cp)
+    }
+    result
+}
+
+priv fn is_cjk_letter(cp: u32) -> bool {
+    (cp >= 0x3041u32 && cp <= 0x3096u32)
+        || (cp >= 0x309du32 && cp <= 0x309fu32)
+        || (cp >= 0x30a1u32 && cp <= 0x30fau32)
+        || (cp >= 0x30fcu32 && cp <= 0x30ffu32)
+        || (cp >= 0x3400u32 && cp <= 0x4dbfu32)
+        || (cp >= 0x4e00u32 && cp <= 0x9fffu32)
+        || (cp >= 0xac00u32 && cp <= 0xd7afu32)
+        || (cp >= 0xf900u32 && cp <= 0xfaffu32)
+}
+
+priv fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn flush_run(run: Vec<str>, seen: Vec<str>, pairs: Vec<str>) -> (Vec<str>, Vec<str>, Vec<str>) {
+    if run.len() < 2u64 { return ([], seen.clone(), pairs.clone()) }
+    let mut_seen = seen.clone()
+    let mut_pairs = pairs.clone()
+    for i in 1..run.len() {
+        let pair = "${run[i - 1u64].clone()}${run[i].clone()}"
+        if !orchestration_v2_cjk_search.contains_str(mut_seen.clone(), pair.clone()) {
+            mut_seen.push(pair.clone())
+            mut_pairs.push(pair.clone())
+        }
+    }
+    ([], mut_seen, mut_pairs)
+}
+
+priv fn marker_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && values.len() == 1u64 && keys[0] == key {
+                .Some(values[0].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_u32(v: std.json.Value) -> u32 {
+    match v {
+        .Number { value } => {
+            let parsed: Option<u32> = try { Option.Some(std.num.parse_u32(value.text.clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => n,
+                .None => 0u32,
+            }
+        },
+        _ => 0u32,
+    }
+}
+
+priv fn json_byte(v: std.json.Value) -> u8 {
+    match v {
+        .Number { value } => {
+            let parsed: Option<u8> = try { Option.Some(std.num.parse_u8(value.text.clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => n,
+                .None => 0u8,
+            }
+        },
+        _ => 0u8,
+    }
+}
+
+priv fn decode_utf16(v: std.json.Value) -> str {
+    let out: str = ""
+    let items: Vec<std.json.Value> = orchestration_v2_cjk_search.as_list(v)
+    let i: u64 = 0u64
+    while i < items.len() {
+        let u: u32 = orchestration_v2_cjk_search.json_u32(items[i].clone())
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < items.len() {
+            let lo: u32 = orchestration_v2_cjk_search.json_u32(items[i + 1u64].clone())
+            if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
+                let cp: u32 = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                std.text.push_scalar(mut out, cp)
+                i = i + 2u64
+            } else {
+                std.text.push_scalar(mut out, 0xFFFDu32)
+                i = i + 1u64
+            }
+        } else if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            std.text.push_scalar(mut out, 0xFFFDu32)
+            i = i + 1u64
+        } else {
+            std.text.push_scalar(mut out, u)
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn text_has_high(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let cp: u32 = orchestration_v2_cjk_search.scalar_at(s.clone(), i)
+        if cp >= 0x1100u32 { return true }
+        i = i + orchestration_v2_cjk_search.scalar_len_at(s.clone(), i)
+    }
+    false
+}
+
+priv fn regexp_has_high(inner: std.json.Value) -> bool {
+    match inner.clone() {
+        .Str { value } => orchestration_v2_cjk_search.text_has_high(value),
+        .Object { .. } => {
+            let src: str = match orchestration_v2_cjk_search.obj_get(inner.clone(), "source".clone()) {
+                .Some(v) => match v {
+                    .Str { value } => value.clone(),
+                    _ => "".clone(),
+                },
+                .None => "".clone(),
+            }
+            let flags: str = match orchestration_v2_cjk_search.obj_get(inner.clone(), "flags".clone()) {
+                .Some(v) => match v {
+                    .Str { value } => value.clone(),
+                    _ => "".clone(),
+                },
+                .None => "".clone(),
+            }
+            orchestration_v2_cjk_search.text_has_high(src) || orchestration_v2_cjk_search.text_has_high(flags)
+        },
+        _ => false,
+    }
+}
+
+priv fn buffer_has_high(inner: std.json.Value) -> bool {
+    match inner.clone() {
+        .Str { value } => orchestration_v2_cjk_search.text_has_high(value),
+        .List { .. } => {
+            let items: Vec<std.json.Value> = orchestration_v2_cjk_search.as_list(inner.clone())
+            let bytes: Vec<u8> = []
+            for i in 0..items.len() {
+                let b: u8 = orchestration_v2_cjk_search.json_byte(items[i].clone())
+                bytes.push(b)
+            }
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                let b0: u8 = bytes[i]
+                if b0 < 0x80u8 {
+                    i = i + 1u64
+                    continue
+                }
+                if b0 < 0xC2u8 { return true }
+                let need: u64 = if b0 < 0xE0u8 { 1u64 } else if b0 < 0xF0u8 { 2u64 } else if b0 < 0xF8u8 { 3u64 } else { return true }
+                if i + need >= bytes.len() { return true }
+                let b1: u8 = bytes[i + 1u64]
+                if (b1 & 0xC0u8) != 0x80u8 { return true }
+                let cp: u32 = if need == 1u64 {
+                    ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+                } else if need == 2u64 {
+                    let b2: u8 = bytes[i + 2u64]
+                    if (b2 & 0xC0u8) != 0x80u8 { return true }
+                    ((b0 & 0x0fu8).to_u32() << 12u32) | ((b1 & 0x3fu8).to_u32() << 6u32) | (b2 & 0x3fu8).to_u32()
+                } else {
+                    let b2: u8 = bytes[i + 2u64]
+                    let b3: u8 = bytes[i + 3u64]
+                    if (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 { return true }
+                    ((b0 & 0x07u8).to_u32() << 18u32) | ((b1 & 0x3fu8).to_u32() << 12u32) | ((b2 & 0x3fu8).to_u32() << 6u32) | (b3 & 0x3fu8).to_u32()
+                }
+                if cp >= 0x1100u32 { return true }
+                i = i + need + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn js_coerce_object(v: std.json.Value) -> (str, bool) {
+    if orchestration_v2_cjk_search.marker_value(v.clone(), "$$undefined".clone()) is .Some(_) {
+        return ("undefined".clone(), false)
+    }
+    if orchestration_v2_cjk_search.marker_value(v.clone(), "$$utf16".clone()) is .Some(inner) {
+        return (orchestration_v2_cjk_search.decode_utf16(inner.clone()), true)
+    }
+    if orchestration_v2_cjk_search.marker_value(v.clone(), "$$regexp".clone()) is .Some(inner) {
+        if orchestration_v2_cjk_search.regexp_has_high(inner.clone()) {
+            return ("\u{fffd}".clone(), false)
+        }
+        return ("".clone(), false)
+    }
+    if orchestration_v2_cjk_search.marker_value(v.clone(), "$$buffer".clone()) is .Some(inner) {
+        if orchestration_v2_cjk_search.buffer_has_high(inner.clone()) {
+            return ("\u{fffd}".clone(), false)
+        }
+        return ("".clone(), false)
+    }
+    ("[object Object]".clone(), false)
+}
+
+priv fn js_coerce(v: std.json.Value) -> (str, bool) {
+    match v.clone() {
+        .Str { value } => (value.clone(), true),
+        .Null => ("null".clone(), false),
+        .Bool { value } => if value { ("true".clone(), false) } else { ("false".clone(), false) },
+        .Number { .. } => ("0".clone(), false),
+        .List { .. } => (orchestration_v2_cjk_search.js_array_join(orchestration_v2_cjk_search.as_list(v.clone())), false),
+        .Object { .. } => orchestration_v2_cjk_search.js_coerce_object(v.clone()),
+    }
+}
+
+priv fn js_array_join(items: Vec<std.json.Value>) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        let piece: str = orchestration_v2_cjk_search.js_array_element(items[i].clone())
+        std.text.push(mut out, piece)
+    }
+    out
+}
+
+priv fn js_array_element(v: std.json.Value) -> str {
+    match v.clone() {
+        .Null => "".clone(),
+        .Object { .. } => {
+            if orchestration_v2_cjk_search.marker_value(v.clone(), "$$undefined".clone()) is .Some(_) {
+                "".clone()
+            } else {
+                orchestration_v2_cjk_search.js_coerce(v.clone()).0
+            }
+        },
+        _ => orchestration_v2_cjk_search.js_coerce(v.clone()).0,
+    }
+}
+
+pub fn cjk_search_pairs(text: str) -> Option<str> {
+    let may_hold: bool = false
+    let i: u64 = 0u64
+    while i < text.len {
+        let cp: u32 = orchestration_v2_cjk_search.scalar_at(text.clone(), i)
+        if cp >= 0x1100u32 {
+            may_hold = true
+            break
+        }
+        i = i + orchestration_v2_cjk_search.scalar_len_at(text.clone(), i)
+    }
+    if !may_hold { return Option.None }
+    let normalized = orchestration_v2_cjk_search.nfc(text.clone())
+    let seen: Vec<str> = []
+    let pairs: Vec<str> = []
+    let run: Vec<str> = []
+    let j: u64 = 0u64
+    while j < normalized.len {
+        let n: u64 = orchestration_v2_cjk_search.scalar_len_at(normalized.clone(), j)
+        let cp: u32 = orchestration_v2_cjk_search.scalar_at(normalized.clone(), j)
+        let ch = normalized[j..(j + n)].clone()
+        if orchestration_v2_cjk_search.is_cjk_letter(cp) {
+            run.push(ch)
+        } else {
+            let flushed = orchestration_v2_cjk_search.flush_run(run.clone(), seen.clone(), pairs.clone())
+            run = flushed.0
+            seen = flushed.1
+            pairs = flushed.2
+        }
+        j = j + n
+    }
+    let flushed = orchestration_v2_cjk_search.flush_run(run.clone(), seen.clone(), pairs.clone())
+    pairs = flushed.2
+    if pairs.len() == 0u64 { return Option.None }
+    let out: str = ""
+    for k in 0..pairs.len() {
+        if k > 0u64 { std.text.push(mut out, " ") }
+        std.text.push(mut out, pairs[k].clone())
+    }
+    Option.Some(out)
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let is_object: bool = match request.clone() {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !is_object {
+        return response_err("ProtocolError", "request must be a JSON object".clone())
+    }
+    let fn_name: str = match obj_get(request.clone(), "fn".clone()) {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0u64 { value.clone() } else { "cjkSearchPairs".clone() },
+            _ => "cjkSearchPairs".clone(),
+        },
+        .None => "cjkSearchPairs".clone(),
+    }
+    if fn_name != "cjkSearchPairs" {
+        return response_err("TypeError", "function '${fn_name}' not found".clone())
+    }
+    let args: Vec<std.json.Value> = match obj_get(request, "args".clone()) {
+        .Some(v) => match v {
+            .Null => [],
+            .List { items } => orchestration_v2_cjk_search.as_list(v.clone()),
+            _ => return response_err("BadRequest", "args must be an array".clone()),
+        },
+        .None => [],
+    }
+    let arg0: std.json.Value = if args.len() > 0u64 { args[0].clone() } else { undefined_marker() }
+    let coerced: (str, bool) = orchestration_v2_cjk_search.js_coerce(arg0.clone())
+    if !orchestration_v2_cjk_search.text_has_high(coerced.0.clone()) {
+        return response_ok(std.json.Value.Null)
+    }
+    if !coerced.1 {
+        return response_err("TypeError", "text.normalize is not a function".clone())
+    }
+    match orchestration_v2_cjk_search.cjk_search_pairs(coerced.0.clone()) {
+        .Some(s) => response_ok(str_value(s.clone())),
+        .None => response_ok(std.json.Value.Null),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "pairs dedup and NFC composition" {
+    assert orchestration_v2_cjk_search.cjk_search_pairs("".clone()) == Option.None
+    assert orchestration_v2_cjk_search.cjk_search_pairs("hello".clone()) == Option.None
+    assert orchestration_v2_cjk_search.cjk_search_pairs("你好世界".clone()) == Option.Some("你好 好世 世界".clone())
+    assert orchestration_v2_cjk_search.cjk_search_pairs("你好你好".clone()) == Option.Some("你好 好你".clone())
+    assert orchestration_v2_cjk_search.cjk_search_pairs("\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}".clone()) == Option.Some("한국".clone())
+    assert orchestration_v2_cjk_search.cjk_search_pairs("你好，世界".clone()) == Option.Some("你好 世界".clone())
+    assert orchestration_v2_cjk_search.cjk_search_pairs("aあb".clone()) == Option.None
+}

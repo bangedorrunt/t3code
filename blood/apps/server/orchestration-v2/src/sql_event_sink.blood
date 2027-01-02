@@ -1,0 +1,774 @@
+namespace orchestration_v2.sql_event_sink
+
+// Persistence-backed EventSinkV2 (apps/server/src/orchestration-v2/EventSink.ts SQL layer).
+//
+// `write` / `write_with_effects` and `commit_command` run in one BEGIN IMMEDIATE transaction
+// across the event log (`orchestration_events`), command receipts, the effect outbox and the
+// projection tables: a failing outbox or projection write rolls back the whole batch. Pure
+// normalization/guard helpers from `event_sink.blood` run against a memory mirror loaded from
+// the projection tables, then the normalized events are appended and projected atomically.
+// Idempotent command replay returns the stored receipt and events; rejected thread/project
+// commands and project command commits share the same receipt tables.
+//
+// Guarded conditional writes (`write_if_run_current`, `write_if_provider_thread_owner`,
+// unchanged-row guards) and provider batching/live pubsub remain on the in-memory sink and are
+// listed in blood/README.md.
+
+fn sink_err(operation: str, detail: str) -> orchestration_v2.event_sink.EventSinkError {
+    orchestration_v2.event_sink.EventSinkError { operation: operation.clone(), detail: detail.clone() }
+}
+
+fn store_err(operation: str, e: persistence.errors.StoreError) -> orchestration_v2.event_sink.EventSinkError {
+    orchestration_v2.sql_event_sink.sink_err(operation.clone(), persistence.errors.store_error_message(e))
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+}
+
+pub struct SqlEventSinkHandle {
+    pub db: bsqlite.Database,
+    pub state: persistence.orchestration_event_store.EventLogState
+}
+
+fn open_handle_from_db(move db: bsqlite.Database) -> std.sync.Mutex<SqlEventSinkHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let opened: Result<persistence.orchestration_event_store.EventLogState, persistence.errors.StoreError> = try {
+        .Ok(persistence.orchestration_event_store.open_state(mut db)?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(state) => std.sync.Mutex.new(SqlEventSinkHandle { db: db, state: state }),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+fn open_memory_handle() -> std.sync.Mutex<SqlEventSinkHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_event_sink.open_handle_from_db(move db)?,
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.openMemory", .None, .None),
+    }
+}
+
+fn open_path_handle(path: str) -> std.sync.Mutex<SqlEventSinkHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(path.clone())?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_event_sink.open_handle_from_db(move db)?,
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.open", .None, .None),
+    }
+}
+
+pub fn close_handle(move m: std.sync.Mutex<SqlEventSinkHandle>) needs { std.sys.Fs } {
+    let handle = std.sync.Mutex.into_inner<SqlEventSinkHandle>(move m)
+    bsqlite.Database.close(move handle.db)
+}
+
+fn tx_begin(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_error("EventSink.begin".clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+fn load_memory_projections(mut db: bsqlite.Database) -> orchestration_v2.projection_store.MemoryProjectionStore needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = match (try db.query_params("SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id ASC", [])) {
+        .Ok(v) => v,
+        .Err(e) => fail persistence.errors.store_sql_error("EventSink.loadProjections:query".clone(), e, db.last_constraint_kind(), .None),
+    }
+    let memory = orchestration_v2.projection_store.MemoryProjectionStore.new()
+    for i in 0..rows.len() {
+        let tid = persistence.db_util.row_text(rows, i, 0u64) ?? ""
+        match orchestration_v2.sql_projection_store.load_projection(mut db, tid.clone())? {
+            .Some(p) => memory.projections.push(p),
+            .None => (),
+        }
+    }
+    memory
+}
+
+fn apply_projection_event(mut db: bsqlite.Database, event: std.json.Value, op: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_projection_store.apply_event(mut db, event.clone())?
+    let event_type = orchestration_v2.support.get_str(event.clone(), "type".clone()) ?? ""
+    if event_type == "turn-item.updated" {
+        let payload = match orchestration_v2.support.get(event.clone(), "payload".clone()) {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let thread_id = orchestration_v2.support.get_str(event.clone(), "threadId".clone()) ?? ""
+        let item_id = orchestration_v2.support.get_str(payload.clone(), "id".clone()) ?? ""
+        let ordinal = orchestration_v2.support.get_i64(payload, "ordinal".clone()) ?? 0i64
+        let params: Vec<bsqlite.OwnedVal> = [
+            persistence.db_util.text(thread_id.clone()),
+            persistence.db_util.text(item_id.clone()),
+            persistence.db_util.int(ordinal),
+        ]
+        let outcome: Result<i64, bsqlite.Error> = try {
+            .Ok(db.exec_params("INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?, ?, ?) ON CONFLICT(thread_id, turn_item_id) DO UPDATE SET ordinal = excluded.ordinal", params.view_of())?)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(_) => (),
+            .Err(e) => fail persistence.errors.store_sql_error(op.clone(), e, db.last_constraint_kind(), .None),
+        }
+    }
+}
+
+fn native_thread_owned(memory: orchestration_v2.projection_store.MemoryProjectionStore, imported: std.json.Value) -> bool {
+    let ref_value = match orchestration_v2.support.get(imported.clone(), "nativeThreadRef".clone()) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if orchestration_v2.support.is_null(ref_value.clone()) { return false }
+    let native_id = orchestration_v2.support.get_str(ref_value.clone(), "nativeId".clone()) ?? ""
+    let app_thread_id = orchestration_v2.support.get_str(imported.clone(), "appThreadId".clone()) ?? ""
+    let driver = orchestration_v2.support.get_str(imported.clone(), "driver".clone()) ?? ""
+    let instance = orchestration_v2.support.get_str(imported.clone(), "providerInstanceId".clone()) ?? ""
+    for i in 0..memory.projections.len() {
+        let pts = orchestration_v2.support.get_list(memory.projections[i].clone(), "providerThreads".clone())
+        for j in 0..pts.len() {
+            let pt = pts[j].clone()
+            let pt_driver = orchestration_v2.support.get_str(pt.clone(), "driver".clone()) ?? ""
+            let pt_instance = orchestration_v2.support.get_str(pt.clone(), "providerInstanceId".clone()) ?? ""
+            let pt_thread = orchestration_v2.support.get_str(pt.clone(), "threadId".clone()) ?? ""
+            let pt_ref = match orchestration_v2.support.get(pt.clone(), "nativeThreadRef".clone()) {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let pt_native = orchestration_v2.support.get_str(pt_ref, "nativeId".clone()) ?? ""
+            if pt_driver == driver && pt_instance == instance && pt_thread != app_thread_id && pt_native == native_id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn write_handle(mut handle: SqlEventSinkHandle, input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.event_sink.EventSinkError } {
+    if !input.only_if { return [] }
+    orchestration_v2.event_sink.validate_effects(input.effects.clone())?
+    if input.events.len() == 0u64 { return [] }
+    let memory_result: Result<orchestration_v2.projection_store.MemoryProjectionStore, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_sink.load_memory_projections(mut handle.db)?)
+    } catch { e => .Err(e) }
+    let memory = match memory_result {
+        .Ok(m) => m,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("write", e),
+    }
+    match input.unless_native_thread_owned.clone() {
+        .Some(imported) => if orchestration_v2.sql_event_sink.native_thread_owned(memory.clone(), imported.clone()) { return [] },
+        .None => (),
+    }
+    let events = if input.update_delegated_completion_only {
+        orchestration_v2.event_sink.update_delegated_completion_only(memory.clone(), input.events.clone(), Option.None)
+    } else { input.events.clone() }
+    let guarded = if input.guard_pending_request_cancellations {
+        orchestration_v2.event_sink.guard_request_cancellations(memory.clone(), events.clone())
+    } else { events.clone() }
+    let normalized = orchestration_v2.event_sink.normalize_events(memory.clone(), guarded.clone(), input.keep_stored_context_usage)
+    let saved_state = handle.state.clone()
+    match (try orchestration_v2.sql_event_sink.tx_begin(mut handle.db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("write", e),
+    }
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+        let appended = persistence.orchestration_event_store.append_agent_events(mut handle.db, mut handle.state, input.command_id.clone(), normalized.clone())?
+        let stored = orchestration_v2.sql_support.stored_events_from_json(appended)
+        let at = orchestration_v2.sql_event_sink.now_ms()
+        orchestration_v2.sql_effect_outbox.enqueue(mut handle.db, input.effects.clone(), at)?
+        for i in 0..stored.len() {
+            orchestration_v2.sql_event_sink.apply_projection_event(mut handle.db, stored[i].event.clone(), "EventSink.write:project".clone())?
+        }
+        if stored.len() > 0u64 {
+            orchestration_v2.sql_projection_store.finish_progress(mut handle.db, Option.Some(stored[stored.len() - 1u64].sequence), at)?
+        }
+        .Ok(stored)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(stored) => {
+            match (try persistence.db_util.commit(mut handle.db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    let se = persistence.errors.store_sql_error("EventSink.write:commit".clone(), e, handle.db.last_constraint_kind(), .None)
+                    persistence.db_util.rollback_quietly(mut handle.db)
+                    handle.state = saved_state
+                    fail orchestration_v2.sql_event_sink.store_err("write", se)
+                },
+            }
+            stored
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut handle.db)
+            handle.state = saved_state
+            fail orchestration_v2.sql_event_sink.store_err("write", e)
+        },
+    }
+}
+
+fn receipt_by_command(mut db: bsqlite.Database, command_id: str) -> Result<Option<orchestration_v2.command_receipt_store.CommandReceipt>, persistence.errors.StoreError> needs { std.sys.Fs } {
+    let result: Result<Option<orchestration_v2.command_receipt_store.CommandReceipt>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, command_id.clone())?)
+    } catch { e => .Err(e) }
+    result
+}
+
+fn commit_command_handle(mut handle: SqlEventSinkHandle, input: orchestration_v2.event_sink.CommandInput) -> orchestration_v2.event_sink.CommandResult needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.event_sink.EventSinkError } {
+    orchestration_v2.event_sink.validate_effects(input.effects.clone())?
+    let existing_result: Result<Option<orchestration_v2.command_receipt_store.CommandReceipt>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_sink.receipt_by_command(mut handle.db, input.command_id.clone())?)
+    } catch { e => .Err(e) }
+    match existing_result {
+        .Ok(existing) => match existing {
+            .Some(receipt) => {
+                let stored_result: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+                    .Ok(orchestration_v2.sql_event_store.read_by_command_id(mut handle.db, input.command_id.clone())?)
+                } catch { e => .Err(e) }
+                match stored_result {
+                    .Ok(stored) => return orchestration_v2.event_sink.CommandResult { receipt: receipt, stored_events: stored, committed: false, cancelled_effect_ids: [] },
+                    .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+                }
+            },
+            .None => (),
+        },
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+    }
+    let project_result: Result<Option<orchestration_v2.command_receipt_store.ProjectCommandReceipt>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut handle.db, input.command_id.clone())?)
+    } catch { e => .Err(e) }
+    match project_result {
+        .Ok(Some(_)) => fail orchestration_v2.sql_event_sink.sink_err("commit", "Command ${input.command_id} was already used by a project command.".clone()),
+        .Ok(None) => (),
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+    }
+    let memory_result: Result<orchestration_v2.projection_store.MemoryProjectionStore, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_sink.load_memory_projections(mut handle.db)?)
+    } catch { e => .Err(e) }
+    let memory = match memory_result {
+        .Ok(m) => m,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+    }
+    if input.command_type == "thread.fork" || input.command_type == "thread.merge_back" {
+        for i in 0..input.events.len() {
+            let event = input.events[i].clone()
+            let event_type = orchestration_v2.support.get_str(event.clone(), "type".clone()) ?? ""
+            let payload = match orchestration_v2.support.get(event.clone(), "payload".clone()) {
+                .Some(v) => v,
+                .None => std.json.Value.Null,
+            }
+            let mut_source_id = "".clone()
+            let mut_fork_run_id: Option<str> = Option.None
+            if input.command_type == "thread.fork" {
+                if event_type == "thread.created" {
+                    let forked = match orchestration_v2.support.get(payload.clone(), "forkedFrom".clone()) {
+                        .Some(v) => v,
+                        .None => std.json.Value.Null,
+                    }
+                    if (orchestration_v2.support.get_str(forked.clone(), "type".clone()) ?? "") == "run" {
+                        mut_source_id = orchestration_v2.support.get_str(forked.clone(), "threadId".clone()) ?? ""
+                        mut_fork_run_id = orchestration_v2.support.get_str(forked, "runId".clone())
+                    }
+                }
+            } else {
+                if event_type == "context-transfer.created" {
+                    if (orchestration_v2.support.get_str(payload.clone(), "type".clone()) ?? "") == "merge_back" {
+                        mut_source_id = orchestration_v2.support.get_str(payload, "sourceThreadId".clone()) ?? ""
+                    }
+                }
+            }
+            if mut_source_id == "" { continue }
+            let mut_source_live = false
+            match orchestration_v2.sql_projection_store.find_thread(mut handle.db, mut_source_id.clone()) {
+                .Some(thread) => {
+                    let deleted = match orchestration_v2.support.get(thread, "deletedAt".clone()) {
+                        .Some(v) => !orchestration_v2.support.is_null(v),
+                        .None => false,
+                    }
+                    mut_source_live = !deleted
+                },
+                .None => (),
+            }
+            let mut_shown = false
+            if !mut_source_live {
+                match mut_fork_run_id.clone() {
+                    .Some(run_id) => mut_shown = orchestration_v2.sql_projection_store.is_run_shown_by_live_fork(mut handle.db, mut_source_id.clone(), run_id.clone()),
+                    .None => (),
+                }
+            }
+            if !mut_source_live && !mut_shown {
+                let seq_result: Result<u64, persistence.errors.StoreError> = try {
+                    .Ok(orchestration_v2.sql_event_store.latest_sequence(mut handle.db, Option.Some(input.thread_id.clone()))?)
+                } catch { e => .Err(e) }
+                let sequence = match seq_result {
+                    .Ok(v) => v,
+                    .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+                }
+                let error_text = if input.command_type == "thread.fork" {
+                    "Cannot fork a missing or deleted thread.".clone()
+                } else {
+                    "Cannot merge back from a missing or deleted thread.".clone()
+                }
+                let receipt = orchestration_v2.command_receipt_store.CommandReceipt {
+                    command_id: input.command_id.clone(),
+                    thread_id: input.thread_id.clone(),
+                    command_type: input.command_type.clone(),
+                    accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+                    result_sequence: sequence,
+                    status: "rejected".clone(),
+                    error: Option.Some(error_text),
+                }
+                let upsert_result: Result<(), persistence.errors.StoreError> = try {
+                    orchestration_v2.sql_command_receipt_store.upsert_thread(mut handle.db, receipt.clone())?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match upsert_result {
+                    .Ok(_) => (),
+                    .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+                }
+                return orchestration_v2.event_sink.CommandResult { receipt: receipt, stored_events: [], committed: false, cancelled_effect_ids: [] }
+            }
+        }
+    }
+    let events = if input.command_type == "thread.background-work.settle" {
+        let out: Vec<std.json.Value> = []
+        for i in 0..input.events.len() {
+            out.push(orchestration_v2.event_sink.keep_stored_goal(memory.clone(), input.events[i].clone()))
+        }
+        out
+    } else { input.events.clone() }
+    let events = orchestration_v2.event_sink.update_delegated_completion_only(memory.clone(), events.clone(), input.update_delegated_completion_only_run_id.clone())
+    let normalized = orchestration_v2.event_sink.normalize_events(memory.clone(), events.clone(), false)
+    if normalized.len() == 0u64 && input.effects.len() == 0u64 {
+        fail orchestration_v2.sql_event_sink.sink_err("commit", "Command ${input.command_id} produced no orchestration events.".clone())
+    }
+    let saved_state = handle.state.clone()
+    match (try orchestration_v2.sql_event_sink.tx_begin(mut handle.db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit", e),
+    }
+    let outcome: Result<orchestration_v2.event_sink.CommandResult, persistence.errors.StoreError> = try {
+        let appended = persistence.orchestration_event_store.append_agent_events(mut handle.db, mut handle.state, Option.Some(input.command_id.clone()), normalized.clone())?
+        let stored = orchestration_v2.sql_support.stored_events_from_json(appended)
+        let at = orchestration_v2.sql_event_sink.now_ms()
+        let mut_sequence: Option<u64> = if stored.len() > 0u64 { Option.Some(stored[stored.len() - 1u64].sequence) } else { Option.None }
+        let sequence: u64 = match mut_sequence {
+            .Some(v) => v,
+            .None => orchestration_v2.sql_event_store.latest_sequence(mut handle.db, Option.Some(input.thread_id.clone()))?,
+        }
+        let receipt = orchestration_v2.command_receipt_store.CommandReceipt {
+            command_id: input.command_id.clone(),
+            thread_id: input.thread_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+            result_sequence: sequence,
+            status: "accepted".clone(),
+            error: Option.None,
+        }
+        let mut_cancelled: Vec<str> = []
+        match input.cancel_unsettled_effect_types.clone() {
+            .Some(types) => {
+                mut_cancelled = orchestration_v2.sql_effect_outbox.cancel_unsettled(mut handle.db, input.thread_id.clone(), [], types.clone(), input.cancel_reason.clone(), at)?
+                orchestration_v2.sql_effect_outbox.enqueue(mut handle.db, input.effects.clone(), at)?
+            },
+            .None => {
+                orchestration_v2.sql_effect_outbox.enqueue(mut handle.db, input.effects.clone(), at)?
+            },
+        }
+        orchestration_v2.sql_command_receipt_store.upsert_thread(mut handle.db, receipt.clone())?
+        for i in 0..stored.len() {
+            orchestration_v2.sql_event_sink.apply_projection_event(mut handle.db, stored[i].event.clone(), "EventSink.commit:project".clone())?
+        }
+        if stored.len() > 0u64 {
+            orchestration_v2.sql_projection_store.finish_progress(mut handle.db, Option.Some(stored[stored.len() - 1u64].sequence), at)?
+        }
+        .Ok(orchestration_v2.event_sink.CommandResult { receipt: receipt, stored_events: stored, committed: true, cancelled_effect_ids: mut_cancelled })
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(result) => {
+            match (try persistence.db_util.commit(mut handle.db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    let se = persistence.errors.store_sql_error("EventSink.commit:commit".clone(), e, handle.db.last_constraint_kind(), .None)
+                    persistence.db_util.rollback_quietly(mut handle.db)
+                    handle.state = saved_state
+                    fail orchestration_v2.sql_event_sink.store_err("commit", se)
+                },
+            }
+            result
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut handle.db)
+            handle.state = saved_state
+            fail orchestration_v2.sql_event_sink.store_err("commit", e)
+        },
+    }
+}
+
+fn commit_rejected_command_handle(mut handle: SqlEventSinkHandle, input: orchestration_v2.event_sink.RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let seq_result: Result<u64, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.latest_sequence(mut handle.db, Option.Some(input.thread_id.clone()))?)
+    } catch { e => .Err(e) }
+    let sequence = match seq_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_rejected", e),
+    }
+    let receipt = orchestration_v2.command_receipt_store.CommandReceipt {
+        command_id: input.command_id.clone(),
+        thread_id: input.thread_id.clone(),
+        command_type: input.command_type.clone(),
+        accepted_at: orchestration_v2.support.parse_iso(input.rejected_at.clone()) ?? 0i64,
+        result_sequence: sequence,
+        status: "rejected".clone(),
+        error: Option.Some(input.error.clone()),
+    }
+    let inserted_result: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_command_receipt_store.insert_if_absent_thread(mut handle.db, receipt.clone())?)
+    } catch { e => .Err(e) }
+    let inserted = match inserted_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_rejected", e),
+    }
+    if inserted { return receipt }
+    let existing_result: Result<Option<orchestration_v2.command_receipt_store.CommandReceipt>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_sink.receipt_by_command(mut handle.db, input.command_id.clone())?)
+    } catch { e => .Err(e) }
+    match existing_result {
+        .Ok(existing) => match existing {
+            .Some(r) => r,
+            .None => receipt,
+        },
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_rejected", e),
+    }
+}
+
+fn commit_project_command_handle(mut handle: SqlEventSinkHandle, input: orchestration_v2.event_sink.ProjectCommandInput) -> orchestration_v2.event_sink.ProjectCommandResult needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let reserved = orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+        command_id: input.command_id.clone(),
+        project_id: input.project_id.clone(),
+        command_type: input.command_type.clone(),
+        accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+        result_sequence: 0u64,
+        status: "accepted".clone(),
+        error: Option.None,
+    }
+    let inserted_result: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_command_receipt_store.insert_if_absent_project(mut handle.db, reserved.clone())?)
+    } catch { e => .Err(e) }
+    let inserted = match inserted_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_project", e),
+    }
+    if !inserted {
+        let existing_result: Result<Option<orchestration_v2.command_receipt_store.ProjectCommandReceipt>, persistence.errors.StoreError> = try {
+            .Ok(orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut handle.db, input.command_id.clone())?)
+        } catch { e => .Err(e) }
+        match existing_result {
+            .Ok(existing) => match existing {
+                .Some(r) => return orchestration_v2.event_sink.ProjectCommandResult { receipt: r, committed: false },
+                .None => fail orchestration_v2.sql_event_sink.sink_err("commit", "Command ${input.command_id} was already used by a thread command.".clone()),
+            },
+            .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_project", e),
+        }
+    }
+    match (try orchestration_v2.sql_event_sink.tx_begin(mut handle.db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_project", e),
+    }
+    let outcome: Result<orchestration_v2.event_sink.ProjectCommandResult, persistence.errors.StoreError> = try {
+        let stored = persistence.orchestration_event_store.append_project_event(mut handle.db, input.event.clone())?
+        let project_event = orchestration_v2.sql_support.project_stored_from_json(stored)
+        let receipt = orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+            command_id: input.command_id.clone(),
+            project_id: input.project_id.clone(),
+            command_type: input.command_type.clone(),
+            accepted_at: orchestration_v2.support.parse_iso(input.accepted_at.clone()) ?? 0i64,
+            result_sequence: project_event.sequence,
+            status: "accepted".clone(),
+            error: Option.None,
+        }
+        orchestration_v2.sql_command_receipt_store.upsert_project(mut handle.db, receipt.clone())?
+        .Ok(orchestration_v2.event_sink.ProjectCommandResult { receipt: receipt, committed: true })
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(result) => {
+            match (try persistence.db_util.commit(mut handle.db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    let se = persistence.errors.store_sql_error("EventSink.commit_project:commit".clone(), e, handle.db.last_constraint_kind(), .None)
+                    persistence.db_util.rollback_quietly(mut handle.db)
+                    fail orchestration_v2.sql_event_sink.store_err("commit_project", se)
+                },
+            }
+            result
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut handle.db)
+            fail orchestration_v2.sql_event_sink.store_err("commit_project", e)
+        },
+    }
+}
+
+fn commit_rejected_project_command_handle(mut handle: SqlEventSinkHandle, input: orchestration_v2.event_sink.RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let seq_result: Result<u64, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.latest_application_sequence(mut handle.db)?)
+    } catch { e => .Err(e) }
+    let sequence = match seq_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_rejected_project", e),
+    }
+    let receipt = orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+        command_id: input.command_id.clone(),
+        project_id: input.project_id.clone(),
+        command_type: input.command_type.clone(),
+        accepted_at: orchestration_v2.support.parse_iso(input.rejected_at.clone()) ?? 0i64,
+        result_sequence: sequence,
+        status: "rejected".clone(),
+        error: Option.Some(input.error.clone()),
+    }
+    let inserted_result: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_command_receipt_store.insert_if_absent_project(mut handle.db, receipt.clone())?)
+    } catch { e => .Err(e) }
+    let inserted = match inserted_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_rejected_project", e),
+    }
+    if inserted { return receipt }
+    let existing_result: Result<Option<orchestration_v2.command_receipt_store.ProjectCommandReceipt>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut handle.db, input.command_id.clone())?)
+    } catch { e => .Err(e) }
+    match existing_result {
+        .Ok(existing) => match existing {
+            .Some(r) => r,
+            .None => fail orchestration_v2.sql_event_sink.sink_err("commit", "Command ${input.command_id} was already used by a thread command.".clone()),
+        },
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("commit_rejected_project", e),
+    }
+}
+
+fn stream_handle(mut handle: SqlEventSinkHandle, input: orchestration_v2.event_sink.StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let read_result: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.read(mut handle.db, input.after_sequence, input.through_sequence.clone(), input.thread_id.clone(), input.event_type.clone(), Option.None)?)
+    } catch { e => .Err(e) }
+    let stored = match read_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("stream", e),
+    }
+    let out: Vec<orchestration_v2.event_store.StoredEvent> = []
+    for i in 0..stored.len() {
+        let item = stored[i].clone()
+        let t = orchestration_v2.event_store.stored_event_type(item.clone())
+        let mut_keep = true
+        match input.reactor.clone() {
+            .Some(reactor) => {
+                if t == "message.updated" || t == "node.updated" { mut_keep = false }
+                if reactor == "lifecycle" && t == "turn-item.updated" { mut_keep = false }
+            },
+            .None => (),
+        }
+        if mut_keep { out.push(item) }
+    }
+    out
+}
+
+fn latest_sequence_handle(mut handle: SqlEventSinkHandle, thread_id: Option<str>) -> u64 needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let seq_result: Result<u64, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.latest_sequence(mut handle.db, thread_id.clone())?)
+    } catch { e => .Err(e) }
+    match seq_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("latest_sequence", e),
+    }
+}
+
+fn read_by_command_handle(mut handle: SqlEventSinkHandle, command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let read_result: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.read_by_command_id(mut handle.db, command_id.clone())?)
+    } catch { e => .Err(e) }
+    match read_result {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_event_sink.store_err("read_by_command", e),
+    }
+}
+
+pub service SqlEventSinkV2 {
+    fn write(input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError }
+    fn write_with_effects(input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError }
+    fn commit_command(input: orchestration_v2.event_sink.CommandInput) -> orchestration_v2.event_sink.CommandResult fails { orchestration_v2.event_sink.EventSinkError }
+    fn commit_rejected_command(input: orchestration_v2.event_sink.RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt fails { orchestration_v2.event_sink.EventSinkError }
+    fn commit_project_command(input: orchestration_v2.event_sink.ProjectCommandInput) -> orchestration_v2.event_sink.ProjectCommandResult fails { orchestration_v2.event_sink.EventSinkError }
+    fn commit_rejected_project_command(input: orchestration_v2.event_sink.RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt fails { orchestration_v2.event_sink.EventSinkError }
+    fn stream(input: orchestration_v2.event_sink.StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError }
+    fn latest_sequence(thread_id: Option<str>) -> u64 fails { orchestration_v2.event_sink.EventSinkError }
+    fn read_by_command_id(command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError }
+}
+
+fn svc_write(store: view std.sync.Mutex<SqlEventSinkHandle>, input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, orchestration_v2.event_sink.EventSinkError> = try {
+        let stored = store.with(|mut handle: SqlEventSinkHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+            orchestration_v2.sql_event_sink.write_handle(mut handle, input.clone())?
+        })
+        .Ok(stored)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_commit_command(store: view std.sync.Mutex<SqlEventSinkHandle>, input: orchestration_v2.event_sink.CommandInput) -> orchestration_v2.event_sink.CommandResult needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<orchestration_v2.event_sink.CommandResult, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> orchestration_v2.event_sink.CommandResult {
+            orchestration_v2.sql_event_sink.commit_command_handle(mut handle, input.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_commit_rejected_command(store: view std.sync.Mutex<SqlEventSinkHandle>, input: orchestration_v2.event_sink.RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<orchestration_v2.command_receipt_store.CommandReceipt, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> orchestration_v2.command_receipt_store.CommandReceipt {
+            orchestration_v2.sql_event_sink.commit_rejected_command_handle(mut handle, input.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_commit_project_command(store: view std.sync.Mutex<SqlEventSinkHandle>, input: orchestration_v2.event_sink.ProjectCommandInput) -> orchestration_v2.event_sink.ProjectCommandResult needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<orchestration_v2.event_sink.ProjectCommandResult, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> orchestration_v2.event_sink.ProjectCommandResult {
+            orchestration_v2.sql_event_sink.commit_project_command_handle(mut handle, input.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_commit_rejected_project_command(store: view std.sync.Mutex<SqlEventSinkHandle>, input: orchestration_v2.event_sink.RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<orchestration_v2.command_receipt_store.ProjectCommandReceipt, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+            orchestration_v2.sql_event_sink.commit_rejected_project_command_handle(mut handle, input.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_stream(store: view std.sync.Mutex<SqlEventSinkHandle>, input: orchestration_v2.event_sink.StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+            orchestration_v2.sql_event_sink.stream_handle(mut handle, input.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_latest_sequence(store: view std.sync.Mutex<SqlEventSinkHandle>, thread_id: Option<str>) -> u64 needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<u64, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> u64 {
+            orchestration_v2.sql_event_sink.latest_sequence_handle(mut handle, thread_id.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_read_by_command_id(store: view std.sync.Mutex<SqlEventSinkHandle>, command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { orchestration_v2.event_sink.EventSinkError } {
+    let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, orchestration_v2.event_sink.EventSinkError> = try {
+        let result = store.with(|mut handle: SqlEventSinkHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+            orchestration_v2.sql_event_sink.read_by_command_handle(mut handle, command_id.clone())?
+        })
+        .Ok(result)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub layer SqlEventSinkV2Memory: SqlEventSinkV2 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlEventSinkHandle> = orchestration_v2.sql_event_sink.open_memory_handle()?
+    defer orchestration_v2.sql_event_sink.close_handle(move store)
+    fn write(input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_write(store, input.clone())?
+    }
+    fn write_with_effects(input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_write(store, input.clone())?
+    }
+    fn commit_command(input: orchestration_v2.event_sink.CommandInput) -> orchestration_v2.event_sink.CommandResult fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_command(store, input.clone())?
+    }
+    fn commit_rejected_command(input: orchestration_v2.event_sink.RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_rejected_command(store, input.clone())?
+    }
+    fn commit_project_command(input: orchestration_v2.event_sink.ProjectCommandInput) -> orchestration_v2.event_sink.ProjectCommandResult fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_project_command(store, input.clone())?
+    }
+    fn commit_rejected_project_command(input: orchestration_v2.event_sink.RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_rejected_project_command(store, input.clone())?
+    }
+    fn stream(input: orchestration_v2.event_sink.StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_stream(store, input.clone())?
+    }
+    fn latest_sequence(thread_id: Option<str>) -> u64 fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_latest_sequence(store, thread_id.clone())?
+    }
+    fn read_by_command_id(command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_read_by_command_id(store, command_id.clone())?
+    }
+}
+
+pub layer SqlEventSinkV2Live(path: str): SqlEventSinkV2 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlEventSinkHandle> = orchestration_v2.sql_event_sink.open_path_handle(path)?
+    defer orchestration_v2.sql_event_sink.close_handle(move store)
+    fn write(input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_write(store, input.clone())?
+    }
+    fn write_with_effects(input: orchestration_v2.event_sink.WriteInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_write(store, input.clone())?
+    }
+    fn commit_command(input: orchestration_v2.event_sink.CommandInput) -> orchestration_v2.event_sink.CommandResult fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_command(store, input.clone())?
+    }
+    fn commit_rejected_command(input: orchestration_v2.event_sink.RejectedCommandInput) -> orchestration_v2.command_receipt_store.CommandReceipt fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_rejected_command(store, input.clone())?
+    }
+    fn commit_project_command(input: orchestration_v2.event_sink.ProjectCommandInput) -> orchestration_v2.event_sink.ProjectCommandResult fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_project_command(store, input.clone())?
+    }
+    fn commit_rejected_project_command(input: orchestration_v2.event_sink.RejectedProjectCommandInput) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_commit_rejected_project_command(store, input.clone())?
+    }
+    fn stream(input: orchestration_v2.event_sink.StreamInput) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_stream(store, input.clone())?
+    }
+    fn latest_sequence(thread_id: Option<str>) -> u64 fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_latest_sequence(store, thread_id.clone())?
+    }
+    fn read_by_command_id(command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_sink.EventSinkError } {
+        orchestration_v2.sql_event_sink.svc_read_by_command_id(store, command_id.clone())?
+    }
+}

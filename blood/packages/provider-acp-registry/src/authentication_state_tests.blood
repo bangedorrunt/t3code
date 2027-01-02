@@ -1,0 +1,146 @@
+namespace provider_acp_registry.authentication_state_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(move items.clone()) }
+
+fn settings_with(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("source", s("registry".clone()))
+    o.append("enabled", provider_acp.support.bool_val(true))
+    o.append("agentId", s("devin".clone()))
+    o.append("commandPath", s("".clone()))
+    o.append("commandArgs", arr([]))
+    o.append("authMethodId", s("".clone()))
+    o.append("distribution", s("auto".clone()))
+    o.append("customModels", arr([]))
+    for i in 0..pairs.len() { o.set(pairs[i].0.clone(), pairs[i].1.clone()) }
+    o.to_value()
+}
+
+fn env_var(name: str, value: str) -> std.json.Value {
+    obj([
+        ("name", s(name)),
+        ("value", s(value)),
+        ("sensitive", provider_acp.support.bool_val(true)),
+    ])
+}
+
+fn prep_dir(root: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(root.clone()) ?? ()
+    std.sys.Fs.make_dir_all(root.clone()) ?? ()
+}
+
+fn cleanup_dir(root: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(root.clone()) ?? ()
+}
+
+test "restores explicit sign-in across driver recreation and server restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = "/tmp/tcod34-acp-registry-auth-restore".clone()
+        prep_dir(root.clone())
+        defer cleanup_dir(root.clone())
+        let settings = settings_with([("agentId", s("devin".clone()))])
+        let first = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), settings.clone(), [], [("HOME".clone(), "/home/test".clone())],
+        )
+        std.test.assert_msg(!first.get(), "initially signed out")
+        first.set(true)
+        std.test.assert_msg(first.get(), "signed in")
+        let recreated_settings = settings_with([
+            ("agentId", s("devin".clone())),
+            ("customModels", arr([s("new-model".clone())])),
+        ])
+        let recreated = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), recreated_settings, [], [("HOME".clone(), "/home/test".clone())],
+        )
+        std.test.assert_msg(recreated.get(), "restored after cosmetic settings change")
+        recreated.set(false)
+        let restarted = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), settings, [], [("HOME".clone(), "/home/test".clone())],
+        )
+        std.test.assert_msg(!restarted.get(), "sign-out persisted across restart")
+    }
+}
+
+test "does not carry confirmation to a different agent, method, executable, or credential environment" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = "/tmp/tcod34-acp-registry-auth-binding".clone()
+        prep_dir(root.clone())
+        defer cleanup_dir(root.clone())
+        let base_settings = settings_with([("agentId", s("devin".clone()))])
+        let base_env: Vec<std.json.Value> = [env_var("DEVIN_TOKEN".clone(), "test-only-token".clone())]
+        let base_process: Vec<(str, str)> = [("HOME".clone(), "/home/test".clone())]
+
+        let first = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), base_settings.clone(), base_env.clone(), base_process.clone(),
+        )
+        first.set(true)
+
+        let changed_settings: Vec<std.json.Value> = [
+            settings_with([("agentId", s("other-agent".clone()))]),
+            settings_with([("agentId", s("devin".clone())), ("authMethodId", s("enterprise".clone()))]),
+            settings_with([("agentId", s("devin".clone())), ("commandPath", s("/other/devin".clone()))]),
+        ]
+        for i in 0..changed_settings.len() {
+            let changed = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+                root.clone(), "acp_devin".clone(), changed_settings[i].clone(), base_env.clone(), base_process.clone(),
+            )
+            std.test.assert_msg(!changed.get(), "changed settings invalidate confirmation ${i}")
+            let restored = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+                root.clone(), "acp_devin".clone(), base_settings.clone(), base_env.clone(), base_process.clone(),
+            )
+            std.test.assert_msg(!restored.get(), "mismatched binding persists sign-out ${i}")
+            restored.set(true)
+        }
+        let changed_env: Vec<std.json.Value> = [env_var("DEVIN_TOKEN".clone(), "different-token".clone())]
+        let env_changed = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), base_settings.clone(), changed_env, base_process.clone(),
+        )
+        std.test.assert_msg(!env_changed.get(), "credential environment change invalidates confirmation")
+        let home_changed = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), base_settings.clone(), base_env.clone(), [("HOME".clone(), "/home/other".clone())],
+        )
+        std.test.assert_msg(!home_changed.get(), "profile change invalidates confirmation")
+
+        let file_path = provider_acp_registry.authentication_state.authentication_state_file_path(root.clone(), "acp_devin".clone())
+        let contents: str = try { std.sys.Fs.read_text(file_path)? } catch { _ => "".clone() }
+        std.test.assert_msg(!provider_acp.support.contains_text(contents.clone(), "test-only-token".clone()), "token not persisted")
+        std.test.assert_msg(!provider_acp.support.contains_text(contents.clone(), "different-token".clone()), "changed token not persisted")
+
+        let local_a = settings_with([("source", s("local".clone())), ("commandArgs", arr([s("--a".clone())]))])
+        let local_b = settings_with([("source", s("local".clone())), ("commandArgs", arr([s("--b".clone())]))])
+        let local_state = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_local".clone(), local_a, [], base_process.clone(),
+        )
+        local_state.set(true)
+        let local_changed = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_local".clone(), local_b, [], base_process,
+        )
+        std.test.assert_msg(!local_changed.get(), "local command args invalidate confirmation")
+    }
+}
+
+test "ignores damaged confirmation and keeps another instance independent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = "/tmp/tcod34-acp-registry-auth-damaged".clone()
+        prep_dir(root.clone())
+        defer cleanup_dir(root.clone())
+        let settings = settings_with([("agentId", s("devin".clone()))])
+        let process: Vec<(str, str)> = [("HOME".clone(), "/home/test".clone())]
+        let first = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), settings.clone(), [], process.clone(),
+        )
+        first.set(true)
+        let other = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_other".clone(), settings.clone(), [], process.clone(),
+        )
+        std.test.assert_msg(!other.get(), "other instance stays signed out")
+        let path = provider_acp_registry.authentication_state.authentication_state_file_path(root.clone(), "acp_devin".clone())
+        std.sys.Fs.write(path, std.text.into_bytes("invalid".clone()).into_vec()) ?? ()
+        let restored = provider_acp_registry.authentication_state.make_acp_registry_authentication_state(
+            root.clone(), "acp_devin".clone(), settings, [], process,
+        )
+        std.test.assert_msg(!restored.get(), "damaged file ignored")
+    }
+}

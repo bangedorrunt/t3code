@@ -1,0 +1,386 @@
+namespace effect_acp.protocol
+
+// Pure protocol layer from packages/effect-acp/src/protocol.ts:
+// request identity, strict NDJSON framing (malformed lines fail the session), JSON-RPC 2.0
+// message decoding/encoding, Effect Cause error-envelope normalization, and the bounded raw
+// notification buffer.
+
+pub const RPC_REQUEST_ID_START: i64 = effect_acp.meta.RPC_REQUEST_ID_START
+
+pub const MAX_BUFFERED_RAW_NOTIFICATIONS: u64 = 32u64
+pub const MAX_BUFFERED_RAW_NOTIFICATION_JSON_LENGTH: u64 = 16u64 * 1024u64 * 1024u64
+
+pub struct AcpRequestContext {
+    pub request_id: str,
+    pub method: str,
+}
+
+pub fn acp_request_identity(id: effect_acp.errors.AcpRequestId) -> str {
+    let prefix: str = "$$t3:jsonrpc:"
+    match id {
+        .Num { value } => "${prefix}number:${value}",
+        .Str { value } => {
+            if std.text.starts_with(value.clone(), prefix.clone()) {
+                "${prefix}string:${value}"
+            } else {
+                value.clone()
+            }
+        },
+    }
+}
+
+pub fn is_effect_rpc_request_id(id: effect_acp.errors.AcpRequestId) -> bool {
+    match id {
+        .Num { value } => value >= -9_007_199_254_740_991i64 && value <= 9_007_199_254_740_991i64,
+        .Str { .. } => false,
+    }
+}
+
+/// Message decoded from one JSON-RPC line (or one member of a batch line).
+pub enum WireMessage {
+    Request { id: effect_acp.errors.AcpRequestId, method: str, params: std.json.Value },
+    Notification { method: str, params: std.json.Value },
+    ResponseSuccess { id: effect_acp.errors.AcpRequestId, result: std.json.Value },
+    ResponseError { id: effect_acp.errors.AcpRequestId, error: effect_acp.errors.AcpRequestError },
+}
+
+pub struct DecodedWireMessage {
+    pub message: WireMessage,
+    pub line_length: u64,
+}
+
+priv fn parse_failure(operation: str) -> effect_acp.errors.AcpProtocolParseError {
+    effect_acp.errors.AcpProtocolParseError {
+        operation: operation.clone(),
+        method: Option.None,
+        request_id: Option.None,
+        issue_count: Option.None,
+        issue_kinds: [],
+        maximum_path_depth: Option.None,
+        issue_summary: Option.None,
+        has_cause: true,
+    }
+}
+
+priv fn error_from_parts(code: i64, message: str, data: Option<std.json.Value>) -> effect_acp.errors.AcpRequestError {
+    effect_acp.errors.AcpRequestError {
+        code: code,
+        error_message: message.clone(),
+        data: data.clone(),
+        method: Option.None,
+        request_id: Option.None,
+        operation: Option.None,
+        issue_count: Option.None,
+        issue_kinds: [],
+        maximum_path_depth: Option.None,
+        has_cause: false,
+    }
+}
+
+priv fn is_interrupt_reason(reason: std.json.Value) -> bool {
+    contracts.json_value.get_str(reason, "_tag") == Option.Some("Interrupt".clone())
+}
+
+priv fn protocol_error_from_reason(reason: std.json.Value) -> Option<effect_acp.errors.AcpRequestError> {
+    if contracts.json_value.get_str(reason.clone(), "_tag") != Option.Some("Fail".clone()) { return Option.None }
+    match contracts.json_value.get(reason, "error") {
+        .Some(err) => match effect_acp.errors.protocol_error_of_json(err) {
+            .Some((code, message, data)) => .Some(error_from_parts(code, message, data)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Standard JSON-RPC error object for a Cause envelope, matching normalizeOutgoingFrame.
+pub fn error_of_cause_envelope(cause: std.json.Value) -> Option<std.json.Value> {
+    if !contracts.json_value.is_object(cause.clone()) { return Option.None }
+    let data_value: std.json.Value = contracts.json_value.get(cause.clone(), "data") ?? std.json.Value.Null
+    let reasons: Vec<std.json.Value> = []
+    match contracts.json_value.list_items(data_value) {
+        .Some(items) => {
+            for item in items {
+                if !is_interrupt_reason(item.clone()) { reasons.push(item.clone()) }
+            }
+        },
+        .None => return Option.None,
+    }
+    let err: effect_acp.errors.AcpRequestError = if reasons.len() == 1u64 {
+        match protocol_error_from_reason(reasons[0].clone()) {
+            .Some(e) => e,
+            .None => effect_acp.errors.internal_error("Internal error".clone(), Option.None),
+        }
+    } else {
+        effect_acp.errors.internal_error("Internal error".clone(), Option.None)
+    }
+    .Some(err.to_protocol_error())
+}
+
+/// Decodes a JSON-RPC error object, handling Effect's Cause envelope and standard errors.
+pub fn decode_error_envelope(err: std.json.Value) -> Option<effect_acp.errors.AcpRequestError> {
+    if !contracts.json_value.is_object(err.clone()) { return Option.None }
+    match contracts.json_value.get_str(err.clone(), "_tag") {
+        .Some("Cause") => match error_of_cause_envelope(err) {
+            .Some(protocol_error) => match effect_acp.errors.protocol_error_of_json(protocol_error) {
+                .Some((code, message, data)) => .Some(error_from_parts(code, message, data)),
+                .None => Option.None,
+            },
+            .None => .Some(error_from_parts(-32603i64, "Internal error".clone(), Option.None)),
+        },
+        .Some("Fail") => match contracts.json_value.get(err, "error") {
+            .Some(inner) => match effect_acp.errors.protocol_error_of_json(inner) {
+                .Some((code, message, data)) => .Some(error_from_parts(code, message, data)),
+                .None => Option.None,
+            },
+            .None => Option.None,
+        },
+        _ => match effect_acp.errors.protocol_error_of_json(err) {
+            .Some((code, message, data)) => .Some(error_from_parts(code, message, data)),
+            .None => Option.None,
+        },
+    }
+}
+
+priv fn decode_message(v: std.json.Value, line_length: u64) -> DecodedWireMessage fails { effect_acp.errors.AcpProtocolParseError } {
+    if !contracts.json_value.is_object(v.clone()) { fail parse_failure("decode-wire-message") }
+    let method_value: Option<std.json.Value> = contracts.json_value.get(v.clone(), "method")
+    match method_value {
+        .Some(mv) => match mv {
+            .Str { value: method } => {
+                let params: std.json.Value = contracts.json_value.get(v.clone(), "params") ?? std.json.Value.Null
+                let id_value: std.json.Value = contracts.json_value.get(v.clone(), "id") ?? std.json.Value.Null
+                if contracts.json_value.is_null(id_value.clone()) {
+                    return DecodedWireMessage { message: WireMessage.Notification { method: method, params: params }, line_length: line_length }
+                }
+                match id_value.clone() {
+                    .Str { value } => {
+                        if value.len == 0u64 {
+                            return DecodedWireMessage { message: WireMessage.Notification { method: method, params: params }, line_length: line_length }
+                        }
+                    },
+                    _ => (),
+                }
+                match effect_acp.errors.request_id_of_json(id_value) {
+                    .Some(id) => DecodedWireMessage { message: WireMessage.Request { id: id, method: method, params: params }, line_length: line_length },
+                    .None => fail parse_failure("decode-wire-message"),
+                }
+            },
+            _ => fail parse_failure("decode-wire-message"),
+        },
+        .None => {
+            let id_value: Option<std.json.Value> = contracts.json_value.get(v.clone(), "id")
+            let id: effect_acp.errors.AcpRequestId = match id_value {
+                .Some(iv) => match effect_acp.errors.request_id_of_json(iv) {
+                    .Some(id) => id,
+                    .None => fail parse_failure("decode-wire-message"),
+                },
+                .None => fail parse_failure("decode-wire-message"),
+            }
+            match contracts.json_value.get(v.clone(), "error") {
+                .Some(err) => match decode_error_envelope(err) {
+                    .Some(request_error) => DecodedWireMessage { message: WireMessage.ResponseError { id: id, error: request_error }, line_length: line_length },
+                    .None => fail parse_failure("decode-wire-message"),
+                },
+                .None => match contracts.json_value.get(v, "result") {
+                    .Some(result) => DecodedWireMessage { message: WireMessage.ResponseSuccess { id: id, result: result }, line_length: line_length },
+                    .None => fail parse_failure("decode-wire-message"),
+                },
+            }
+        },
+    }
+}
+
+/// Decodes one nonblank NDJSON line (single message or JSON-RPC batch) strictly.
+pub fn decode_line(line: str) -> Vec<DecodedWireMessage> fails { effect_acp.errors.AcpProtocolParseError } {
+    let line_length: u64 = contracts.schema_runtime.utf16_len(line.clone())
+    let doc: std.json.Value = try { std.json.Value.parse(line.clone())? } catch { _ => fail parse_failure("decode-wire-message") }
+    let out: Vec<DecodedWireMessage> = []
+    match contracts.json_value.list_items(doc.clone()) {
+        .Some(items) => {
+            for item in items {
+                out.push(decode_message(item, line_length)?)
+            }
+        },
+        .None => out.push(decode_message(doc, line_length)?),
+    }
+    out
+}
+
+/// Strict NDJSON framer: buffers partial lines, skips blank lines, and charges every batch
+/// message the whole line's UTF-16 length.
+pub struct NdJsonFramer {
+    pub buffer: str,
+}
+
+pub fn NdJsonFramer.new() -> NdJsonFramer {
+    NdJsonFramer { buffer: "" }
+}
+
+pub fn NdJsonFramer.decode_chunk(mut framer: NdJsonFramer, chunk: str) -> Vec<DecodedWireMessage> fails { effect_acp.errors.AcpProtocolParseError } {
+    let out: Vec<DecodedWireMessage> = []
+    let newline: Option<u64> = find_last_newline(chunk.clone())
+    match newline {
+        .None => {
+            std.text.push(mut framer.buffer, chunk)
+            return out
+        },
+        .Some(idx) => {
+            let combined: str = "${framer.buffer}${chunk[0..idx]}"
+            framer.buffer = chunk[idx + 1u64..chunk.len].clone()
+            let lines: Vec<str> = std.text.split(combined, "\n")
+            for line in lines {
+                if contracts.schema_runtime.js_trim(line.clone()).len == 0u64 { continue }
+                let decoded = decode_line(line)?
+                for d in move decoded {
+                    out.push(d)
+                }
+            }
+        },
+    }
+    out
+}
+
+pub fn NdJsonFramer.end(mut framer: NdJsonFramer) -> Vec<DecodedWireMessage> {
+    let line: str = framer.buffer.clone()
+    framer.buffer = "".clone()
+    if contracts.schema_runtime.js_trim(line.clone()).len == 0u64 { return [] }
+    let decoded: Option<Vec<DecodedWireMessage>> = try { .Some(decode_line(line)?) } catch { _ => Option.None }
+    match decoded {
+        .Some(items) => items,
+        .None => [],
+    }
+}
+
+priv fn find_last_newline(s: str) -> Option<u64> {
+    let i: u64 = s.len
+    while i > 0u64 {
+        i = i - 1u64
+        if s.byte(i) == 0x0au8 { return .Some(i) }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing frames
+// ---------------------------------------------------------------------------
+
+/// Normalizes Effect's private Cause error envelope in an outgoing JSON-RPC frame.
+pub fn normalize_outgoing_frame(frame: std.json.Value) -> std.json.Value {
+    match contracts.json_value.list_items(frame.clone()) {
+        .Some(items) => {
+            let out: Vec<std.json.Value> = []
+            for item in items {
+                out.push(normalize_outgoing_frame(item))
+            }
+            contracts.json_value.list_from(move out)
+        },
+        .None => {
+            if !contracts.json_value.is_object(frame.clone()) { return frame.clone() }
+            match contracts.json_value.get(frame.clone(), "error") {
+                .Some(err) => {
+                    if contracts.json_value.get_str(err.clone(), "_tag") == Option.Some("Cause".clone()) {
+                        match error_of_cause_envelope(err) {
+                            .Some(protocol_error) => contracts.json_value.set_key(frame, "error", protocol_error),
+                            .None => frame.clone(),
+                        }
+                    } else {
+                        frame.clone()
+                    }
+                },
+                .None => frame.clone(),
+            }
+        },
+    }
+}
+
+fn jsonrpc_obj() -> contracts.json_value.Obj {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.append("jsonrpc", contracts.json_value.str_value("2.0".clone()))
+    o
+}
+
+pub fn encode_notification(method: str, params: std.json.Value) -> str {
+    let o: contracts.json_value.Obj = jsonrpc_obj()
+    o.append("method", contracts.json_value.str_value(method.clone()))
+    o.append("params", params)
+    "${std.json.encode(o.to_value())}\n"
+}
+
+pub fn encode_request(id: effect_acp.errors.AcpRequestId, method: str, params: std.json.Value) -> str {
+    let o: contracts.json_value.Obj = jsonrpc_obj()
+    o.append("id", id.to_json())
+    o.append("method", contracts.json_value.str_value(method.clone()))
+    o.append("params", params)
+    "${std.json.encode(o.to_value())}\n"
+}
+
+pub fn encode_response_success(id: effect_acp.errors.AcpRequestId, result: std.json.Value) -> str {
+    let o: contracts.json_value.Obj = jsonrpc_obj()
+    o.append("id", id.to_json())
+    o.append("result", result)
+    "${std.json.encode(o.to_value())}\n"
+}
+
+pub fn encode_response_error(id: effect_acp.errors.AcpRequestId, error: effect_acp.errors.AcpRequestError) -> str {
+    let o: contracts.json_value.Obj = jsonrpc_obj()
+    o.append("id", id.to_json())
+    o.append("error", error.to_protocol_error())
+    "${std.json.encode(o.to_value())}\n"
+}
+
+// ---------------------------------------------------------------------------
+// Bounded raw notification buffer (newest kept; evicts oldest over count or JSON length)
+// ---------------------------------------------------------------------------
+
+pub struct BufferedRawNotification {
+    pub tag: str,
+    pub method: str,
+    pub params: std.json.Value,
+    pub line_length: u64,
+}
+
+pub struct RawNotificationBuffer {
+    pub items: Vec<BufferedRawNotification>,
+    pub json_length: u64,
+}
+
+pub fn RawNotificationBuffer.new() -> RawNotificationBuffer {
+    RawNotificationBuffer { items: [], json_length: 0u64 }
+}
+
+pub fn RawNotificationBuffer.len(buf: RawNotificationBuffer) -> u64 {
+    buf.items.len()
+}
+
+pub fn RawNotificationBuffer.offer(mut buf: RawNotificationBuffer, move item: BufferedRawNotification) -> () {
+    let line_length: u64 = item.line_length
+    buf.items.push(move item)
+    buf.json_length = buf.json_length + line_length
+    while buf.items.len() > MAX_BUFFERED_RAW_NOTIFICATIONS || (buf.items.len() > 1u64 && buf.json_length > MAX_BUFFERED_RAW_NOTIFICATION_JSON_LENGTH) {
+        let dropped: BufferedRawNotification = buf.items[0].clone()
+        let rest: Vec<BufferedRawNotification> = []
+        for i in 1..buf.items.len() {
+            rest.push(buf.items[i].clone())
+        }
+        buf.items = []
+        for i in 0..rest.len() {
+            buf.items.push(rest[i].clone())
+        }
+        buf.json_length = buf.json_length - dropped.line_length
+    }
+}
+
+pub fn RawNotificationBuffer.take(mut buf: RawNotificationBuffer) -> Option<BufferedRawNotification> {
+    if buf.items.len() == 0u64 { return Option.None }
+    let first: BufferedRawNotification = buf.items[0].clone()
+    let rest: Vec<BufferedRawNotification> = []
+    for i in 1..buf.items.len() {
+        rest.push(buf.items[i].clone())
+    }
+    buf.items = []
+    for i in 0..rest.len() {
+        buf.items.push(rest[i].clone())
+    }
+    buf.json_length = buf.json_length - first.line_length
+    .Some(first)
+}

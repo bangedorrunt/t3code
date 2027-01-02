@@ -1,0 +1,436 @@
+namespace orchestration_v2.sql_event_sink_tests
+
+// Persistence-backed EventSinkV2 tests adapted from
+// apps/server/src/orchestration-v2/EventSink.test.ts (atomic command commit, idempotent replay,
+// rollback on a failing effect, planned-fork rejection, project command receipts and replay
+// filtering).
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key.clone()) ?? ""
+}
+
+fn ev(eid: str, t: str, thread_id: str, occurred_at: str, payload: std.json.Value) -> std.json.Value {
+    obj([
+        ("id".clone(), s(eid.clone())),
+        ("type".clone(), s(t.clone())),
+        ("threadId".clone(), s(thread_id.clone())),
+        ("occurredAt".clone(), s(occurred_at.clone())),
+        ("payload".clone(), payload.clone()),
+    ])
+}
+
+fn make_thread(id: str, now: str) -> std.json.Value {
+    obj([
+        ("id".clone(), s(id.clone())),
+        ("projectId".clone(), s("project:sql-sink".clone())),
+        ("title".clone(), s("Thread".clone())),
+        ("providerInstanceId".clone(), s("codex".clone())),
+        ("modelSelection".clone(), obj([("instanceId".clone(), s("codex".clone())), ("model".clone(), s("gpt-5".clone()))])),
+        ("createdBy".clone(), s("user".clone())),
+        ("creationSource".clone(), s("web".clone())),
+        ("runtimeMode".clone(), s("full-access".clone())),
+        ("interactionMode".clone(), s("default".clone())),
+        ("branch".clone(), nul()),
+        ("worktreePath".clone(), s("/workspace".clone())),
+        ("activeProviderThreadId".clone(), nul()),
+        ("lineage".clone(), obj([("parentThreadId".clone(), nul()), ("relationshipToParent".clone(), nul()), ("rootThreadId".clone(), s(id.clone()))])),
+        ("forkedFrom".clone(), nul()),
+        ("createdAt".clone(), s(now.clone())),
+        ("updatedAt".clone(), s(now.clone())),
+        ("archivedAt".clone(), nul()),
+        ("settledOverride".clone(), nul()),
+        ("settledAt".clone(), nul()),
+        ("lastVisitedAt".clone(), nul()),
+        ("deletedAt".clone(), nul()),
+        ("tags".clone(), list([])),
+    ])
+}
+
+fn make_provider_thread(thread_id: str, pt_id: str, now: str) -> std.json.Value {
+    obj([
+        ("id".clone(), s(pt_id.clone())),
+        ("driver".clone(), s("codex".clone())),
+        ("providerInstanceId".clone(), s("codex".clone())),
+        ("providerSessionId".clone(), s("session:sql-sink".clone())),
+        ("appThreadId".clone(), s(thread_id.clone())),
+        ("threadId".clone(), s(thread_id.clone())),
+        ("ownerNodeId".clone(), nul()),
+        ("nativeThreadRef".clone(), obj([("driver".clone(), s("codex".clone())), ("nativeId".clone(), s("native:sql-sink".clone())), ("strength".clone(), s("strong".clone()))])),
+        ("nativeConversationHeadRef".clone(), nul()),
+        ("status".clone(), s("active".clone())),
+        ("firstRunOrdinal".clone(), n(1i64)),
+        ("lastRunOrdinal".clone(), n(1i64)),
+        ("handoffIds".clone(), list([])),
+        ("pendingBackgroundTasks".clone(), list([])),
+        ("forkedFrom".clone(), nul()),
+        ("createdAt".clone(), s(now.clone())),
+        ("updatedAt".clone(), s(now.clone())),
+    ])
+}
+
+fn make_run(thread_id: str, run_id: str, now: str, status: str, active_attempt: str, pt_id: str) -> std.json.Value {
+    obj([
+        ("id".clone(), s(run_id.clone())),
+        ("threadId".clone(), s(thread_id.clone())),
+        ("ordinal".clone(), n(1i64)),
+        ("providerInstanceId".clone(), s("codex".clone())),
+        ("modelSelection".clone(), obj([("instanceId".clone(), s("codex".clone())), ("model".clone(), s("gpt-5".clone()))])),
+        ("providerThreadId".clone(), s(pt_id.clone())),
+        ("userMessageId".clone(), s("message:run".clone())),
+        ("rootNodeId".clone(), s("node:run".clone())),
+        ("activeAttemptId".clone(), s(active_attempt.clone())),
+        ("status".clone(), s(status.clone())),
+        ("requestedAt".clone(), s(now.clone())),
+        ("startedAt".clone(), s(now.clone())),
+        ("completedAt".clone(), nul()),
+        ("checkpointId".clone(), nul()),
+        ("contextHandoffId".clone(), nul()),
+    ])
+}
+
+fn provider_thread_updated(eid: str, thread_id: str, pt: std.json.Value, now: str, run_id: Option<str>) -> std.json.Value {
+    let event = ev(eid, "provider-thread.updated".clone(), thread_id.clone(), now.clone(), pt)
+    match run_id {
+        .Some(v) => orchestration_v2.support.set_key(event, "runId".clone(), s(v.clone())),
+        .None => event,
+    }
+}
+
+fn run_event(eid: str, t: str, run_payload: std.json.Value, now: str) -> std.json.Value {
+    ev(eid, t.clone(), jstr(run_payload.clone(), "threadId".clone()), now.clone(), run_payload)
+}
+
+fn turn_item_event(eid: str, item: std.json.Value, now: str) -> std.json.Value {
+    ev(eid, "turn-item.updated".clone(), jstr(item.clone(), "threadId".clone()), now.clone(), item)
+}
+
+fn project_event(eid: str, project_id: str) -> std.json.Value {
+    obj([
+        ("eventId".clone(), s(eid.clone())),
+        ("aggregateId".clone(), s(project_id.clone())),
+        ("type".clone(), s("project.created".clone())),
+        ("occurredAt".clone(), s("2027-01-01T00:00:00.000Z".clone())),
+        ("commandId".clone(), nul()),
+        ("causationEventId".clone(), nul()),
+        ("correlationId".clone(), nul()),
+        ("payload".clone(), obj([
+            ("projectId".clone(), s(project_id.clone())),
+            ("title".clone(), s("SQL sink project".clone())),
+            ("workspaceRoot".clone(), s("/tmp/sql-sink-project".clone())),
+            ("defaultModelSelection".clone(), nul()),
+            ("scripts".clone(), list([])),
+            ("createdAt".clone(), s("2027-01-01T00:00:00.000Z".clone())),
+            ("updatedAt".clone(), s("2027-01-01T00:00:00.000Z".clone())),
+        ])),
+        ("metadata".clone(), obj([])),
+    ])
+}
+
+fn temp_path(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-orch-sink-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    "${dir}/statev2.sqlite"
+}
+
+fn remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "SQL event sink commits commands and multi-event writes atomically and replays idempotently" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Memory } {
+            let now = "2027-01-01T00:00:00.000Z".clone()
+            let thread_id = "thread:sql-batch"
+            let pt_id = "provider-thread:sql-batch"
+            let thread = make_thread(thread_id.clone(), now.clone())
+            let thread = orchestration_v2.support.set_key(thread, "title".clone(), s("Keep Me".clone()))
+            let thread = orchestration_v2.support.set_key(thread, "branch".clone(), s("feat/keep-branch".clone()))
+            let created = orchestration_v2.event_sink.write_input([ev("sink-init".clone(), "thread.created".clone(), thread_id.clone(), now.clone(), thread)])
+            let init = orchestration_v2.sql_event_sink.SqlEventSinkV2.write(created)?
+            assert init.len() == 1u64 && init[0].sequence == 1u64
+
+            let pt = make_provider_thread(thread_id.clone(), pt_id.clone(), now.clone())
+            let effect1 = orchestration_v2.effect_outbox.pending_effect(
+                "effect:sql-batch:1".clone(), "command:sql-batch:1".clone(), thread_id.clone(),
+                obj([("type".clone(), s("terminal.cleanup".clone()))]),
+            )
+            let effect2 = orchestration_v2.effect_outbox.pending_effect(
+                "effect:sql-batch:2".clone(), "command:sql-batch:1".clone(), thread_id.clone(),
+                obj([("type".clone(), s("preview.cleanup".clone()))]),
+            )
+            let command = orchestration_v2.event_sink.command_input(
+                "command:sql-batch:1".clone(), thread_id.clone(), "thread.turn.start".clone(), now.clone(),
+                [provider_thread_updated("sink-pt".clone(), thread_id.clone(), pt.clone(), now.clone(), Option.None)],
+                [effect1.clone(), effect2.clone()],
+            )
+            let res = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(command.clone())?
+            assert res.committed
+            assert res.stored_events.len() == 1u64
+            assert res.receipt.result_sequence == 2u64
+            let dup = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                "command:sql-batch:1".clone(), thread_id.clone(), "thread.turn.start".clone(), now.clone(),
+                [provider_thread_updated("sink-pt-dup".clone(), thread_id.clone(), pt.clone(), now.clone(), Option.None)], [],
+            ))?
+            assert !dup.committed
+            assert dup.receipt.result_sequence == res.receipt.result_sequence
+            assert dup.stored_events.len() == res.stored_events.len()
+            assert dup.stored_events[0].sequence == res.stored_events[0].sequence
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.latest_sequence(Option.Some(thread_id.clone()))? == 2u64
+            let by_command = orchestration_v2.sql_event_sink.SqlEventSinkV2.read_by_command_id("command:sql-batch:1".clone())?
+            assert by_command.len() == 1u64 && by_command[0].sequence == 2u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.read_by_command_id("command:missing".clone())?.len() == 0u64
+
+            let later = "2027-01-01T00:00:05.000Z".clone()
+            let effect3 = orchestration_v2.effect_outbox.pending_effect(
+                "effect:sql-batch:3".clone(), "command:sql-batch:write".clone(), thread_id.clone(),
+                obj([("type".clone(), s("preview.cleanup".clone()))]),
+            )
+            let write_res = orchestration_v2.sql_event_sink.SqlEventSinkV2.write_with_effects(orchestration_v2.event_sink.WriteInput {
+                events: [
+                    provider_thread_updated("sink-pt2".clone(), thread_id.clone(), pt.clone(), later.clone(), Option.None),
+                    run_event("sink-run".clone(), "run.created".clone(), make_run(thread_id.clone(), "run:sql-batch:1".clone(), later.clone(), "running".clone(), "attempt:sql-batch".clone(), pt_id.clone()), later.clone()),
+                ],
+                effects: [effect3.clone()],
+                command_id: Option.None,
+                guard_pending_request_cancellations: false,
+                keep_stored_context_usage: false,
+                update_delegated_completion_only: false,
+                only_if: true,
+                unless_native_thread_owned: Option.None,
+            })?
+            assert write_res.len() == 2u64
+            assert write_res[0].sequence == 3u64 && write_res[1].sequence == 4u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.latest_sequence(Option.Some(thread_id.clone()))? == 4u64
+
+            // A failing effect rolls back the event, its receipt, the outbox and the projection.
+            let failed_cmd = "command:sql-batch:fail".clone()
+            let failed_pt = "provider-thread:sql-batch:fail".clone()
+            let bad_effect = orchestration_v2.effect_outbox.pending_effect(
+                "effect:sql-batch:fail".clone(), failed_cmd.clone(), thread_id.clone(),
+                obj([("type".clone(), s("future.effect".clone()))]),
+            )
+            let failed: Result<orchestration_v2.event_sink.CommandResult, orchestration_v2.event_sink.EventSinkError> = try {
+                .Ok(orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                    failed_cmd.clone(), thread_id.clone(), "thread.turn.start".clone(), later.clone(),
+                    [provider_thread_updated("sink-pt-fail".clone(), thread_id.clone(), make_provider_thread(thread_id.clone(), failed_pt.clone(), later.clone()), later.clone(), Option.None)],
+                    [bad_effect.clone()],
+                ))?)
+            } catch { e => .Err(e) }
+            match failed {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.operation == "write" && e.detail.contains("unknown effect type future.effect".clone()),
+            }
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.latest_sequence(Option.Some(thread_id.clone()))? == 4u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.read_by_command_id(failed_cmd.clone())?.len() == 0u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.read_by_command_id("command:sql-batch:1".clone())?.len() == 1u64
+            let missing_receipt: Result<orchestration_v2.command_receipt_store.CommandReceipt, orchestration_v2.event_sink.EventSinkError> = try {
+                .Ok(orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_rejected_command(orchestration_v2.event_sink.RejectedCommandInput {
+                    command_id: failed_cmd.clone(), thread_id: thread_id.clone(), command_type: "thread.turn.start".clone(),
+                    rejected_at: later.clone(), error: "bad".clone(),
+                })?)
+            } catch { e => .Err(e) }
+            match missing_receipt {
+                .Ok(r) => assert r.status == "rejected" && r.error == Option.Some("bad".clone()),
+                .Err(_) => assert false,
+            }
+            // Rejected receipts are idempotent: the first answer wins.
+            let replay = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_rejected_command(orchestration_v2.event_sink.RejectedCommandInput {
+                command_id: failed_cmd.clone(), thread_id: thread_id.clone(), command_type: "thread.turn.start".clone(),
+                rejected_at: later.clone(), error: "different".clone(),
+            })?
+            assert replay.status == "rejected" && replay.error == Option.Some("bad".clone())
+        }
+    }
+}
+
+test "SQL event sink rejects a planned fork whose source was deleted before it committed" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Memory } {
+            let now = "2027-01-01T00:00:00.000Z".clone()
+            let source_id = "thread:sql-source"
+            let source = make_thread(source_id.clone(), now.clone())
+            let source = orchestration_v2.support.set_key(source, "deletedAt".clone(), s(now.clone()))
+            let init = orchestration_v2.sql_event_sink.SqlEventSinkV2.write(orchestration_v2.event_sink.write_input([
+                ev("sink-source".clone(), "thread.created".clone(), source_id.clone(), now.clone(), source),
+            ]))?
+            assert init.len() == 1u64
+            let fork_id = "thread:sql-fork"
+            let fork = make_thread(fork_id.clone(), now.clone())
+            let fork = orchestration_v2.support.set_key(fork, "forkedFrom".clone(), obj([
+                ("type".clone(), s("run".clone())),
+                ("threadId".clone(), s(source_id.clone())),
+                ("runId".clone(), s("run:sql-source".clone())),
+            ]))
+            let res = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                "command:sql-fork".clone(), fork_id.clone(), "thread.fork".clone(), now.clone(),
+                [ev("sink-fork".clone(), "thread.created".clone(), fork_id.clone(), now.clone(), fork)], [],
+            ))?
+            assert !res.committed
+            assert res.receipt.status == "rejected"
+            assert res.receipt.error == Option.Some("Cannot fork a missing or deleted thread.".clone())
+            assert res.stored_events.len() == 0u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.latest_sequence(Option.Some(fork_id.clone()))? == 0u64
+            let replay = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                "command:sql-fork".clone(), fork_id.clone(), "thread.fork".clone(), now.clone(),
+                [ev("sink-fork-dup".clone(), "thread.created".clone(), fork_id.clone(), now.clone(), make_thread(fork_id.clone(), now.clone()))], [],
+            ))?
+            assert !replay.committed && replay.receipt.status == "rejected"
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.read_by_command_id("command:sql-fork".clone())?.len() == 0u64
+        }
+    }
+}
+
+test "SQL event sink commits project commands, rejects reused ids and replays project receipts" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Memory } {
+            let now = "2027-01-01T00:00:00.000Z".clone()
+            let res = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_project_command(orchestration_v2.event_sink.ProjectCommandInput {
+                command_id: "command:sql-project".clone(),
+                project_id: "project:sql-sink".clone(),
+                command_type: "project.create".clone(),
+                accepted_at: now.clone(),
+                event: project_event("event:sql-project".clone(), "project:sql-sink".clone()),
+            })?
+            assert res.committed
+            assert res.receipt.status == "accepted" && res.receipt.result_sequence == 1u64
+            let replay = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_project_command(orchestration_v2.event_sink.ProjectCommandInput {
+                command_id: "command:sql-project".clone(),
+                project_id: "project:sql-sink".clone(),
+                command_type: "project.create".clone(),
+                accepted_at: now.clone(),
+                event: project_event("event:sql-project-dup".clone(), "project:sql-sink".clone()),
+            })?
+            assert !replay.committed && replay.receipt.result_sequence == 1u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.latest_sequence(Option.None)? == 0u64
+
+            // A thread command cannot reuse the project command id.
+            let conflict: Result<orchestration_v2.event_sink.CommandResult, orchestration_v2.event_sink.EventSinkError> = try {
+                .Ok(orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                    "command:sql-project".clone(), "thread:sql-conflict".clone(), "thread.create".clone(), now.clone(),
+                    [ev("sink-conflict".clone(), "thread.created".clone(), "thread:sql-conflict".clone(), now.clone(), make_thread("thread:sql-conflict".clone(), now.clone()))], [],
+                ))?)
+            } catch { e => .Err(e) }
+            match conflict {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.detail == "Command command:sql-project was already used by a project command.",
+            }
+            let rejected = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_rejected_project_command(orchestration_v2.event_sink.RejectedProjectCommandInput {
+                command_id: "command:sql-project-rejected".clone(),
+                project_id: "project:sql-sink".clone(),
+                command_type: "project.create".clone(),
+                rejected_at: now.clone(),
+                error: "denied".clone(),
+            })?
+            assert rejected.status == "rejected" && rejected.error == Option.Some("denied".clone())
+            let rejected_replay = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_rejected_project_command(orchestration_v2.event_sink.RejectedProjectCommandInput {
+                command_id: "command:sql-project-rejected".clone(),
+                project_id: "project:sql-sink".clone(),
+                command_type: "project.create".clone(),
+                rejected_at: now.clone(),
+                error: "other".clone(),
+            })?
+            assert rejected_replay.error == Option.Some("denied".clone())
+        }
+    }
+}
+
+test "SQL event sink streams filtered replay and reactor views" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Memory } {
+            let now = "2027-01-01T00:00:00.000Z".clone()
+            let thread_id = "thread:sql-stream"
+            let other_id = "thread:sql-stream-other"
+            let item = obj([
+                ("id".clone(), s("item:sql-stream".clone())),
+                ("threadId".clone(), s(thread_id.clone())),
+                ("runId".clone(), nul()),
+                ("nodeId".clone(), s("node:item".clone())),
+                ("providerThreadId".clone(), nul()),
+                ("providerTurnId".clone(), nul()),
+                ("nativeItemRef".clone(), nul()),
+                ("parentItemId".clone(), nul()),
+                ("type".clone(), s("reasoning".clone())),
+                ("status".clone(), s("completed".clone())),
+                ("title".clone(), nul()),
+                ("ordinal".clone(), n(1i64)),
+                ("startedAt".clone(), s(now.clone())),
+                ("completedAt".clone(), nul()),
+                ("updatedAt".clone(), s(now.clone())),
+                ("text".clone(), s("thinking".clone())),
+                ("streaming".clone(), b(false)),
+            ])
+            let history = orchestration_v2.sql_event_sink.SqlEventSinkV2.write(orchestration_v2.event_sink.write_input([
+                ev("sink-s:1".clone(), "thread.created".clone(), thread_id.clone(), now.clone(), make_thread(thread_id.clone(), now.clone())),
+                ev("sink-s:2".clone(), "thread.created".clone(), other_id.clone(), now.clone(), make_thread(other_id.clone(), now.clone())),
+                run_event("sink-s:3".clone(), "run.created".clone(), make_run(thread_id.clone(), "run:sql-stream".clone(), now.clone(), "running".clone(), "attempt:s".clone(), "provider-thread:s".clone()), now.clone()),
+                turn_item_event("sink-s:4".clone(), item.clone(), now.clone()),
+            ]))?
+            assert history.len() == 4u64
+            let mut_input = orchestration_v2.event_sink.stream_input()
+            mut_input.thread_id = Option.Some(thread_id.clone())
+            mut_input.event_type = Option.Some("run.created".clone())
+            let filtered = orchestration_v2.sql_event_sink.SqlEventSinkV2.stream(mut_input.clone())?
+            assert filtered.len() == 1u64 && filtered[0].sequence == 3u64
+
+            let mut_all = orchestration_v2.event_sink.stream_input()
+            mut_all.thread_id = Option.Some(thread_id.clone())
+            let lifecycle = orchestration_v2.event_sink.stream_input()
+            lifecycle.thread_id = Option.Some(thread_id.clone())
+            lifecycle.reactor = Option.Some("lifecycle".clone())
+            let lifecycle_rows = orchestration_v2.sql_event_sink.SqlEventSinkV2.stream(lifecycle)?
+            // lifecycle drops turn-item.updated; thread.created and run.created stay.
+            assert lifecycle_rows.len() == 2u64
+            assert lifecycle_rows[0].sequence == 1u64 && lifecycle_rows[1].sequence == 3u64
+            let all_rows = orchestration_v2.sql_event_sink.SqlEventSinkV2.stream(mut_all)?
+            assert all_rows.len() == 3u64
+        }
+    }
+}
+
+test "SQL event sink live layer persists commands and projections across restarts" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.sql_event_sink_tests.temp_path("live".clone())?
+        defer orchestration_v2.sql_event_sink_tests.remove_dir_quiet(path.clone())
+        let now = "2027-01-01T00:00:00.000Z".clone()
+        let thread_id = "thread:sql-sink-live"
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Live(path.clone()) } {
+            let res = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                "command:sql-sink-live".clone(), thread_id.clone(), "thread.create".clone(), now.clone(),
+                [ev("sink-live:1".clone(), "thread.created".clone(), thread_id.clone(), now.clone(), make_thread(thread_id.clone(), now.clone()))], [],
+            ))?
+            assert res.committed && res.receipt.result_sequence == 1u64
+        }
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Live(path.clone()) } {
+            let replay = orchestration_v2.sql_event_sink.SqlEventSinkV2.commit_command(orchestration_v2.event_sink.command_input(
+                "command:sql-sink-live".clone(), thread_id.clone(), "thread.create".clone(), now.clone(),
+                [ev("sink-live:dup".clone(), "thread.created".clone(), thread_id.clone(), now.clone(), make_thread(thread_id.clone(), now.clone()))], [],
+            ))?
+            assert !replay.committed && replay.receipt.result_sequence == 1u64
+            assert replay.stored_events.len() == 1u64
+            assert orchestration_v2.sql_event_sink.SqlEventSinkV2.latest_sequence(Option.Some(thread_id.clone()))? == 1u64
+        }
+        // The projection row committed with the command is visible on a separate connection.
+        provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+            let thread = orchestration_v2.sql_projection_store.SqlProjectionStoreV2.get_thread(thread_id.clone())?
+            assert orchestration_v2.sql_event_sink_tests.jstr(thread, "id".clone()) == thread_id
+        }
+    }
+}
