@@ -1,0 +1,146 @@
+namespace t3web.client.wire_impl_tests
+
+priv fn parse(text: str) -> std.json.Value {
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn opts() -> t3web.client.query_cache.ReadOptions {
+    t3web.client.query_cache.ReadOptions {
+        has_revision: true,
+        revision: .Some("r1".clone()),
+        started_under: .None,
+        detail: .None,
+        subscription: true,
+        waiting: true,
+    }
+}
+
+test "QueryCache Wire round-trip keeps cached snapshots and revisions" {
+    let q = t3web.client.query_cache.QueryCache.new()
+    assert q.read("shell", opts(), true).action is .Return
+    q.begin_fetch("shell")
+    let snapshot = parse("{\"schemaVersion\":1,\"snapshotSequence\":10,\"threads\":[],\"archivedThreads\":[],\"projects\":[]}")
+    q.finish_fetch("shell", snapshot.clone(), true)
+    assert q.cached("shell")
+    assert q.value("shell") is .Some(_)
+    let bytes = web.encode<t3web.client.query_cache.QueryCache>(q)
+    assert bytes.len() > 8u64
+    let back = match try { web.decode<t3web.client.query_cache.QueryCache>(bytes)? } {
+        .Ok(v) => v,
+        .Err(_) => { assert false; t3web.client.query_cache.QueryCache.new() },
+    }
+    assert back.cached("shell")
+    assert back.is_waiting("shell") == false
+    assert back.last_revision("shell") is .Some(.Some("r1"))
+    let restored = match back.value("shell") { .Some(v) => v, .None => std.json.Value.Null }
+    assert contracts.schema_runtime.json_equal(restored, snapshot)
+    assert back.read("shell", opts(), true).action is .Return
+    let changed = t3web.client.query_cache.ReadOptions {
+        has_revision: true, revision: .Some("r2".clone()), started_under: .None,
+        detail: .None, subscription: true, waiting: true,
+    }
+    assert back.read("shell", changed, true).action is .Refresh
+}
+
+test "Multiplexer Wire round-trip keeps refcounts, generations, and latest values" {
+    let m = t3web.client.subscriptions.Multiplexer.new(5000u64)
+    let first = m.subscribe("sub:a", 100u64)
+    assert first.started
+    let second = m.subscribe("sub:a", 120u64)
+    assert !second.started
+    assert m.refcount("sub:a") == 2u64
+    let latest = parse("{\"kind\":\"snapshot\",\"snapshotSequence\":4}")
+    assert m.publish("sub:a", latest.clone())
+    let bytes = web.encode<t3web.client.subscriptions.Multiplexer>(m)
+    let back = match try { web.decode<t3web.client.subscriptions.Multiplexer>(bytes)? } {
+        .Ok(v) => v,
+        .Err(_) => { assert false; t3web.client.subscriptions.Multiplexer.new(0u64) },
+    }
+    assert back.is_active("sub:a")
+    assert back.refcount("sub:a") == 2u64
+    assert back.generation("sub:a") == first.generation
+    let restored = match back.latest("sub:a") { .Some(v) => v, .None => std.json.Value.Null }
+    assert contracts.schema_runtime.json_equal(restored, latest)
+    let released = back.unsubscribe("sub:a", 200u64)
+    assert !released.stopped
+    assert back.refcount("sub:a") == 1u64
+}
+
+test "CommandQueue Wire round-trip keeps lanes, accepted sequences, and optimistic patches" {
+    let q = t3web.client.command_queue.CommandQueue.new()
+    let patch = parse("{\"latestUserMessageAt\":\"2027-01-01T00:00:11Z\",\"updatedAt\":\"2027-01-01T00:00:11Z\"}")
+    let id = q.enqueue("local", "thread-welcome", patch.clone())
+    assert id == 1u64
+    assert q.begin_next("local", "thread-welcome") is .Some(1u64)
+    assert q.accept(1u64, 11u64)
+    let bytes = web.encode<t3web.client.command_queue.CommandQueue>(q)
+    let back = match try { web.decode<t3web.client.command_queue.CommandQueue>(bytes)? } {
+        .Ok(v) => v,
+        .Err(_) => { assert false; t3web.client.command_queue.CommandQueue.new() },
+    }
+    assert back.len() == 1u64
+    assert back.is_running("local", "thread-welcome")
+    let pending = back.pending_all()
+    assert pending.len() == 1u64
+    assert pending[0u64].sequence is .Some(11u64)
+    assert pending[0u64].accepted
+    let restored_patch = pending[0u64].patch.clone()
+    assert contracts.schema_runtime.json_equal(restored_patch, patch)
+    assert back.confirm(10u64) == 0u64
+    assert back.confirm(11u64) == 1u64
+    assert back.len() == 0u64
+    back.complete("local", "thread-welcome")
+    assert !back.is_running("local", "thread-welcome")
+}
+
+test "SelectorCache Wire round-trip keeps memoized computations" {
+    let c = t3web.client.selectors.SelectorCache.new()
+    let input = parse("{\"threads\":[{\"id\":\"b\",\"latestUserMessageAt\":\"2027-01-01T00:00:03Z\"},{\"id\":\"a\",\"latestUserMessageAt\":\"2027-01-01T00:00:09Z\"}]}")
+    let out = t3web.client.selectors.select(mut c, "threads:activity", input.clone(), { v =>
+        let raw = contracts.json_value.get(v, "threads") ?? std.json.Value.Null
+        let threads = contracts.json_value.list_items(raw) ?? []
+        contracts.json_value.list_from(t3web.client.selectors.sort_threads(threads, "activity"))
+    })
+    assert c.computes("threads:activity") == 1u64
+    let bytes = web.encode<t3web.client.selectors.SelectorCache>(c)
+    let back = match try { web.decode<t3web.client.selectors.SelectorCache>(bytes)? } {
+        .Ok(v) => v,
+        .Err(_) => { assert false; t3web.client.selectors.SelectorCache.new() },
+    }
+    assert back.computes("threads:activity") == 1u64
+    let again = t3web.client.selectors.select(mut back, "threads:activity", input, { v =>
+        let raw = contracts.json_value.get(v, "threads") ?? std.json.Value.Null
+        let threads = contracts.json_value.list_items(raw) ?? []
+        contracts.json_value.list_from(t3web.client.selectors.sort_threads(threads, "activity"))
+    })
+    assert back.computes("threads:activity") == 1u64
+    assert contracts.schema_runtime.json_equal(again.clone(), out)
+    let items = contracts.json_value.list_items(again) ?? []
+    assert items.len() == 2u64
+    assert contracts.json_value.get_str(items[0u64].clone(), "id") == .Some("a")
+}
+
+test "command queue optimistic patches move threads to the top and confirm at snapshot sequence" {
+    let snapshot = parse("{\"schemaVersion\":1,\"snapshotSequence\":10,\"threads\":[{\"id\":\"thread-welcome\",\"title\":\"Welcome\",\"latestUserMessageAt\":\"2027-01-01T00:00:03Z\",\"updatedAt\":\"2027-01-01T00:00:04Z\"},{\"id\":\"thread-routes\",\"title\":\"Routes\",\"latestUserMessageAt\":\"2027-01-01T00:00:09Z\",\"updatedAt\":\"2027-01-01T00:00:10Z\"}],\"archivedThreads\":[],\"projects\":[]}")
+    let q = t3web.client.command_queue.CommandQueue.new()
+    let patch = parse("{\"latestUserMessageAt\":\"2027-01-01T00:00:20Z\",\"updatedAt\":\"2027-01-01T00:00:20Z\"}")
+    let id = q.enqueue("local", "thread-welcome", patch)
+    let _ = q.begin_next("local", "thread-welcome")
+    let _ = q.accept(id, 11u64)
+    let pending = q.pending_for("local")
+    let patched = t3web.client.command_queue.apply_pending_thread_updates(snapshot.clone(), pending)
+    let threads = contracts.json_value.list_items(contracts.json_value.get(patched.clone(), "threads") ?? std.json.Value.Null) ?? []
+    let sorted = t3web.client.selectors.sort_threads(threads, "activity")
+    assert sorted.len() == 2u64
+    assert contracts.json_value.get_str(sorted[0u64].clone(), "id") == .Some("thread-welcome")
+    assert contracts.json_value.get_str(sorted[0u64].clone(), "latestUserMessageAt") == .Some("2027-01-01T00:00:20Z")
+    assert q.confirm(10u64) == 0u64
+    assert q.confirm(11u64) == 1u64
+    let after = t3web.client.command_queue.apply_pending_thread_updates(snapshot.clone(), q.pending_for("local"))
+    let after_threads = contracts.json_value.list_items(contracts.json_value.get(after, "threads") ?? std.json.Value.Null) ?? []
+    let after_sorted = t3web.client.selectors.sort_threads(after_threads, "activity")
+    assert contracts.json_value.get_str(after_sorted[0u64].clone(), "id") == .Some("thread-routes")
+}

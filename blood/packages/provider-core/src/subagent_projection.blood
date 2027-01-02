@@ -1,0 +1,1057 @@
+namespace provider_core.subagent_projection
+
+// Port of packages/provider-core/src/server/subagentProjection.ts. Projections, runs, turn items
+// and events are JSON objects (contract shapes). The Effect `allocateEventId` callback is modeled
+// by passing pre-allocated event ids alongside the input.
+
+pub const PROVIDER_STOP_REASON_SIGNAL: str = "provider-stop-reason"
+
+pub const SUBAGENT_RESULT_TURN_ITEM_TYPES: Vec<str> = [
+    "assistant_message".clone(),
+    "error".clone(),
+    "system_notice".clone(),
+    "run_interrupt_result".clone(),
+]
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => .None,
+    }
+}
+
+fn opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => contracts.json_value.as_bool(x),
+        .None => .None,
+    }
+}
+
+fn opt_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => {
+            if provider_core.support.is_null(x.clone()) { .None } else { provider_core.support.get_i64(v, key) }
+        },
+        .None => .None,
+    }
+}
+
+fn opt_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => {
+            if provider_core.support.is_object(x.clone()) { .Some(x) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn list_of(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    provider_core.support.get_list(v, key)
+}
+
+fn json_nullable_str(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(v) => s(v),
+        .None => std.json.Value.Null,
+    }
+}
+
+fn value_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    provider_core.support.get(v, key) ?? std.json.Value.Null
+}
+
+fn is_nullish(v: std.json.Value, key: str) -> bool {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.is_null(x),
+        .None => true,
+    }
+}
+
+fn work_active(status: str) -> bool {
+    status == "pending".clone() || status == "running".clone() || status == "waiting".clone()
+}
+
+fn run_ran_after(run: std.json.Value, other: std.json.Value) -> bool {
+    let run_completed: Option<i64> = if is_nullish(run.clone(), "completedAt".clone()) {
+        Option.None
+    } else {
+        provider_core.support.parse_time_ms(value_or_null(run.clone(), "completedAt".clone()))
+    }
+    let other_completed: Option<i64> = if is_nullish(other.clone(), "completedAt".clone()) {
+        Option.None
+    } else {
+        provider_core.support.parse_time_ms(value_or_null(other.clone(), "completedAt".clone()))
+    }
+    let same_end: bool = match (run_completed.clone(), other_completed.clone()) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    if same_end {
+        return (opt_i64(run, "ordinal".clone()) ?? 0i64) > (opt_i64(other, "ordinal".clone()) ?? 0i64)
+    }
+    match (run_completed, other_completed) {
+        (.None, _) => true,
+        (_, .None) => false,
+        (.Some(a), .Some(b)) => a > b,
+    }
+}
+
+fn latest_provider_turn_for_attempt(provider_turns: Vec<std.json.Value>, attempt_id: Option<str>) -> Option<std.json.Value> {
+    let target: str = match attempt_id {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let latest: Option<std.json.Value> = .None
+    let latest_ordinal: i64 = -9_007_199_254_740_991i64
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        if (opt_str(turn.clone(), "runAttemptId".clone()) ?? "".clone()) != target { continue }
+        let ordinal: i64 = opt_i64(turn.clone(), "ordinal".clone()) ?? 0i64
+        match latest.clone() {
+            .None => {
+                latest = .Some(turn.clone())
+                latest_ordinal = ordinal
+            },
+            .Some(_) => {
+                if ordinal > latest_ordinal {
+                    latest = .Some(turn.clone())
+                    latest_ordinal = ordinal
+                }
+            },
+        }
+    }
+    latest
+}
+
+fn background_work_holds_completion(tasks: Vec<std.json.Value>) -> bool {
+    for i in 0..tasks.len() {
+        if opt_bool(tasks[i].clone(), "awaited".clone()) ?? false { return true }
+        let kind: str = opt_str(tasks[i].clone(), "kind".clone()) ?? "".clone()
+        if kind == "subagent".clone() || kind == "background_task".clone() { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Titles and child threads
+// ---------------------------------------------------------------------------
+
+pub fn subagent_title_detail(prompt: str, title: Option<str>) -> str {
+    let from_title: str = match title {
+        .Some(raw) => provider_core.support.js_trim(raw),
+        .None => "".clone(),
+    }
+    let detail: str = if from_title.len > 0u64 { from_title } else { provider_core.support.js_trim(prompt) }
+    if shared.text.utf16_len(detail.clone()) <= 72u64 { return detail }
+    "${provider_core.support.grapheme_prefix(detail.clone(), 69i64)}..."
+}
+
+pub fn subagent_thread_title(parent_title: str, title: Option<str>, prompt: str, ordinal: i64) -> str {
+    let detail = subagent_title_detail(prompt.clone(), title.clone())
+    if detail.len > 0u64 { return detail }
+    "${parent_title} subagent ${ordinal}"
+}
+
+pub fn make_subagent_child_thread(input: std.json.Value) -> std.json.Value {
+    let parent_thread: std.json.Value = provider_core.support.get(input.clone(), "parentThread".clone()) ?? std.json.Value.Null
+    let now: std.json.Value = value_or_null(input.clone(), "now".clone())
+    let mut_thread = provider_core.support.remove_key(parent_thread.clone(), "delegatedFrom".clone())
+    mut_thread = provider_core.support.remove_key(mut_thread, "launchedFrom".clone())
+    mut_thread = provider_core.support.remove_key(mut_thread, "handoff".clone())
+    mut_thread = provider_core.support.remove_key(mut_thread, "movedFrom".clone())
+    mut_thread = provider_core.support.remove_key(mut_thread, "group".clone())
+    mut_thread = provider_core.support.remove_key(mut_thread, "historyOrigin".clone())
+    let parent_id: str = opt_str(parent_thread.clone(), "id".clone()) ?? "".clone()
+    let parent_lineage: std.json.Value = opt_obj(parent_thread, "lineage".clone()) ?? std.json.Value.Null
+    let root_thread_id: Option<str> = opt_str(parent_lineage, "rootThreadId".clone())
+    let lineage = obj([
+        ("parentThreadId", s(parent_id)),
+        ("relationshipToParent", s("subagent".clone())),
+        ("rootThreadId", json_nullable_str(root_thread_id)),
+    ])
+    let forked_from = obj([
+        ("type", s("node".clone())),
+        ("nodeId", value_or_null(input.clone(), "parentNodeId".clone())),
+    ])
+    mut_thread = provider_core.support.set_key(mut_thread, "createdBy".clone(), value_or_null(input.clone(), "createdBy".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "creationSource".clone(), value_or_null(input.clone(), "creationSource".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "id".clone(), value_or_null(input.clone(), "childThreadId".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "title".clone(), value_or_null(input.clone(), "title".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "titleRegeneration".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "titleRenamed".clone(), provider_core.support.bool_val(false))
+    mut_thread = provider_core.support.set_key(mut_thread, "linkedPullRequest".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "pullRequests".clone(), provider_core.support.list_val([]))
+    mut_thread = provider_core.support.set_key(mut_thread, "issues".clone(), provider_core.support.list_val([]))
+    mut_thread = provider_core.support.set_key(mut_thread, "providerInstanceId".clone(), value_or_null(input.clone(), "providerInstanceId".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "modelSelection".clone(), value_or_null(input.clone(), "modelSelection".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "activeProviderThreadId".clone(), value_or_null(input.clone(), "activeProviderThreadId".clone()))
+    mut_thread = provider_core.support.set_key(mut_thread, "lineage".clone(), lineage)
+    mut_thread = provider_core.support.set_key(mut_thread, "forkedFrom".clone(), forked_from)
+    mut_thread = provider_core.support.set_key(mut_thread, "createdAt".clone(), now.clone())
+    mut_thread = provider_core.support.set_key(mut_thread, "updatedAt".clone(), now.clone())
+    mut_thread = provider_core.support.set_key(mut_thread, "archivedAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "settledOverride".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "settledAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "snoozedUntil".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "snoozedAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "pinnedAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "pinOrderKey".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "autoSettleDisabledAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "guestShare".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "lastResultAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "lastVisitedAt".clone(), std.json.Value.Null)
+    mut_thread = provider_core.support.set_key(mut_thread, "deletedAt".clone(), std.json.Value.Null)
+    mut_thread
+}
+
+pub fn make_subagent_conversation_artifacts(input: std.json.Value) -> std.json.Value {
+    let role: str = opt_str(input.clone(), "role".clone()) ?? "".clone()
+    let now: std.json.Value = value_or_null(input.clone(), "now".clone())
+    let text: str = opt_str(input.clone(), "text".clone()) ?? "".clone()
+    let root_node_id: std.json.Value = value_or_null(input.clone(), "rootNodeId".clone())
+    let message_id: std.json.Value = value_or_null(input.clone(), "messageId".clone())
+    let sender_thread_id: Option<str> = opt_str(input.clone(), "senderThreadId".clone())
+    let workflow_script: Option<bool> = opt_bool(input.clone(), "workflowScript".clone())
+
+    let message = obj([
+        ("createdBy", s("agent".clone())),
+        ("creationSource", s("provider".clone())),
+        ("id", message_id.clone()),
+        ("threadId", value_or_null(input.clone(), "threadId".clone())),
+        ("runId", std.json.Value.Null),
+        ("nodeId", root_node_id.clone()),
+        ("role", s(role.clone())),
+        ("text", s(text.clone())),
+        ("attachments", provider_core.support.list_val([])),
+        ("streaming", provider_core.support.bool_val(false)),
+        ("createdAt", now.clone()),
+        ("updatedAt", now.clone()),
+    ])
+    let mut_message = message.clone()
+    if role == "user".clone() {
+        match sender_thread_id.clone() {
+            .Some(v) => mut_message = provider_core.support.set_key(mut_message, "senderThreadId".clone(), s(v)),
+            .None => (),
+        }
+        match workflow_script.clone() {
+            .Some(v) => mut_message = provider_core.support.set_key(mut_message, "workflowScript".clone(), provider_core.support.bool_val(v)),
+            .None => (),
+        }
+    }
+    let base = obj([
+        ("id", value_or_null(input.clone(), "turnItemId".clone())),
+        ("threadId", value_or_null(input.clone(), "threadId".clone())),
+        ("runId", std.json.Value.Null),
+        ("nodeId", root_node_id.clone()),
+        ("providerThreadId", value_or_null(input.clone(), "providerThreadId".clone())),
+        ("providerTurnId", value_or_null(input.clone(), "providerTurnId".clone())),
+        ("nativeItemRef", value_or_null(input.clone(), "nativeItemRef".clone())),
+        ("parentItemId", std.json.Value.Null),
+        ("ordinal", value_or_null(input.clone(), "ordinal".clone())),
+        ("status", s("completed".clone())),
+        ("title", std.json.Value.Null),
+        ("startedAt", now.clone()),
+        ("completedAt", now.clone()),
+        ("updatedAt", now.clone()),
+        ("messageId", message_id),
+        ("text", s(text)),
+    ])
+    let mut_item = base.clone()
+    if role == "user".clone() {
+        mut_item = provider_core.support.set_key(mut_item, "createdBy".clone(), s("agent".clone()))
+        mut_item = provider_core.support.set_key(mut_item, "creationSource".clone(), s("provider".clone()))
+        mut_item = provider_core.support.set_key(mut_item, "type".clone(), s("user_message".clone()))
+        match sender_thread_id {
+            .Some(v) => mut_item = provider_core.support.set_key(mut_item, "senderThreadId".clone(), s(v)),
+            .None => (),
+        }
+        match workflow_script {
+            .Some(v) => mut_item = provider_core.support.set_key(mut_item, "workflowScript".clone(), provider_core.support.bool_val(v)),
+            .None => (),
+        }
+        mut_item = provider_core.support.set_key(mut_item, "inputIntent".clone(), s("turn_start".clone()))
+        mut_item = provider_core.support.set_key(mut_item, "attachments".clone(), provider_core.support.list_val([]))
+    } else {
+        mut_item = provider_core.support.set_key(mut_item, "type".clone(), s("assistant_message".clone()))
+        mut_item = provider_core.support.set_key(mut_item, "streaming".clone(), provider_core.support.bool_val(false))
+    }
+    obj([("message", mut_message), ("turnItem", mut_item)])
+}
+
+// ---------------------------------------------------------------------------
+// Executed model note
+// ---------------------------------------------------------------------------
+
+fn reports_requested_model(requested_model: str, executed_model: str) -> bool {
+    if executed_model == requested_model { return true }
+    let prefix = "${requested_model}-"
+    if !std.text.starts_with(executed_model.clone(), prefix.clone()) { return false }
+    let suffix = executed_model[prefix.len..executed_model.len].clone()
+    suffix == "minimal".clone() || suffix == "low".clone() || suffix == "medium".clone()
+        || suffix == "high".clone() || suffix == "xhigh".clone() || suffix == "max".clone()
+}
+
+pub fn with_executed_model_note(result: str, requested_model: str, executed_model: Option<str>) -> str {
+    match executed_model {
+        .None => result.clone(),
+        .Some(executed) => {
+            if reports_requested_model(requested_model.clone(), executed.clone()) { return result.clone() }
+            "Requested model ${requested_model}; the provider reported running ${executed}.\n\n${result}"
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stop notice and monitor updates
+// ---------------------------------------------------------------------------
+
+pub fn subagent_stop_notice(projection: std.json.Value, run: std.json.Value) -> Option<std.json.Value> {
+    let run_id: str = opt_str(run.clone(), "id".clone()) ?? "".clone()
+    let ids: Vec<str> = [
+        provider_core.id_allocator.derive_run_signal_turn_item(run_id.clone(), PROVIDER_STOP_REASON_SIGNAL.clone()),
+        provider_core.id_allocator.derive_run_signal_turn_item(run_id.clone(), "interrupt-result".clone()),
+    ]
+    let permission_denied: bool = opt_bool(run.clone(), "permissionDenied".clone()) ?? false
+    let items = list_of(projection, "turnItems".clone())
+    for i in 0..items.len() {
+        let item = items[i].clone()
+        let kind: str = opt_str(item.clone(), "type".clone()) ?? "".clone()
+        let item_id: str = opt_str(item.clone(), "id".clone()) ?? "".clone()
+        let is_signal = provider_core.support.contains_str(ids.clone(), item_id.clone())
+        let is_warning = permission_denied
+            && (opt_str(item.clone(), "runId".clone()) ?? "".clone()) == run_id
+            && kind == "system_notice".clone()
+            && (opt_str(item.clone(), "level".clone()) ?? "".clone()) == "warning".clone()
+        let is_notice_kind = kind == "system_notice".clone() || kind == "run_interrupt_result".clone()
+        if (is_signal || is_warning)
+            && (opt_str(item.clone(), "status".clone()) ?? "".clone()) != "cancelled".clone()
+            && is_notice_kind {
+            return .Some(item)
+        }
+    }
+    .None
+}
+
+fn with_stop_notice(projection: std.json.Value, run: std.json.Value, text: str) -> str {
+    match subagent_stop_notice(projection, run) {
+        .Some(notice) => "${text}\n\n${opt_str(notice, "message".clone()) ?? "".clone()}",
+        .None => text.clone(),
+    }
+}
+
+pub fn monitor_update_run_ids(messages: Vec<std.json.Value>, runs: Vec<std.json.Value>) -> Vec<str> {
+    let update_run_ids: Vec<str> = []
+    for i in 0..messages.len() {
+        let notification: Option<std.json.Value> = opt_obj(messages[i].clone(), "notification".clone())
+        match notification {
+            .Some(n) => {
+                let source: std.json.Value = opt_obj(n.clone(), "source".clone()) ?? std.json.Value.Null
+                let kind: str = opt_str(source, "kind".clone()) ?? "".clone()
+                let outcome: str = opt_str(n, "outcome".clone()) ?? "".clone()
+                if kind == "monitor".clone() && outcome == "updated".clone() {
+                    match opt_str(messages[i].clone(), "runId".clone()) {
+                        .Some(id) => update_run_ids.push(id),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let out: Vec<str> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let status: str = opt_str(run.clone(), "status".clone()) ?? "".clone()
+        if status == "completed".clone() || status == "queued".clone() {
+            let id: str = opt_str(run, "id".clone()) ?? "".clone()
+            if provider_core.support.contains_str(update_run_ids.clone(), id.clone()) { out.push(id) }
+        }
+    }
+    out
+}
+
+pub fn delegated_task_report_runs(projection: std.json.Value, run: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if (opt_str(run.clone(), "status".clone()) ?? "".clone()) != "completed".clone() { return out }
+    let runs = list_of(projection.clone(), "runs".clone())
+    let messages = list_of(projection, "messages".clone())
+    let monitor_runs = monitor_update_run_ids(messages, runs.clone())
+    let run_id: str = opt_str(run.clone(), "id".clone()) ?? "".clone()
+    let task_id: Option<str> = opt_str(run.clone(), "delegatedTaskId".clone())
+    let earlier: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if (opt_str(candidate.clone(), "id".clone()) ?? "".clone()) == run_id { continue }
+        if is_nullish(candidate.clone(), "startedAt".clone()) { continue }
+        if (opt_str(candidate.clone(), "status".clone()) ?? "".clone()) == "rolled_back".clone() { continue }
+        if provider_core.support.contains_str(monitor_runs.clone(), opt_str(candidate.clone(), "id".clone()) ?? "".clone()) { continue }
+        if !run_ran_after(run.clone(), candidate.clone()) { continue }
+        earlier.push(candidate)
+    }
+    // Latest first.
+    let proper: Vec<std.json.Value> = []
+    for idx in 0..earlier.len() {
+        let current = earlier[idx].clone()
+        let pos: u64 = proper.len()
+        proper.push(current.clone())
+        let mut_j: i64 = pos.to_i64()
+        while mut_j > 0i64 && run_ran_after(proper[mut_j.to_u64()].clone(), proper[(mut_j - 1i64).to_u64()].clone()) {
+            let tmp = proper[mut_j.to_u64()].clone()
+            proper[mut_j.to_u64()] = proper[(mut_j - 1i64).to_u64()].clone()
+            proper[(mut_j - 1i64).to_u64()] = tmp
+            mut_j = mut_j - 1i64
+        }
+    }
+    for idx in 0..proper.len() {
+        let candidate = proper[idx].clone()
+        if (opt_str(candidate.clone(), "status".clone()) ?? "".clone()) != "completed".clone() {
+            break
+        }
+        let candidate_task: Option<str> = opt_str(candidate.clone(), "delegatedTaskId".clone())
+        let same_task: bool = match (task_id.clone(), candidate_task) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        if !same_task { break }
+        out.push(candidate)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Result extraction
+// ---------------------------------------------------------------------------
+
+fn result_of_run(projection: std.json.Value, run: std.json.Value) -> std.json.Value {
+    let run_id: str = opt_str(run.clone(), "id".clone()) ?? "".clone()
+    let turn_items = list_of(projection.clone(), "turnItems".clone())
+    let messages_all = list_of(projection.clone(), "messages".clone())
+
+    let turn_item: Option<std.json.Value> = .None
+    for i in 0..turn_items.len() {
+        let candidate = turn_items[i].clone()
+        if (opt_str(candidate.clone(), "runId".clone()) ?? "".clone()) != run_id { continue }
+        if (opt_str(candidate.clone(), "type".clone()) ?? "".clone()) != "assistant_message".clone() { continue }
+        if provider_core.support.js_trim(opt_str(candidate.clone(), "text".clone()) ?? "".clone()).len == 0u64 { continue }
+        match turn_item.clone() {
+            .None => turn_item = .Some(candidate),
+            .Some(current) => {
+                if (opt_i64(candidate.clone(), "ordinal".clone()) ?? 0i64) > (opt_i64(current, "ordinal".clone()) ?? 0i64) {
+                    turn_item = .Some(candidate)
+                }
+            },
+        }
+    }
+
+    let messages: Vec<std.json.Value> = []
+    for i in 0..messages_all.len() {
+        let candidate = messages_all[i].clone()
+        if (opt_str(candidate.clone(), "runId".clone()) ?? "".clone()) != run_id { continue }
+        if (opt_str(candidate.clone(), "role".clone()) ?? "".clone()) != "assistant".clone() { continue }
+        if provider_core.support.js_trim(opt_str(candidate.clone(), "text".clone()) ?? "".clone()).len == 0u64 { continue }
+        messages.push(candidate)
+    }
+    let turn_item_message_id: Option<str> = match turn_item.clone() {
+        .Some(item) => opt_str(item, "messageId".clone()),
+        .None => .None,
+    }
+    let mut_message: Option<std.json.Value> = .None
+    match turn_item_message_id.clone() {
+        .Some(target_id) => {
+            for i in 0..messages.len() {
+                if (opt_str(messages[i].clone(), "id".clone()) ?? "".clone()) == target_id {
+                    mut_message = .Some(messages[i].clone())
+                    break
+                }
+            }
+        },
+        .None => (),
+    }
+    if mut_message.is_none() {
+        let mut_best: Option<std.json.Value> = .None
+        let mut_best_updated: i64 = 0i64
+        let mut_best_created: i64 = 0i64
+        for i in 0..messages.len() {
+            let candidate = messages[i].clone()
+            let updated = provider_core.support.parse_time_ms(value_or_null(candidate.clone(), "updatedAt".clone())) ?? 0i64
+            let created = provider_core.support.parse_time_ms(value_or_null(candidate.clone(), "createdAt".clone())) ?? 0i64
+            match mut_best.clone() {
+                .None => {
+                    mut_best = .Some(candidate)
+                    mut_best_updated = updated
+                    mut_best_created = created
+                },
+                .Some(_) => {
+                    if updated > mut_best_updated || (updated == mut_best_updated && created > mut_best_created) {
+                        mut_best = .Some(candidate)
+                        mut_best_updated = updated
+                        mut_best_created = created
+                    }
+                },
+            }
+        }
+        mut_message = mut_best
+    }
+    let message: Option<std.json.Value> = mut_message
+
+    let failure: Option<std.json.Value> = if (opt_str(run.clone(), "status".clone()) ?? "".clone()) == "failed".clone() {
+        let mut_best: Option<std.json.Value> = .None
+        for i in 0..turn_items.len() {
+            let candidate = turn_items[i].clone()
+            if (opt_str(candidate.clone(), "runId".clone()) ?? "".clone()) != run_id { continue }
+            if (opt_str(candidate.clone(), "type".clone()) ?? "".clone()) != "error".clone() { continue }
+            match mut_best.clone() {
+                .None => mut_best = .Some(candidate),
+                .Some(current) => {
+                    if (opt_i64(candidate.clone(), "ordinal".clone()) ?? 0i64) > (opt_i64(current, "ordinal".clone()) ?? 0i64) {
+                        mut_best = .Some(candidate)
+                    }
+                },
+            }
+        }
+        mut_best
+    } else {
+        Option.None
+    }
+
+    let report_before_failure: Option<str> = match (failure.clone(), turn_item.clone()) {
+        (.Some(fail), .Some(item)) => {
+            let item_ordinal: i64 = opt_i64(item.clone(), "ordinal".clone()) ?? 0i64
+            let fail_ordinal: i64 = opt_i64(fail, "ordinal".clone()) ?? 0i64
+            if item_ordinal < fail_ordinal {
+                match message.clone() {
+                    .Some(msg) => opt_str(msg, "text".clone()),
+                    .None => opt_str(item, "text".clone()),
+                }
+            } else {
+                Option.None
+            }
+        },
+        _ => Option.None,
+    }
+    let report: Option<str> = match message.clone() {
+        .Some(msg) => opt_str(msg.clone(), "text".clone()),
+        .None => match turn_item.clone() {
+            .Some(item) => opt_str(item, "text".clone()),
+            .None => Option.None,
+        },
+    }
+    let run_status: str = opt_str(run.clone(), "status".clone()) ?? "".clone()
+    let failure_message: Option<str> = match failure.clone() {
+        .Some(fail) => {
+            let f: std.json.Value = opt_obj(fail.clone(), "failure".clone()) ?? std.json.Value.Null
+            opt_str(f, "message".clone())
+        },
+        .None => Option.None,
+    }
+    let base_text: str = match failure.clone() {
+        .Some(_) => match report_before_failure.clone() {
+            .Some(before) => "${failure_message ?? "".clone()}\n\nLast assistant message before the run failed:\n\n${before}".clone(),
+            .None => failure_message.clone() ?? "".clone(),
+        },
+        .None => {
+            let fallback: str = match report.clone() {
+                .Some(text) => text,
+                .None => if run_status == "completed".clone() {
+                    "Child task completed without an assistant result.".clone()
+                } else {
+                    "Child task ended with status ${run_status}.".clone()
+                },
+            }
+            with_stop_notice(projection.clone(), run.clone(), fallback)
+        },
+    }
+    let executed_model: Option<str> = match latest_provider_turn_for_attempt(
+        list_of(projection.clone(), "providerTurns".clone()),
+        opt_str(run.clone(), "activeAttemptId".clone()),
+    ) {
+        .Some(turn) => opt_str(turn, "model".clone()),
+        .None => .None,
+    }
+    let requested_model: str = match opt_obj(run.clone(), "modelSelection".clone()) {
+        .Some(selection) => opt_str(selection, "model".clone()) ?? "".clone(),
+        .None => "".clone(),
+    }
+    let text: str = match executed_model {
+        .Some(model) => with_executed_model_note(base_text.clone(), requested_model.clone(), .Some(model)),
+        .None => base_text.clone(),
+    }
+    let message_id: Option<str> = match failure.clone() {
+        .Some(_) => .None,
+        .None => {
+            let from_message: Option<str> = match message.clone() {
+                .Some(msg) => opt_str(msg, "id".clone()),
+                .None => .None,
+            }
+            match from_message {
+                .Some(id) => .Some(id),
+                .None => match turn_item.clone() {
+                    .Some(item) => opt_str(item, "messageId".clone()),
+                    .None => .None,
+                },
+            }
+        },
+    }
+    let turn_item_id: Option<str> = match failure.clone() {
+        .Some(fail) => opt_str(fail, "id".clone()),
+        .None => match turn_item {
+            .Some(item) => opt_str(item, "id".clone()),
+            .None => .None,
+        },
+    }
+    obj([
+        ("text", s(text)),
+        ("messageId", json_nullable_str(message_id)),
+        ("turnItemId", json_nullable_str(turn_item_id)),
+    ])
+}
+
+pub fn subagent_result_for_run(projection: std.json.Value, run: std.json.Value) -> std.json.Value {
+    let result = result_of_run(projection.clone(), run.clone());
+    let run_status: str = opt_str(run.clone(), "status".clone()) ?? "".clone()
+    let has_message: bool = !is_nullish(result.clone(), "messageId".clone())
+    let has_turn_item: bool = !is_nullish(result.clone(), "turnItemId".clone())
+    if run_status != "completed".clone() || has_message || has_turn_item
+        || subagent_stop_notice(projection.clone(), run.clone()).is_some() {
+        return result.clone()
+    }
+    let report_projection = obj([
+        ("runs", provider_core.support.list_val(list_of(projection.clone(), "runs".clone()))),
+        ("messages", provider_core.support.list_val(list_of(projection.clone(), "messages".clone()))),
+    ])
+    let earlier = delegated_task_report_runs(report_projection, run.clone())
+    for i in 0..earlier.len() {
+        let report = result_of_run(projection.clone(), earlier[i].clone())
+        if !is_nullish(report.clone(), "messageId".clone()) || !is_nullish(report.clone(), "turnItemId".clone()) {
+            return report
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Completion holds and delegated task progress
+// ---------------------------------------------------------------------------
+
+pub fn subagent_holds_completion(task: std.json.Value) -> bool {
+    let status: str = opt_str(task.clone(), "status".clone()) ?? "".clone()
+    if work_active(status.clone()) { return true }
+    if status == "idle".clone() { return false }
+    match opt_obj(task, "completionDelivery".clone()) {
+        .Some(delivery) => {
+            let state: str = opt_str(delivery, "state".clone()) ?? "".clone()
+            state == "pending".clone() || state == "claimed".clone()
+        },
+        .None => false,
+    }
+}
+
+fn str_list_contains(items: Vec<str>, needle: str) -> bool {
+    provider_core.support.contains_str(items, needle)
+}
+
+pub fn delegated_task_progress(projection: std.json.Value, options: std.json.Value) -> std.json.Value {
+    let terminal_statuses: Vec<str> = [
+        "completed".clone(), "failed".clone(), "cancelled".clone(), "interrupted".clone(), "rolled_back".clone(),
+    ]
+    let unsettled: bool = opt_bool(options.clone(), "unsettled".clone()) ?? false
+    let limited_run_raw = provider_core.support.get_list(options, "limitedRunIds".clone())
+    let limited_run_ids: Vec<str> = []
+    for i in 0..limited_run_raw.len() {
+        match provider_core.support.as_str(limited_run_raw[i].clone()) {
+            .Some(v) => limited_run_ids.push(v),
+            .None => (),
+        }
+    }
+    let runs = list_of(projection.clone(), "runs".clone())
+    let messages = list_of(projection.clone(), "messages".clone())
+    let monitor_input_runs: Vec<std.json.Value> = if unsettled {
+        let queued: Vec<std.json.Value> = []
+        for i in 0..runs.len() {
+            if (opt_str(runs[i].clone(), "status".clone()) ?? "".clone()) == "queued".clone() { queued.push(runs[i].clone()) }
+        }
+        queued
+    } else {
+        runs.clone()
+    }
+    let monitor_runs = monitor_update_run_ids(messages.clone(), monitor_input_runs)
+    let work_runs: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let id: str = opt_str(run.clone(), "id".clone()) ?? "".clone()
+        if str_list_contains(monitor_runs.clone(), id) { continue }
+        if (opt_str(run.clone(), "status".clone()) ?? "".clone()) == "rolled_back".clone() { continue }
+        work_runs.push(run)
+    }
+    let active: bool = {
+        let found: bool = false
+        for i in 0..work_runs.len() {
+            let run = work_runs[i].clone()
+            let status: str = opt_str(run.clone(), "status".clone()) ?? "".clone()
+            if str_list_contains(terminal_statuses.clone(), status.clone()) { continue }
+            let held: bool = status == "queued".clone() && (opt_bool(run.clone(), "queueHeld".clone()) ?? false)
+            if held { continue }
+            let id: str = opt_str(run, "id".clone()) ?? "".clone()
+            if str_list_contains(limited_run_ids.clone(), id) { continue }
+            found = true
+        }
+        found
+    }
+    let user_run_ids: Vec<str> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if (opt_str(message.clone(), "createdBy".clone()) ?? "".clone()) != "user".clone() { continue }
+        if provider_core.support.get(message.clone(), "notification".clone()).is_some() {
+            let n = provider_core.support.get(message.clone(), "notification".clone())
+            match n {
+                .Some(v) => if !provider_core.support.is_null(v) { continue },
+                .None => (),
+            }
+        }
+        match opt_str(message, "runId".clone()) {
+            .Some(id) => user_run_ids.push(id),
+            .None => (),
+        }
+    }
+    let awaits_user_run: bool = {
+        let found: bool = false
+        for i in 0..work_runs.len() {
+            let run = work_runs[i].clone()
+            let held: bool = (opt_str(run.clone(), "status".clone()) ?? "".clone()) == "queued".clone()
+                && (opt_bool(run.clone(), "queueHeld".clone()) ?? false)
+            if held && str_list_contains(user_run_ids.clone(), opt_str(run, "id".clone()) ?? "".clone()) {
+                found = true
+            }
+        }
+        found
+    }
+    let subagents = list_of(projection.clone(), "subagents".clone())
+    let mut_children: bool = false
+    for i in 0..subagents.len() {
+        if subagent_holds_completion(subagents[i].clone()) { mut_children = true }
+    }
+    let provider_threads = list_of(projection.clone(), "providerThreads".clone())
+    for i in 0..provider_threads.len() {
+        let tasks = list_of(provider_threads[i].clone(), "pendingBackgroundTasks".clone())
+        if background_work_holds_completion(tasks) { mut_children = true }
+    }
+    let children: bool = mut_children
+
+    let result_candidates: Vec<std.json.Value> = []
+    for i in 0..work_runs.len() {
+        let run = work_runs[i].clone()
+        let status: str = opt_str(run.clone(), "status".clone()) ?? "".clone()
+        if !str_list_contains(terminal_statuses.clone(), status) { continue }
+        let has_started: bool = !is_nullish(run.clone(), "startedAt".clone())
+        let ordinal_one: bool = (opt_i64(run.clone(), "ordinal".clone()) ?? 0i64) == 1i64
+        if has_started || ordinal_one { result_candidates.push(run) }
+    }
+    let result_run: Option<std.json.Value> = {
+        let mut_best: Option<std.json.Value> = .None
+        for i in 0..result_candidates.len() {
+            let candidate = result_candidates[i].clone()
+            match mut_best.clone() {
+                .None => mut_best = .Some(candidate),
+                .Some(current) => {
+                    if run_ran_after(candidate.clone(), current.clone()) {
+                        mut_best = .Some(candidate)
+                    } else if run_ran_after(current.clone(), candidate.clone()) {
+                        // keep current
+                    } else {
+                        // equal: keep first (stable)
+                    }
+                },
+            }
+        }
+        mut_best
+    }
+    let state: str = if active || awaits_user_run || result_run.is_none() {
+        "working".clone()
+    } else if children {
+        "waiting_for_children".clone()
+    } else {
+        "result_available".clone()
+    }
+    let only_awaits: bool = awaits_user_run && !active && result_run.is_some()
+    obj([
+        ("state", s(state)),
+        ("resultRun", match result_run.clone() { .Some(r) => r, .None => std.json.Value.Null }),
+        ("onlyAwaitsUserRun", provider_core.support.bool_val(only_awaits)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Event emission helpers
+// ---------------------------------------------------------------------------
+
+fn written_ids(emitted: Vec<std.json.Value>, event_type: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..emitted.len() {
+        let event = emitted[i].clone()
+        if (opt_str(event.clone(), "type".clone()) ?? "".clone()) != event_type { continue }
+        let payload: std.json.Value = opt_obj(event, "payload".clone()) ?? std.json.Value.Null
+        match opt_str(payload, "id".clone()) {
+            .Some(id) => out.push(id),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn next_event_id(event_ids: Vec<str>, cursor: u64, fallback_seed: str) -> str {
+    if cursor < event_ids.len() { return event_ids[cursor].clone() }
+    "${fallback_seed}:event-${cursor}"
+}
+
+fn with_scope(event: std.json.Value, scope: std.json.Value) -> std.json.Value {
+    let keys = ["threadId".clone(), "runId".clone(), "nodeId".clone(), "providerInstanceId".clone(), "occurredAt".clone()]
+    let mut_event = event.clone()
+    for k in 0..keys.len() {
+        match provider_core.support.get(scope.clone(), keys[k].clone()) {
+            .Some(v) => {
+                if !provider_core.support.is_null(v.clone()) {
+                    mut_event = provider_core.support.set_key(mut_event, keys[k].clone(), v)
+                }
+            },
+            .None => (),
+        }
+    }
+    mut_event
+}
+
+pub fn end_orphaned_native_subagent(input: std.json.Value, event_ids: Vec<str>) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    let projection: std.json.Value = value_or_null(input.clone(), "projection".clone())
+    let subagent_id: str = opt_str(input.clone(), "subagentId".clone()) ?? "".clone()
+    let now: std.json.Value = value_or_null(input.clone(), "now".clone())
+    let completed_at: std.json.Value = match provider_core.support.get(input.clone(), "completedAt".clone()) {
+        .Some(v) => {
+            if provider_core.support.is_null(v.clone()) { now.clone() } else { v }
+        },
+        .None => now.clone(),
+    }
+    let status: str = opt_str(input.clone(), "status".clone()) ?? "".clone()
+    let emitted = list_of(input.clone(), "emitted".clone())
+    let has_result: bool = provider_core.support.has_key(input.clone(), "result".clone())
+    let result_value: std.json.Value = value_or_null(input.clone(), "result".clone())
+
+    let subagents = list_of(projection.clone(), "subagents".clone())
+    let subagent: Option<std.json.Value> = find_by_id(subagents, subagent_id.clone())
+    let origin: str = match subagent.clone() {
+        .Some(v) => opt_str(v, "origin".clone()) ?? "".clone(),
+        .None => return events,
+    }
+    if origin != "provider_native".clone() { return events }
+    let subagent_value: std.json.Value = match subagent { .Some(v) => v, .None => return events }
+    let nodes = list_of(projection.clone(), "nodes".clone())
+    let node: Option<std.json.Value> = find_by_id(nodes, subagent_id.clone())
+    let turn_items = list_of(projection.clone(), "turnItems".clone())
+    let item: Option<std.json.Value> = {
+        let found: Option<std.json.Value> = .None
+        for i in 0..turn_items.len() {
+            let entry = turn_items[i].clone()
+            if (opt_str(entry.clone(), "type".clone()) ?? "".clone()) == "subagent".clone()
+                && (opt_str(entry.clone(), "subagentId".clone()) ?? "".clone()) == subagent_id {
+                found = .Some(entry)
+                break
+            }
+        }
+        found
+    }
+    let scope = obj([
+        ("threadId", value_or_null(subagent_value.clone(), "threadId".clone())),
+        ("runId", value_or_null(subagent_value.clone(), "runId".clone())),
+        ("nodeId", s(subagent_id.clone())),
+        ("providerInstanceId", value_or_null(subagent_value.clone(), "providerInstanceId".clone())),
+        ("occurredAt", now.clone()),
+    ])
+    let mut_cursor: u64 = 0u64
+    let subagent_status: str = opt_str(subagent_value.clone(), "status".clone()) ?? "".clone()
+    if (opt_bool(subagent_value.clone(), "parked".clone()) ?? false) && subagent_status == "idle".clone() {
+        if provider_core.support.contains_str(written_ids(emitted.clone(), "subagent.updated".clone()), subagent_id.clone()) {
+            return events
+        }
+        let payload = provider_core.support.remove_key(subagent_value.clone(), "parked".clone())
+        let payload = provider_core.support.set_key(payload, "updatedAt".clone(), now.clone())
+        let mut_event = obj([
+            ("id", s(next_event_id(event_ids.clone(), mut_cursor, subagent_id.clone()))),
+            ("type", s("subagent.updated".clone())),
+            ("driver", value_or_null(subagent_value.clone(), "driver".clone())),
+            ("payload", payload),
+        ])
+        mut_event = with_scope(mut_event, scope.clone())
+        events.push(mut_event)
+        return events
+    }
+    if work_active(subagent_status.clone())
+        && !provider_core.support.contains_str(written_ids(emitted.clone(), "subagent.updated".clone()), subagent_id.clone()) {
+        let mut_payload = provider_core.support.set_key(subagent_value.clone(), "status".clone(), s(status.clone()))
+        mut_payload = provider_core.support.set_key(mut_payload, "completedAt".clone(), completed_at.clone())
+        mut_payload = provider_core.support.set_key(mut_payload, "updatedAt".clone(), now.clone())
+        if has_result {
+            mut_payload = provider_core.support.set_key(mut_payload, "result".clone(), result_value.clone())
+        }
+        let mut_event = obj([
+            ("id", s(next_event_id(event_ids.clone(), mut_cursor, subagent_id.clone()))),
+            ("type", s("subagent.updated".clone())),
+            ("driver", value_or_null(subagent_value.clone(), "driver".clone())),
+            ("payload", mut_payload),
+        ])
+        mut_event = with_scope(mut_event, scope.clone())
+        events.push(mut_event)
+        mut_cursor = mut_cursor + 1u64
+    }
+    match node.clone() {
+        .Some(node_value) => {
+            let node_status: str = opt_str(node_value.clone(), "status".clone()) ?? "".clone()
+            if work_active(node_status)
+                && !provider_core.support.contains_str(written_ids(emitted.clone(), "node.updated".clone()), subagent_id.clone()) {
+                let mut_payload = provider_core.support.set_key(node_value.clone(), "status".clone(), s(status.clone()))
+                mut_payload = provider_core.support.set_key(mut_payload, "completedAt".clone(), completed_at.clone())
+                let mut_event = obj([
+                    ("id", s(next_event_id(event_ids.clone(), mut_cursor, subagent_id.clone()))),
+                    ("type", s("node.updated".clone())),
+                    ("payload", mut_payload),
+                ])
+                mut_event = with_scope(mut_event, scope.clone())
+                events.push(mut_event)
+                mut_cursor = mut_cursor + 1u64
+            }
+        },
+        .None => (),
+    }
+    match item.clone() {
+        .Some(item_value) => {
+            let item_status: str = opt_str(item_value.clone(), "status".clone()) ?? "".clone()
+            let item_id: str = opt_str(item_value.clone(), "id".clone()) ?? "".clone()
+            if work_active(item_status)
+                && !provider_core.support.contains_str(written_ids(emitted.clone(), "turn-item.updated".clone()), item_id.clone()) {
+                let mut_payload = provider_core.support.set_key(item_value.clone(), "status".clone(), s(status.clone()))
+                mut_payload = provider_core.support.set_key(mut_payload, "completedAt".clone(), completed_at.clone())
+                mut_payload = provider_core.support.set_key(mut_payload, "updatedAt".clone(), now.clone())
+                if has_result {
+                    mut_payload = provider_core.support.set_key(mut_payload, "result".clone(), result_value.clone())
+                }
+                let mut_event = obj([
+                    ("id", s(next_event_id(event_ids.clone(), mut_cursor, subagent_id.clone()))),
+                    ("type", s("turn-item.updated".clone())),
+                    ("payload", mut_payload),
+                ])
+                mut_event = with_scope(mut_event, scope.clone())
+                events.push(mut_event)
+                mut_cursor = mut_cursor + 1u64
+            }
+        },
+        .None => (),
+    }
+    events
+}
+
+fn find_by_id(items: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for i in 0..items.len() {
+        if (opt_str(items[i].clone(), "id".clone()) ?? "".clone()) == id { return .Some(items[i].clone()) }
+    }
+    .None
+}
+
+pub fn end_runless_root_turns(input: std.json.Value, event_ids: Vec<str>) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    let projection: std.json.Value = value_or_null(input.clone(), "projection".clone())
+    let now: std.json.Value = value_or_null(input.clone(), "now".clone())
+    let completed_at: std.json.Value = match provider_core.support.get(input.clone(), "completedAt".clone()) {
+        .Some(v) => {
+            if provider_core.support.is_null(v.clone()) { now.clone() } else { v }
+        },
+        .None => now.clone(),
+    }
+    let status: str = opt_str(input.clone(), "status".clone()) ?? "".clone()
+    let emitted = list_of(input.clone(), "emitted".clone())
+    let ended_node_ids = written_ids(emitted.clone(), "node.updated".clone())
+    let ended_item_ids = written_ids(emitted.clone(), "turn-item.updated".clone())
+    let ended_provider_turn_ids = written_ids(emitted.clone(), "provider-turn.updated".clone())
+    let scope = obj([
+        ("threadId", value_or_null(input.clone(), "threadId".clone())),
+        ("providerInstanceId", value_or_null(input.clone(), "providerInstanceId".clone())),
+        ("occurredAt", now.clone()),
+    ])
+    let mut_cursor: u64 = 0u64
+    let seed: str = opt_str(input.clone(), "threadId".clone()) ?? "runless".clone()
+    let nodes = list_of(projection.clone(), "nodes".clone())
+    let turn_items = list_of(projection.clone(), "turnItems".clone())
+    let provider_turns = list_of(projection.clone(), "providerTurns".clone())
+    for n in 0..nodes.len() {
+        let node = nodes[n].clone()
+        if (opt_str(node.clone(), "kind".clone()) ?? "".clone()) != "root_turn".clone() { continue }
+        if !is_nullish(node.clone(), "runId".clone()) { continue }
+        if !work_active(opt_str(node.clone(), "status".clone()) ?? "".clone()) { continue }
+        let node_id: str = opt_str(node.clone(), "id".clone()) ?? "".clone()
+        if !provider_core.support.contains_str(ended_node_ids.clone(), node_id.clone()) {
+            let mut_payload = provider_core.support.set_key(node.clone(), "status".clone(), s(status.clone()))
+            mut_payload = provider_core.support.set_key(mut_payload, "completedAt".clone(), completed_at.clone())
+            let mut_event = obj([
+                ("id", s(next_event_id(event_ids.clone(), mut_cursor, seed.clone()))),
+                ("type", s("node.updated".clone())),
+                ("nodeId", s(node_id.clone())),
+                ("payload", mut_payload),
+            ])
+            mut_event = with_scope(mut_event, scope.clone())
+            events.push(mut_event)
+            mut_cursor = mut_cursor + 1u64
+        }
+        for t in 0..turn_items.len() {
+            let item = turn_items[t].clone()
+            if (opt_str(item.clone(), "nodeId".clone()) ?? "".clone()) != node_id { continue }
+            if !is_nullish(item.clone(), "runId".clone()) { continue }
+            if !work_active(opt_str(item.clone(), "status".clone()) ?? "".clone()) { continue }
+            let item_id: str = opt_str(item.clone(), "id".clone()) ?? "".clone()
+            if provider_core.support.contains_str(ended_item_ids.clone(), item_id.clone()) { continue }
+            let item_type: str = opt_str(item.clone(), "type".clone()) ?? "".clone()
+            let item_status: str = if status == "completed".clone()
+                && (item_type == "command_execution".clone() || item_type == "dynamic_tool".clone()) {
+                "failed".clone()
+            } else {
+                status.clone()
+            }
+            let mut_payload = provider_core.support.set_key(item.clone(), "status".clone(), s(item_status))
+            mut_payload = provider_core.support.set_key(mut_payload, "completedAt".clone(), completed_at.clone())
+            mut_payload = provider_core.support.set_key(mut_payload, "updatedAt".clone(), now.clone())
+            if item_type == "reasoning".clone() || item_type == "assistant_message".clone() {
+                mut_payload = provider_core.support.set_key(mut_payload, "streaming".clone(), provider_core.support.bool_val(false))
+            }
+            let mut_event = obj([
+                ("id", s(next_event_id(event_ids.clone(), mut_cursor, seed.clone()))),
+                ("type", s("turn-item.updated".clone())),
+                ("nodeId", s(node_id.clone())),
+                ("payload", mut_payload),
+            ])
+            mut_event = with_scope(mut_event, scope.clone())
+            events.push(mut_event)
+            mut_cursor = mut_cursor + 1u64
+        }
+        for p in 0..provider_turns.len() {
+            let turn = provider_turns[p].clone()
+            if (opt_str(turn.clone(), "nodeId".clone()) ?? "".clone()) != node_id { continue }
+            if !is_nullish(turn.clone(), "runAttemptId".clone()) { continue }
+            if !work_active(opt_str(turn.clone(), "status".clone()) ?? "".clone()) { continue }
+            let turn_id: str = opt_str(turn.clone(), "id".clone()) ?? "".clone()
+            if provider_core.support.contains_str(ended_provider_turn_ids.clone(), turn_id.clone()) { continue }
+            let mut_payload = provider_core.support.set_key(turn.clone(), "status".clone(), s(status.clone()))
+            mut_payload = provider_core.support.set_key(mut_payload, "completedAt".clone(), completed_at.clone())
+            let mut_event = obj([
+                ("id", s(next_event_id(event_ids.clone(), mut_cursor, seed.clone()))),
+                ("type", s("provider-turn.updated".clone())),
+                ("nodeId", s(node_id.clone())),
+                ("payload", mut_payload),
+            ])
+            mut_event = with_scope(mut_event, scope.clone())
+            events.push(mut_event)
+            mut_cursor = mut_cursor + 1u64
+        }
+    }
+    events
+}

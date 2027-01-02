@@ -1,0 +1,550 @@
+namespace provider_core.mcp_provider_sessions_tests
+
+// Ported from packages/provider-core/src/server/McpProviderSessions.test.ts as synchronous
+// state-machine checks.
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+fn str_list(items: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for i in 0..items.len() { values.push(s(items[i].clone())) }
+    provider_core.support.list_val(move values)
+}
+
+fn empty_list_json() -> std.json.Value {
+    let v: Vec<std.json.Value> = []
+    provider_core.support.list_val(move v)
+}
+
+fn empty_strs() -> Vec<str> {
+    let v: Vec<str> = []
+    v
+}
+
+fn session_config(
+    thread_id: str,
+    provider_session_id: str,
+    instance: str,
+    project_id: Option<str>,
+    project_servers: Vec<str>,
+    tool_servers: Vec<str>,
+) -> std.json.Value {
+    let servers: Vec<std.json.Value> = []
+    for i in 0..tool_servers.len() {
+        servers.push(obj([
+            ("name", s(tool_servers[i].clone())),
+            ("transport", obj([
+                ("type", s("stdio".clone())),
+                ("command", s(tool_servers[i].clone())),
+                ("args", empty_list_json()),
+                ("env", empty_list_json()),
+            ])),
+        ]))
+    }
+    let tools = obj([
+        ("servers", provider_core.support.list_val(move servers)),
+        ("disabledSkills", empty_list_json()),
+        ("fingerprint", s(thread_id.clone())),
+    ])
+    let project = match project_id {
+        .Some(id) => obj([
+            ("id", s(id)),
+            ("servers", str_list(project_servers)),
+        ]),
+        .None => std.json.Value.Null,
+    }
+    obj([
+        ("environmentId", s("env".clone())),
+        ("threadId", s(thread_id)),
+        ("providerSessionId", s(provider_session_id)),
+        ("providerInstanceId", s(instance)),
+        ("endpoint", s("http://127.0.0.1/mcp".clone())),
+        ("authorizationHeader", s("Bearer token".clone())),
+        ("browserToolsAvailable", provider_core.support.bool_val(false)),
+        ("mcpProject", project),
+        ("tools", tools),
+    ])
+}
+
+fn minimal_session(thread_id: str, provider_session_id: str, instance: str) -> std.json.Value {
+    obj([
+        ("environmentId", s("env".clone())),
+        ("threadId", s(thread_id)),
+        ("providerSessionId", s(provider_session_id)),
+        ("providerInstanceId", s(instance)),
+        ("endpoint", s("http://127.0.0.1/mcp".clone())),
+        ("authorizationHeader", s("Bearer token".clone())),
+        ("browserToolsAvailable", provider_core.support.bool_val(false)),
+    ])
+}
+
+fn fresh() -> provider_core.mcp_provider_sessions.McpProviderSessionsState {
+    provider_core.mcp_provider_sessions.new_state()
+}
+
+test "tool results require an exact match and refuse ambiguous differing outputs" {
+    let state = fresh()
+    let thread = "thread-tool-results".clone()
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("A".clone()))]), obj([("isError", provider_core.support.bool_val(true))]),
+        Option.None, Option.None,
+    )
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("B".clone()))]), obj([("sentMessage", s("B".clone()))]),
+        Option.None, Option.None,
+    )
+    // A reported error for input B must not drain A's error or B's success.
+    let wrong = provider_core.mcp_provider_sessions.take_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("B".clone()))]), .Some(obj([("isError", provider_core.support.bool_val(true))])),
+    )
+    std.test.assert_msg(wrong.is_none(), "reported error for B finds nothing")
+    let a_error = provider_core.mcp_provider_sessions.take_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("A".clone()))]), .Some(obj([("isError", provider_core.support.bool_val(true))])),
+    )
+    match a_error {
+        .Some(v) => std.test.assert_eq("A error taken", provider_core.support.stable_stringify(v), "{\"isError\":true}".clone()),
+        .None => std.test.fail_msg("expected A error"),
+    }
+    let b_success = provider_core.mcp_provider_sessions.take_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("B".clone()))]), Option.None,
+    )
+    match b_success {
+        .Some(v) => std.test.assert_eq_str("B success", provider_core.support.get_str(v, "sentMessage".clone()) ?? "", "B"),
+        .None => std.test.fail_msg("expected B success"),
+    }
+
+    // Identical inputs with identical outputs are interchangeable.
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("Same".clone()))]), obj([("sentMessage", s("Same".clone()))]),
+        Option.None, Option.None,
+    )
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("Same".clone()))]), obj([("sentMessage", s("Same".clone()))]),
+        Option.None, Option.None,
+    )
+    let same1 = provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "send_to_user".clone(), obj([("message", s("Same".clone()))]), Option.None)
+    let same2 = provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "send_to_user".clone(), obj([("message", s("Same".clone()))]), Option.None)
+    std.test.assert_msg(same1.is_some() && same2.is_some(), "identical outputs interchangeable")
+
+    // Identical inputs with differing outputs stay unclaimed on input-only lookup.
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "delegate_task".clone(),
+        obj([("task", s("Audit".clone()))]), obj([("taskId", s("task-1".clone()))]),
+        Option.None, Option.None,
+    )
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "delegate_task".clone(),
+        obj([("task", s("Audit".clone()))]), obj([("taskId", s("task-2".clone()))]),
+        Option.None, Option.None,
+    )
+    let ambiguous = provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "delegate_task".clone(), obj([("task", s("Audit".clone()))]), Option.None)
+    std.test.assert_msg(ambiguous.is_none(), "differing outputs are not claimed")
+    let task2 = provider_core.mcp_provider_sessions.take_tool_result(
+        mut state, thread.clone(), "delegate_task".clone(),
+        obj([("task", s("Audit".clone()))]), .Some(obj([("taskId", s("task-2".clone()))])),
+    )
+    match task2 {
+        .Some(v) => std.test.assert_eq_str("task 2 taken", provider_core.support.get_str(v, "taskId".clone()) ?? "", "task-2"),
+        .None => std.test.fail_msg("expected task-2"),
+    }
+    let task1 = provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "delegate_task".clone(), obj([("task", s("Audit".clone()))]), Option.None)
+    match task1 {
+        .Some(v) => std.test.assert_eq_str("task 1 remains", provider_core.support.get_str(v, "taskId".clone()) ?? "", "task-1"),
+        .None => std.test.fail_msg("expected task-1"),
+    }
+}
+
+test "the count limit never hands one call its sibling output" {
+    let state = fresh()
+    let thread = "thread-count".clone()
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "delegate_task".clone(),
+        obj([("task", s("Audit".clone()))]), obj([("taskId", s("task-1".clone()))]),
+        Option.None, Option.None,
+    )
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "delegate_task".clone(),
+        obj([("task", s("Audit".clone()))]), obj([("taskId", s("task-2".clone()))]),
+        Option.None, Option.None,
+    )
+    for i in 2..65u64 {
+        let note = "Note ${i}"
+        provider_core.mcp_provider_sessions.record_tool_result(
+            mut state, thread.clone(), "send_to_user".clone(),
+            obj([("message", s(note.clone()))]), obj([("sentMessage", s(note))]),
+            Option.None, Option.None,
+        )
+    }
+    let result = provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "delegate_task".clone(), obj([("task", s("Audit".clone()))]), Option.None)
+    std.test.assert_msg(result.is_none(), "dropped sibling outputs are not handed over")
+}
+
+test "drops stale-session writes and clears unconsumed results on clear_tool_results" {
+    let state = fresh()
+    let thread = "thread-stale".clone()
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session(thread.clone(), "session-2".clone(), "codex".clone()))
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("Old".clone()))]), obj([("sentMessage", s("Old".clone()))]),
+        .Some("session-1".clone()), Option.None,
+    )
+    std.test.assert_msg(
+        provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "send_to_user".clone(), obj([("message", s("Old".clone()))]), Option.None).is_none(),
+        "stale session write dropped",
+    )
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("Current".clone()))]), obj([("sentMessage", s("Current".clone()))]),
+        .Some("session-2".clone()), Option.None,
+    )
+    let turn1_epoch = provider_core.mcp_provider_sessions.tool_result_epoch(state.clone(), thread.clone())
+    provider_core.mcp_provider_sessions.clear_tool_results(mut state, thread.clone())
+    std.test.assert_msg(
+        provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "send_to_user".clone(), obj([("message", s("Current".clone()))]), Option.None).is_none(),
+        "cleared results gone",
+    )
+    provider_core.mcp_provider_sessions.record_tool_result(
+        mut state, thread.clone(), "send_to_user".clone(),
+        obj([("message", s("Late from turn 1".clone()))]), obj([("sentMessage", s("Late from turn 1".clone()))]),
+        .Some("session-2".clone()), .Some(turn1_epoch),
+    )
+    std.test.assert_msg(
+        provider_core.mcp_provider_sessions.take_tool_result(mut state, thread.clone(), "send_to_user".clone(), obj([("message", s("Late from turn 1".clone()))]), Option.None).is_none(),
+        "late handler from closed turn dropped",
+    )
+}
+
+fn has_approved(v: std.json.Value) -> bool {
+    match provider_core.support.get(v, "approved".clone()) {
+        .Some(x) => !provider_core.support.is_null(x),
+        .None => false,
+    }
+}
+
+test "approval requests keep answers per thread and message until answered once" {
+    let state = fresh()
+    let thread = "thread-approval".clone()
+    let other = "another-thread".clone()
+    let push_hooks = obj([
+        ("branch", s("tools".clone())),
+        ("files", str_list(["".clone()])),
+        ("commands", empty_list_json()),
+    ])
+    let asked = provider_core.mcp_provider_sessions.record_approval_request(
+        mut state, thread.clone(),
+        obj([("message", s("Push tools?".clone())), ("pushHooks", push_hooks.clone())]),
+    )
+    match provider_core.mcp_provider_sessions.find_approval_request(state.clone(), thread.clone(), "Push tools?".clone()) {
+        .Some(v) => {
+            std.test.assert_eq_str("found message", provider_core.support.get_str(v.clone(), "message".clone()) ?? "", "Push tools?")
+            std.test.assert_msg(provider_core.support.get(v.clone(), "pushHooks".clone()).is_some(), "pushHooks kept")
+        },
+        .None => std.test.fail_msg("expected approval request"),
+    }
+    std.test.assert_msg(provider_core.mcp_provider_sessions.find_approval_request(state.clone(), thread.clone(), "Push tools!".clone()).is_none(), "other message absent")
+    std.test.assert_msg(provider_core.mcp_provider_sessions.find_approval_request(state.clone(), other.clone(), "Push tools?".clone()).is_none(), "other thread absent")
+    provider_core.mcp_provider_sessions.forget_approval_request(mut state, thread.clone(), asked.clone())
+    std.test.assert_msg(provider_core.mcp_provider_sessions.find_approval_request(state.clone(), thread.clone(), "Push tools?".clone()).is_none(), "forgotten")
+
+    let tools = provider_core.mcp_provider_sessions.record_approval_request(
+        mut state, thread.clone(),
+        obj([("message", s("Push tools?".clone())), ("pushHooks", push_hooks), ("state", s("digest-1 1".clone()))]),
+    )
+    let docs = provider_core.mcp_provider_sessions.record_approval_request(
+        mut state, thread.clone(), obj([("message", s("Push docs?".clone()))]),
+    )
+    let elsewhere = provider_core.mcp_provider_sessions.record_approval_request(
+        mut state, other.clone(), obj([("message", s("Push tools?".clone()))]),
+    )
+    provider_core.mcp_provider_sessions.answer_approval_requests(mut state, thread.clone(), "Push tools?".clone(), true)
+    // The first answer stands.
+    provider_core.mcp_provider_sessions.answer_approval_requests(mut state, thread.clone(), "Push tools?".clone(), false)
+    // Asked after the answer: not answered by it.
+    let later = provider_core.mcp_provider_sessions.record_approval_request(
+        mut state, thread.clone(), obj([("message", s("Push tools?".clone()))]),
+    )
+    let taken = provider_core.mcp_provider_sessions.take_approval_request(mut state, thread.clone(), tools.clone())
+    match taken {
+        .Some(v) => {
+            std.test.assert_eq_str("approved", provider_core.support.get_str(v.clone(), "state".clone()) ?? "", "digest-1 1")
+            std.test.assert_msg(provider_core.support.get_bool(v, "approved".clone()) ?? false, "answer stands")
+        },
+        .None => std.test.fail_msg("expected taken approval"),
+    }
+    std.test.assert_msg(provider_core.mcp_provider_sessions.take_approval_request(mut state, thread.clone(), tools.clone()).is_none(), "taken once")
+    let docs_taken = provider_core.mcp_provider_sessions.take_approval_request(mut state, thread.clone(), docs.clone())
+    match docs_taken {
+        .Some(v) => std.test.assert_msg(!has_approved(v.clone()), "docs unanswered"),
+        .None => std.test.fail_msg("expected docs"),
+    }
+    let later_taken = provider_core.mcp_provider_sessions.take_approval_request(mut state, thread.clone(), later.clone())
+    match later_taken {
+        .Some(v) => std.test.assert_msg(!has_approved(v.clone()), "later unanswered"),
+        .None => std.test.fail_msg("expected later"),
+    }
+    let elsewhere_taken = provider_core.mcp_provider_sessions.take_approval_request(mut state, other.clone(), elsewhere.clone())
+    match elsewhere_taken {
+        .Some(v) => std.test.assert_msg(!has_approved(v.clone()), "elsewhere unanswered"),
+        .None => std.test.fail_msg("expected elsewhere"),
+    }
+    // A request is taken from its own thread only.
+    std.test.assert_msg(provider_core.mcp_provider_sessions.take_approval_request(mut state, thread.clone(), elsewhere.clone()).is_none(), "cross-thread take refused")
+}
+
+test "an approval answer does not outlive the thread's session" {
+    let state = fresh()
+    let thread = "thread-approval-session".clone()
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session(thread.clone(), "provider-session-1".clone(), "codex".clone()))
+    let asked = provider_core.mcp_provider_sessions.record_approval_request(mut state, thread.clone(), obj([("message", s("Push tools?".clone()))]))
+    provider_core.mcp_provider_sessions.answer_approval_requests(mut state, thread.clone(), "Push tools?".clone(), true)
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session(thread.clone(), "provider-session-2".clone(), "codex".clone()))
+    std.test.assert_msg(provider_core.mcp_provider_sessions.take_approval_request(mut state, thread.clone(), asked.clone()).is_none(), "answer cleared with session")
+}
+
+test "html renders are taken by path or reported attachment id" {
+    let state = fresh()
+    let thread = "thread-html".clone()
+    let input = obj([
+        ("path", s("/tmp/page.html".clone())),
+        ("title", s("Preview".clone())),
+        ("height", std.json.Value.from_f64(320.0)),
+        ("html", s("<html><body>hello</body></html>".clone())),
+    ])
+    let reference = obj([("attachmentId", s("att-1".clone()))])
+    provider_core.mcp_provider_sessions.record_html_render(mut state, thread.clone(), input.clone(), reference)
+    let lookup = obj([
+        ("path", s("/tmp/page.html".clone())),
+        ("title", s("Preview".clone())),
+        ("height", std.json.Value.from_f64(320.0)),
+    ])
+    let taken = provider_core.mcp_provider_sessions.take_html_render(mut state, thread.clone(), lookup.clone(), Option.None)
+    match taken {
+        .Some(v) => std.test.assert_eq_str("attachment id", provider_core.support.get_str(v, "attachmentId".clone()) ?? "", "att-1"),
+        .None => std.test.fail_msg("expected html render"),
+    }
+    std.test.assert_msg(provider_core.mcp_provider_sessions.take_html_render(mut state, thread.clone(), lookup, Option.None).is_none(), "taken once")
+}
+
+fn failure(can_disable: bool, sign_in: Option<std.json.Value>) -> provider_core.mcp_provider_sessions.StartupStatus {
+    provider_core.mcp_provider_sessions.StartupStatus { can_disable: can_disable, sign_in: sign_in.clone() }
+}
+
+fn sign_in_for(thread_id: str) -> Option<std.json.Value> {
+    .Some(obj([
+        ("threadId", s(thread_id.clone())),
+        ("providerThreadId", s("provider-${thread_id}")),
+    ]))
+}
+
+fn project_ids(state: provider_core.mcp_provider_sessions.McpProviderSessionsState) -> Vec<std.json.Value> {
+    let rows = provider_core.mcp_provider_sessions.startup_failures(state)
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        out.push(provider_core.support.get(rows[i].clone(), "projectId".clone()) ?? std.json.Value.Null)
+    }
+    out
+}
+
+fn sign_in_threads(state: provider_core.mcp_provider_sessions.McpProviderSessionsState) -> Vec<std.json.Value> {
+    let rows = provider_core.mcp_provider_sessions.startup_failures(state)
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let sign_in = provider_core.support.get(rows[i].clone(), "signIn".clone()) ?? std.json.Value.Null
+        if provider_core.support.is_null(sign_in.clone()) {
+            out.push(std.json.Value.Null)
+        } else {
+            out.push(provider_core.support.get(sign_in, "threadId".clone()) ?? std.json.Value.Null)
+        }
+    }
+    out
+}
+
+fn assert_projects(state: provider_core.mcp_provider_sessions.McpProviderSessionsState, expected: str) needs { std.test.Asserts } {
+    std.test.assert_eq("project rows", provider_core.support.stable_stringify(provider_core.support.list_val(move project_ids(state))), expected)
+}
+
+fn assert_sign_ins(state: provider_core.mcp_provider_sessions.McpProviderSessionsState, expected: str) needs { std.test.Asserts } {
+    std.test.assert_eq("sign-in rows", provider_core.support.stable_stringify(provider_core.support.list_val(move sign_in_threads(state))), expected)
+}
+
+test "a healthy server cannot clear a different project's same-named MCP failure" {
+    let state = fresh()
+    let instance = "codex".clone()
+    let name = "docs".clone()
+    provider_core.mcp_provider_sessions.set_session(mut state, session_config("a".clone(), "a".clone(), instance.clone(), .Some("project-a".clone()), ["docs".clone()], ["docs".clone()]))
+    provider_core.mcp_provider_sessions.set_session(mut state, session_config("b".clone(), "b".clone(), instance.clone(), .Some("project-b".clone()), ["docs".clone()], ["docs".clone()]))
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a".clone(), instance.clone(), name.clone(),
+        .Some(failure(true, Option.None)),
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "b".clone(), instance.clone(), name.clone(),
+        Option.None,
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    assert_projects(state.clone(), "[\"project-a\"]".clone())
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a".clone(), instance.clone(), name.clone(),
+        Option.None,
+        default_options(),
+    )
+    std.test.assert_eq("rows cleared", provider_core.mcp_provider_sessions.startup_failures(state.clone()).len(), 0u64)
+}
+
+fn default_options() -> provider_core.mcp_provider_sessions.StartupReportOptions {
+    provider_core.mcp_provider_sessions.StartupReportOptions { settings: Option.None, load: Option.None, every_project: false }
+}
+
+test "a server the agent loads in every project shares one failure across projects" {
+    let state = fresh()
+    let instance = "claude".clone()
+    let ids = ["a".clone(), "a2".clone(), "b".clone(), "c".clone()]
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        let project = if i < 2u64 { "project-a".clone() } else { "project-${id}" }
+        provider_core.mcp_provider_sessions.set_session(mut state, session_config(id.clone(), id.clone(), instance.clone(), .Some(project), empty_strs(), empty_strs()))
+    }
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a".clone(), instance.clone(), "docs".clone(),
+        .Some(failure(true, Option.None)),
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "b".clone(), instance.clone(), "docs".clone(),
+        .Some(failure(true, Option.None)),
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    assert_projects(state.clone(), "[null]".clone())
+    // The failing threads still run without the server.
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "c".clone(), instance.clone(), "docs".clone(),
+        Option.None,
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    assert_projects(state.clone(), "[null]".clone())
+    provider_core.mcp_provider_sessions.clear_session(mut state, "a".clone())
+    provider_core.mcp_provider_sessions.clear_session(mut state, "b".clone())
+    // Another project's own server of that name is a different one.
+    provider_core.mcp_provider_sessions.report_startup(mut state, "c".clone(), instance.clone(), "docs".clone(), Option.None, default_options())
+    assert_projects(state.clone(), "[null]".clone())
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "c".clone(), instance.clone(), "docs".clone(), Option.None,
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    assert_projects(state.clone(), "[]".clone())
+
+    // Moving the server from the project's config to the user's replaces the project's row.
+    provider_core.mcp_provider_sessions.set_session(mut state, session_config("a".clone(), "a".clone(), instance.clone(), .Some("project-a".clone()), empty_strs(), empty_strs()))
+    provider_core.mcp_provider_sessions.report_startup(mut state, "a".clone(), instance.clone(), "docs".clone(), .Some(failure(true, Option.None)), default_options())
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "c".clone(), instance.clone(), "docs".clone(), Option.None,
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    assert_projects(state.clone(), "[\"project-a\"]".clone())
+    provider_core.mcp_provider_sessions.clear_session(mut state, "a".clone())
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a2".clone(), instance.clone(), "docs".clone(),
+        .Some(failure(true, Option.None)),
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    assert_projects(state.clone(), "[null]".clone())
+
+    // Moving it back takes only that project's threads off the shared row.
+    provider_core.mcp_provider_sessions.set_session(mut state, session_config("b".clone(), "b".clone(), instance.clone(), .Some("project-b".clone()), empty_strs(), empty_strs()))
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "b".clone(), instance.clone(), "docs".clone(),
+        .Some(failure(true, Option.None)),
+        provider_core.mcp_provider_sessions.StartupReportOptions { every_project: true, ..default_options() },
+    )
+    provider_core.mcp_provider_sessions.clear_session(mut state, "b".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "a2".clone(), instance.clone(), "docs".clone(), Option.None, default_options())
+    assert_projects(state.clone(), "[null]".clone())
+    provider_core.mcp_provider_sessions.set_session(mut state, session_config("b".clone(), "b".clone(), instance.clone(), .Some("project-b".clone()), empty_strs(), empty_strs()))
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), "docs".clone(), Option.None, default_options())
+    assert_projects(state.clone(), "[]".clone())
+}
+
+test "a thread's MCP sign-in stays until that thread recovers or is unloaded" {
+    let state = fresh()
+    let instance = "codex".clone()
+    let name = "docs".clone()
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session("a".clone(), "a".clone(), instance.clone()))
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session("b".clone(), "b".clone(), instance.clone()))
+    provider_core.mcp_provider_sessions.report_startup(mut state, "a".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("a".clone()))), default_options())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), .Some(failure(true, Option.None)), default_options())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("b".clone()))), default_options())
+    assert_sign_ins(state.clone(), "[\"b\"]".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+
+    // Finishing one thread's sign-in settles that thread only, shown or not.
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("b".clone()))), default_options())
+    provider_core.mcp_provider_sessions.clear_startup_failures_for_sign_in(mut state, "b".clone())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("b".clone()))), default_options())
+    provider_core.mcp_provider_sessions.clear_startup_failures_for_sign_in(mut state, "a".clone())
+    assert_sign_ins(state.clone(), "[\"b\"]".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[]".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "a".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("a".clone()))), default_options())
+
+    // The row is never left with a thread that has gone.
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("b".clone()))), default_options())
+    provider_core.mcp_provider_sessions.clear_session(mut state, "b".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "a".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("a".clone()))), default_options())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session("b".clone(), "b".clone(), instance.clone()))
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("b".clone()))), default_options())
+    provider_core.mcp_provider_sessions.clear_session(mut state, "a".clone())
+    provider_core.mcp_provider_sessions.clear_startup_failures_for_sign_in(mut state, "b".clone())
+    assert_sign_ins(state.clone(), "[]".clone())
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session("a".clone(), "a".clone(), instance.clone()))
+    provider_core.mcp_provider_sessions.report_startup(mut state, "a".clone(), instance.clone(), name.clone(), .Some(failure(true, sign_in_for("a".clone()))), default_options())
+
+    // Reopening is not recovery, and an unloaded thread starts over with the next process.
+    provider_core.mcp_provider_sessions.clear_session(mut state, "a".clone())
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session("a".clone(), "a".clone(), instance.clone()))
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+    provider_core.mcp_provider_sessions.clear_session(mut state, "a".clone())
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[]".clone())
+
+    // A shared process unloads a thread but keeps its session cached.
+    provider_core.mcp_provider_sessions.set_session(mut state, minimal_session("a".clone(), "a".clone(), instance.clone()))
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a".clone(), instance.clone(), name.clone(),
+        .Some(failure(true, sign_in_for("a".clone()))),
+        provider_core.mcp_provider_sessions.StartupReportOptions { load: .Some(1u64), ..default_options() },
+    )
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+    provider_core.mcp_provider_sessions.end_load(mut state, 1u64)
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[]".clone())
+
+    // The same failure from the next load holds the row again.
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a".clone(), instance.clone(), name.clone(),
+        .Some(failure(true, sign_in_for("a".clone()))),
+        provider_core.mcp_provider_sessions.StartupReportOptions { load: .Some(2u64), ..default_options() },
+    )
+    provider_core.mcp_provider_sessions.end_load(mut state, 2u64)
+    provider_core.mcp_provider_sessions.report_startup(
+        mut state, "a".clone(), instance.clone(), name.clone(),
+        .Some(failure(true, sign_in_for("a".clone()))),
+        provider_core.mcp_provider_sessions.StartupReportOptions { load: .Some(3u64), ..default_options() },
+    )
+    provider_core.mcp_provider_sessions.report_startup(mut state, "b".clone(), instance.clone(), name.clone(), Option.None, default_options())
+    assert_sign_ins(state.clone(), "[\"a\"]".clone())
+}

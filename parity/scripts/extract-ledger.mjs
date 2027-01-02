@@ -20,6 +20,17 @@ import {
   isStrippedTestFile,
   telemetryStrippingBlock,
 } from "./lib/telemetry-strip.mjs";
+import {
+  ANDROID_WAIVER_FEATURE_IDS,
+  ANDROID_WAIVER_FEATURE_SOURCE_AREAS,
+  ANDROID_WAIVER_ID,
+  ANDROID_WAIVER_NOTE,
+  WAIVED_STATUS,
+  androidWaiverRecord,
+  androidWorkspaceWaiver,
+  countKotlinTestAnnotations,
+  isAndroidTestEntry,
+} from "./lib/android-waiver.mjs";
 
 const FEATURES_INPUT = "parity/inputs/TCOD-3-features.json";
 const TESTS_INPUT = "parity/inputs/TCOD-3-tests.json";
@@ -141,9 +152,15 @@ function main() {
   const summaryByKind = {};
   const summaryByLayer = {};
   const strippedByKind = {};
+  const waivedByKind = {};
+  const waivedByLayer = {};
+  const waivedTestPaths = [];
   let totalTestEntries = 0;
   let parityTestEntries = 0;
   let strippedTestEntries = 0;
+  let waivedTestEntries = 0;
+  let waivedKotlinTestFiles = 0;
+  let waivedAndroidTestFiles = 0;
   const addTest = (relPath, kind, layers, extra = {}) => {
     const workspace = resolveWorkspace(relPath);
     const wsEntry = (testsByWorkspace[workspace] ??= []);
@@ -151,18 +168,29 @@ function main() {
       ? relPath.slice(workspace.length + 1)
       : relPath;
     const stripped = isStrippedTestFile(relPath);
+    const waived = !stripped && isAndroidTestEntry(relPath, kind);
     wsEntry.push({
       path: rel,
       kind,
       layers,
-      status: stripped ? STRIPPED_STATUS : "unported",
+      status: stripped ? STRIPPED_STATUS : waived ? WAIVED_STATUS : "unported",
       ...(stripped ? { strippedReason: STRIPPED_REASON } : {}),
+      ...(waived ? { waiver: ANDROID_WAIVER_ID, note: ANDROID_WAIVER_NOTE } : {}),
       ...extra,
     });
     totalTestEntries += 1;
     if (stripped) {
       strippedTestEntries += 1;
       strippedByKind[kind] = (strippedByKind[kind] ?? 0) + 1;
+      return;
+    }
+    if (waived) {
+      waivedTestEntries += 1;
+      waivedByKind[kind] = (waivedByKind[kind] ?? 0) + 1;
+      for (const layer of layers) waivedByLayer[layer] = (waivedByLayer[layer] ?? 0) + 1;
+      waivedTestPaths.push(relPath);
+      if (kind === "native-kotlin") waivedKotlinTestFiles += 1;
+      if (/\.android\.(test|spec)\.(c|m)?(t|j)sx?$/.test(relPath)) waivedAndroidTestFiles += 1;
       return;
     }
     parityTestEntries += 1;
@@ -195,6 +223,8 @@ function main() {
     const files = testsByWorkspace[meta.path] ?? [];
     const kinds = {};
     for (const f of files) kinds[f.kind] = (kinds[f.kind] ?? 0) + 1;
+    const waivedFiles = files.filter((f) => f.status === WAIVED_STATUS).length;
+    const androidWaiver = androidWorkspaceWaiver(meta.path, waivedFiles);
     workspaces[meta.path] = {
       name: meta.name,
       role: meta.role,
@@ -206,8 +236,10 @@ function main() {
       discovered: {
         files: files.length,
         strippedFiles: files.filter((f) => f.status === STRIPPED_STATUS).length,
+        waivedFiles,
         byKind: kinds,
       },
+      ...(androidWaiver ? { androidWaiver } : {}),
     };
   }
   for (const ws of extraWorkspaces) {
@@ -220,6 +252,7 @@ function main() {
       discovered: {
         files: files.length,
         strippedFiles: files.filter((f) => f.status === STRIPPED_STATUS).length,
+        waivedFiles: files.filter((f) => f.status === WAIVED_STATUS).length,
         byKind: kinds,
       },
     };
@@ -228,6 +261,7 @@ function main() {
   const featureEntries = features.map((feature) => {
     const layers = featureLayers(feature);
     const stripped = feature.id in STRIPPED_FEATURES;
+    const androidWaived = ANDROID_WAIVER_FEATURE_IDS.includes(feature.id);
     return {
       id: feature.id,
       name: feature.name,
@@ -239,6 +273,16 @@ function main() {
       status: stripped ? STRIPPED_STATUS : "unported",
       ...(stripped ? { strippedReason: STRIPPED_FEATURES[feature.id].reason } : {}),
       ...(feature.id in FEATURE_NOTES ? { note: FEATURE_NOTES[feature.id] } : {}),
+      ...(androidWaived
+        ? {
+            androidWaiver: ANDROID_WAIVER_ID,
+            waivedSourceAreas: ANDROID_WAIVER_FEATURE_SOURCE_AREAS[feature.id],
+            note:
+              "Android portion waived (waiver-android-2027-01-02): " +
+              ANDROID_WAIVER_NOTE +
+              ". iOS remains in scope for the mobile phase (mobile/mobile-nitro last).",
+          }
+        : {}),
     };
   });
   const featureByStatus = {};
@@ -252,8 +296,15 @@ function main() {
     featureByDomain[f.domain] = (featureByDomain[f.domain] ?? 0) + 1;
     for (const layer of f.layers) featureByLayer[layer] = (featureByLayer[layer] ?? 0) + 1;
   }
-  const parityFeatures = featureEntries.filter((f) => f.status !== STRIPPED_STATUS).length;
+  const parityFeatures = featureEntries.filter(
+    (f) => f.status !== STRIPPED_STATUS && f.status !== WAIVED_STATUS,
+  ).length;
   const strippedFeatures = featureEntries.filter((f) => f.status === STRIPPED_STATUS).length;
+  const waivedFeatures = featureEntries.filter((f) => f.status === WAIVED_STATUS).length;
+  const waivedKotlinTestAnnotations = countKotlinTestAnnotations(
+    kotlinTests.filter((f) => isAndroidTestEntry(f, "native-kotlin")),
+    readText,
+  );
 
   const provenance = {
     ...sourceProvenance(),
@@ -269,7 +320,7 @@ function main() {
   const ledger = {
     schemaVersion: 1,
     description:
-      "Parity ledger for the Blood port of t3code. Every feature ID (TCOD-3 features.json) and every tracked test file (TCOD-3 tests.json refined by rg over the repo) is mapped to parity layers L1-L5 with status unported, except telemetry/agent-feedback items marked stripped and excluded from parity per the telemetry hard rule. Flip status to ported or waived (with a note) as the port lands.",
+      "Parity ledger for the Blood port of t3code. Every feature ID (TCOD-3 features.json) and every tracked test file (TCOD-3 tests.json refined by rg over the repo) is mapped to parity layers L1-L5 with status unported, except telemetry/agent-feedback items marked stripped and excluded from parity per the telemetry hard rule, and Android-specific entries marked waived (Android out of feature/build parity requirement, Thanh 2027-01-02; future: native/pure Blood) and excluded from parity counts. Flip status to ported as the port lands.",
     provenance,
     statusValues: {
       unported: "No Blood implementation/golden pass recorded yet.",
@@ -286,6 +337,14 @@ function main() {
       strippedTestFilesByKind: strippedByKind,
       note: "Inventory of the telemetry/agent-feedback surface stripped from the port. Stripped items keep their layers/kind for provenance but are excluded from parity counts and goldens (features.parityTotal, tests.parityEntries, per-layer/per-kind summaries).",
     }),
+    waivers: [
+      androidWaiverRecord({
+        testFiles: [...waivedTestPaths].sort(),
+        kotlinTestFiles: waivedKotlinTestFiles,
+        kotlinTestAnnotations: waivedKotlinTestAnnotations,
+        androidTestFiles: waivedAndroidTestFiles,
+      }),
+    ],
     layers: {
       L1: {
         name: "Protocol & schema conformance",
@@ -317,14 +376,14 @@ function main() {
       L3: {
         name: "Behavior parity per package",
         description:
-          "Every tracked TS/JS test file (unit/spec/story/replay/browser/e2e) plus native test files maps to a Blood test with the same fixture/name or an explicit waiver; telemetry/agent-feedback test files are marked stripped and excluded from parity. Base layer for all test entries.",
+          "Every tracked TS/JS test file (unit/spec/story/replay/browser/e2e) plus native test files maps to a Blood test with the same fixture/name or an explicit waiver; telemetry/agent-feedback test files are marked stripped and Android-only test files (Kotlin/JUnit, *.android.test.*, Android-only TS tests) are marked waived (Android out of feature/build parity requirement, Thanh 2027-01-02; future: native/pure Blood), both excluded from parity. Base layer for all test entries.",
         goldens: [],
         sourceTests: "all tracked test files (see tests)",
       },
       L4: {
         name: "Client & end-to-end compatibility",
         description:
-          "Existing web/desktop/mobile clients against the Blood server: browser tests (242), e2e scenarios (405, 1 telemetry scenario stripped), wire/transfer benchmarks. No baseline goldens captured in Phase 0; run against the TS server later.",
+          "Existing web/desktop/mobile clients against the Blood server: browser tests (242), e2e scenarios (405, 1 telemetry scenario stripped), wire/transfer benchmarks. Android e2e/build lanes are waived (Android out of feature/build parity requirement, Thanh 2027-01-02; future: native/pure Blood); iOS mobile scenarios stay in scope. No baseline goldens captured in Phase 0; run against the TS server later.",
         goldens: [],
         sourceTests: "*.browser.test.*, scripts/scenarios/*.e2e.ts, **/benchmarks/**",
       },
@@ -347,15 +406,16 @@ function main() {
     },
     layerRules: {
       tests:
-        "Every test file starts with L3. contracts/* -> +L1; replay/story -> +L2; browser/e2e/benchmark -> +L4; persistence/* -> +L5. Stripped test files keep their layers for provenance but are excluded from parity summaries.",
+        "Every test file starts with L3. contracts/* -> +L1; replay/story -> +L2; browser/e2e/benchmark -> +L4; persistence/* -> +L5. Stripped and waived test files keep their layers for provenance but are excluded from parity summaries.",
       features:
-        "Every feature starts with L3. +L1 for runtime/protocol features (all except DOCS/TOOLING and native-only DESKTOP-04/05, MEDIA-03, BROWSER-04). +L2 when sourceAreas touch orchestration-v2/provider/workflows/scheduledTasks/client-runtime state/rpc/connection or domain is THREADS/PROVIDERS/WORKFLOWS. +L4 when surfaces include web/desktop/mobile/mobile-nitro/cli. +L5 when sourceAreas touch persistence/settings/auth/projects/workspace/state/usage/etc. or domain is THREADS/PROJECTS/AUTH/SETTINGS/SECRETS/POLICY/WORKFLOWS/REMOTE/MCP/CLI. Stripped features keep layers for provenance but are excluded from parity summaries.",
+        "Every feature starts with L3. +L1 for runtime/protocol features (all except DOCS/TOOLING and native-only DESKTOP-04/05, MEDIA-03, BROWSER-04). +L2 when sourceAreas touch orchestration-v2/provider/workflows/scheduledTasks/client-runtime state/rpc/connection or domain is THREADS/PROVIDERS/WORKFLOWS. +L4 when surfaces include web/desktop/mobile/mobile-nitro/cli. +L5 when sourceAreas touch persistence/settings/auth/projects/workspace/state/usage/etc. or domain is THREADS/PROJECTS/AUTH/SETTINGS/SECRETS/POLICY/WORKFLOWS/REMOTE/MCP/CLI. Stripped features keep layers for provenance but are excluded from parity summaries. Android portions of F-MOBILE-01/F-MOBILE-02 are waived via androidWaiver (features stay unported for iOS).",
     },
     summary: {
       features: {
         total: featureEntries.length,
         parityTotal: parityFeatures,
         stripped: strippedFeatures,
+        waived: waivedFeatures,
         byStatus: featureByStatus,
         byPriority: featureByPriority,
         byDomain: featureByDomain,
@@ -365,17 +425,30 @@ function main() {
         totalEntries: totalTestEntries,
         parityEntries: parityTestEntries,
         strippedEntries: strippedTestEntries,
-        byStatus: { unported: parityTestEntries, stripped: strippedTestEntries },
+        waivedEntries: waivedTestEntries,
+        byStatus: { unported: parityTestEntries, stripped: strippedTestEntries, waived: waivedTestEntries },
         trackedTestFiles: testFiles.length,
         e2eScenarioFiles: e2eFiles.length,
         kotlinTestFiles: kotlinTests.length,
+        waivedKotlinTestFiles,
+        waivedKotlinTestAnnotations,
+        waivedAndroidTestFiles,
         rustTestFilesWithTests: rustTests.length,
         swiftTestFiles: swiftTests.length,
         byKind: summaryByKind,
         strippedByKind,
+        waivedByKind,
         byLayer: summaryByLayer,
+        waivedByLayer,
         workspaces: Object.keys(workspaces).length,
         extraWorkspaces,
+      },
+      waivers: {
+        total: 1,
+        byStatus: { [androidWaiverRecord().status]: 1 },
+        ids: [ANDROID_WAIVER_ID],
+        waivedFeatures,
+        waivedTestEntries,
       },
       goldens: {
         l1: 6,
@@ -390,8 +463,8 @@ function main() {
 
   const result = writeJson(path.join(parityDir, "ledger.json"), ledger);
   console.log(
-    `wrote parity/ledger.json (${result.bytes} bytes): ${featureEntries.length} features (${parityFeatures} parity, ${strippedFeatures} stripped), ` +
-      `${totalTestEntries} test entries (${parityTestEntries} parity, ${strippedTestEntries} stripped; ` +
+    `wrote parity/ledger.json (${result.bytes} bytes): ${featureEntries.length} features (${parityFeatures} parity, ${strippedFeatures} stripped, ${waivedFeatures} waived), ` +
+      `${totalTestEntries} test entries (${parityTestEntries} parity, ${strippedTestEntries} stripped, ${waivedTestEntries} waived; ` +
       `${testFiles.length} tracked test files + ${e2eFiles.length} e2e + ` +
       `${kotlinTests.length} kotlin + ${rustTests.length} rust + ${swiftTests.length} swift), ` +
       `${Object.keys(workspaces).length} workspaces`,

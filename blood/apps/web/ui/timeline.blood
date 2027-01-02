@@ -1,0 +1,602 @@
+/// Timeline model for the thread view: parses an `OrchestrationV2ThreadProjection` into ordered
+/// message + turn-item rows (user/assistant/system messages, reasoning, command/file/search/
+/// subagent activity, notices, errors, plans, todos, checkpoints, compaction), plus attachment
+/// rows and windowed-list helpers.
+namespace t3web.timeline
+
+@derive(Eq, Show, web.Wire)
+pub struct AttachmentRow {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub mime_type: str
+    pub size_bytes: u64
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct SubRow {
+    pub label: str
+    pub detail: str
+    pub href: str
+    pub status: str
+}
+
+@derive(Copy, Eq, Show, web.Wire)
+pub enum Kind {
+    UserMessage
+    AssistantMessage
+    SystemMessage
+    Reasoning
+    Command
+    FileChange
+    FileSearch
+    WebSearch
+    Subagent
+    DynamicTool
+    Notice
+    Error
+    Approval
+    Plan
+    TodoList
+    Checkpoint
+    Compaction
+    Other
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct Row {
+    pub id: str
+    pub kind: Kind
+    pub role: str
+    pub title: str
+    pub summary: str
+    pub text: str
+    pub detail: str
+    pub meta: str
+    pub status: str
+    pub at: str
+    pub completed_at: str
+    pub streaming: bool
+    pub pending: bool
+    pub open: bool
+    pub additions: i64
+    pub deletions: i64
+    pub exit_code: Option<i64>
+    pub attachments: Vec<AttachmentRow>
+    pub subs: Vec<SubRow>
+    pub order: u64
+}
+
+pub fn Row.is_message(r: Row) -> bool {
+    r.kind is .UserMessage || r.kind is .AssistantMessage || r.kind is .SystemMessage
+}
+
+// ── JSON helpers ────────────────────────────────────────────────────────────────────────────
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn jbool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => match contracts.json_value.as_bool(x) {
+            .Some(b) => b,
+            .None => fallback,
+        },
+        .None => fallback,
+    }
+}
+
+priv fn jint(v: std.json.Value, key: str) -> Option<i64> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.as_i64(x),
+        .None => .None,
+    }
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    match jint(v, key) {
+        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+        .None => 0u64,
+    }
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.list_items(x) ?? [],
+        .None => [],
+    }
+}
+
+priv fn jobj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    contracts.json_value.get(v, key)
+}
+
+priv fn join_strings(items: Vec<std.json.Value>) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        match contracts.json_value.as_str(items[i].clone()) {
+            .Some(s) => std.text.push(mut out, s),
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn json_text(v: std.json.Value) -> str {
+    match contracts.json_value.as_str(v.clone()) {
+        .Some(s) => s.clone(),
+        .None => match v {
+            .Null => "".clone(),
+            other => std.json.encode(other),
+        },
+    }
+}
+
+// ── attachments ─────────────────────────────────────────────────────────────────────────────
+
+pub fn parse_attachments(v: std.json.Value) -> Vec<AttachmentRow> {
+    let out: Vec<AttachmentRow> = []
+    let items = jlist(v, "attachments")
+    for i in 0..items.len() {
+        let a = items[i].clone()
+        let kind = jstr(a.clone(), "type")
+        let id = jstr(a.clone(), "id")
+        if id.is_empty() { continue }
+        out.push(AttachmentRow {
+            id: id,
+            kind: if kind.is_empty() { "file".clone() } else { kind },
+            name: jstr(a.clone(), "name"),
+            mime_type: jstr(a.clone(), "mimeType"),
+            size_bytes: ju64(a, "sizeBytes"),
+        })
+    }
+    out
+}
+
+// ── messages ────────────────────────────────────────────────────────────────────────────────
+
+pub fn parse_messages(projection: std.json.Value) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let messages = jlist(projection, "messages")
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        let role = jstr(m.clone(), "role")
+        let kind: Kind = match role.clone() {
+            "user" => .UserMessage,
+            "assistant" => .AssistantMessage,
+            "system" => .SystemMessage,
+            _ => .Other,
+        }
+        let streaming = jbool(m.clone(), "streaming", false)
+        let id = jstr(m.clone(), "id")
+        let text = jstr(m.clone(), "text")
+        let created = jstr(m.clone(), "createdAt")
+        out.push(Row {
+            id: id,
+            kind: kind,
+            role: role.clone(),
+            title: "".clone(),
+            summary: "".clone(),
+            text: text,
+            detail: "".clone(),
+            meta: "".clone(),
+            status: if streaming { "running".clone() } else { "completed".clone() },
+            at: created.clone(),
+            completed_at: if streaming { "".clone() } else { created },
+            streaming: streaming,
+            pending: false,
+            open: false,
+            additions: 0i64,
+            deletions: 0i64,
+            exit_code: .None,
+            attachments: parse_attachments(m),
+            subs: [],
+            order: i,
+        })
+    }
+    out
+}
+
+// ── turn items ──────────────────────────────────────────────────────────────────────────────
+
+fn parse_results_subs(results: Vec<std.json.Value>, web: bool) -> Vec<SubRow> {
+    let out: Vec<SubRow> = []
+    for i in 0..results.len() {
+        let r = results[i].clone()
+        if web {
+            let url = jstr(r.clone(), "url")
+            let title = jstr(r.clone(), "title")
+            out.push(SubRow {
+                label: if title.is_empty() { url.clone() } else { title },
+                detail: jstr(r.clone(), "snippet"),
+                href: url,
+                status: "".clone(),
+            })
+        } else {
+            let file = jstr(r.clone(), "fileName")
+            let line = jint(r.clone(), "line")
+            let col = jint(r.clone(), "column")
+            let loc = file.clone()
+            if line is .Some(l) {
+                loc = "${loc}:${l}"
+                if col is .Some(c) { loc = "${loc}:${c}" }
+            }
+            out.push(SubRow {
+                label: loc,
+                detail: jstr(r, "preview"),
+                href: "".clone(),
+                status: "".clone(),
+            })
+        }
+    }
+    out
+}
+
+fn parse_file_changes(changes: Vec<std.json.Value>) -> Vec<SubRow> {
+    let out: Vec<SubRow> = []
+    for i in 0..changes.len() {
+        let c = changes[i].clone()
+        let op = jstr(c.clone(), "operation")
+        let path = jstr(c.clone(), "path")
+        let old_path = jstr(c.clone(), "oldPath")
+        let detail = if !old_path.is_empty() { "from ${old_path}".clone() } else { "".clone() }
+        out.push(SubRow {
+            label: if op.is_empty() { path } else { "${op} ${path}" },
+            detail: detail,
+            href: "".clone(),
+            status: op,
+        })
+    }
+    out
+}
+
+fn synthesize_diff(file_name: str, old_str: str, new_str: str) -> str {
+    if old_str.is_empty() && new_str.is_empty() { return "".clone() }
+    let out: str = ""
+    std.text.push(mut out, "--- a/${file_name}\n+++ b/${file_name}\n")
+    let old_n = old_str.len()
+    if old_n > 0u64 {
+        let pos: u64 = 0u64
+        while pos <= old_n {
+            let nl = std.text.find_from(old_str, "\n", pos) ?? old_n
+            std.text.push(mut out, "-${old_str[pos..nl]}\n")
+            if nl >= old_n { break }
+            pos = nl + 1u64
+        }
+    }
+    let new_n = new_str.len()
+    if new_n > 0u64 {
+        let pos: u64 = 0u64
+        while pos <= new_n {
+            let nl = std.text.find_from(new_str, "\n", pos) ?? new_n
+            std.text.push(mut out, "+${new_str[pos..nl]}\n")
+            if nl >= new_n { break }
+            pos = nl + 1u64
+        }
+    }
+    out
+}
+
+fn open_default(kind: Kind, status: str, streaming: bool, exit_code: Option<i64>) -> bool {
+    if kind is .Reasoning { return streaming || status == "running" }
+    if kind is .Command || kind is .FileChange || kind is .FileSearch || kind is .WebSearch || kind is .Subagent || kind is .DynamicTool {
+        if status == "running" || status == "failed" || status == "waiting" { return true }
+        if kind is .Command && exit_code is .Some(code) && code != 0i64 { return true }
+        return false
+    }
+    if kind is .Error || kind is .Approval { return true }
+    if kind is .Plan || kind is .TodoList || kind is .Notice { return true }
+    false
+}
+
+fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
+    let ty = jstr(item.clone(), "type")
+    if ty.is_empty() || ty == "user_message" || ty == "assistant_message" { return .None }
+    let id = jstr(item.clone(), "id")
+    let ordinal = match jint(item.clone(), "ordinal") {
+        .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+        .None => fallback_order,
+    }
+    let status = jstr(item.clone(), "status")
+    let title_field = jstr(item.clone(), "title")
+    let started = jstr(item.clone(), "startedAt")
+    let updated = jstr(item.clone(), "updatedAt")
+    let completed = jstr(item.clone(), "completedAt")
+    let at = if !started.is_empty() { started } else { updated }
+    let streaming = jbool(item.clone(), "streaming", false)
+    let kind: Kind = .Other
+    let title: str = title_field
+    let summary: str = "".clone()
+    let text: str = "".clone()
+    let detail: str = "".clone()
+    let meta: str = "".clone()
+    let additions: i64 = 0i64
+    let deletions: i64 = 0i64
+    let exit_code: Option<i64> = .None
+    let subs: Vec<SubRow> = []
+    match ty.clone() {
+        "reasoning" => {
+            kind = .Reasoning
+            text = jstr(item.clone(), "text")
+        },
+        "command_execution" => {
+            kind = .Command
+            summary = jstr(item.clone(), "input")
+            detail = jstr(item.clone(), "output")
+            exit_code = jint(item.clone(), "exitCode")
+            meta = jstr(item.clone(), "description")
+        },
+        "file_change" => {
+            kind = .FileChange
+            let file_name = jstr(item.clone(), "fileName")
+            summary = file_name.clone()
+            additions = jint(item.clone(), "additions") ?? 0i64
+            deletions = jint(item.clone(), "deletions") ?? 0i64
+            detail = jstr(item.clone(), "diffStr")
+            if detail.is_empty() {
+                detail = synthesize_diff(file_name, jstr(item.clone(), "oldStr"), jstr(item.clone(), "newStr"))
+            }
+            meta = jstr(item.clone(), "operation")
+            subs = parse_file_changes(jlist(item.clone(), "changes"))
+        },
+        "file_search" => {
+            kind = .FileSearch
+            summary = jstr(item.clone(), "pattern")
+            subs = parse_results_subs(jlist(item.clone(), "results"), false)
+        },
+        "web_search" => {
+            kind = .WebSearch
+            summary = join_strings(jlist(item.clone(), "patterns"))
+            subs = parse_results_subs(jlist(item.clone(), "results"), true)
+        },
+        "subagent" => {
+            kind = .Subagent
+            summary = jstr(item.clone(), "prompt")
+            text = jstr(item.clone(), "progress")
+            detail = jstr(item.clone(), "result")
+            meta = jstr(item.clone(), "driver")
+            let origin = jstr(item.clone(), "origin")
+            if !origin.is_empty() {
+                meta = if meta.is_empty() { origin } else { "${meta} · ${origin}" }
+            }
+            let child = jstr(item.clone(), "childThreadId")
+            if !child.is_empty() {
+                subs.push(SubRow { label: "child thread".clone(), detail: "".clone(), href: "/threads/local/${child}".clone(), status: "".clone() })
+            }
+        },
+        "dynamic_tool" => {
+            kind = .DynamicTool
+            let tool_name = jstr(item.clone(), "toolName")
+            title = if tool_name.is_empty() { "tool".clone() } else { tool_name }
+            summary = title.clone()
+            if jobj(item.clone(), "input") is .Some(inp) { text = json_text(inp) }
+            if jobj(item.clone(), "output") is .Some(out) { detail = json_text(out) }
+        },
+        "system_notice" => {
+            kind = .Notice
+            text = jstr(item.clone(), "message")
+            summary = text.clone()
+            let level = jstr(item.clone(), "level")
+            meta = if level.is_empty() { "warning".clone() } else { level }
+        },
+        "error" => {
+            kind = .Error
+            if jobj(item.clone(), "failure") is .Some(f) {
+                summary = jstr(f.clone(), "message")
+                meta = jstr(f.clone(), "class")
+                let code = jstr(f.clone(), "code")
+                if !code.is_empty() {
+                    detail = "code: ${code}".clone()
+                }
+                let retryable = jbool(f, "retryable", false)
+                if retryable { detail = if detail.is_empty() { "retryable".clone() } else { "${detail}\nretryable" } }
+            }
+            if jobj(item.clone(), "retry") is .Some(r) {
+                let attempt = ju64(r.clone(), "attempt")
+                detail = if detail.is_empty() { "retry attempt ${attempt}".clone() } else { "${detail}\nretry attempt ${attempt}" }
+            }
+        },
+        "approval_request" => {
+            kind = .Approval
+            summary = jstr(item.clone(), "prompt")
+            if summary.is_empty() { summary = jstr(item.clone(), "requestKind") }
+            detail = jstr(item.clone(), "reason")
+            meta = jstr(item.clone(), "requestKind")
+            let opts = jlist(item.clone(), "options")
+            for i in 0..opts.len() {
+                let o = opts[i].clone()
+                subs.push(SubRow {
+                    label: jstr(o.clone(), "label"),
+                    detail: jstr(o.clone(), "decision"),
+                    href: "".clone(),
+                    status: "".clone(),
+                })
+            }
+        },
+        "proposed_plan" => {
+            kind = .Plan
+            text = jstr(item.clone(), "markdown")
+        },
+        "todo_list" => {
+            kind = .TodoList
+            text = jstr(item.clone(), "explanation")
+            let steps = jlist(item.clone(), "steps")
+            for i in 0..steps.len() {
+                let s = steps[i].clone()
+                subs.push(SubRow {
+                    label: jstr(s.clone(), "text"),
+                    detail: "".clone(),
+                    href: "".clone(),
+                    status: jstr(s, "status"),
+                })
+            }
+        },
+        "checkpoint" => {
+            kind = .Checkpoint
+            meta = jstr(item.clone(), "checkpointId")
+            let files = jlist(item.clone(), "files")
+            for i in 0..files.len() {
+                let f = files[i].clone()
+                let add = ju64(f.clone(), "additions")
+                let del = ju64(f.clone(), "deletions")
+                let fk = jstr(f.clone(), "kind")
+                subs.push(SubRow {
+                    label: jstr(f, "path"),
+                    detail: "${fk} +${add} -${del}".clone(),
+                    href: "".clone(),
+                    status: fk,
+                })
+            }
+            summary = "${files.len()} files".clone()
+        },
+        "compaction" => {
+            kind = .Compaction
+            summary = jstr(item.clone(), "summary")
+            meta = jstr(item.clone(), "driver")
+            let before = jint(item.clone(), "beforeTokenCount")
+            let after = jint(item.clone(), "afterTokenCount")
+            if before is .Some(b) && after is .Some(a) {
+                detail = "tokens ${b} -> ${a}".clone()
+            }
+        },
+        "handoff" => {
+            kind = .Other
+            title = "Handoff".clone()
+            summary = jstr(item.clone(), "strategy")
+            detail = jstr(item.clone(), "summary")
+        },
+        "fork" => {
+            kind = .Other
+            title = "Fork".clone()
+            summary = jstr(item.clone(), "targetThreadId")
+        },
+        "thread_created" => {
+            kind = .Other
+            title = "Thread created".clone()
+            summary = jstr(item.clone(), "targetThreadId")
+        },
+        "run_interrupt_request" | "run_interrupt_result" => {
+            kind = .Other
+            title = "Stop".clone()
+            text = jstr(item.clone(), "message")
+            summary = text.clone()
+        },
+        _ => {
+            kind = .Other
+            if title.is_empty() { title = ty.clone() }
+            summary = title.clone()
+        },
+    }
+    let open = open_default(kind, status.clone(), streaming, exit_code)
+    .Some(Row {
+        id: id,
+        kind: kind,
+        role: "".clone(),
+        title: title,
+        summary: summary,
+        text: text,
+        detail: detail,
+        meta: meta,
+        status: status,
+        at: at,
+        completed_at: completed,
+        streaming: streaming,
+        pending: false,
+        open: open,
+        additions: additions,
+        deletions: deletions,
+        exit_code: exit_code,
+        attachments: [],
+        subs: subs,
+        order: 100_000u64 + ordinal,
+    })
+}
+
+pub fn parse_turn_items(projection: std.json.Value) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let visible = jlist(projection.clone(), "visibleTurnItems")
+    if visible.len() > 0u64 {
+        for i in 0..visible.len() {
+            let wrapper = visible[i].clone()
+            if jobj(wrapper.clone(), "item") is .Some(item) {
+                if parse_turn_item(item, i) is .Some(row) { out.push(row) }
+            }
+        }
+        return out
+    }
+    let items = jlist(projection, "turnItems")
+    for i in 0..items.len() {
+        if parse_turn_item(items[i].clone(), i) is .Some(row) { out.push(row) }
+    }
+    out
+}
+
+// ── ordering + windowing ────────────────────────────────────────────────────────────────────
+
+fn row_before(a: Row, b: Row) -> bool {
+    if a.at < b.at { return true }
+    if a.at > b.at { return false }
+    a.order <= b.order
+}
+
+pub fn sort_rows(rows: Vec<Row>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..rows.len() { out.push(rows[i].clone()) }
+    let n = out.len()
+    if n < 2u64 { return out }
+    let i: u64 = 1u64
+    while i < n {
+        let current = out[i].clone()
+        let mut_j: i64 = i.to_i64() - 1i64
+        while mut_j >= 0i64 {
+            let j = mut_j.to_u64()
+            if row_before(out[j].clone(), current.clone()) { break }
+            out[j + 1u64] = out[j].clone()
+            mut_j -= 1i64
+        }
+        out[(mut_j + 1i64).to_u64()] = current
+        i += 1u64
+    }
+    out
+}
+
+pub fn parse_projection(projection: std.json.Value) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let msgs = parse_messages(projection.clone())
+    for i in 0..msgs.len() { rows.push(msgs[i].clone()) }
+    let items = parse_turn_items(projection)
+    for i in 0..items.len() { rows.push(items[i].clone()) }
+    sort_rows(rows)
+}
+
+pub fn pending_row(id: str, text: str, at: str) -> Row {
+    Row {
+        id: id.clone(),
+        kind: .UserMessage,
+        role: "user".clone(),
+        title: "".clone(),
+        summary: "".clone(),
+        text: text.clone(),
+        detail: "".clone(),
+        meta: "".clone(),
+        status: "pending".clone(),
+        at: at.clone(),
+        completed_at: "".clone(),
+        streaming: false,
+        pending: true,
+        open: false,
+        additions: 0i64,
+        deletions: 0i64,
+        exit_code: .None,
+        attachments: [],
+        subs: [],
+        order: 0u64,
+    }
+}
+
+/// First visible index when showing the last `window_size` rows of `total`.
+pub fn visible_start(total: u64, window_size: u64) -> u64 {
+    if window_size == 0u64 || total <= window_size { 0u64 } else { total - window_size }
+}

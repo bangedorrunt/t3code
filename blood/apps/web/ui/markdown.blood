@@ -1,0 +1,571 @@
+/// Markdown -> trusted HTML fragment for the web timeline: `pkg/md` GFM rendering for prose,
+/// `pkg/syntax` highlighting for fenced code blocks, `pkg/math/tex` layout rendered as inline SVG
+/// for `$...$` / `$$...$$` math, and `pkg/mermaid` SVG for mermaid fences.
+namespace t3web.mdview
+
+const MATH_OPEN: str = "\u{e000}"
+const MATH_CLOSE: str = "\u{e001}"
+
+// ── escaping + formatting helpers ───────────────────────────────────────────────────────────
+
+pub fn escape_html(s: str) -> str {
+    web.escape_html(s)
+}
+
+fn escape_attr(s: str) -> str {
+    web.escape_html(s)
+}
+
+fn fmt2(x: f32) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    if !(ax < 1_000_000.0) { return "0" }
+    let scaled = (ax * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac < 10u64 { "${sign}${whole}.0${frac}" } else { "${sign}${whole}.${frac}" }
+}
+
+pub fn normalize_lang(raw: str) -> str {
+    let s = raw.trim()
+    let end = s.len()
+    let i: u64 = 0u64
+    while i < end {
+        let b = s.byte(i)
+        if b <= 32u8 || b == '{' || b == '}' { break }
+        i += 1u64
+    }
+    if i == 0u64 { return "text" }
+    let out: str = ""
+    for j in 0..i {
+        let b = s.byte(j)
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        std.text.push_scalar(mut out, lower.to_u32())
+    }
+    if out.is_empty() { "text" } else { out }
+}
+
+// ── syntax highlighting ─────────────────────────────────────────────────────────────────────
+
+fn tone_class(t: syntax.Tone) -> str {
+    match t {
+        .Plain => "tok-plain",
+        .Space => "tok-space",
+        .Keyword => "tok-keyword",
+        .StringLit => "tok-string",
+        .Comment => "tok-comment",
+        .Number => "tok-number",
+        .Type => "tok-type",
+        .Function => "tok-function",
+        .Property => "tok-property",
+        .Parameter => "tok-parameter",
+        .Variable => "tok-variable",
+        .Constant => "tok-constant",
+        .Operator => "tok-operator",
+        .Punctuation => "tok-punctuation",
+        .Addition => "tok-addition",
+        .Deletion => "tok-deletion",
+        .Info => "tok-info",
+    }
+}
+
+fn push_line_spans(mut out: std.bytes.Bytes, line: str, spans: [syntax.Span]) {
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if sp.start >= sp.end || sp.end > line.len() { continue }
+        let text = escape_html(line[sp.start..sp.end])
+        match sp.tone {
+            .Plain | .Space => out.push_str(text),
+            _ => {
+                out.push_str("<span class=\"")
+                out.push_str(tone_class(sp.tone))
+                out.push_str("\">")
+                out.push_str(text)
+                out.push_str("</span>")
+            },
+        }
+    }
+}
+
+/// Highlighted inner HTML for `code` (no wrapper). Line-oriented lexer state is shared across
+/// lines so multi-line comments/strings highlight correctly.
+pub fn highlight_code(code: str, lang: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len() + code.len() / 3u64 + 64u64)
+    let lexer = syntax.start(lang.clone())
+    let n = code.len()
+    let pos: u64 = 0u64
+    while pos < n || (n == 0u64 && pos == 0u64) {
+        let nl = std.text.find_from(code, "\n", pos) ?? n
+        let line = code[pos..nl]
+        if !line.is_empty() {
+            let spans = Vec.new<syntax.Span>()
+            syntax.lex_line(mut lexer, line.clone(), mut spans)
+            push_line_spans(mut out, line, spans)
+        }
+        if nl >= n { break }
+        out.push_byte('\n')
+        pos = nl + 1u64
+        if pos == n { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Fenced code block wrapper: language label header + highlighted `<pre><code>`.
+pub fn render_code_block(code: str, raw_lang: str) -> str {
+    let lang = normalize_lang(raw_lang.clone())
+    let trimmed = if code.ends_with("\n") { code[0u64..code.len() - 1u64].clone() } else { code.clone() }
+    let body = highlight_code(trimmed, lang.clone())
+    let out = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    out.push_str("<div class=\"md-code\" data-lang=\"")
+    out.push_str(escape_attr(lang.clone()))
+    out.push_str("\"><div class=\"md-code-head\"><span class=\"md-code-lang\">")
+    out.push_str(escape_html(lang.clone()))
+    out.push_str("</span></div><pre class=\"code-block\"><code class=\"language-")
+    out.push_str(escape_attr(lang))
+    out.push_str("\">")
+    out.push_str(body)
+    out.push_str("</code></pre></div>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ── math (pkg/math/tex -> SVG) ──────────────────────────────────────────────────────────────
+
+fn math_svg(box: math.tex.MathBox) -> str {
+    let w = box.width
+    let h = box.height
+    let d = box.depth
+    let total_h = h + d
+    let vw = w + 2.0
+    let vh = total_h + 2.0
+    let out = std.bytes.Bytes.with_capacity(box.items.len() * 96u64 + 256u64)
+    out.push_str("<svg class=\"math-svg\" xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    out.push_str(fmt2(vw))
+    out.push_str("\" height=\"")
+    out.push_str(fmt2(vh))
+    out.push_str("\" viewBox=\"-1 -1 ")
+    out.push_str(fmt2(vw))
+    out.push_str(" ")
+    out.push_str(fmt2(vh))
+    out.push_str("\" focusable=\"false\" aria-hidden=\"true\">")
+    for i in 0..box.items.len() {
+        match box.items[i] {
+            .Glyph { x, y, size, codepoint, .. } => {
+                let ch = std.text.from_scalar(codepoint)
+                out.push_str("<text x=\"")
+                out.push_str(fmt2(x))
+                out.push_str("\" y=\"")
+                out.push_str(fmt2(h - y))
+                out.push_str("\" font-size=\"")
+                out.push_str(fmt2(size))
+                out.push_str("\" font-family=\"STIX Two Math, Cambria Math, Times New Roman, serif\" fill=\"currentColor\">")
+                out.push_str(escape_html(ch))
+                out.push_str("</text>")
+            },
+            .Text { x, y, size, byte_off, byte_len } => {
+                let lo = byte_off.to_u64()
+                let hi = lo + byte_len.to_u64()
+                let text = if hi <= box.text.len() { box.text[lo..hi] } else { "" }
+                out.push_str("<text x=\"")
+                out.push_str(fmt2(x))
+                out.push_str("\" y=\"")
+                out.push_str(fmt2(h - y))
+                out.push_str("\" font-size=\"")
+                out.push_str(fmt2(size))
+                out.push_str("\" font-family=\"STIX Two Math, Cambria Math, Times New Roman, serif\" fill=\"currentColor\">")
+                out.push_str(escape_html(text))
+                out.push_str("</text>")
+            },
+            .Rule { x, y, width, height } => {
+                out.push_str("<rect x=\"")
+                out.push_str(fmt2(x))
+                out.push_str("\" y=\"")
+                out.push_str(fmt2(h - (y + height)))
+                out.push_str("\" width=\"")
+                out.push_str(fmt2(width))
+                out.push_str("\" height=\"")
+                out.push_str(fmt2(height))
+                out.push_str("\" fill=\"currentColor\"/>")
+            },
+            .Line { x0, y0, x1, y1, thickness } => {
+                out.push_str("<line x1=\"")
+                out.push_str(fmt2(x0))
+                out.push_str("\" y1=\"")
+                out.push_str(fmt2(h - y0))
+                out.push_str("\" x2=\"")
+                out.push_str(fmt2(x1))
+                out.push_str("\" y2=\"")
+                out.push_str(fmt2(h - y1))
+                out.push_str("\" stroke=\"currentColor\" stroke-width=\"")
+                out.push_str(fmt2(thickness))
+                out.push_str("\" stroke-linecap=\"round\"/>")
+            },
+        }
+    }
+    out.push_str("</svg>")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn math_fallback(tex: str, display: bool) -> str {
+    let esc = escape_html(tex)
+    let attr = escape_attr(tex)
+    if display {
+        "<div class=\"md-math md-math--display md-math--error\" role=\"img\" aria-label=\"${attr}\"><code class=\"md-math-fallback\">${esc}</code></div>"
+    } else {
+        "<span class=\"md-math md-math--inline md-math--error\" role=\"img\" aria-label=\"${attr}\"><code class=\"md-math-fallback\">${esc}</code></span>"
+    }
+}
+
+/// Typeset TeX with `pkg/math/tex` and render the laid-out box as inline SVG; falls back to a
+/// styled code span when the expression is unsupported.
+pub fn render_math(tex: str, display: bool) -> str {
+    let source = tex.trim()
+    if source.is_empty() { return "" }
+    let opts = if display { math.tex.LayoutOptions.display(18.0) } else { math.tex.LayoutOptions.inline(15.0) }
+    match try { math.tex.typeset(source.clone(), opts)? } {
+        .Ok(box) => {
+            let svg = math_svg(box)
+            let attr = escape_attr(source.clone())
+            let depth = box.depth + 1.0
+            if display {
+                "<div class=\"md-math md-math--display\" role=\"img\" aria-label=\"${attr}\" data-tex=\"${attr}\">${svg}</div>"
+            } else {
+                "<span class=\"md-math md-math--inline\" role=\"img\" aria-label=\"${attr}\" data-tex=\"${attr}\" style=\"vertical-align: -${fmt2(depth)}px\">${svg}</span>"
+            }
+        },
+        .Err(_) => math_fallback(source, display),
+    }
+}
+
+// ── mermaid (pkg/mermaid -> SVG) ────────────────────────────────────────────────────────────
+
+pub fn render_mermaid(src: str, dark: bool) -> str {
+    let source = src.trim()
+    if source.is_empty() { return "" }
+    let style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    match try { mermaid.render_svg_bare(source.clone(), style)? } {
+        .Ok(svg) => {
+            let attr = escape_attr(source)
+            "<div class=\"md-mermaid\" role=\"img\" aria-label=\"Mermaid diagram\" data-mermaid=\"${attr}\">${svg}</div>"
+        },
+        .Err(_) => {
+            let code = render_code_block(source, "text")
+            "<div class=\"md-mermaid md-mermaid--error\"><p class=\"md-mermaid-error\">Mermaid diagram could not be rendered.</p>${code}</div>"
+        },
+    }
+}
+
+// ── inline math masking ─────────────────────────────────────────────────────────────────────
+
+fn placeholder(i: u64) -> str {
+    "${MATH_OPEN}${i}${MATH_CLOSE}"
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn find_closing_single(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i < n {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' { return n }
+        if b == '\\' && i + 1u64 < n { i += 2u64; continue }
+        if b == '$' {
+            if i > from && !is_ascii_space(s.byte(i - 1u64)) {
+                let next: u8 = if i + 1u64 < n { s.byte(i + 1u64) } else { 32u8 }
+                if !is_digit(next) { return i }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+fn find_closing_double(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i + 1u64 < n {
+        if s.byte(i) == '$' && s.byte(i + 1u64) == '$' { return i }
+        i += 1u64
+    }
+    n
+}
+
+fn find_closing_paren(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i + 1u64 < n {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' { return n }
+        if b == '\\' && s.byte(i + 1u64) == ')' { return i }
+        i += 1u64
+    }
+    n
+}
+
+fn find_closing_bracket(s: str, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i + 1u64 < n {
+        if s.byte(i) == '\\' && s.byte(i + 1u64) == ']' { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Replaces `$...$`, `$$...$$`, `\(...\)` and `\[...\]` outside code spans with private-use
+/// placeholder tokens so `pkg/md` renders the surrounding prose; returns the masked text and
+/// rendered math HTML in encounter order.
+fn mask_inline_math(src: str, mut math_html: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(src.len() + 32u64)
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '`' {
+            let run: u64 = 0u64
+            while i + run < n && src.byte(i + run) == '`' { run += 1u64 }
+            let open_end = i + run
+            let close = std.text.find_from(src, std.text.repeat("`", run), open_end) ?? n
+            let end = if close < n { close + run } else { n }
+            out.push_str(src[i..end])
+            i = end
+            continue
+        }
+        if b == '\\' && i + 1u64 < n {
+            let next = src.byte(i + 1u64)
+            if next == '$' || next == '\\' || next == '`' {
+                out.push_str(src[i..i + 2u64])
+                i += 2u64
+                continue
+            }
+            if next == '(' {
+                let close = find_closing_paren(src, i + 2u64)
+                if close + 1u64 < n {
+                    let tex = src[i + 2u64..close]
+                    let idx = math_html.len()
+                    math_html.push(render_math(tex.clone(), false))
+                    out.push_str(placeholder(idx))
+                    i = close + 2u64
+                    continue
+                }
+            }
+            if next == '[' {
+                let close = find_closing_bracket(src, i + 2u64)
+                if close + 1u64 < n {
+                    let tex = src[i + 2u64..close]
+                    let idx = math_html.len()
+                    math_html.push(render_math(tex.clone(), true))
+                    out.push_str(placeholder(idx))
+                    i = close + 2u64
+                    continue
+                }
+            }
+        }
+        if b == '$' {
+            if i + 1u64 < n && src.byte(i + 1u64) == '$' {
+                let close = find_closing_double(src, i + 2u64)
+                if close + 1u64 < n {
+                    let tex = src[i + 2u64..close]
+                    if !tex.trim().is_empty() {
+                        let idx = math_html.len()
+                        math_html.push(render_math(tex.clone(), true))
+                        out.push_str(placeholder(idx))
+                        i = close + 2u64
+                        continue
+                    }
+                }
+            } else if i + 1u64 < n && !is_ascii_space(src.byte(i + 1u64)) {
+                let close = find_closing_single(src, i + 1u64)
+                if close < n {
+                    let tex = src[i + 1u64..close]
+                    if !tex.is_empty() {
+                        let idx = math_html.len()
+                        math_html.push(render_math(tex.clone(), false))
+                        out.push_str(placeholder(idx))
+                        i = close + 1u64
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn render_prose(src: str, dark: bool) -> str {
+    let _ = dark
+    if src.trim().is_empty() { return "" }
+    let math_html: Vec<str> = []
+    let masked = mask_inline_math(src, mut math_html)
+    let html = md.to_html_with(masked, md.Options.gfm())
+    let out = html
+    for i in 0..math_html.len() {
+        out = out.replace(placeholder(i), math_html[i].clone())
+    }
+    out
+}
+
+// ── block scanning: fenced code + display math + prose ──────────────────────────────────────
+
+fn line_end(src: str, from: u64) -> u64 {
+    let nl = std.text.find_from(src, "\n", from) ?? src.len()
+    if nl > from && src.byte(nl - 1u64) == '\r' { nl - 1u64 } else { nl }
+}
+
+fn next_line(src: str, from: u64) -> u64 {
+    let nl = std.text.find_from(src, "\n", from) ?? src.len()
+    if nl < src.len() { nl + 1u64 } else { nl }
+}
+
+/// Fence opener at line start: up to 3 spaces then >= 3 backticks or tildes. Returns
+/// `(char, count, info_start_in_line)` or `.None`.
+fn fence_open(line: str) -> Option<(u8, u64, u64)> {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && i < 3u64 && line.byte(i) == ' ' { i += 1u64 }
+    if i >= n { return .None }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let start = i
+    while i < n && line.byte(i) == ch { i += 1u64 }
+    let count = i - start
+    if count < 3u64 { return .None }
+    if ch == '`' {
+        let mut_has_tick = false
+        for j in i..n {
+            if line.byte(j) == '`' { mut_has_tick = true; break }
+        }
+        if mut_has_tick { return .None }
+    }
+    .Some((ch, count, i))
+}
+
+fn fence_close(line: str, ch: u8, count: u64) -> bool {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n && i < 3u64 && line.byte(i) == ' ' { i += 1u64 }
+    let start = i
+    while i < n && line.byte(i) == ch { i += 1u64 }
+    if i - start < count { return false }
+    while i < n {
+        let b = line.byte(i)
+        if b != ' ' && b != '\t' { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn strip_display_math(line: str) -> Option<str> {
+    let s = line.trim()
+    if s.len() >= 4u64 && s.starts_with("$$") && s.ends_with("$$") {
+        return .Some(s[2u64..s.len() - 2u64].trim().clone())
+    }
+    .None
+}
+
+fn render_fence(lang: str, code: str, dark: bool) -> str {
+    let l = normalize_lang(lang)
+    match l {
+        "mermaid" => render_mermaid(code, dark),
+        "math" | "tex" | "latex" => render_math(code, true),
+        _ => render_code_block(code, l),
+    }
+}
+
+/// Renders a markdown message body to a trusted HTML fragment.
+pub fn render_markdown(src: str, dark: bool) -> str {
+    if src.trim().is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(src.len() + src.len() / 2u64 + 256u64)
+    let prose = std.bytes.Bytes.with_capacity(src.len() + 16u64)
+    let n = src.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = line_end(src, pos)
+        let line = src[pos..end]
+        let after = next_line(src, pos)
+        if fence_open(line) is .Some((ch, count, info_start)) {
+            let info = line[info_start..line.len()].clone()
+            let html = render_prose(std.text.from_utf8_lossy(prose.view_of()), dark)
+            out.push_str(html)
+            prose.clear()
+            let code = std.bytes.Bytes.with_capacity(128u64)
+            let cur = after
+            let mut_closed = false
+            while cur < n {
+                let cend = line_end(src, cur)
+                let cline = src[cur..cend]
+                let cnext = next_line(src, cur)
+                if fence_close(cline, ch, count) {
+                    mut_closed = true
+                    cur = cnext
+                    break
+                }
+                if code.len() > 0u64 { code.push_byte('\n') }
+                code.push_str(cline)
+                cur = cnext
+            }
+            let _ = mut_closed
+            out.push_str(render_fence(info, std.text.from_utf8_lossy(code.view_of()), dark))
+            pos = cur
+            continue
+        }
+        if strip_display_math(line) is .Some(tex) {
+            let html = render_prose(std.text.from_utf8_lossy(prose.view_of()), dark)
+            out.push_str(html)
+            prose.clear()
+            out.push_str(render_math(tex, true))
+            pos = after
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed == "$$" || trimmed.starts_with("$$") {
+            let first = if trimmed.len() > 2u64 { trimmed[2u64..trimmed.len()].clone() } else { "" }
+            let math = std.bytes.Bytes.with_capacity(128u64)
+            if !first.is_empty() { math.push_str(first) }
+            let cur = after
+            let mut_done = false
+
+            while cur < n {
+                let cend = line_end(src, cur)
+                let cline = src[cur..cend]
+                let cnext = next_line(src, cur)
+                let ctrim = cline.trim()
+                if ctrim.ends_with("$$") {
+                    let before = ctrim[0u64..ctrim.len() - 2u64].trim()
+                    if !before.is_empty() {
+                        if math.len() > 0u64 { math.push_byte('\n') }
+                        math.push_str(before)
+                    }
+                    cur = cnext
+                    mut_done = true
+                    break
+                }
+                if math.len() > 0u64 { math.push_byte('\n') }
+                math.push_str(cline)
+                cur = cnext
+            }
+            if mut_done || true {
+                let html = render_prose(std.text.from_utf8_lossy(prose.view_of()), dark)
+                out.push_str(html)
+                prose.clear()
+                out.push_str(render_math(std.text.from_utf8_lossy(math.view_of()), true))
+                pos = cur
+                continue
+            }
+        }
+        prose.push_str(line)
+        prose.push_byte('\n')
+        pos = after
+    }
+    out.push_str(render_prose(std.text.from_utf8_lossy(prose.view_of()), dark))
+    std.text.from_utf8_lossy(out.view_of())
+}
