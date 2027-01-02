@@ -1,0 +1,834 @@
+/// Pure peer-link model and rules ported from apps/server/src/peer (PeerLinks, PeerMcpClient,
+/// PeerForwarding, PeerLinkRequests) and packages/contracts/{peerLink,orchestratorMcp,auth}.
+/// Covers access levels and mode-limit intersection, link-origin fencing rules, retry-key
+/// scoping, sender-thread header encoding, failure diagnoses, and link/request wire shapes.
+namespace peer.model;
+
+// ── Protocol constants ──────────────────────────────────────────────────────────────────────
+
+/// The only MCP protocol version a T3 Code peer registers.
+pub const MCP_PROTOCOL_VERSION: str = "2025-06-18"
+/// A title can be any length; the header carrying it stays well under HTTP header limits.
+pub const SENDER_TITLE_MAX_LENGTH: u64 = 200u64
+/// What a link's session is called in the peer's Connections, before this environment's label.
+pub const LINK_CLIENT_NAME_PREFIX: str = "T3 Code · "
+/// Session lifetime for a link, renewed on use (t3code MCP_CLIENT_SESSION_TTL = 30 days).
+pub const LINK_SESSION_TTL_MS: u64 = 2_592_000_000u64
+/// Renew only when the new expiry moves out by at least this much (t3code PEER_LINK_RENEWAL_STEP).
+pub const LINK_RENEWAL_STEP_MS: u64 = 86_400_000u64
+/// Default lifetime of a link pairing code (t3code peer-link pairing credential: 10 minutes).
+pub const LINK_PAIRING_TTL_MS: u64 = 600_000u64
+/// Pairing-link subject prefix that binds a pairing code to the access it approves.
+pub const LINK_PAIRING_SUBJECT_PREFIX: str = "mcp-approval:peer-link:"
+/// The MCP `/mcp` OAuth software id reserved for peer links (parity marker).
+pub const MCP_PEER_LINK_SOFTWARE_ID: str = "t3code-peer-link"
+/// Redirect URI used by the HTTP MCP OAuth link flow; the p2p exchange carries no redirect.
+pub const LINK_REDIRECT_URI: str = "http://127.0.0.1/t3code-peer-link"
+
+pub const HEADER_MODE_LIMIT: str = "t3-mode-limit"
+pub const HEADER_LINK_EXPIRES_AT: str = "t3-link-expires-at"
+pub const HEADER_SENDER_THREAD: str = "t3-sender-thread"
+pub const HEADER_QUESTION_CURSOR: str = "t3-question-cursor"
+pub const HEADER_LINK_LABEL: str = "t3-link-label"
+
+pub const LINK_THREAD_STREAM_ROUTE: str = "/api/links/thread/stream"
+pub const LINK_THREAD_HISTORY_ROUTE: str = "/api/links/thread/history"
+pub const LINK_THREAD_ITEM_ROUTE: str = "/api/links/thread/item"
+
+/// Default wait bounds for forwarded `t3_thread_wait` calls.
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000u64
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 45_000u64
+
+// ── Access levels and modes ─────────────────────────────────────────────────────────────────
+
+/// AuthMcpClientAccess: the level chosen when a peer link is made.
+@derive(Eq, Show)
+pub enum Access {
+    ReadOnly
+    ApprovalRequired
+    AutoAcceptEdits
+    Auto
+    FullAccess
+}
+
+pub fn access_str(a: Access) -> str {
+    match a {
+        .ReadOnly => "read-only".clone(),
+        .ApprovalRequired => "approval-required".clone(),
+        .AutoAcceptEdits => "auto-accept-edits".clone(),
+        .Auto => "auto".clone(),
+        .FullAccess => "full-access".clone(),
+    }
+}
+
+pub fn parse_access(text: str) -> Option<Access> {
+    let t = text.trim()
+    if t == "read-only" { return .Some(.ReadOnly) }
+    if t == "approval-required" { return .Some(.ApprovalRequired) }
+    if t == "auto-accept-edits" { return .Some(.AutoAcceptEdits) }
+    if t == "auto" { return .Some(.Auto) }
+    if t == "full-access" { return .Some(.FullAccess) }
+    .None
+}
+
+pub fn is_access(text: str) -> bool {
+    match parse_access(text.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// How much a runtime mode allows, narrowest first (t3code runtimeModeRank).
+pub fn runtime_mode_rank(mode: str) -> Option<u64> {
+    if mode == "approval-required" { return .Some(0u64) }
+    if mode == "auto-accept-edits" { return .Some(1u64) }
+    if mode == "auto" { return .Some(2u64) }
+    if mode == "full-access" { return .Some(3u64) }
+    .None
+}
+
+/// How much an interaction mode allows: plan, then default.
+pub fn interaction_mode_rank(mode: str) -> Option<u64> {
+    if mode == "plan" { return .Some(0u64) }
+    if mode == "default" { return .Some(1u64) }
+    .None
+}
+
+pub fn is_runtime_mode(mode: str) -> bool {
+    runtime_mode_rank(mode.clone()).is_some()
+}
+
+pub fn is_interaction_mode(mode: str) -> bool {
+    interaction_mode_rank(mode.clone()).is_some()
+}
+
+/// The scopes an agent session gets for an access level (t3code mcpClientScopes).
+pub fn mcp_client_scopes(a: Access) -> Vec<str> {
+    match a {
+        .ReadOnly => ["orchestration:read".clone()],
+        .FullAccess => [
+            "orchestration:read".clone(),
+            "orchestration:operate".clone(),
+            "settings:write".clone(),
+            "source-control:write".clone(),
+        ],
+        _ => ["orchestration:read".clone(), "orchestration:operate".clone()],
+    }
+}
+
+/// Inverse of `mcp_client_scopes` where scopes alone identify the level (exact access is
+/// carried by the pairing-link subject, see `access_from_subject`).
+pub fn access_from_scopes(scopes: Vec<str>) -> Access {
+    let has_read = false
+    let has_operate = false
+    let has_settings = false
+    let has_scm = false
+    for s in scopes {
+        if s == "orchestration:read" { has_read = true }
+        if s == "orchestration:operate" { has_operate = true }
+        if s == "settings:write" { has_settings = true }
+        if s == "source-control:write" { has_scm = true }
+    }
+    let _ = has_read
+    if !has_operate { return .ReadOnly }
+    if has_settings && has_scm { return .FullAccess }
+    .ApprovalRequired
+}
+
+pub fn link_pairing_subject(a: Access) -> str {
+    "${LINK_PAIRING_SUBJECT_PREFIX}${access_str(a.clone())}"
+}
+
+/// The access a pairing-link/session subject approves, when it is a peer-link subject.
+pub fn access_from_subject(subject: str) -> Option<Access> {
+    if !subject.starts_with(LINK_PAIRING_SUBJECT_PREFIX) { return .None }
+    let rest = subject[LINK_PAIRING_SUBJECT_PREFIX.len()..subject.len()]
+    parse_access(rest.clone())
+}
+
+/// The modes a call carries to the peer (the calling agent's modes here).
+@derive(Eq, Show, std.Json)
+pub struct ModeLimit {
+    pub runtime: str
+    pub interaction: str
+}
+
+pub fn mode_limit(runtime: str, interaction: str) -> ModeLimit {
+    ModeLimit { runtime: runtime.clone(), interaction: interaction.clone() }
+}
+
+/// Formats `T3-Mode-Limit: <runtimeMode>/<interactionMode>`.
+pub fn mode_limit_header(limit: ModeLimit) -> str {
+    "${limit.runtime}/${limit.interaction}"
+}
+
+/// Parses `<runtimeMode>/<interactionMode>`; both must be known modes.
+pub fn parse_mode_limit(text: str) -> Option<ModeLimit> {
+    let t = text.trim()
+    let slash: Option<u64> = try { Option.Some(t.find("/")?) } catch { _ => Option.None }
+    match slash {
+        .None => return .None,
+        .Some(i) => {
+            let runtime = t[0..i].clone()
+            let interaction = t[i + 1u64..t.len()].clone()
+            if is_runtime_mode(runtime.clone()) && is_interaction_mode(interaction.clone()) {
+                return .Some(ModeLimit { runtime, interaction })
+            }
+            .None
+        },
+    }
+}
+
+/// The mode a link's session was approved with: read-only maps to the lowest runtime mode.
+pub fn access_runtime_mode(a: Access) -> str {
+    match a {
+        .ReadOnly => "approval-required".clone(),
+        _ => access_str(a),
+    }
+}
+
+/// The modes a linked client's writes are capped at: what its access approves, narrowed by
+/// what it asked for in `T3-Mode-Limit` (t3code clientModeCeiling).
+pub fn client_mode_ceiling(access: Access, asked: Option<ModeLimit>) -> ModeLimit {
+    let approved_runtime = access_runtime_mode(access)
+    let approved_interaction = "default".clone()
+    match asked {
+        .None => ModeLimit { runtime: approved_runtime, interaction: approved_interaction },
+        .Some(a) => {
+            let ra = runtime_mode_rank(a.runtime.clone()) ?? 0u64
+            let rb = runtime_mode_rank(approved_runtime.clone()) ?? 0u64
+            let ia = interaction_mode_rank(a.interaction.clone()) ?? 0u64
+            let ib = interaction_mode_rank(approved_interaction.clone()) ?? 0u64
+            ModeLimit {
+                runtime: if ra < rb { a.runtime.clone() } else { approved_runtime.clone() },
+                interaction: if ia < ib { a.interaction.clone() } else { approved_interaction.clone() },
+            }
+        },
+    }
+}
+
+/// Whether the requested runtime mode is allowed by a link's access (t3code
+/// PeerForwarding.assertWithinLinkAccess). Returns the refusal message when it is not.
+pub fn link_access_refusal(access: Access, label: str, requested_runtime: str) -> Option<str> {
+    match runtime_mode_rank(requested_runtime.clone()) {
+        .None => return .None,
+        .Some(_) => (),
+    }
+    if access is .ReadOnly { return .None }
+    let requested_rank = runtime_mode_rank(requested_runtime.clone()) ?? 0u64
+    let access_rank = runtime_mode_rank(access_str(access.clone())) ?? 0u64
+    if requested_rank <= access_rank { return .None }
+    .Some("Linked environment \"${label}\" was linked with ${access_str(access)} access, so work there cannot run in ${requested_runtime}. Omit runtimeMode to run it at a mode up to ${access_str(access)}, or link it again with broader access.".clone())
+}
+
+/// Clamps a `t3_thread_wait` timeout into the allowed range (t3code threadAccess).
+pub fn clamp_wait_timeout_ms(timeout_ms: Option<u64>) -> u64 {
+    match timeout_ms {
+        .None => DEFAULT_WAIT_TIMEOUT_MS,
+        .Some(v) => std.num.clamp<u64>(v, 1u64, MAX_WAIT_TIMEOUT_MS),
+    }
+}
+
+/// Validates an explicit wait timeout; returns the refusal message when out of range.
+pub fn validate_wait_timeout_ms(timeout_ms: Option<u64>) -> Option<str> {
+    match timeout_ms {
+        .None => .None,
+        .Some(v) => {
+            if v < 1u64 {
+                return .Some("timeoutMs (${v}) must be between 1 and ${MAX_WAIT_TIMEOUT_MS} ms for t3_thread_wait (default ${DEFAULT_WAIT_TIMEOUT_MS}).".clone())
+            }
+            if v > MAX_WAIT_TIMEOUT_MS {
+                return .Some("timeoutMs (${v}) exceeds the ${MAX_WAIT_TIMEOUT_MS} ms maximum for t3_thread_wait. Pass timeoutMs <= ${MAX_WAIT_TIMEOUT_MS} (default ${DEFAULT_WAIT_TIMEOUT_MS}) and call again on timeout.".clone())
+            }
+            .None
+        },
+    }
+}
+
+// ── Failures ────────────────────────────────────────────────────────────────────────────────
+
+/// A failure a peer tool call reports, mirroring OrchestratorMcpFailure (code + message).
+@derive(Eq, Show, std.Json)
+pub struct PeerFailure {
+    pub code: str
+    pub message: str
+}
+
+pub fn failure(code: str, message: str) -> PeerFailure {
+    PeerFailure { code: code.clone(), message: message.clone() }
+}
+
+pub fn orchestration_failure(message: str) -> PeerFailure {
+    PeerFailure { code: "orchestration_error".clone(), message: message.clone() }
+}
+
+/// The orchestrator codes (OrchestratorMcpFailure.fields.code).
+pub fn is_failure_code(code: str) -> bool {
+    code == "capability_denied" || code == "parent_not_active" || code == "provider_unavailable"
+        || code == "model_unavailable" || code == "runtime_mode_escalation_denied"
+        || code == "interaction_mode_escalation_denied" || code == "task_not_found"
+        || code == "task_not_cancellable" || code == "thread_not_found" || code == "run_not_found"
+        || code == "thread_not_sendable" || code == "thread_not_interruptible"
+        || code == "invalid_request" || code == "orchestration_error"
+        || code == "thread_credential_required" || code == "target_required"
+}
+
+/// Why linking or calling a peer failed (contracts/peerLink.ts PeerLinkError.reason).
+@derive(Eq, Show)
+pub enum LinkErrorReason {
+    Unreachable
+    NotAT3Environment
+    Incompatible
+    OwnEnvironment
+    PairingRejected
+    Expired
+    UnknownLink
+    Storage
+    Disabled
+}
+
+pub fn reason_str(r: LinkErrorReason) -> str {
+    match r {
+        .Unreachable => "unreachable".clone(),
+        .NotAT3Environment => "not_a_t3_environment".clone(),
+        .Incompatible => "incompatible".clone(),
+        .OwnEnvironment => "self".clone(),
+        .PairingRejected => "pairing_rejected".clone(),
+        .Expired => "expired".clone(),
+        .UnknownLink => "unknown_link".clone(),
+        .Storage => "storage".clone(),
+        .Disabled => "disabled".clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PeerLinkError {
+    pub reason: str
+    pub message: str
+    @std.Json(rename: "answeredAs", omit_empty: true)
+    pub answered_as: str
+}
+
+pub fn link_error(reason: LinkErrorReason, message: str) -> PeerLinkError {
+    PeerLinkError { reason: reason_str(reason), message: message.clone(), answered_as: "".clone() }
+}
+
+pub fn link_error_answered_as(reason: LinkErrorReason, message: str, answered_as: str) -> PeerLinkError {
+    PeerLinkError { reason: reason_str(reason), message: message.clone(), answered_as: answered_as.clone() }
+}
+
+/// What went wrong with one link, as a batch reports it per machine (peerLinkFailureKind).
+pub fn peer_link_failure_kind(err: PeerLinkError) -> str {
+    if !err.answered_as.is_empty() { return "wrong_environment".clone() }
+    if err.reason == "unreachable" || err.reason == "not_a_t3_environment" {
+        return "unreachable".clone()
+    }
+    if err.reason == "pairing_rejected" { return "code_refused".clone() }
+    "other".clone()
+}
+
+/// What a silent linked peer reads as, wherever it is told.
+pub fn did_not_answer(label: str, urls: Vec<str>) -> str {
+    let joined = ""
+    for i in 0u64..urls.len() {
+        if i > 0u64 { std.text.push(mut joined, ", ".clone()) }
+        std.text.push(mut joined, urls[i].clone())
+    }
+    "${label} did not answer at ${joined}."
+}
+
+/// What is known about a lost transport (PeerMcpClient TransportLoss).
+@derive(Eq, Show)
+pub enum TransportLoss {
+    Unreachable { label: str, urls: Vec<str> }
+    SessionNotStarted
+    ReplyLost
+    Gateway { status: u64, tool_request_sent: bool }
+}
+
+pub const NOT_RUN: str = "The call did not run there."
+pub const MAY_HAVE_RUN: str = "The call may still have run there."
+
+/// What happened and whether the call can have run there, in words a user reads too.
+pub fn diagnose_loss(loss: TransportLoss) -> str {
+    match loss {
+        .Unreachable { label, urls } => "${did_not_answer(label, urls)} It may be offline or asleep, or its address may have changed, and the call did not run there.".clone(),
+        .SessionNotStarted => "The linked environment answered a reachability check, then did not start a session. It may be waking up or restarting. ${NOT_RUN}".clone(),
+        .ReplyLost => "The connection to the linked environment dropped before its reply arrived. ${MAY_HAVE_RUN}".clone(),
+        .Gateway { status, tool_request_sent } => "The linked environment's address answered HTTP ${status} instead of T3 Code. That is usually a tunnel or proxy in front of it reporting that T3 Code there is down, restarting, or took too long. ${if tool_request_sent { MAY_HAVE_RUN } else { NOT_RUN }}".clone(),
+    }
+}
+
+/// What the agent that asked should do next. A user is never shown this.
+pub fn advise_loss(loss: TransportLoss) -> str {
+    match loss.clone() {
+        .Unreachable { .. } => "Retrying right away rarely helps: go on with other work and try again later, or tell the user it is unreachable.".clone(),
+        .ReplyLost => "Retry a read once. Do not repeat a send or launch unless reading there shows it did not arrive; if you cannot tell, tell the user the outcome is unknown.".clone(),
+        .Gateway { tool_request_sent, .. } => {
+            if tool_request_sent {
+                "Retry a read once. Do not repeat a send or launch unless reading there shows it did not arrive; if you cannot tell, tell the user the outcome is unknown.".clone()
+            } else {
+                "Retry once in a moment; if it fails again, tell the user instead of retrying.".clone()
+            }
+        },
+        .SessionNotStarted => "Retry once in a moment; if it fails again, tell the user instead of retrying.".clone(),
+    }
+}
+
+/// A lost transport as an OrchestratorMcpFailure (PeerTransportFailure.from).
+pub fn transport_failure(loss: TransportLoss) -> PeerFailure {
+    let message = "${diagnose_loss(loss.clone())} ${advise_loss(loss)}"
+    PeerFailure { code: "orchestration_error".clone(), message: message.clone() }
+}
+
+/// A peer link problem, as the agent that asked hears it (PeerMcpClient.fromLinkError).
+pub fn failure_from_link_error(err: PeerLinkError) -> PeerFailure {
+    if err.reason == "unreachable" {
+        // No address answered as this peer, so the token never left.
+        if !err.answered_as.is_empty() {
+            return failure("orchestration_error".clone(), err.message.clone())
+        }
+        return failure("orchestration_error".clone(), err.message.clone())
+    }
+    let code = if err.reason == "unknown_link" {
+        "invalid_request".clone()
+    } else if err.reason == "expired" || err.reason == "incompatible" {
+        "capability_denied".clone()
+    } else {
+        "orchestration_error".clone()
+    }
+    PeerFailure { code, message: err.message.clone() }
+}
+
+/// The peer's own refusal keeps its code, so the agent sees why it was refused.
+pub fn failure_from_peer_refusal(text: str) -> PeerFailure {
+    let parsed: Option<PeerFailure> = try { Option.Some(std.json.decode<PeerFailure>(text.clone())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(p) => {
+            if is_failure_code(p.code.clone()) {
+                return PeerFailure { code: p.code.clone(), message: p.message.clone() }
+            }
+            let fallback = if text.is_empty() { "The linked environment refused the call.".clone() } else { text.clone() }
+            return orchestration_failure(fallback)
+        },
+        .None => {
+            let fallback = if text.is_empty() { "The linked environment refused the call.".clone() } else { text.clone() }
+            orchestration_failure(fallback)
+        },
+    }
+}
+
+/// A peer whose links are off, by policy or an older one's Labs beta.
+pub fn linked_environments_off_there() -> PeerFailure {
+    failure("orchestration_error".clone(), "The linked environment has linked environments turned off, by its organization's policy or, on an older version, in its Settings → Labs.".clone())
+}
+
+/// What an agent hears when it names another machine while a managed policy turns links off.
+pub fn linked_environments_off() -> PeerFailure {
+    failure("capability_denied".clone(), "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.".clone())
+}
+
+pub fn link_revoked_refusal() -> PeerFailure {
+    failure("capability_denied".clone(), "The linked environment no longer accepts this link. It may have been revoked there; link it again.".clone())
+}
+
+pub fn peer_response_failure(message: str) -> PeerFailure {
+    orchestration_failure(message.clone())
+}
+
+// ── Link origin rules (apps/server/src/mcp/linkOrigin.ts) ────────────────────────────────────
+
+/// The link a caller acts for: its own session, or the link that started its thread.
+@derive(Eq, Show, std.Json)
+pub struct LinkOrigin {
+    @std.Json(rename: "sessionId")
+    pub session_id: str
+    pub label: str
+    pub access: str
+}
+
+pub fn link_origin(session_id: str, label: str, access: str) -> LinkOrigin {
+    LinkOrigin { session_id: session_id.clone(), label: label.clone(), access: access.clone() }
+}
+
+/// Below full access, work a link starts is fenced to that link's own work.
+pub fn link_origin_is_fenced(origin: LinkOrigin) -> bool {
+    origin.access != "full-access"
+}
+
+/// The link that fences a caller, if any: one paired below full access.
+pub fn fencing_link_origin(origin: Option<LinkOrigin>) -> Option<LinkOrigin> {
+    match origin {
+        .None => .None,
+        .Some(o) => if link_origin_is_fenced(o.clone()) { .Some(o.clone()) } else { .None },
+    }
+}
+
+fn outside_link_message(origin: LinkOrigin, message: str) -> str {
+    "This work was started from ${origin.label} through a linked environment, so ${message} A link paired with full access is not limited this way.".clone()
+}
+
+/// A thread a fenced caller may change: one its own link started.
+pub fn assert_same_link(origin: Option<LinkOrigin>, target_link_session_id: Option<str>) -> Option<PeerFailure> {
+    match fencing_link_origin(origin) {
+        .None => .None,
+        .Some(o) => match target_link_session_id {
+            .Some(sid) => if sid == o.session_id {
+                .None
+            } else {
+                .Some(failure("capability_denied".clone(), outside_link_message(o, "it may change only threads that link started.".clone())))
+            },
+            .None => .Some(failure("capability_denied".clone(), outside_link_message(o, "it may change only threads that link started.".clone()))),
+        },
+    }
+}
+
+/// Fenced work never changes what the environment already has: projects, settings, links.
+pub fn assert_not_linked(origin: Option<LinkOrigin>, what: str) -> Option<PeerFailure> {
+    match fencing_link_origin(origin) {
+        .None => .None,
+        .Some(o) => .Some(failure("capability_denied".clone(), outside_link_message(o, "it cannot ${what}.".clone()))),
+    }
+}
+
+/// A fenced caller is held below full access by its link, not its thread.
+pub fn assert_full_access_naming_link(origin: Option<LinkOrigin>, message: str, what: str) -> Option<PeerFailure> {
+    match fencing_link_origin(origin) {
+        .None => .None,
+        .Some(o) => {
+            let access_text = if o.access.is_empty() { "".clone() } else { "${o.access} ".clone() }
+            .Some(failure("capability_denied".clone(), outside_link_message(o, "it has that link's ${access_text}access, which is below the full access needed to ${what}.".clone())))
+        },
+    }
+}
+
+// ── Retry keys, headers, strings ────────────────────────────────────────────────────────────
+
+/// Every caller here reaches the peer as the one link session, so a retry key is scoped to its
+/// caller before it leaves: `fwd:<sha256(namespace + "\n" + clientRequestId)>`.
+pub fn scoped_request_id(request_namespace: str, client_request_id: str) -> str {
+    let raw = "${request_namespace}\n${client_request_id}"
+    let bytes = std.bytes.of_str(raw.clone())
+    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+    "fwd:${p2p_core.mc_hex_encode(digest)}"
+}
+
+/// JS encodeURIComponent-compatible percent-encoding of a UTF-8 string.
+pub fn percent_encode_component(text: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(text.clone())
+    let hex = "0123456789ABCDEF"
+    for i in 0u64..bytes.len() {
+        let b = bytes.view_of()[i]
+        let keep = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\''
+            || b == '(' || b == ')'
+        if keep {
+            std.text.push_byte(mut out, b)
+        } else {
+            std.text.push_byte(mut out, '%')
+            let hi = (b >> 4u8) & 0x0fu8
+            let lo = b & 0x0fu8
+            std.text.push_byte(mut out, hex.byte(hi.to_u64()))
+            std.text.push_byte(mut out, hex.byte(lo.to_u64()))
+        }
+    }
+    out
+}
+
+/// Truncates to at most `max` Unicode scalar values on a UTF-8 boundary.
+pub fn truncate_code_points(text: str, max: u64) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        if count >= max { break }
+        let b = text.byte(at)
+        let width: u64 = if (b & 0x80u8) == 0u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        let end = std.num.min<u64>(text.len(), at + width)
+        std.text.push(mut out, text[at..end].clone())
+        at = end
+        count += 1u64
+    }
+    out
+}
+
+/// `T3-Sender-Thread: <environmentId>/<threadId>/<title>`, each URI-encoded; the title is cut to
+/// whole code points at `SENDER_TITLE_MAX_LENGTH` before encoding.
+pub fn sender_thread_header(environment_id: str, thread_id: str, title: str) -> str {
+    let cut = truncate_code_points(title.clone(), SENDER_TITLE_MAX_LENGTH)
+    "${percent_encode_component(environment_id)}/${percent_encode_component(thread_id)}/${percent_encode_component(cut)}"
+}
+
+/// `T3-Link-Label: <URI-encoded "T3 Code · <label>">`.
+pub fn link_label_header(label: str) -> str {
+    percent_encode_component("${LINK_CLIENT_NAME_PREFIX}${label}")
+}
+
+// ── Wire shapes (contracts/peerLink.ts + orchestratorMcp.ts link results) ───────────────────
+
+/// A stored link from this environment to another (p2p fields: peerKey + relay urls).
+@derive(Eq, Show, std.Json)
+pub struct PeerLinkView {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    pub label: str
+    pub urls: Vec<str>
+    pub access: str
+    @std.Json(rename: "linkedAt")
+    pub linked_at: str
+    @std.Json(rename: "expiresAt")
+    pub expires_at: str
+    @std.Json(rename: "lastReachedAt")
+    pub last_reached_at: Option<str>
+    @std.Json(rename: "lastError")
+    pub last_error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PeerLinkSummary {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    pub label: str
+    pub urls: Vec<str>
+    pub access: str
+    @std.Json(rename: "linkedAt")
+    pub linked_at: str
+    @std.Json(rename: "expiresAt")
+    pub expires_at: str
+    @std.Json(rename: "lastReachedAt")
+    pub last_reached_at: Option<str>
+    @std.Json(rename: "lastError")
+    pub last_error: Option<str>
+    pub status: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PeerLinkName {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    pub label: str
+}
+
+/// Link creation input for the p2p port: where the peer is reached (relay urls + peer key) and
+/// the pairing code from it.
+@derive(Eq, Show, std.Json)
+pub struct PeerLinkCreateInput {
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    @std.Json(rename: "relayUrls")
+    pub relay_urls: Vec<str>
+    @std.Json(rename: "pairingCode")
+    pub pairing_code: str
+    pub access: str
+    @std.Json(rename: "expectedEnvironmentId", omit_empty: true)
+    pub expected_environment_id: Option<str>
+    @std.Json(rename: "expectedLabel", omit_empty: true)
+    pub expected_label: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PeerLinkRemoveResult {
+    pub removed: bool
+    @std.Json(rename: "endedThere")
+    pub ended_there: bool
+}
+
+/// The user's answer to an agent asking to link an environment (contracts/peerLink.ts).
+@derive(Eq, Show, std.Json)
+pub struct LinkRequestLinkAnswer {
+    @std.Json(rename: "environmentId", omit_empty: true)
+    pub environment_id: Option<str>
+    @std.Json(omit_empty: true)
+    pub label: Option<str>
+    pub urls: Vec<str>
+    pub access: str
+    @std.Json(rename: "pairingCode")
+    pub pairing_code: str
+}
+
+/// Result of an agent's link request, matching OrchestratorMcpEnvironmentLinkResult.
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentLinkResult {
+    pub status: str
+    @std.Json(rename: "turnItemId", omit_empty: true)
+    pub turn_item_id: str
+    @std.Json(rename: "environmentId", omit_empty: true)
+    pub environment_id: str
+    @std.Json(omit_empty: true)
+    pub label: str
+    @std.Json(omit_empty: true)
+    pub access: str
+    @std.Json(omit_empty: true)
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentLinkView {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    pub label: str
+    pub status: str
+    pub access: str
+    @std.Json(rename: "expiresAt")
+    pub expires_at: str
+    @std.Json(rename: "lastError")
+    pub last_error: Option<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentLinksResult {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    pub links: Vec<EnvironmentLinkView>
+    pub notListed: str
+}
+
+/// What an agent hears when its machine is left out of the links list (PeerForwarding.notListedHint).
+pub fn not_listed_hint(here_label: str) -> str {
+    "This machine, ${json_quote(here_label)}, is left out: you are already running on it. Any other machine not listed is not linked yet: call t3_environment_link with a hint from the user's words.".clone()
+}
+
+fn json_quote(text: str) -> str {
+    let obj = std.json.object()
+    obj.push("v", std.json.Value.Str { value: text.clone() })
+    let encoded = std.json.Value.encode(obj.finish())
+    // Strip the {"v": prefix and trailing } to keep just the JSON string literal.
+    encoded[5u64..encoded.len() - 1u64].clone()
+}
+
+/// Result of a peer MCP tools/call (MCP tool result shape).
+@derive(Eq, Show, std.Json)
+pub struct ToolCallResult {
+    @std.Json(rename: "content", omit_empty: true)
+    pub content: Vec<ToolCallContent>
+    @std.Json(rename: "structuredContent", omit_empty: true)
+    pub structured_content: Option<std.json.Value>
+    @std.Json(rename: "isError", omit_empty: true)
+    pub is_error: Option<bool>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ToolCallContent {
+    @std.Json(rename: "type")
+    pub kind: str
+    @std.Json(omit_empty: true)
+    pub text: Option<str>
+}
+
+/// The text of a tool call result: all content text parts joined (PeerMcpClient).
+pub fn tool_call_text(result: ToolCallResult) -> str {
+    let out = ""
+    for part in result.content {
+        match part.text {
+            .Some(t) => std.text.push(mut out, t.clone()),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// A stored link request card's status (OrchestrationV2 link_request linkStatus).
+pub fn is_link_request_status(s: str) -> bool {
+    s == "pending" || s == "linked" || s == "failed" || s == "declined" || s == "cancelled"
+}
+
+/// Whether a link already allows the access an agent asks for (PeerLinkRequests).
+pub fn grants_requested_access(link_access: str, requested: Option<str>) -> bool {
+    match requested {
+        .None => true,
+        .Some(r) => {
+            if r == "read-only" { return true }
+            if link_access == "read-only" { return false }
+            let lr = runtime_mode_rank(link_access.clone()) ?? 0u64
+            let rr = runtime_mode_rank(r.clone()) ?? 0u64
+            rr <= lr
+        },
+    }
+}
+
+/// Turn item id for a link request card, scoped to thread + provider session + key.
+pub fn link_request_card_id(thread_id: str, request_namespace: str, key: str) -> str {
+    "turn-item:link-request:${percent_encode_component(thread_id)}:${percent_encode_component(request_namespace)}:${percent_encode_component(key)}"
+}
+
+pub fn link_request_pending_result(turn_item_id: str) -> EnvironmentLinkResult {
+    EnvironmentLinkResult {
+        status: "pending".clone(),
+        turn_item_id: turn_item_id.clone(),
+        environment_id: "".clone(),
+        label: "".clone(),
+        access: "".clone(),
+        message: "".clone(),
+    }
+}
+
+/// What the agent's words call the target: its address, its id, or the user's pick.
+pub fn link_request_target(url: str, environment_id: str) -> str {
+    if !url.is_empty() { return url.clone() }
+    if !environment_id.is_empty() { return environment_id.clone() }
+    "a machine".clone()
+}
+
+/// The outcome notice an answer sends the agent (text + notification summary/outcome).
+@derive(Eq, Show, std.Json)
+pub struct LinkRequestNotice {
+    pub text: str
+    @std.Json(rename: "notificationSummary")
+    pub notification_summary: str,
+    @std.Json(rename: "notificationOutcome")
+    pub notification_outcome: str,
+}
+
+pub fn link_request_outcome_notice(
+    url: str,
+    environment_id: str,
+    link_status: str,
+    linked_environment_id: str,
+    linked_label: str,
+    linked_access: str,
+    failure: str,
+) -> LinkRequestNotice {
+    let target = link_request_target(url.clone(), environment_id.clone())
+    if link_status == "linked" {
+        let label = if linked_label.is_empty() { target.clone() } else { linked_label.clone() }
+        return LinkRequestNotice {
+            text: "The user linked ${label} with ${linked_access} access. Pass environmentId ${linked_environment_id} to act there: to run a task there and report back in this conversation, use delegate_task with target.environmentId ${linked_environment_id}. Use t3_thread_handoff only when the user asks to move this conversation there.".clone(),
+            notification_summary: "Linked ${label}".clone(),
+            notification_outcome: "completed".clone(),
+        }
+    }
+    if link_status == "failed" {
+        let why = if failure.is_empty() { "the other environment refused".clone() } else { failure.clone() }
+        return LinkRequestNotice {
+            text: "Linking ${target} failed: ${why}. Call t3_environment_link again if the user still wants it.".clone(),
+            notification_summary: "Could not link ${target}".clone(),
+            notification_outcome: "failed".clone(),
+        }
+    }
+    LinkRequestNotice {
+        text: "The user declined to link ${target}.".clone(),
+        notification_summary: "Declined to link ${target}".clone(),
+        notification_outcome: "cancelled".clone(),
+    }
+}
+
+/// Link request failure reasons and their messages (contracts/peerLink.ts).
+pub fn link_request_failure_message(reason: str) -> str {
+    if reason == "load_failed" { return "Could not load the link request.".clone() }
+    if reason == "not_found" { return "This link request no longer exists.".clone() }
+    if reason == "already_answered" { return "This link request was already answered.".clone() }
+    if reason == "record_failed" { return "Could not update the link request.".clone() }
+    "Could not load the link request.".clone()
+}
+
+/// The refusal message for a link request that names an address that now answers as another
+/// environment (older-server pairing of id + url).
+pub const STALE_LINK_REQUEST_FAILURE: str = "This request is from before an update. Ask for the link again."

@@ -1,0 +1,634 @@
+/// SQL-backed peer link store over the shared `statev2.sqlite` database (the same database as
+/// `t3.server.persistence` and `connect.store`): outbound links + their tokens, inbound link
+/// grants keyed by the peer's link session, link request cards, and per-caller call receipts.
+/// Reuses `connect.store.open_shared_db`/`open_memory_db` for WAL/busy-timeout and the connect
+/// schema, then applies peer.schema migrations additively.
+namespace peer.store;
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Sql { operation: str, msg: str }
+    Schema { msg: str }
+}
+
+pub fn error_message(e: StoreError) -> str {
+    match e {
+        .Sql { operation, msg } => "${operation}: ${msg}",
+        .Schema { msg } => "peer schema: ${msg}",
+    }
+}
+
+fn schema_error_message(e: peer.schema.SchemaError) -> str {
+    match e {
+        .Sql { operation, msg } => "${operation}: ${msg}",
+        .Unsupported { version } => "peer schema version ${version} is newer than this build",
+    }
+}
+
+fn sql_error(operation: str, e: bsqlite.Error) -> StoreError {
+    .Sql { operation: operation.clone(), msg: "${e}" }
+}
+
+fn connect_store_error(e: connect.store.StoreError) -> StoreError {
+    .Sql { operation: "peer.store.open".clone(), msg: connect.store.error_message(e) }
+}
+
+/// Opens the shared `statev2.sqlite` database and applies peer migrations on top.
+pub fn open_peer_db(db_path: str) -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let opened = match connect.store.open_shared_db(db_path.clone()) {
+        .Ok(db) => db,
+        .Err(e) => return .Err(connect_store_error(e)),
+    }
+    let mut_db = opened
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    match peer.schema.migrate(mut mut_db, now_ms) {
+        .Ok(_) => .Ok(mut_db),
+        .Err(e) => {
+            bsqlite.Database.close(move mut_db)
+            .Err(.Schema { msg: schema_error_message(e) })
+        },
+    }
+}
+
+/// Fresh in-memory persistence + connect + peer schema (tests and pure store operations).
+pub fn open_memory_db() -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let opened = match connect.store.open_memory_db() {
+        .Ok(db) => db,
+        .Err(e) => return .Err(connect_store_error(e)),
+    }
+    let mut_db = opened
+    let now_ms = std.sys.Clock.now() / 1_000_000u64
+    match peer.schema.migrate(mut mut_db, now_ms) {
+        .Ok(_) => .Ok(mut_db),
+        .Err(e) => {
+            bsqlite.Database.close(move mut_db)
+            .Err(.Schema { msg: schema_error_message(e) })
+        },
+    }
+}
+
+/// Encodes a string list as a JSON array (same shape as connect.directory_sql).
+pub fn encode_str_list(items: Vec<str>) -> str {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items {
+        b.push(std.json.Value.Str { value: s.clone() })
+    }
+    std.json.Value.encode(std.json.Value.List { items: b })
+}
+
+pub fn decode_str_list(text: str) -> Vec<str> {
+    let parsed = try { std.json.Value.parse(text.clone())? } catch { _ => return [] }
+    if !parsed.is_array() { return [] }
+    let out: Vec<str> = []
+    for i in 0u64..parsed.len() {
+        let item = try { parsed.at(i)? } catch { _ => continue }
+        match item.as_str() {
+            .Some(s) => out.push(s),
+            .None => (),
+        }
+    }
+    out
+}
+
+/// A stored outbound link row (this environment -> a linked peer).
+@derive(Eq, Show)
+pub struct StoredLink {
+    pub environment_id: str
+    pub peer_key: str
+    pub secret_name: str
+    pub label: str
+    pub urls: Vec<str>
+    pub access: str
+    pub mode_limit: str
+    pub link_origin: Option<peer.model.LinkOrigin>
+    pub linked_at_ms: u64
+    pub expires_at_ms: u64
+    pub last_reached_at_ms: Option<u64>
+    pub last_error: Option<str>
+    pub fenced: bool
+}
+
+/// A removed link and the token/urls needed to revoke its session at the peer (best effort).
+@derive(Eq, Show)
+pub struct RemovedLink {
+    pub secret_name: str
+    pub token: Option<str>
+    pub urls: Vec<str>
+}
+
+/// A stored inbound link grant (a linked environment's session on this host).
+@derive(Eq, Show)
+pub struct LinkGrant {
+    pub session_id: str
+    pub peer_key: str
+    pub environment_id: str
+    pub label: str
+    pub access: str
+    pub mode_limit: str
+    pub link_origin: peer.model.LinkOrigin
+    pub linked_at_ms: u64
+    pub expires_at_ms: u64
+    pub revoked_at_ms: Option<u64>
+    pub last_seen_at_ms: Option<u64>
+}
+
+/// A stored link request card (mirrors OrchestrationV2 link_request turn items).
+@derive(Eq, Show)
+pub struct LinkRequestCard {
+    pub turn_item_id: str
+    pub thread_id: str
+    pub request_namespace: str
+    pub client_request_id: str
+    pub url: str
+    pub reason: str
+    pub environment_id: str
+    pub hint: str
+    pub requested_access: str
+    pub link_status: str
+    pub linked_environment_id: str
+    pub linked_label: str
+    pub linked_access: str
+    pub failure: str
+    pub run_id: str
+    pub node_id: str
+    pub created_at_ms: u64
+    pub updated_at_ms: u64
+}
+
+// ── Outbound links ──────────────────────────────────────────────────────────────────────────
+
+const LINK_COLUMNS: str = "SELECT environment_id, peer_key, secret_name, label, urls_json, access, mode_limit, link_origin_json, linked_at_ms, expires_at_ms, last_reached_at_ms, last_error, fenced FROM peer_links";
+
+fn decode_link(rows: bsqlite.RowSet, row: u64) -> Option<StoredLink> {
+    let environment_id = persistence.db_util.row_text(rows, row, 0u64) ?? return .None
+    let peer_key = persistence.db_util.row_text(rows, row, 1u64) ?? return .None
+    let secret_name = persistence.db_util.row_text(rows, row, 2u64) ?? return .None
+    let label = persistence.db_util.row_text(rows, row, 3u64) ?? return .None
+    let urls_json = persistence.db_util.row_text(rows, row, 4u64) ?? return .None
+    let access = persistence.db_util.row_text(rows, row, 5u64) ?? return .None
+    let mode_limit = persistence.db_util.row_text(rows, row, 6u64) ?? "".clone()
+    let origin_json = persistence.db_util.row_text(rows, row, 7u64) ?? "{}".clone()
+    let linked_at = persistence.db_util.row_i64(rows, row, 8u64) ?? 0i64
+    let expires_at = persistence.db_util.row_i64(rows, row, 9u64) ?? 0i64
+    let last_reached = persistence.db_util.row_i64(rows, row, 10u64)
+    let last_error = persistence.db_util.row_text(rows, row, 11u64)
+    let fenced = persistence.db_util.row_bool(rows, row, 12u64) ?? true
+    let origin: Option<peer.model.LinkOrigin> = try { Option.Some(std.json.decode<peer.model.LinkOrigin>(origin_json.clone())?) } catch { _ => Option.None }
+    .Some(StoredLink {
+        environment_id,
+        peer_key,
+        secret_name,
+        label,
+        urls: decode_str_list(urls_json),
+        access,
+        mode_limit,
+        link_origin: origin,
+        linked_at_ms: if linked_at < 0i64 { 0u64 } else { linked_at.to_u64() },
+        expires_at_ms: if expires_at < 0i64 { 0u64 } else { expires_at.to_u64() },
+        last_reached_at_ms: match last_reached {
+            .Some(v) => if v < 0i64 { .None } else { .Some(v.to_u64()) },
+            .None => .None,
+        },
+        last_error,
+        fenced,
+    })
+}
+
+pub fn get_link(mut db: bsqlite.Database, environment_id: str) -> Result<Option<StoredLink>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${LINK_COLUMNS} WHERE environment_id = ?", [persistence.db_util.text(environment_id.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.get_link", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(decode_link(rows, 0u64))
+}
+
+pub fn get_link_by_peer_key(mut db: bsqlite.Database, peer_key: str) -> Result<Option<StoredLink>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${LINK_COLUMNS} WHERE peer_key = ? ORDER BY label, environment_id LIMIT 1", [persistence.db_util.text(peer_key.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.get_link_by_peer_key", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(decode_link(rows, 0u64))
+}
+
+pub fn list_links(mut db: bsqlite.Database) -> Result<Vec<StoredLink>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query("${LINK_COLUMNS} ORDER BY label, environment_id")?
+    } catch { e => return .Err(sql_error("peer.store.list_links", e)) }
+    let out: Vec<StoredLink> = []
+    for i in 0u64..rows.len() {
+        match decode_link(rows, i) {
+            .Some(l) => out.push(l),
+            .None => (),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn get_secret(mut db: bsqlite.Database, secret_name: str) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("SELECT token FROM peer_link_secrets WHERE secret_name = ?", [persistence.db_util.text(secret_name.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.get_secret", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(persistence.db_util.row_text(rows, 0u64, 0u64))
+}
+
+/// Inserts or replaces a link row and stores its token under `secret_name`, returning the previous
+/// row's secret name and urls so the caller can revoke the replaced session at the peer.
+pub fn replace_link(
+    mut db: bsqlite.Database,
+    link: StoredLink,
+    token: str,
+    now_ms: u64,
+ ) -> Result<Option<RemovedLink>, StoreError> needs { std.sys.Fs } {
+    let previous = get_link(mut db, link.environment_id.clone())?
+    let previous_token: Option<str> = match previous.clone() {
+        .Some(p) => get_secret(mut db, p.secret_name.clone())?,
+        .None => .None,
+    }
+    let urls_json = encode_str_list(link.urls.clone())
+    let origin_json = match link.link_origin.clone() {
+        .Some(o) => std.json.encode(o),
+        .None => "{}".clone(),
+    }
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(sql_error("peer.store.replace_link.begin", e)),
+    }
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "INSERT INTO peer_link_secrets (secret_name, token, created_at_ms) VALUES (?, ?, ?) ON CONFLICT (secret_name) DO UPDATE SET token = excluded.token, created_at_ms = excluded.created_at_ms",
+            [persistence.db_util.text(link.secret_name.clone()), persistence.db_util.text(token.clone()), persistence.db_util.int(now_ms.to_i64())],
+        )?
+        db.exec_params(
+            "INSERT INTO peer_links (environment_id, peer_key, secret_name, label, urls_json, access, mode_limit, link_origin_json, linked_at_ms, expires_at_ms, last_reached_at_ms, last_error, fenced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (environment_id) DO UPDATE SET peer_key = excluded.peer_key, secret_name = excluded.secret_name, label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, mode_limit = excluded.mode_limit, link_origin_json = excluded.link_origin_json, linked_at_ms = excluded.linked_at_ms, expires_at_ms = excluded.expires_at_ms, last_reached_at_ms = excluded.last_reached_at_ms, last_error = excluded.last_error, fenced = excluded.fenced",
+            [
+                persistence.db_util.text(link.environment_id.clone()),
+                persistence.db_util.text(link.peer_key.clone()),
+                persistence.db_util.text(link.secret_name.clone()),
+                persistence.db_util.text(link.label.clone()),
+                persistence.db_util.text(urls_json.clone()),
+                persistence.db_util.text(link.access.clone()),
+                persistence.db_util.text(link.mode_limit.clone()),
+                persistence.db_util.text(origin_json.clone()),
+                persistence.db_util.int(link.linked_at_ms.to_i64()),
+                persistence.db_util.int(link.expires_at_ms.to_i64()),
+                match link.last_reached_at_ms { .Some(v) => persistence.db_util.int(v.to_i64()), .None => persistence.db_util.null() },
+                match link.last_error.clone() { .Some(v) => persistence.db_util.text(v.clone()), .None => persistence.db_util.null() },
+                persistence.db_util.int(if link.fenced { 1i64 } else { 0i64 }),
+            ],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => {
+            match (try persistence.db_util.commit(mut db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    persistence.db_util.rollback_quietly(mut db)
+                    return .Err(sql_error("peer.store.replace_link.commit", e))
+                },
+            }
+            match previous {
+                .Some(p) => if p.secret_name != link.secret_name {
+                    .Ok(.Some(RemovedLink { secret_name: p.secret_name.clone(), token: previous_token.clone(), urls: p.urls.clone() }))
+                } else {
+                    .Ok(.None)
+                },
+                .None => .Ok(.None),
+            }
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            .Err(sql_error("peer.store.replace_link", e))
+        },
+    }
+}
+
+pub fn delete_secret(mut db: bsqlite.Database, secret_name: str) -> Result<bool, StoreError> needs { std.sys.Fs } {
+    match (try db.returning_params("DELETE FROM peer_link_secrets WHERE secret_name = ? RETURNING secret_name", [persistence.db_util.text(secret_name.clone())])) {
+        .Ok(rows) => .Ok(rows.len() > 0u64),
+        .Err(e) => .Err(sql_error("peer.store.delete_secret", e)),
+    }
+}
+
+/// Deletes a link row and its secret, returning what is needed to revoke the session at the peer.
+pub fn remove_link(mut db: bsqlite.Database, environment_id: str) -> Result<Option<RemovedLink>, StoreError> needs { std.sys.Fs } {
+    let existing = get_link(mut db, environment_id.clone())?
+    let link = match existing {
+        .Some(l) => l,
+        .None => return .Ok(.None),
+    }
+    let token = get_secret(mut db, link.secret_name.clone())?
+    let deleted = try {
+        db.returning_params("DELETE FROM peer_links WHERE environment_id = ? RETURNING environment_id", [persistence.db_util.text(environment_id.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.remove_link", e)) }
+    if deleted.len() == 0u64 { return .Ok(.None) }
+    let _ = delete_secret(mut db, link.secret_name.clone())?
+    .Ok(.Some(RemovedLink { secret_name: link.secret_name.clone(), token, urls: link.urls.clone() }))
+}
+
+pub fn record_outcome(mut db: bsqlite.Database, environment_id: str, error: Option<str>, now_ms: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let res: Result<(), bsqlite.Error> = match error {
+        .None => try {
+            db.exec_params(
+                "UPDATE peer_links SET last_reached_at_ms = ?, last_error = NULL WHERE environment_id = ?",
+                [persistence.db_util.int(now_ms.to_i64()), persistence.db_util.text(environment_id.clone())],
+            )?
+            .Ok(())
+        } catch { e => .Err(e) },
+        .Some(msg) => try {
+            db.exec_params(
+                "UPDATE peer_links SET last_error = ? WHERE environment_id = ?",
+                [persistence.db_util.text(msg.clone()), persistence.db_util.text(environment_id.clone())],
+            )?
+            .Ok(())
+        } catch { e => .Err(e) },
+    }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.record_outcome", e)),
+    }
+}
+
+pub fn record_expiry(mut db: bsqlite.Database, environment_id: str, expires_at_ms: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "UPDATE peer_links SET expires_at_ms = ? WHERE environment_id = ? AND expires_at_ms < ?",
+            [persistence.db_util.int(expires_at_ms.to_i64()), persistence.db_util.text(environment_id.clone()), persistence.db_util.int(expires_at_ms.to_i64())],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.record_expiry", e)),
+    }
+}
+
+pub fn update_label(mut db: bsqlite.Database, environment_id: str, label: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "UPDATE peer_links SET label = ? WHERE environment_id = ?",
+            [persistence.db_util.text(label.clone()), persistence.db_util.text(environment_id.clone())],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.update_label", e)),
+    }
+}
+
+// ── Inbound link grants ─────────────────────────────────────────────────────────────────────
+
+const GRANT_COLUMNS: str = "SELECT session_id, peer_key, environment_id, label, access, mode_limit, link_origin_json, linked_at_ms, expires_at_ms, revoked_at_ms, last_seen_at_ms FROM peer_link_grants";
+
+fn decode_grant(rows: bsqlite.RowSet, row: u64) -> Option<LinkGrant> {
+    let session_id = persistence.db_util.row_text(rows, row, 0u64) ?? return .None
+    let peer_key = persistence.db_util.row_text(rows, row, 1u64) ?? return .None
+    let environment_id = persistence.db_util.row_text(rows, row, 2u64) ?? return .None
+    let label = persistence.db_util.row_text(rows, row, 3u64) ?? return .None
+    let access = persistence.db_util.row_text(rows, row, 4u64) ?? return .None
+    let mode_limit = persistence.db_util.row_text(rows, row, 5u64) ?? "".clone()
+    let origin_json = persistence.db_util.row_text(rows, row, 6u64) ?? "{}".clone()
+    let linked_at = persistence.db_util.row_i64(rows, row, 7u64) ?? 0i64
+    let expires_at = persistence.db_util.row_i64(rows, row, 8u64) ?? 0i64
+    let revoked_at = persistence.db_util.row_i64(rows, row, 9u64)
+    let last_seen = persistence.db_util.row_i64(rows, row, 10u64)
+    let origin: peer.model.LinkOrigin = try { std.json.decode<peer.model.LinkOrigin>(origin_json.clone())? } catch { _ => peer.model.link_origin(session_id.clone(), label.clone(), access.clone()) }
+    .Some(LinkGrant {
+        session_id,
+        peer_key,
+        environment_id,
+        label,
+        access,
+        mode_limit,
+        link_origin: origin,
+        linked_at_ms: if linked_at < 0i64 { 0u64 } else { linked_at.to_u64() },
+        expires_at_ms: if expires_at < 0i64 { 0u64 } else { expires_at.to_u64() },
+        revoked_at_ms: match revoked_at { .Some(v) => if v < 0i64 { .None } else { .Some(v.to_u64()) }, .None => .None },
+        last_seen_at_ms: match last_seen { .Some(v) => if v < 0i64 { .None } else { .Some(v.to_u64()) }, .None => .None },
+    })
+}
+
+pub fn get_grant(mut db: bsqlite.Database, session_id: str) -> Result<Option<LinkGrant>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${GRANT_COLUMNS} WHERE session_id = ?", [persistence.db_util.text(session_id.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.get_grant", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(decode_grant(rows, 0u64))
+}
+
+pub fn list_grants(mut db: bsqlite.Database) -> Result<Vec<LinkGrant>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query("${GRANT_COLUMNS} ORDER BY linked_at_ms DESC, session_id")?
+    } catch { e => return .Err(sql_error("peer.store.list_grants", e)) }
+    let out: Vec<LinkGrant> = []
+    for i in 0u64..rows.len() {
+        match decode_grant(rows, i) {
+            .Some(g) => out.push(g),
+            .None => (),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn upsert_grant(mut db: bsqlite.Database, grant: LinkGrant) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let origin_json = std.json.encode(grant.link_origin.clone())
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "INSERT INTO peer_link_grants (session_id, peer_key, environment_id, label, access, mode_limit, link_origin_json, linked_at_ms, expires_at_ms, revoked_at_ms, last_seen_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (session_id) DO UPDATE SET peer_key = excluded.peer_key, environment_id = excluded.environment_id, label = excluded.label, access = excluded.access, mode_limit = excluded.mode_limit, link_origin_json = excluded.link_origin_json, expires_at_ms = excluded.expires_at_ms, revoked_at_ms = excluded.revoked_at_ms, last_seen_at_ms = excluded.last_seen_at_ms",
+            [
+                persistence.db_util.text(grant.session_id.clone()),
+                persistence.db_util.text(grant.peer_key.clone()),
+                persistence.db_util.text(grant.environment_id.clone()),
+                persistence.db_util.text(grant.label.clone()),
+                persistence.db_util.text(grant.access.clone()),
+                persistence.db_util.text(grant.mode_limit.clone()),
+                persistence.db_util.text(origin_json.clone()),
+                persistence.db_util.int(grant.linked_at_ms.to_i64()),
+                persistence.db_util.int(grant.expires_at_ms.to_i64()),
+                match grant.revoked_at_ms { .Some(v) => persistence.db_util.int(v.to_i64()), .None => persistence.db_util.null() },
+                match grant.last_seen_at_ms { .Some(v) => persistence.db_util.int(v.to_i64()), .None => persistence.db_util.null() },
+            ],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.upsert_grant", e)),
+    }
+}
+
+pub fn revoke_grant(mut db: bsqlite.Database, session_id: str, now_ms: u64) -> Result<bool, StoreError> needs { std.sys.Fs } {
+    match (try db.returning_params(
+        "UPDATE peer_link_grants SET revoked_at_ms = ? WHERE session_id = ? AND revoked_at_ms IS NULL RETURNING session_id",
+        [persistence.db_util.int(now_ms.to_i64()), persistence.db_util.text(session_id.clone())],
+    )) {
+        .Ok(rows) => .Ok(rows.len() > 0u64),
+        .Err(e) => .Err(sql_error("peer.store.revoke_grant", e)),
+    }
+}
+
+pub fn revoke_grants_for_peer(mut db: bsqlite.Database, peer_key: str, now_ms: u64) -> Result<u64, StoreError> needs { std.sys.Fs } {
+    match (try db.returning_params(
+        "UPDATE peer_link_grants SET revoked_at_ms = ? WHERE peer_key = ? AND revoked_at_ms IS NULL RETURNING session_id",
+        [persistence.db_util.int(now_ms.to_i64()), persistence.db_util.text(peer_key.clone())],
+    )) {
+        .Ok(rows) => .Ok(rows.len()),
+        .Err(e) => .Err(sql_error("peer.store.revoke_grants_for_peer", e)),
+    }
+}
+
+pub fn renew_grant(mut db: bsqlite.Database, session_id: str, expires_at_ms: u64, now_ms: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "UPDATE peer_link_grants SET expires_at_ms = ?, last_seen_at_ms = ? WHERE session_id = ?",
+            [persistence.db_util.int(expires_at_ms.to_i64()), persistence.db_util.int(now_ms.to_i64()), persistence.db_util.text(session_id.clone())],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.renew_grant", e)),
+    }
+}
+
+// ── Link request cards ──────────────────────────────────────────────────────────────────────
+
+const REQUEST_COLUMNS: str = "SELECT turn_item_id, thread_id, request_namespace, client_request_id, url, reason, environment_id, hint, requested_access, link_status, linked_environment_id, linked_label, linked_access, failure, run_id, node_id, created_at_ms, updated_at_ms FROM peer_link_requests";
+
+fn decode_request(rows: bsqlite.RowSet, row: u64) -> Option<LinkRequestCard> {
+    let turn_item_id = persistence.db_util.row_text(rows, row, 0u64) ?? return .None
+    let thread_id = persistence.db_util.row_text(rows, row, 1u64) ?? return .None
+    let request_namespace = persistence.db_util.row_text(rows, row, 2u64) ?? return .None
+    let client_request_id = persistence.db_util.row_text(rows, row, 3u64) ?? return .None
+    let url = persistence.db_util.row_text(rows, row, 4u64) ?? "".clone()
+    let reason = persistence.db_util.row_text(rows, row, 5u64) ?? "".clone()
+    let environment_id = persistence.db_util.row_text(rows, row, 6u64) ?? "".clone()
+    let hint = persistence.db_util.row_text(rows, row, 7u64) ?? "".clone()
+    let requested_access = persistence.db_util.row_text(rows, row, 8u64) ?? "".clone()
+    let link_status = persistence.db_util.row_text(rows, row, 9u64) ?? "pending".clone()
+    let linked_environment_id = persistence.db_util.row_text(rows, row, 10u64) ?? "".clone()
+    let linked_label = persistence.db_util.row_text(rows, row, 11u64) ?? "".clone()
+    let linked_access = persistence.db_util.row_text(rows, row, 12u64) ?? "".clone()
+    let failure = persistence.db_util.row_text(rows, row, 13u64) ?? "".clone()
+    let run_id = persistence.db_util.row_text(rows, row, 14u64) ?? "".clone()
+    let node_id = persistence.db_util.row_text(rows, row, 15u64) ?? "".clone()
+    let created_at = persistence.db_util.row_i64(rows, row, 16u64) ?? 0i64
+    let updated_at = persistence.db_util.row_i64(rows, row, 17u64) ?? 0i64
+    .Some(LinkRequestCard {
+        turn_item_id,
+        thread_id,
+        request_namespace,
+        client_request_id,
+        url,
+        reason,
+        environment_id,
+        hint,
+        requested_access,
+        link_status,
+        linked_environment_id,
+        linked_label,
+        linked_access,
+        failure,
+        run_id,
+        node_id,
+        created_at_ms: if created_at < 0i64 { 0u64 } else { created_at.to_u64() },
+        updated_at_ms: if updated_at < 0i64 { 0u64 } else { updated_at.to_u64() },
+    })
+}
+
+pub fn get_link_request(mut db: bsqlite.Database, turn_item_id: str) -> Result<Option<LinkRequestCard>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${REQUEST_COLUMNS} WHERE turn_item_id = ?", [persistence.db_util.text(turn_item_id.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.get_link_request", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(decode_request(rows, 0u64))
+}
+
+pub fn list_link_requests(mut db: bsqlite.Database, thread_id: str) -> Result<Vec<LinkRequestCard>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${REQUEST_COLUMNS} WHERE thread_id = ? ORDER BY created_at_ms, turn_item_id", [persistence.db_util.text(thread_id.clone())])?
+    } catch { e => return .Err(sql_error("peer.store.list_link_requests", e)) }
+    let out: Vec<LinkRequestCard> = []
+    for i in 0u64..rows.len() {
+        match decode_request(rows, i) {
+            .Some(c) => out.push(c),
+            .None => (),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn upsert_link_request(mut db: bsqlite.Database, card: LinkRequestCard) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "INSERT INTO peer_link_requests (turn_item_id, thread_id, request_namespace, client_request_id, url, reason, environment_id, hint, requested_access, link_status, linked_environment_id, linked_label, linked_access, failure, run_id, node_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (turn_item_id) DO UPDATE SET link_status = excluded.link_status, linked_environment_id = excluded.linked_environment_id, linked_label = excluded.linked_label, linked_access = excluded.linked_access, failure = excluded.failure, updated_at_ms = excluded.updated_at_ms",
+            [
+                persistence.db_util.text(card.turn_item_id.clone()),
+                persistence.db_util.text(card.thread_id.clone()),
+                persistence.db_util.text(card.request_namespace.clone()),
+                persistence.db_util.text(card.client_request_id.clone()),
+                persistence.db_util.text(card.url.clone()),
+                persistence.db_util.text(card.reason.clone()),
+                persistence.db_util.text(card.environment_id.clone()),
+                persistence.db_util.text(card.hint.clone()),
+                persistence.db_util.text(card.requested_access.clone()),
+                persistence.db_util.text(card.link_status.clone()),
+                persistence.db_util.text(card.linked_environment_id.clone()),
+                persistence.db_util.text(card.linked_label.clone()),
+                persistence.db_util.text(card.linked_access.clone()),
+                persistence.db_util.text(card.failure.clone()),
+                persistence.db_util.text(card.run_id.clone()),
+                persistence.db_util.text(card.node_id.clone()),
+                persistence.db_util.int(card.created_at_ms.to_i64()),
+                persistence.db_util.int(card.updated_at_ms.to_i64()),
+            ],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.upsert_link_request", e)),
+    }
+}
+
+// ── Call receipts (retry-key idempotency) ───────────────────────────────────────────────────
+
+pub fn get_receipt(mut db: bsqlite.Database, session_id: str, client_request_id: str) -> Result<Option<str>, StoreError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params(
+            "SELECT response_json FROM peer_call_receipts WHERE session_id = ? AND client_request_id = ?",
+            [persistence.db_util.text(session_id.clone()), persistence.db_util.text(client_request_id.clone())],
+        )?
+    } catch { e => return .Err(sql_error("peer.store.get_receipt", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(persistence.db_util.row_text(rows, 0u64, 0u64))
+}
+
+pub fn put_receipt(mut db: bsqlite.Database, session_id: str, client_request_id: str, method: str, response_json: str, now_ms: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let res: Result<(), bsqlite.Error> = try {
+        db.exec_params(
+            "INSERT INTO peer_call_receipts (session_id, client_request_id, method, response_json, created_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT (session_id, client_request_id) DO UPDATE SET response_json = excluded.response_json, created_at_ms = excluded.created_at_ms",
+            [
+                persistence.db_util.text(session_id.clone()),
+                persistence.db_util.text(client_request_id.clone()),
+                persistence.db_util.text(method.clone()),
+                persistence.db_util.text(response_json.clone()),
+                persistence.db_util.int(now_ms.to_i64()),
+            ],
+        )?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sql_error("peer.store.put_receipt", e)),
+    }
+}
+
+pub fn prune_receipts(mut db: bsqlite.Database, older_than_ms: u64) -> Result<u64, StoreError> needs { std.sys.Fs } {
+    match (try db.returning_params("DELETE FROM peer_call_receipts WHERE created_at_ms < ? RETURNING session_id", [persistence.db_util.int(older_than_ms.to_i64())])) {
+        .Ok(rows) => .Ok(rows.len()),
+        .Err(e) => .Err(sql_error("peer.store.prune_receipts", e)),
+    }
+}
