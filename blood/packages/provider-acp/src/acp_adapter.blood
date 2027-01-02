@@ -1,0 +1,2444 @@
+namespace provider_acp.acp_adapter
+
+// Port of makeAcpAdapter from packages/provider-acp/src/server/adapter.ts onto the live
+// AcpSessionRuntime + AcpSessionHost seam. Bounded synchronous slice: openSession
+// (new/load/resume), session configuration (model/mode/config options), turn driving with
+// cancellation, ACP session/update projection into provider runtime events (assistant text,
+// reasoning, tool calls with diff/patch formatting, plans/todos, usage, session info),
+// permission/elicitation runtime requests, interruption, session lifecycle methods and
+// shutdown. See blood/packages/provider-acp/README.md for the remaining adapter surface.
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn b(v: bool) -> std.json.Value { provider_acp.support.bool_val(v) }
+fn n(v: i64) -> std.json.Value { std.json.Value.from_i64(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+fn null() -> std.json.Value { std.json.Value.Null }
+
+fn now_iso() -> str {
+    provider_core.support.format_iso((std.perf.now_ns() / 1_000_000u64).to_i64())
+}
+
+fn opt_str_value(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(text) => s(text),
+        .None => null(),
+    }
+}
+
+fn opt_value(value: Option<std.json.Value>) -> std.json.Value {
+    match value {
+        .Some(inner) => inner.clone(),
+        .None => null(),
+    }
+}
+
+fn event_json(driver: str, kind: str, pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("type".clone(), s(kind))
+    o.append("driver".clone(), s(driver))
+    for i in 0..pairs.len() {
+        o.append(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    o.to_value()
+}
+
+fn native_ref(driver: str, native_id: str, strength: str) -> std.json.Value {
+    obj([
+        ("driver".clone(), s(driver)),
+        ("nativeId".clone(), s(native_id)),
+        ("strength".clone(), s(strength)),
+    ])
+}
+
+fn str_list_json(items: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for i in 0..items.len() { values.push(s(items[i].clone())) }
+    arr(values)
+}
+
+fn cause_json_text(text: str) -> std.json.Value {
+    obj([("message".clone(), s(text))])
+}
+
+// ---------------------------------------------------------------------------
+// Options / capabilities
+// ---------------------------------------------------------------------------
+
+pub struct AcpProviderAdapter {
+    pub options: provider_acp.acp_adapter_host.AcpAdapterOptions,
+    pub capabilities: std.json.Value,
+    pub driver: str,
+    pub instance_id: str,
+    pub sessions_opened: u64 = 0u64,
+}
+
+fn object_entries(value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match contracts.json_value.Obj.from_value(value) {
+        .Some(record) => {
+            for i in 0..record.keys.len() {
+                out.push((record.keys[i].clone(), record.values[i].clone()))
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn merge_capabilities(base: std.json.Value, override_value: std.json.Value) -> std.json.Value {
+    if !provider_acp.support.is_object(override_value.clone()) {
+        return override_value.clone()
+    }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    for pair in object_entries(base.clone()) {
+        out.set(pair.0.clone(), pair.1.clone())
+    }
+    for pair in object_entries(override_value.clone()) {
+        let key: str = pair.0.clone()
+        let next: std.json.Value = pair.1.clone()
+        let current: std.json.Value = out.get(key.clone()).unwrap_or(null())
+        let merged: std.json.Value = if provider_acp.support.is_object(current.clone()) && provider_acp.support.is_object(next.clone()) {
+            merge_capabilities(current.clone(), next.clone())
+        } else {
+            next.clone()
+        }
+        out.set(key, merged)
+    }
+    out.to_value()
+}
+
+pub fn make_acp_adapter(options: provider_acp.acp_adapter_host.AcpAdapterOptions) -> AcpProviderAdapter {
+    let base: std.json.Value = provider_acp.capabilities.acp_provider_capabilities()
+    let capabilities: std.json.Value = match options.capabilities.clone() {
+        .Some(override_value) => merge_capabilities(base, override_value),
+        .None => base,
+    }
+    AcpProviderAdapter {
+        options: options.clone(),
+        capabilities: capabilities,
+        driver: options.driver.clone(),
+        instance_id: options.instance_id.clone(),
+    }
+}
+
+pub fn AcpProviderAdapter.instance_id(this: AcpProviderAdapter) -> str { this.instance_id.clone() }
+pub fn AcpProviderAdapter.driver(this: AcpProviderAdapter) -> str { this.driver.clone() }
+pub fn AcpProviderAdapter.checks_version_at_handshake(this: AcpProviderAdapter) -> bool { this.options.checks_version_at_handshake }
+pub fn AcpProviderAdapter.requires_installation_while_running(this: AcpProviderAdapter) -> bool { false }
+pub fn AcpProviderAdapter.preload(this: AcpProviderAdapter) { () }
+
+pub fn AcpProviderAdapter.get_capabilities(this: AcpProviderAdapter) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> {
+    .Ok(this.capabilities.clone())
+}
+
+pub fn AcpProviderAdapter.plan_selection_transition(
+    this: AcpProviderAdapter,
+    input: provider_core.selection_transition.ProviderSelectionTransitionInput,
+) -> Result<provider_core.selection_transition.ProviderSelectionTransitionPlan, provider_core.provider_adapter.ProviderAdapterError> {
+    .Ok(provider_core.selection_transition.acp_selection_transition(input))
+}
+
+pub fn AcpProviderAdapter.needs_own_turn(
+    this: AcpProviderAdapter,
+    input: provider_core.provider_adapter.ProviderAdapterTurnInput,
+) -> bool {
+    let _ = input
+    false
+}
+
+pub fn AcpProviderAdapter.read_steers(
+    this: AcpProviderAdapter,
+    input: provider_core.provider_adapter.ProviderAdapterSteerInput,
+) -> Vec<str> {
+    let _ = input
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Session state
+// ---------------------------------------------------------------------------
+
+pub struct AcpRuntimeRequestState {
+    pub id: str,
+    pub native_request_id: str,
+    pub kind: str,
+    pub status: str,
+    pub turn_id: str,
+    pub node_id: str,
+    pub item_id: str,
+    pub params: std.json.Value,
+    pub response: Option<std.json.Value> = Option.None,
+    pub created_at: str,
+    pub resolved_at: Option<str> = Option.None,
+}
+
+pub struct AcpTurnState {
+    pub provider_turn_id: str,
+    pub native_turn_id: str,
+    pub run_id: str,
+    pub run_ordinal: i64,
+    pub ordinal: i64,
+    pub node_id: str,
+    pub status: str,
+    pub started_at: str,
+    pub completed_at: Option<str> = Option.None,
+    pub user_message_id: str,
+    pub assistant_message_id: str,
+    pub assistant_item_id: str,
+    pub reasoning_item_id: str,
+    pub assistant_text: str = "",
+    pub reasoning_text: str = "",
+    pub assistant_ordinal: Option<u64> = Option.None,
+    pub reasoning_ordinal: Option<u64> = Option.None,
+    pub prompt_text: str,
+    pub stop_reason: Option<str> = Option.None,
+    pub failure: Option<std.json.Value> = Option.None,
+    pub finalized: bool = false,
+    pub retained_request_ids: Vec<str> = [],
+    pub ordinals: Vec<(str, u64)> = [],
+    pub next_ordinal: u64 = 1u64,
+}
+
+pub fn AcpTurnState.ordinal(mut this: AcpTurnState, key: str) -> u64 {
+    for i in 0..this.ordinals.len() {
+        if this.ordinals[i].0 == key {
+            return this.ordinals[i].1
+        }
+    }
+    let value: u64 = this.next_ordinal
+    this.next_ordinal = this.next_ordinal + 1u64
+    this.ordinals.push((key.clone(), value))
+    value
+}
+
+pub struct AcpAdapterSession {
+    pub runtime: provider_acp.acp_session_runtime.AcpSessionRuntime<provider_acp.acp_adapter_host.AcpAdapterHost>,
+    pub options: provider_acp.acp_adapter_host.AcpAdapterOptions,
+    pub driver: str,
+    pub instance_id: str,
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub native_thread_id: str,
+    pub cwd: str,
+    pub capabilities: std.json.Value,
+    pub model_selection: std.json.Value,
+    pub events: Vec<std.json.Value> = [],
+    pub host_cursor: u64 = 0u64,
+    pub turns: Vec<AcpTurnState> = [],
+    pub active_turn: Option<u64> = Option.None,
+    pub tools: Vec<provider_acp.runtime_model.AcpToolCallState> = [],
+    pub runtime_requests: Vec<AcpRuntimeRequestState> = [],
+    pub messages: Vec<std.json.Value> = [],
+    pub config_options: Vec<std.json.Value> = [],
+    pub available_commands: Vec<std.json.Value> = [],
+    pub context_usage: Option<std.json.Value> = Option.None,
+    pub title: Option<str> = Option.None,
+    pub prompt_offers: u64 = 0u64,
+    pub closed: bool = false,
+    pub turn_counter: u64 = 0u64,
+    pub next_request_seq: u64 = 1u64,
+    pub terminal_error: Option<effect_acp.errors.AcpError> = Option.None,
+    pub last_stop_reason: Option<str> = Option.None,
+    pub provider_session: std.json.Value = std.json.Value.Null,
+    pub provider_thread: std.json.Value = std.json.Value.Null,
+    pub duplicate_runtime_request_rejected: bool = false,
+    pub duplicate_runtime_request_typed_error: bool = false,
+    pub interrupt_requested: bool = false,
+    pub last_runtime_error: Option<effect_acp.errors.AcpError> = Option.None,
+    pub notices: Vec<std.json.Value> = [],
+    pub unknown_updates: Vec<str> = [],
+}
+
+fn provider_session_json(
+    driver: str,
+    instance_id: str,
+    provider_session_id: str,
+    cwd: str,
+    model: Option<str>,
+    capabilities: std.json.Value,
+    status: str,
+    created_at: str,
+    updated_at: str,
+    last_error: Option<str>,
+) -> std.json.Value {
+    obj([
+        ("id".clone(), s(provider_session_id)),
+        ("driver".clone(), s(driver)),
+        ("providerInstanceId".clone(), s(instance_id)),
+        ("status".clone(), s(status)),
+        ("cwd".clone(), s(cwd)),
+        ("model".clone(), opt_str_value(model)),
+        ("capabilities".clone(), capabilities.clone()),
+        ("extensionStatuses".clone(), arr([])),
+        ("createdAt".clone(), s(created_at)),
+        ("updatedAt".clone(), s(updated_at)),
+        ("lastError".clone(), opt_str_value(last_error)),
+    ])
+}
+
+fn provider_thread_json(
+    driver: str,
+    instance_id: str,
+    provider_thread_id: str,
+    provider_session_id: str,
+    native_thread_id: str,
+    thread_id: str,
+    status: str,
+    first_run_ordinal: Option<i64>,
+    last_run_ordinal: Option<i64>,
+    context_usage: Option<std.json.Value>,
+    created_at: str,
+    updated_at: str,
+) -> std.json.Value {
+    let first_value: std.json.Value = match first_run_ordinal { .Some(v) => n(v), .None => null() }
+    let last_value: std.json.Value = match last_run_ordinal { .Some(v) => n(v), .None => null() }
+    obj([
+        ("id".clone(), s(provider_thread_id)),
+        ("driver".clone(), s(driver)),
+        ("providerInstanceId".clone(), s(instance_id)),
+        ("providerSessionId".clone(), s(provider_session_id)),
+        ("appThreadId".clone(), if thread_id.len > 0u64 { s(thread_id) } else { null() }),
+        ("ownerNodeId".clone(), null()),
+        ("nativeThreadRef".clone(), native_ref(driver, native_thread_id, "strong".clone())),
+        ("nativeConversationHeadRef".clone(), null()),
+        ("status".clone(), s(status)),
+        ("firstRunOrdinal".clone(), first_value),
+        ("lastRunOrdinal".clone(), last_value),
+        ("handoffIds".clone(), arr([])),
+        ("forkedFrom".clone(), null()),
+        ("pendingBackgroundTasks".clone(), arr([])),
+        ("contextUsage".clone(), opt_value(context_usage)),
+        ("nativeMetadata".clone(), null()),
+        ("goal".clone(), null()),
+        ("createdAt".clone(), s(created_at)),
+        ("updatedAt".clone(), s(updated_at)),
+    ])
+}
+
+fn provider_turn_json(
+    driver: str,
+    turn: AcpTurnState,
+    provider_thread_id: str,
+    status: str,
+    completed_at: Option<str>,
+    usage: Option<std.json.Value>,
+) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("id", s(turn.provider_turn_id))
+    o.append("providerThreadId", s(provider_thread_id))
+    o.append("nodeId", s(turn.node_id))
+    o.append("runAttemptId", null())
+    o.append("nativeTurnRef", native_ref(driver, turn.native_turn_id, "weak".clone()))
+    o.append("nativeThreadRef", native_ref(driver, turn.native_turn_id, "weak".clone()))
+    o.append("ordinal", n(turn.ordinal))
+    o.append("status", s(status))
+    o.append("startedAt", s(turn.started_at))
+    o.append("completedAt", opt_str_value(completed_at))
+    match usage {
+        .Some(value) => o.append("turnTokenUsage", value),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn AcpAdapterSession.take_events(mut this: AcpAdapterSession) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = this.events.clone()
+    this.events = []
+    out
+}
+
+pub fn AcpAdapterSession.events_snapshot(this: AcpAdapterSession) -> Vec<std.json.Value> {
+    this.events.clone()
+}
+
+fn AcpAdapterSession.emit(mut this: AcpAdapterSession, kind: str, pairs: Vec<(str, std.json.Value)>) {
+    this.events.push(event_json(this.driver.clone(), kind, pairs))
+}
+
+fn AcpAdapterSession.emit_provider_session(mut this: AcpAdapterSession, status: str, last_error: Option<str>) {
+    let session_value: std.json.Value = this.provider_session.clone()
+    let created_at: str = provider_acp.support.get_str(session_value.clone(), "createdAt".clone()) ?? now_iso()
+    let model: Option<str> = provider_acp.support.get_str(this.model_selection.clone(), "model".clone())
+    let updated: std.json.Value = provider_session_json(
+        this.driver.clone(),
+        this.instance_id.clone(),
+        this.provider_session_id.clone(),
+        this.cwd.clone(),
+        model,
+        this.capabilities.clone(),
+        status.clone(),
+        created_at,
+        now_iso(),
+        last_error,
+    )
+    this.provider_session = updated.clone()
+    this.emit("provider_session.updated".clone(), [("providerSession".clone(), updated)])
+}
+
+fn AcpAdapterSession.emit_provider_thread(mut this: AcpAdapterSession, status: str) {
+    let thread_value: std.json.Value = this.provider_thread.clone()
+    let created_at: str = provider_acp.support.get_str(thread_value.clone(), "createdAt".clone()) ?? now_iso()
+    let first: Option<i64> = provider_core.support.get_i64(thread_value.clone(), "firstRunOrdinal".clone())
+    let last: Option<i64> = provider_core.support.get_i64(thread_value, "lastRunOrdinal".clone())
+    let updated: std.json.Value = provider_thread_json(
+        this.driver.clone(),
+        this.instance_id.clone(),
+        this.provider_thread_id.clone(),
+        this.provider_session_id.clone(),
+        this.native_thread_id.clone(),
+        this.thread_id.clone(),
+        status,
+        first,
+        last,
+        this.context_usage.clone(),
+        created_at,
+        now_iso(),
+    )
+    this.provider_thread = updated.clone()
+    this.emit("provider_thread.updated".clone(), [("providerThread".clone(), updated)])
+}
+
+fn AcpAdapterSession.record_run_ordinal(mut this: AcpAdapterSession, ordinal: i64) {
+    let thread_value: std.json.Value = this.provider_thread.clone()
+    let first: Option<i64> = match provider_core.support.get_i64(thread_value.clone(), "firstRunOrdinal".clone()) {
+        .Some(value) => .Some(value),
+        .None => .Some(ordinal),
+    }
+    let updated: std.json.Value = provider_core.support.set_key(thread_value, "lastRunOrdinal".clone(), n(ordinal))
+    let updated: std.json.Value = provider_core.support.set_key(updated, "firstRunOrdinal".clone(), n(first.unwrap_or(ordinal)))
+    this.provider_thread = updated
+}
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+fn acp_error_json(error: effect_acp.errors.AcpError) -> std.json.Value {
+    obj([
+        ("tag".clone(), s(effect_acp.errors.AcpError.tag(error.clone()))),
+        ("message".clone(), s(effect_acp.errors.AcpError.message(error))),
+    ])
+}
+
+fn classify_prompt_failure(error: effect_acp.errors.AcpError) -> std.json.Value {
+    let tag: str = effect_acp.errors.AcpError.tag(error.clone())
+    let message: str = effect_acp.errors.AcpError.message(error.clone())
+    let class: str = if tag == "AcpTransportError" || tag == "AcpProcessExitedError" || tag == "AcpInputStreamEndedError" {
+        "transport_error".clone()
+    } else {
+        "provider_error".clone()
+    }
+    let mut_code: Option<str> = Option.None
+    match error.clone() {
+        .Request { error: request_error } => {
+            mut_code = .Some("${request_error.code}")
+        },
+        _ => (),
+    }
+    let input: provider_core.failure.ProviderFailureInput = provider_core.failure.ProviderFailureInput {
+        cause: .Some(acp_error_json(error)),
+        message: .Some(message),
+        class: .Some(class),
+        code: mut_code,
+    }
+    provider_core.failure.make_provider_failure(input)
+}
+
+fn failure_message(failure: std.json.Value) -> str {
+    provider_core.support.get_str(failure, "message".clone()) ?? "Provider turn failed.".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Text / tool helpers
+// ---------------------------------------------------------------------------
+
+fn text_from_unknown(value: std.json.Value) -> Option<str> {
+    match value.clone() {
+        .Null => Option.None,
+        .Str { value } => if value.len > 0u64 { .Some(value) } else { Option.None },
+        .List { items } => {
+            let out: str = ""
+            for i in 0..items.len() {
+                match provider_acp.runtime_model.acp_content_block_display_text(items[i].clone()) {
+                    .Some(text) => {
+                        if text.len > 0u64 {
+                            if out.len > 0u64 { std.text.push(mut out, "\n".clone()) }
+                            std.text.push(mut out, text)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if out.len > 0u64 { .Some(out) } else { Option.None }
+        },
+        .Object { .. } => {
+            for key in ["text".clone(), "stdout".clone(), "stderr".clone(), "output".clone(), "content".clone()] {
+                match provider_acp.support.get(value.clone(), key.clone()) {
+                    .Some(inner) => match text_from_unknown(inner) {
+                        .Some(text) => return .Some(text),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+            Option.None
+        },
+        _ => Option.None,
+    }
+}
+
+fn exit_code_of(raw_output: std.json.Value) -> Option<i64> {
+    if !provider_acp.support.is_object(raw_output.clone()) { return Option.None }
+    match provider_core.support.get_i64(raw_output.clone(), "exitCode".clone()) {
+        .Some(code) => return .Some(code),
+        .None => (),
+    }
+    for key in ["exitStatus".clone(), "exit_status".clone()] {
+        match provider_acp.support.get(raw_output.clone(), key.clone()) {
+            .Some(status) => match provider_core.support.get_i64(status, "exitCode".clone()) {
+                .Some(code) => return .Some(code),
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+fn raw_input_of(data: std.json.Value) -> std.json.Value {
+    provider_acp.support.get(data, "rawInput".clone()).unwrap_or(null())
+}
+
+fn raw_output_of(data: std.json.Value) -> std.json.Value {
+    match provider_acp.support.get(data.clone(), "rawOutput".clone()) {
+        .Some(value) => if provider_acp.support.is_null(value.clone()) {
+            provider_acp.support.get(data, "content".clone()).unwrap_or(null())
+        } else {
+            value
+        },
+        .None => provider_acp.support.get(data, "content".clone()).unwrap_or(null()),
+    }
+}
+
+fn path_from_raw_input(raw_input: std.json.Value) -> Option<str> {
+    if !provider_acp.support.is_object(raw_input.clone()) { return Option.None }
+    for key in ["path".clone(), "filePath".clone(), "file_path".clone(), "relativePath".clone(), "target".clone()] {
+        match provider_acp.support.get_str(raw_input.clone(), key.clone()) {
+            .Some(text) => {
+                let trimmed: str = provider_acp.support.trim(text)
+                if trimmed.len > 0u64 { return .Some(trimmed) }
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+fn changed_paths_first(tool_call: provider_acp.runtime_model.AcpToolCallState) -> Option<str> {
+    match tool_call.changed_paths.clone() {
+        .Some(provider_acp.client_policy.AcpChangedPaths.Paths { paths }) => {
+            if paths.len() > 0u64 { .Some(paths[0].clone()) } else { Option.None }
+        },
+        _ => Option.None,
+    }
+}
+
+fn tool_path(tool_call: provider_acp.runtime_model.AcpToolCallState) -> Option<str> {
+    match path_from_raw_input(raw_input_of(tool_call.data.clone())) {
+        .Some(path) => .Some(path),
+        .None => changed_paths_first(tool_call.clone()),
+    }
+}
+
+fn projected_tool_status(status: Option<str>) -> str {
+    match status {
+        .Some(value) => {
+            if value == "completed" { "completed".clone() }
+            else if value == "failed" { "failed".clone() }
+            else if value == "pending" { "pending".clone() }
+            else if value == "requiresAction" || value == "requires_action" { "waiting".clone() }
+            else { "running".clone() }
+        },
+        .None => "running".clone(),
+    }
+}
+
+fn is_terminal_tool_status(status: str) -> bool {
+    status == "completed" || status == "failed"
+}
+
+fn node_status_for_tool(status: str) -> str {
+    if status == "waiting" { "waiting".clone() }
+    else if status == "pending" { "pending".clone() }
+    else if status == "completed" { "completed".clone() }
+    else if status == "failed" { "failed".clone() }
+    else { "running".clone() }
+}
+
+fn request_kind_of_permission(kind: str) -> str {
+    if kind == "execute" { "command".clone() }
+    else if kind == "read" || kind == "search" || kind == "fetch" { "file-read".clone() }
+    else if kind == "edit" || kind == "delete" || kind == "move" { "file-change".clone() }
+    else { "command".clone() }
+}
+
+fn find_permission_option(params: std.json.Value, option_id: str) -> Option<std.json.Value> {
+    let options: Vec<std.json.Value> = provider_acp.support.get_list(params, "options".clone())
+    for i in 0..options.len() {
+        if (provider_acp.support.get_str(options[i].clone(), "optionId".clone()) ?? "".clone()) == option_id {
+            return .Some(options[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn decision_from_permission_response(
+    response: Result<std.json.Value, effect_acp.errors.AcpRequestError>,
+    params: std.json.Value,
+) -> Option<str> {
+    match response {
+        .Err(_) => Option.None,
+        .Ok(value) => {
+            let outcome: std.json.Value = provider_acp.support.get(value.clone(), "outcome".clone()).unwrap_or(obj([]))
+            let outcome_kind: str = provider_acp.support.get_str(outcome.clone(), "outcome".clone()) ?? "".clone()
+            if outcome_kind == "cancelled" {
+                return .Some("cancel".clone())
+            }
+            if outcome_kind != "selected" {
+                return Option.None
+            }
+            let option_id: str = provider_acp.support.get_str(outcome, "optionId".clone()) ?? "".clone()
+            let kind: str = match find_permission_option(params, option_id) {
+                .Some(option) => provider_acp.support.get_str(option, "kind".clone()) ?? "".clone(),
+                .None => "".clone(),
+            }
+            if kind == "allow_always" { .Some("acceptAlways".clone()) }
+            else if kind == "reject_once" || kind == "reject_always" { .Some("decline".clone()) }
+            else if kind == "allow_once" { .Some("accept".clone()) }
+            else { .Some("accept".clone()) }
+        },
+    }
+}
+
+fn answers_from_elicitation_response(
+    response: Result<std.json.Value, effect_acp.errors.AcpRequestError>,
+) -> Option<std.json.Value> {
+    match response {
+        .Err(_) => Option.None,
+        .Ok(value) => {
+            let action: str = provider_acp.support.get_str(value.clone(), "action".clone()) ?? "".clone()
+            if action == "accept" {
+                match provider_acp.support.get(value, "content".clone()) {
+                    .Some(content) => if provider_acp.support.is_object(content.clone()) { .Some(content) } else { .Some(obj([])) },
+                    .None => .Some(obj([])),
+                }
+            } else {
+                Option.None
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open session
+// ---------------------------------------------------------------------------
+
+fn runtime_options_for(
+    options: provider_acp.acp_adapter_host.AcpAdapterOptions,
+    cwd: str,
+) -> provider_acp.acp_session_runtime.AcpRuntimeOptions {
+    let runtime_options: provider_acp.acp_session_runtime.AcpRuntimeOptions = provider_acp.acp_session_runtime.AcpRuntimeOptions.new(
+        options.spawn.clone(),
+        cwd,
+        options.client_info.clone(),
+    )
+    runtime_options.resume_session_id = options.resume_session_id.clone()
+    runtime_options.resume_method = options.resume_method.clone()
+    runtime_options.client_capabilities = options.client_capabilities.clone()
+    runtime_options.auth_method_id = options.auth_method_id.clone()
+    runtime_options.authenticate_eagerly = options.authenticate_eagerly
+    runtime_options.authenticate_on_auth_required = options.authenticate_on_auth_required
+    runtime_options.mcp_servers = options.mcp_servers.clone()
+    runtime_options.acp_mcp_servers = options.acp_mcp_servers.clone()
+    runtime_options.http_mcp_servers = options.http_mcp_servers.clone()
+    runtime_options.accepts_unadvertised_http_mcp = options.accepts_unadvertised_http_mcp
+    runtime_options.additional_directories = options.additional_directories.clone()
+    runtime_options.extra_roots = options.extra_roots.clone()
+    runtime_options.session_meta = options.session_meta.clone()
+    runtime_options.custom_models = options.custom_models.clone()
+    runtime_options.terminal_options = options.terminal_options.clone()
+    runtime_options
+}
+
+pub fn AcpProviderAdapter.open_acp_session(
+    this: AcpProviderAdapter,
+    input: provider_core.provider_adapter.ProviderAdapterOpenSessionInput,
+) -> Result<AcpAdapterSession, provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    let driver: str = this.driver.clone()
+    let options: provider_acp.acp_adapter_host.AcpAdapterOptions = this.options.clone()
+    let cwd: str = match input.runtime_policy.cwd.clone() {
+        .Some(value) => value,
+        .None => options.cwd.clone(),
+    }
+    let runtime_options: provider_acp.acp_session_runtime.AcpRuntimeOptions = runtime_options_for(options.clone(), cwd.clone())
+    let host_state: provider_acp.acp_adapter_host.AcpAdapterHostState = provider_acp.acp_adapter_host.AcpAdapterHostState.from_options(options.clone())
+    let host: provider_acp.acp_adapter_host.AcpAdapterHost = provider_acp.acp_adapter_host.AcpAdapterHost { state: host_state }
+    let runtime = match provider_acp.acp_session_runtime.AcpSessionRuntime.new(runtime_options, host) {
+        .Ok(value) => value,
+        .Err(error) => {
+            return .Err(provider_core.provider_adapter.error_open_session(
+                driver,
+                input.provider_session_id.clone(),
+                provider_acp.session_runtime_pure.is_acp_authentication_required(error.clone()),
+                .Some(acp_error_json(error)),
+            ))
+        },
+    }
+    let started: Result<provider_acp.acp_session_runtime.AcpRuntimeStartResult, effect_acp.errors.AcpError> = runtime.start()
+    let start_result: provider_acp.acp_session_runtime.AcpRuntimeStartResult = match started {
+        .Ok(value) => value,
+        .Err(error) => {
+            if provider_acp.session_runtime_pure.is_acp_authentication_required(error.clone()) {
+                runtime.dispose()
+                return .Err(provider_core.provider_adapter.error_open_session(
+                    driver,
+                    input.provider_session_id.clone(),
+                    true,
+                    .Some(acp_error_json(error)),
+                ))
+            }
+            if options.resume_session_id.is_some() && !options.require_existing_session {
+                runtime.options.resume_session_id = Option.None
+                match runtime.start() {
+                    .Ok(value) => value,
+                    .Err(retry_error) => {
+                        runtime.dispose()
+                        return .Err(provider_core.provider_adapter.error_open_session(
+                            driver,
+                            input.provider_session_id.clone(),
+                            false,
+                            .Some(acp_error_json(retry_error)),
+                        ))
+                    },
+                }
+            } else {
+                runtime.dispose()
+                return .Err(provider_core.provider_adapter.error_open_session(
+                    driver,
+                    input.provider_session_id.clone(),
+                    false,
+                    .Some(acp_error_json(error)),
+                ))
+            }
+        },
+    }
+    let native_thread_id: str = start_result.session_id.clone()
+    let provider_thread_id: str = provider_core.id_allocator.derive_provider_thread(
+        driver.clone(),
+        .Some(this.instance_id.clone()),
+        native_thread_id.clone(),
+    )
+    let created_at: str = now_iso()
+    let model: Option<str> = provider_acp.support.get_str(input.model_selection.clone(), "model".clone())
+    let session_value: std.json.Value = provider_session_json(
+        driver.clone(),
+        this.instance_id.clone(),
+        input.provider_session_id.clone(),
+        cwd.clone(),
+        model,
+        this.capabilities.clone(),
+        "ready".clone(),
+        created_at.clone(),
+        created_at.clone(),
+        Option.None,
+    )
+    let thread_value: std.json.Value = provider_thread_json(
+        driver.clone(),
+        this.instance_id.clone(),
+        provider_thread_id.clone(),
+        input.provider_session_id.clone(),
+        native_thread_id.clone(),
+        input.thread_id.clone(),
+        "active".clone(),
+        Option.None,
+        Option.None,
+        Option.None,
+        created_at.clone(),
+        created_at.clone(),
+    )
+    let session = AcpAdapterSession {
+        runtime: runtime,
+        options: options.clone(),
+        driver: driver.clone(),
+        instance_id: this.instance_id.clone(),
+        thread_id: input.thread_id.clone(),
+        provider_session_id: input.provider_session_id.clone(),
+        provider_thread_id: provider_thread_id,
+        native_thread_id: native_thread_id,
+        cwd: cwd.clone(),
+        capabilities: this.capabilities.clone(),
+        model_selection: input.model_selection.clone(),
+        provider_session: session_value,
+        provider_thread: thread_value,
+        config_options: runtime.get_config_options(),
+    }
+    let mut_session: AcpAdapterSession = session
+    mut_session.emit_provider_session("ready".clone(), Option.None)
+    mut_session.emit_provider_thread("active".clone())
+    mut_session.drain_callbacks()
+    match mut_session.configure(input.model_selection.clone(), input.runtime_policy.clone()) {
+        .Ok(_) => (),
+        .Err(error) => {
+            mut_session.close()
+            return .Err(provider_core.provider_adapter.error_open_session(
+                driver,
+                input.provider_session_id.clone(),
+                false,
+                .Some(cause_json_text(error.message.clone())),
+            ))
+        },
+    }
+    .Ok(mut_session)
+}
+
+// ---------------------------------------------------------------------------
+// Session configuration
+// ---------------------------------------------------------------------------
+
+fn option_id_of(option: std.json.Value) -> str {
+    match provider_acp.support.get_str(option.clone(), "id".clone()) {
+        .Some(id) => id,
+        .None => provider_acp.support.get_str(option, "configId".clone()) ?? "".clone(),
+    }
+}
+
+fn find_option(config_options: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for i in 0..config_options.len() {
+        if option_id_of(config_options[i].clone()) == id {
+            return .Some(config_options[i].clone())
+        }
+    }
+    Option.None
+}
+
+fn advertised_select_values(option: std.json.Value) -> Vec<str> {
+    let choices: Vec<std.json.Value> = provider_acp.session_config.flatten_select_choices(
+        provider_acp.support.get_list(option, "options".clone()),
+    )
+    let values: Vec<str> = []
+    for i in 0..choices.len() {
+        match provider_acp.support.get_str(choices[i].clone(), "value".clone()) {
+            .Some(value) => values.push(value),
+            .None => (),
+        }
+    }
+    values
+}
+
+fn contains_value(values: Vec<str>, needle: str) -> bool {
+    for i in 0..values.len() {
+        if values[i] == needle { return true }
+    }
+    false
+}
+
+fn is_plan_mode_id(id: str) -> bool {
+    let lowered: str = provider_core.support.js_lowercase(id)
+    lowered == "plan" || provider_acp.support.contains_text(lowered.clone(), "plan".clone())
+}
+
+fn normalize_selection_value(value: std.json.Value) -> std.json.Value {
+    match provider_acp.support.as_str(value.clone()) {
+        .Some(text) => {
+            if text == provider_acp.session_config.ACP_EMPTY_OPTION_VALUE {
+                s("".clone())
+            } else if text == provider_acp.session_config.acp_literal_empty_option_value() {
+                s(provider_acp.session_config.ACP_EMPTY_OPTION_VALUE.clone())
+            } else {
+                value
+            }
+        },
+        .None => value,
+    }
+}
+
+fn session_model_available(runtime: provider_acp.acp_session_runtime.AcpSessionRuntime<provider_acp.acp_adapter_host.AcpAdapterHost>, model: str) -> Option<bool> {
+    match runtime.session_setup_result.clone() {
+        .None => Option.None,
+        .Some(setup) => match provider_acp.support.get(setup.clone(), "models".clone()) {
+            .None => Option.None,
+            .Some(models) => {
+                let available: Vec<std.json.Value> = provider_acp.support.get_list(models.clone(), "availableModels".clone())
+                for i in 0..available.len() {
+                    if (provider_acp.support.get_str(available[i].clone(), "modelId".clone()) ?? "".clone()) == model {
+                        return .Some(true)
+                    }
+                }
+                let current: str = provider_acp.support.get_str(models, "currentModelId".clone()) ?? "".clone()
+                if current == model { .Some(true) } else { .Some(false) }
+            },
+        },
+    }
+}
+
+fn AcpAdapterSession.configure(
+    mut this: AcpAdapterSession,
+    model_selection: std.json.Value,
+    runtime_policy: provider_core.provider_adapter.ProviderAdapterRuntimePolicy,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    this.model_selection = model_selection.clone()
+    let model: str = provider_acp.support.get_str(model_selection.clone(), "model".clone()) ?? "".clone()
+    let is_custom: bool = contains_value(this.options.custom_models.clone(), model.clone())
+    let config_options: Vec<std.json.Value> = this.runtime.get_config_options()
+    let model_option: Option<std.json.Value> = provider_acp.runtime_model.find_model_config_option(.Some(config_options.clone()))
+    if model.len > 0u64 && model != "default".clone() && model != "auto".clone() {
+        match model_option.clone() {
+            .Some(option) => {
+                let option_type: str = provider_acp.support.get_str(option.clone(), "type".clone()) ?? "".clone()
+                if option_type == "select" {
+                    let offered: bool = contains_value(advertised_select_values(option.clone()), model.clone())
+                    if offered || is_custom || this.options.always_set_model {
+                        let result: Result<std.json.Value, effect_acp.errors.AcpError> = this.runtime.set_config_option(
+                            option_id_of(option),
+                            s(model.clone()),
+                            is_custom,
+                            this.options.always_set_model,
+                        )
+                        match result {
+                            .Ok(_) => (),
+                            .Err(error) => return .Err(provider_core.provider_adapter.error_open_session(
+                                this.driver.clone(),
+                                this.provider_session_id.clone(),
+                                false,
+                                .Some(acp_error_json(error)),
+                            )),
+                        }
+                    }
+                }
+            },
+            .None => {
+                match session_model_available(this.runtime, model.clone()) {
+                    .Some(true) => {
+                        let setup: std.json.Value = this.runtime.session_setup_result.clone().unwrap_or(obj([]))
+                        let models: std.json.Value = provider_acp.support.get(setup, "models".clone()).unwrap_or(obj([]))
+                        let current: str = provider_acp.support.get_str(models, "currentModelId".clone()) ?? "".clone()
+                        if current != model {
+                            match this.runtime.set_session_model(model.clone(), Option.None) {
+                                .Ok(_) => (),
+                                .Err(error) => return .Err(provider_core.provider_adapter.error_open_session(
+                                    this.driver.clone(),
+                                    this.provider_session_id.clone(),
+                                    false,
+                                    .Some(acp_error_json(error)),
+                                )),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    let selections: Vec<std.json.Value> = provider_acp.support.get_list(model_selection.clone(), "options".clone())
+    for i in 0..selections.len() {
+        let selection: std.json.Value = selections[i].clone()
+        let id: str = provider_acp.support.get_str(selection.clone(), "id".clone()) ?? "".clone()
+        let raw_value: std.json.Value = provider_acp.support.get(selection.clone(), "value".clone()).unwrap_or(null())
+        let value: std.json.Value = normalize_selection_value(raw_value)
+        if id.len == 0u64 { continue }
+        if id == provider_acp.session_config.ACP_SESSION_MODE_OPTION_ID {
+            match provider_acp.support.as_str(value) {
+                .Some(mode_id) => {
+                    match this.runtime.set_mode(mode_id) {
+                        .Ok(_) => (),
+                        .Err(error) => return .Err(provider_core.provider_adapter.error_open_session(
+                            this.driver.clone(),
+                            this.provider_session_id.clone(),
+                            false,
+                            .Some(acp_error_json(error)),
+                        )),
+                    }
+                },
+                .None => (),
+            }
+            continue
+        }
+        let live_options: Vec<std.json.Value> = this.runtime.get_config_options()
+        match find_option(live_options, id.clone()) {
+            .Some(option) => {
+                let option_type: str = provider_acp.support.get_str(option.clone(), "type".clone()) ?? "".clone()
+                if option_type == "select" {
+                    match provider_acp.support.as_str(value.clone()) {
+                        .Some(text) => {
+                            let advertised: Vec<str> = advertised_select_values(option)
+                            if !contains_value(advertised, text) && !this.options.always_set_model { continue }
+                        },
+                        .None => continue,
+                    }
+                }
+                match this.runtime.set_config_option(id, value, false, false) {
+                    .Ok(_) => (),
+                    .Err(error) => {
+                        if effect_acp.errors.AcpError.tag(error.clone()) == "AcpRequestError" {
+                            match error {
+                                .Request { error: request_error } => {
+                                    if request_error.code == -32602i64 { continue }
+                                },
+                                _ => (),
+                            }
+                        }
+                        return .Err(provider_core.provider_adapter.error_open_session(
+                            this.driver.clone(),
+                            this.provider_session_id.clone(),
+                            false,
+                            .Some(acp_error_json(error)),
+                        ))
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    if runtime_policy.interaction_mode == "plan" {
+        match this.runtime.get_mode_state() {
+            .Some(state) => {
+                let target: Option<str> = {
+                    let found: Option<str> = Option.None
+                    for i in 0..state.available_modes.len() {
+                        if is_plan_mode_id(state.available_modes[i].id.clone()) {
+                            found = .Some(state.available_modes[i].id.clone())
+                            break
+                        }
+                    }
+                    found
+                }
+                match target {
+                    .Some(mode_id) => {
+                        if mode_id != state.current_mode_id {
+                            match this.runtime.set_mode(mode_id) {
+                                .Ok(_) => (),
+                                .Err(error) => return .Err(provider_core.provider_adapter.error_open_session(
+                                    this.driver.clone(),
+                                    this.provider_session_id.clone(),
+                                    false,
+                                    .Some(acp_error_json(error)),
+                                )),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let live_options: Vec<std.json.Value> = this.runtime.get_config_options()
+        for i in 0..live_options.len() {
+            let option: std.json.Value = live_options[i].clone()
+            let category: str = provider_acp.support.get_str(option.clone(), "category".clone()) ?? "".clone()
+            if category != "mode" && category != "collaboration_mode" { continue }
+            if (provider_acp.support.get_str(option.clone(), "type".clone()) ?? "".clone()) != "select" { continue }
+            let values: Vec<str> = advertised_select_values(option.clone())
+            let mut_target: Option<str> = Option.None
+            for j in 0..values.len() {
+                if is_plan_mode_id(values[j].clone()) { mut_target = .Some(values[j].clone()) }
+            }
+            match mut_target {
+                .Some(target) => {
+                    let current: str = provider_acp.support.get_str(option.clone(), "currentValue".clone()) ?? "".clone()
+                    if current != target {
+                        match this.runtime.set_config_option(option_id_of(option), s(target), false, false) {
+                            .Ok(_) => (),
+                            .Err(error) => return .Err(provider_core.provider_adapter.error_open_session(
+                                this.driver.clone(),
+                                this.provider_session_id.clone(),
+                                false,
+                                .Some(acp_error_json(error)),
+                            )),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    this.config_options = this.runtime.get_config_options()
+    .Ok(())
+}
+
+pub fn AcpAdapterSession.apply_model_selection(
+    mut this: AcpAdapterSession,
+    model_selection: std.json.Value,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    let policy: provider_core.provider_adapter.ProviderAdapterRuntimePolicy = provider_core.provider_adapter.ProviderAdapterRuntimePolicy {
+        runtime_mode: "approval-required".clone(),
+        interaction_mode: "default".clone(),
+    }
+    this.configure(model_selection, policy)
+}
+
+pub fn AcpAdapterSession.ensure_thread(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterEnsureThreadInput,
+) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> {
+    if this.closed {
+        return .Err(provider_core.provider_adapter.error_ensure_thread(
+            this.driver.clone(),
+            this.provider_session_id.clone(),
+            .Some(cause_json_text("The ACP provider session has stopped.".clone())),
+        ))
+    }
+    if input.thread_id.len > 0u64 { this.thread_id = input.thread_id.clone() }
+    this.emit_provider_thread("active".clone())
+    .Ok(this.provider_thread.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Host callback projection
+// ---------------------------------------------------------------------------
+
+fn AcpAdapterSession.drain_callbacks(mut this: AcpAdapterSession) {
+    let callbacks: Vec<provider_acp.acp_adapter_host.AcpHostCallback> = this.runtime.host.state.callbacks.clone()
+    while this.host_cursor < callbacks.len() {
+        let callback: provider_acp.acp_adapter_host.AcpHostCallback = callbacks[this.host_cursor].clone()
+        this.host_cursor = this.host_cursor + 1u64
+        match callback {
+            .SessionUpdate { notification } => this.process_notification(notification),
+            .Permission { request_id, params, response } => this.process_permission(request_id, params, response),
+            .Elicitation { request_id, params, response } => this.process_elicitation(request_id, params, response),
+            .ConfigOptions { options } => {
+                this.config_options = options
+                this.emit_provider_session("ready".clone(), Option.None)
+            },
+            .AvailableCommands { commands } => {
+                this.available_commands = commands
+            },
+            .Termination { error } => {
+                this.terminal_error = .Some(error.clone())
+                this.emit_provider_session("error".clone(), .Some(effect_acp.errors.AcpError.message(error)))
+            },
+            .Stderr { chunk } => {
+                let _ = chunk
+            },
+        }
+    }
+}
+
+fn AcpAdapterSession.current_turn_index(this: AcpAdapterSession) -> Option<u64> {
+    this.active_turn.clone()
+}
+
+fn AcpAdapterSession.emit_message(mut this: AcpAdapterSession, turn: AcpTurnState, streaming: bool, completed: bool) {
+    let now: str = now_iso()
+    let message: std.json.Value = obj([
+        ("createdBy".clone(), s("agent".clone())),
+        ("creationSource".clone(), s("provider".clone())),
+        ("id".clone(), s(turn.assistant_message_id)),
+        ("threadId".clone(), s(this.thread_id)),
+        ("runId".clone(), s(turn.run_id)),
+        ("nodeId".clone(), s(turn.node_id)),
+        ("role".clone(), s("assistant".clone())),
+        ("text".clone(), s(turn.assistant_text)),
+        ("attachments".clone(), arr([])),
+        ("streaming".clone(), b(streaming)),
+        ("createdAt".clone(), s(turn.started_at)),
+        ("updatedAt".clone(), s(now)),
+    ])
+    this.emit("message.updated".clone(), [("message".clone(), message.clone())])
+    let ordinal: u64 = match turn.assistant_ordinal.clone() {
+        .Some(value) => value,
+        .None => 1u64,
+    }
+    let native_id: str = "${turn.native_turn_id}:assistant"
+    let scoped: str = provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), native_id.clone())
+    let item: std.json.Value = obj([
+        ("id".clone(), s(turn.assistant_item_id)),
+        ("threadId".clone(), s(this.thread_id)),
+        ("runId".clone(), s(turn.run_id)),
+        ("nodeId".clone(), s(turn.node_id)),
+        ("providerThreadId".clone(), s(this.provider_thread_id)),
+        ("providerTurnId".clone(), s(turn.provider_turn_id)),
+        ("nativeItemRef".clone(), native_ref(this.driver.clone(), native_id, "weak".clone())),
+        ("parentItemId".clone(), null()),
+        ("ordinal".clone(), std.json.Value.from_i64(ordinal.to_i64())),
+        ("status".clone(), s(if completed { "completed".clone() } else { "running".clone() })),
+        ("title".clone(), null()),
+        ("startedAt".clone(), s(turn.started_at)),
+        ("completedAt".clone(), if completed { s(now.clone()) } else { null() }),
+        ("updatedAt".clone(), s(now)),
+        ("type".clone(), s("assistant_message".clone())),
+        ("messageId".clone(), s(turn.assistant_message_id)),
+        ("text".clone(), s(turn.assistant_text)),
+        ("streaming".clone(), b(streaming)),
+    ])
+    let _ = scoped
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), item)])
+}
+
+fn AcpAdapterSession.emit_reasoning(mut this: AcpAdapterSession, turn: AcpTurnState, streaming: bool, completed: bool) {
+    let now: str = now_iso()
+    let ordinal: u64 = match turn.reasoning_ordinal.clone() {
+        .Some(value) => value,
+        .None => 1u64,
+    }
+    let native_id: str = "${turn.native_turn_id}:reasoning"
+    let item: std.json.Value = obj([
+        ("id".clone(), s(turn.reasoning_item_id)),
+        ("threadId".clone(), s(this.thread_id)),
+        ("runId".clone(), s(turn.run_id)),
+        ("nodeId".clone(), s(turn.node_id)),
+        ("providerThreadId".clone(), s(this.provider_thread_id)),
+        ("providerTurnId".clone(), s(turn.provider_turn_id)),
+        ("nativeItemRef".clone(), native_ref(this.driver.clone(), native_id, "weak".clone())),
+        ("parentItemId".clone(), null()),
+        ("ordinal".clone(), std.json.Value.from_i64(ordinal.to_i64())),
+        ("status".clone(), s(if completed { "completed".clone() } else { "running".clone() })),
+        ("title".clone(), null()),
+        ("startedAt".clone(), s(turn.started_at)),
+        ("completedAt".clone(), if completed { s(now.clone()) } else { null() }),
+        ("updatedAt".clone(), s(now)),
+        ("type".clone(), s("reasoning".clone())),
+        ("text".clone(), s(turn.reasoning_text)),
+        ("streaming".clone(), b(streaming)),
+    ])
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), item)])
+}
+
+fn AcpAdapterSession.append_assistant_chunk(mut this: AcpAdapterSession, text: str) {
+    let idx: u64 = match this.current_turn_index() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let turn: AcpTurnState = this.turns[idx].clone()
+    let updated: AcpTurnState = turn.clone()
+    updated.assistant_text = "${updated.assistant_text}${text}"
+    if updated.assistant_ordinal.is_none() {
+        updated.assistant_ordinal = .Some(updated.ordinal("assistant".clone()))
+    }
+    this.turns[idx] = updated.clone()
+    this.emit_message(updated, true, false)
+}
+
+fn AcpAdapterSession.append_reasoning_chunk(mut this: AcpAdapterSession, text: str) {
+    let idx: u64 = match this.current_turn_index() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let turn: AcpTurnState = this.turns[idx].clone()
+    let updated: AcpTurnState = turn.clone()
+    updated.reasoning_text = "${updated.reasoning_text}${text}"
+    if updated.reasoning_ordinal.is_none() {
+        updated.reasoning_ordinal = .Some(updated.ordinal("reasoning".clone()))
+    }
+    this.turns[idx] = updated.clone()
+    this.emit_reasoning(updated, true, false)
+}
+
+fn AcpAdapterSession.emit_plan(mut this: AcpAdapterSession, payload: std.json.Value) {
+    let idx: u64 = match this.current_turn_index() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let turn: AcpTurnState = this.turns[idx].clone()
+    let updated: AcpTurnState = turn.clone()
+    let native_plan_id: str = provider_acp.support.get_str(payload.clone(), "nativePlanId".clone()) ?? "legacy".clone()
+    let kind: str = provider_acp.support.get_str(payload.clone(), "kind".clone()) ?? "items".clone()
+    let key: str = "plan:${native_plan_id}"
+    let ordinal: u64 = updated.ordinal(key.clone())
+    this.turns[idx] = updated.clone()
+    let now: str = now_iso()
+    let native_item_id: str = "${turn.native_turn_id}:plan:${native_plan_id}"
+    let node_id: str = provider_core.id_allocator.derive_node_from_provider_item(
+        this.driver.clone(),
+        provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), native_item_id.clone()),
+    )
+    let item_id: str = provider_core.id_allocator.derive_turn_item_from_provider_item(
+        this.driver.clone(),
+        provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), native_item_id.clone()),
+    )
+    let plan_id: str = "plan:${this.driver}:${native_item_id}"
+    let native_item_ref: std.json.Value = native_ref(this.driver.clone(), native_item_id, "weak".clone())
+    if kind == "items" {
+        let entries: Vec<std.json.Value> = provider_acp.support.get_list(payload.clone(), "plan".clone())
+        let steps: Vec<std.json.Value> = []
+        let all_completed: bool = entries.len() > 0u64
+        let mut_all_completed: bool = all_completed
+        for i in 0..entries.len() {
+            let entry: std.json.Value = entries[i].clone()
+            let status_raw: str = provider_acp.support.get_str(entry.clone(), "status".clone()) ?? "pending".clone()
+            if status_raw == "cancelled" { continue }
+            let status: str = if status_raw == "inProgress" { "running".clone() }
+                else if status_raw == "completed" { "completed".clone() }
+                else { "pending".clone() }
+            if status != "completed" { mut_all_completed = false }
+            let step_text: str = provider_acp.support.get_str(entry.clone(), "step".clone()) ?? "Step ${i + 1u64}".clone()
+            let step_id: str = "acp-step-${i + 1u64}"
+            steps.push(obj([
+                ("id".clone(), s(step_id)),
+                ("text".clone(), s(step_text)),
+                ("status".clone(), s(status)),
+            ]))
+        }
+        let completed: bool = mut_all_completed && steps.len() > 0u64
+        let plan_status: str = if completed { "completed".clone() } else { "active".clone() }
+        let plan: std.json.Value = obj([
+            ("id".clone(), s(plan_id.clone())),
+            ("threadId".clone(), s(this.thread_id)),
+            ("runId".clone(), s(turn.run_id)),
+            ("nodeId".clone(), s(node_id)),
+            ("status".clone(), s(plan_status.clone())),
+            ("kind".clone(), s("todo_list".clone())),
+            ("steps".clone(), arr(steps.clone())),
+        ])
+        this.emit("plan.updated".clone(), [("plan".clone(), plan)])
+        let item: std.json.Value = obj([
+            ("id".clone(), s(item_id)),
+            ("threadId".clone(), s(this.thread_id)),
+            ("runId".clone(), s(turn.run_id)),
+            ("nodeId".clone(), s(node_id)),
+            ("providerThreadId".clone(), s(this.provider_thread_id)),
+            ("providerTurnId".clone(), s(turn.provider_turn_id)),
+            ("nativeItemRef".clone(), native_item_ref),
+            ("parentItemId".clone(), null()),
+            ("ordinal".clone(), std.json.Value.from_i64(ordinal.to_i64())),
+            ("status".clone(), s(plan_status)),
+            ("title".clone(), null()),
+            ("startedAt".clone(), s(turn.started_at)),
+            ("completedAt".clone(), if completed { s(now.clone()) } else { null() }),
+            ("updatedAt".clone(), s(now)),
+            ("type".clone(), s("todo_list".clone())),
+            ("planId".clone(), s(plan_id)),
+            ("steps".clone(), arr(steps)),
+        ])
+        this.emit("turn_item.updated".clone(), [("turnItem".clone(), item)])
+    } else {
+        let markdown: str = if kind == "markdown" {
+            provider_acp.support.get_str(payload.clone(), "markdown".clone()) ?? "".clone()
+        } else if kind == "file" {
+            "Plan file: ${provider_acp.support.get_str(payload.clone(), "uri".clone()) ?? "".clone()}"
+        } else if kind == "removed" {
+            "".clone()
+        } else {
+            "[Unsupported ACP plan content: ${provider_acp.support.get_str(payload.clone(), "contentType".clone()) ?? "".clone()}]"
+        }
+        let completed: bool = kind == "removed"
+        let plan_status: str = if completed { "superseded".clone() } else { "active".clone() }
+        let plan: std.json.Value = obj([
+            ("id".clone(), s(plan_id.clone())),
+            ("threadId".clone(), s(this.thread_id)),
+            ("runId".clone(), s(turn.run_id)),
+            ("nodeId".clone(), s(node_id)),
+            ("status".clone(), s(plan_status.clone())),
+            ("kind".clone(), s("proposed_plan".clone())),
+            ("markdown".clone(), s(markdown.clone())),
+        ])
+        this.emit("plan.updated".clone(), [("plan".clone(), plan)])
+        let item: std.json.Value = obj([
+            ("id".clone(), s(item_id)),
+            ("threadId".clone(), s(this.thread_id)),
+            ("runId".clone(), s(turn.run_id)),
+            ("nodeId".clone(), s(node_id)),
+            ("providerThreadId".clone(), s(this.provider_thread_id)),
+            ("providerTurnId".clone(), s(turn.provider_turn_id)),
+            ("nativeItemRef".clone(), native_item_ref),
+            ("parentItemId".clone(), null()),
+            ("ordinal".clone(), std.json.Value.from_i64(ordinal.to_i64())),
+            ("status".clone(), s(if completed { "completed".clone() } else { "running".clone() })),
+            ("title".clone(), null()),
+            ("startedAt".clone(), s(turn.started_at)),
+            ("completedAt".clone(), if completed { s(now.clone()) } else { null() }),
+            ("updatedAt".clone(), s(now)),
+            ("type".clone(), s("proposed_plan".clone())),
+            ("planId".clone(), s(plan_id)),
+            ("markdown".clone(), s(markdown)),
+            ("streaming".clone(), b(!completed)),
+        ])
+        this.emit("turn_item.updated".clone(), [("turnItem".clone(), item)])
+    }
+}
+
+fn AcpAdapterSession.emit_tool(mut this: AcpAdapterSession, incoming: provider_acp.runtime_model.AcpToolCallState) {
+    let idx: u64 = match this.current_turn_index() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let previous: Option<provider_acp.runtime_model.AcpToolCallState> = {
+        let found: Option<provider_acp.runtime_model.AcpToolCallState> = Option.None
+        for i in 0..this.tools.len() {
+            if this.tools[i].tool_call_id == incoming.tool_call_id {
+                found = .Some(this.tools[i].clone())
+                this.tools[i] = incoming.clone()
+            }
+        }
+        if found.is_none() { this.tools.push(incoming.clone()) }
+        found
+    }
+    let tool_call: provider_acp.runtime_model.AcpToolCallState = provider_acp.runtime_model.merge_tool_call_state(previous, incoming.clone())
+    for i in 0..this.tools.len() {
+        if this.tools[i].tool_call_id == tool_call.tool_call_id { this.tools[i] = tool_call.clone() }
+    }
+    let status: str = projected_tool_status(tool_call.status.clone())
+    let turn: AcpTurnState = this.turns[idx].clone()
+    let updated_turn: AcpTurnState = turn.clone()
+    let ordinal: u64 = updated_turn.ordinal("tool:${tool_call.tool_call_id}".clone())
+    this.turns[idx] = updated_turn.clone()
+    let now: str = now_iso()
+    let native_item_id: str = "${turn.native_turn_id}:tool:${tool_call.tool_call_id}"
+    let scoped: str = provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), native_item_id.clone())
+    let node_id: str = provider_core.id_allocator.derive_node_from_provider_item(this.driver.clone(), scoped.clone())
+    let item_id: str = provider_core.id_allocator.derive_turn_item_from_provider_item(this.driver.clone(), scoped)
+    let native_item_ref: std.json.Value = native_ref(this.driver.clone(), tool_call.tool_call_id.clone(), "strong".clone())
+    let title_value: std.json.Value = opt_str_value(tool_call.title.clone())
+    let completed_at: std.json.Value = if is_terminal_tool_status(status.clone()) { s(now.clone()) } else { null() }
+    let base: contracts.json_value.Obj = provider_acp.support.obj_new()
+    base.append("id", s(item_id))
+    base.append("threadId", s(this.thread_id))
+    base.append("runId", s(turn.run_id))
+    base.append("nodeId", s(node_id))
+    base.append("providerThreadId", s(this.provider_thread_id))
+    base.append("providerTurnId", s(turn.provider_turn_id))
+    base.append("nativeItemRef", native_item_ref)
+    base.append("parentItemId", null())
+    base.append("ordinal", std.json.Value.from_i64(ordinal.to_i64()))
+    base.append("status", s(status.clone()))
+    base.append("title", title_value)
+    base.append("startedAt", s(turn.started_at))
+    base.append("completedAt", completed_at)
+    base.append("updatedAt", s(now))
+    let node: std.json.Value = obj([
+        ("id".clone(), s(node_id)),
+        ("threadId".clone(), s(this.thread_id)),
+        ("runId".clone(), s(turn.run_id)),
+        ("parentNodeId".clone(), s(turn.node_id)),
+        ("rootNodeId".clone(), s(turn.node_id)),
+        ("kind".clone(), s("tool_call".clone())),
+        ("status".clone(), s(node_status_for_tool(status.clone()))),
+        ("countsForRun".clone(), b(true)),
+        ("providerThreadId".clone(), s(this.provider_thread_id)),
+        ("providerTurnId".clone(), s(turn.provider_turn_id)),
+        ("nativeItemRef".clone(), native_item_ref),
+        ("runtimeRequestId".clone(), null()),
+        ("checkpointScopeId".clone(), null()),
+        ("startedAt".clone(), s(turn.started_at)),
+        ("completedAt".clone(), completed_at),
+    ])
+    this.emit("node.updated".clone(), [("node".clone(), node)])
+    let raw_input: std.json.Value = raw_input_of(tool_call.data.clone())
+    let raw_output: std.json.Value = raw_output_of(tool_call.data.clone())
+    let content: std.json.Value = provider_acp.support.get(tool_call.data.clone(), "content".clone()).unwrap_or(null())
+    let changes: Vec<std.json.Value> = provider_acp.diff_patch.structured_file_changes(obj([("data".clone(), tool_call.data.clone())]))
+    let path: Option<str> = if changes.len() > 0u64 {
+        provider_acp.support.get_str(changes[0].clone(), "path".clone())
+    } else {
+        tool_path(tool_call.clone())
+    }
+    let diff_text: Option<str> = match provider_acp.diff_patch.acp_tool_call_diff_patch(content.clone()) {
+        .Some(text) => .Some(text),
+        .None => text_from_unknown(raw_output.clone()),
+    }
+    let kind: str = tool_call.kind.clone().unwrap_or("".clone())
+    let item: std.json.Value = if changes.len() > 0u64 {
+        let entry: contracts.json_value.Obj = base
+        entry.append("type", s("file_change".clone()))
+        entry.append("fileName", s(provider_acp.support.get_str(changes[0].clone(), "path".clone()) ?? "".clone()))
+        entry.append("changes", arr(changes))
+        match diff_text.clone() {
+            .Some(text) => entry.append("diffStr", s(text)),
+            .None => (),
+        }
+        entry.to_value()
+    } else if kind == "read" {
+        let read_path: Option<str> = path.clone()
+        let title_text: str = match read_path.clone() {
+            .Some(p) => provider_acp.tool_activity.format_read_tool_label(p, 0i64),
+            .None => tool_call.title.clone().unwrap_or("Read file".clone()),
+        }
+        base.set("title".clone(), s(title_text))
+        base.append("type", s("dynamic_tool".clone()))
+        base.append("toolName", s("Read".clone()))
+        base.append("input", if provider_acp.support.is_object(raw_input.clone()) { raw_input.clone() } else { obj([]) })
+        if !provider_acp.support.is_null(raw_output.clone()) { base.append("output", raw_output.clone()) }
+        base.to_value()
+    } else if kind == "search" {
+        let search_input: std.json.Value = obj([("rawInput".clone(), raw_input.clone())])
+        let label: Option<str> = provider_acp.tool_activity.format_search_tool_label(.Some(search_input))
+        match label.clone() {
+            .Some(text) => { base.set("title".clone(), s(text)) },
+            .None => (),
+        }
+        base.append("type", s("file_search".clone()))
+        match path.clone() {
+            .Some(p) => {
+                base.append("pattern", s(p.clone()))
+                match text_from_unknown(raw_output.clone()) {
+                    .Some(preview) => {
+                        let result_item: std.json.Value = obj([
+                            ("fileName".clone(), s(p)),
+                            ("preview".clone(), s(preview)),
+                        ])
+                        base.append("results", arr([result_item]))
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        base.to_value()
+    } else if kind == "execute" {
+        base.append("type", s("command_execution".clone()))
+        let command: Option<str> = match tool_call.command.clone() {
+            .Some(value) => .Some(value),
+            .None => provider_acp.support.get_str(raw_input.clone(), "command".clone()),
+        }
+        match command.clone() {
+            .Some(value) => base.append("input", s(value)),
+            .None => (),
+        }
+        let output: Option<str> = match text_from_unknown(raw_output.clone()) {
+            .Some(text) => .Some(text),
+            .None => text_from_unknown(content.clone()),
+        }
+        match output {
+            .Some(text) => base.append("output", s(text)),
+            .None => (),
+        }
+        match exit_code_of(raw_output.clone()) {
+            .Some(code) => base.append("exitCode", n(code)),
+            .None => (),
+        }
+        base.to_value()
+    } else if kind == "edit" || kind == "delete" || kind == "move" {
+        let diffs: Vec<std.json.Value> = provider_acp.diff_patch.acp_tool_call_diffs(content.clone())
+        let first_diff: Option<std.json.Value> = if diffs.len() == 1u64 { .Some(diffs[0].clone()) } else { Option.None }
+        let file_name: str = match path.clone() {
+            .Some(p) => p,
+            .None => match first_diff.clone() {
+                .Some(diff) => match provider_acp.support.get_str(diff, "path".clone()) {
+                    .Some(p) => p,
+                    .None => tool_call.title.clone().unwrap_or("File change".clone()),
+                },
+                .None => tool_call.title.clone().unwrap_or("File change".clone()),
+            },
+        }
+        base.append("type", s("file_change".clone()))
+        base.append("fileName", s(file_name.clone()))
+        match provider_acp.diff_patch.acp_diff_operation(first_diff.clone(), file_name.clone()) {
+            .Some(operation) => base.append("operation", s(operation)),
+            .None => (),
+        }
+        match provider_acp.diff_patch.acp_tool_call_snippet_edit(first_diff) {
+            .Some(pair) => {
+                base.append("oldStr", s(pair.0.clone()))
+                base.append("newStr", s(pair.1.clone()))
+            },
+            .None => {
+                if !provider_acp.diff_patch.acp_tool_call_diff_unpreviewable(content.clone()) {
+                    match diff_text.clone() {
+                        .Some(text) => base.append("diffStr", s(text)),
+                        .None => (),
+                    }
+                }
+            },
+        }
+        base.to_value()
+    } else if kind == "fetch" {
+        base.append("type", s("web_search".clone()))
+        match path.clone() {
+            .Some(p) => {
+                base.append("patterns", str_list_json([p.clone()]))
+                let snippet_value: Option<str> = match text_from_unknown(content.clone()) {
+                    .Some(text) => .Some(text),
+                    .None => text_from_unknown(raw_output.clone()),
+                }
+                match snippet_value {
+                    .Some(snippet) => {
+                        let result_item: std.json.Value = obj([
+                            ("url".clone(), s(p)),
+                            ("snippet".clone(), s(snippet)),
+                        ])
+                        base.append("results", arr([result_item]))
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        base.to_value()
+    } else {
+        base.append("type", s("dynamic_tool".clone()))
+        let tool_name: Option<str> = match tool_call.title.clone() {
+            .Some(value) => .Some(value),
+            .None => if kind.len > 0u64 { .Some(kind.clone()) } else { Option.None },
+        }
+        base.append("toolName", opt_str_value(tool_name))
+        base.append("input", if provider_acp.support.is_object(raw_input.clone()) { raw_input.clone() } else { obj([]) })
+        if !provider_acp.support.is_null(raw_output.clone()) { base.append("output", raw_output.clone()) }
+        base.to_value()
+    }
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), item)])
+}
+
+fn AcpAdapterSession.process_notification(mut this: AcpAdapterSession, notification: std.json.Value) {
+    let update: std.json.Value = provider_acp.support.get(notification.clone(), "update".clone()).unwrap_or(obj([]))
+    let kind: str = provider_acp.support.get_str(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if kind == "agent_message_chunk" {
+        let content: std.json.Value = provider_acp.support.get(update.clone(), "content".clone()).unwrap_or(obj([]))
+        let chunk: Option<str> = match provider_acp.runtime_model.acp_content_block_full_text(content.clone()) {
+            .Some(text) => .Some(text),
+            .None => provider_acp.runtime_model.acp_content_block_display_text(content),
+        }
+        match chunk {
+            .Some(text) => this.append_assistant_chunk(text),
+            .None => (),
+        }
+        return
+    }
+    if kind == "agent_thought_chunk" {
+        let content: std.json.Value = provider_acp.support.get(update.clone(), "content".clone()).unwrap_or(obj([]))
+        let chunk: Option<str> = match provider_acp.runtime_model.acp_content_block_full_text(content.clone()) {
+            .Some(text) => .Some(text),
+            .None => provider_acp.runtime_model.acp_content_block_display_text(content),
+        }
+        match chunk {
+            .Some(text) => this.append_reasoning_chunk(text),
+            .None => (),
+        }
+        return
+    }
+    if kind == "user_message_chunk" {
+        return
+    }
+    let parsed: Vec<provider_acp.runtime_model.AcpParsedSessionEvent> = provider_acp.runtime_model.parse_session_update_event(notification.clone())
+    for i in 0..parsed.len() {
+        match parsed[i].clone() {
+            .PlanUpdated { payload } => this.emit_plan(payload),
+            .ToolCallUpdated { tool_call, raw_payload } => {
+                let _ = raw_payload
+                this.emit_tool(tool_call)
+            },
+            .UsageUpdated { usage } => {
+                this.context_usage = .Some(usage)
+                this.emit_provider_thread("active".clone())
+            },
+            .SessionInfoUpdated { metadata } => {
+                match provider_acp.support.get_str(metadata, "title".clone()) {
+                    .Some(title) => this.title = .Some(title),
+                    .None => (),
+                }
+            },
+            .NoticeReceived { severity, title, description } => {
+                this.notices.push(obj([
+                    ("severity".clone(), s(severity)),
+                    ("title".clone(), s(title)),
+                    ("description".clone(), opt_str_value(description)),
+                ]))
+            },
+            .UnknownUpdate { update_type } => this.unknown_updates.push(update_type),
+        }
+    }
+}
+
+fn AcpAdapterSession.allocate_request_id(mut this: AcpAdapterSession, native_request_id: str) -> str {
+    let id: str = "runtime-request:${this.driver}:${native_request_id}:${this.next_request_seq}"
+    this.next_request_seq = this.next_request_seq + 1u64
+    id
+}
+
+fn AcpAdapterSession.emit_runtime_request(mut this: AcpAdapterSession, request_id: str, update: std.json.Value) {
+    let _ = request_id
+    this.emit("runtime_request.updated".clone(), [("runtimeRequest".clone(), update.clone())])
+}
+
+fn AcpAdapterSession.process_permission(
+    mut this: AcpAdapterSession,
+    transport_request_id: str,
+    params: std.json.Value,
+    response: Result<std.json.Value, effect_acp.errors.AcpRequestError>,
+) {
+    let idx: u64 = match this.current_turn_index() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let turn: AcpTurnState = this.turns[idx].clone()
+    let parsed: provider_acp.runtime_model.AcpPermissionRequest = provider_acp.runtime_model.parse_permission_request(params.clone())
+    let native_request_id: str = {
+        let tool_call: std.json.Value = provider_acp.support.get(params.clone(), "toolCall".clone()).unwrap_or(obj([]))
+        let id: str = provider_acp.support.get_str(tool_call, "toolCallId".clone()) ?? transport_request_id.clone()
+        id
+    }
+    let request_kind: str = request_kind_of_permission(parsed.kind.clone())
+    let request_id: str = this.allocate_request_id(native_request_id.clone())
+    let node_id: str = provider_core.id_allocator.derive_approval_node(request_id.clone())
+    let item_id: str = provider_core.id_allocator.derive_approval_turn_item(request_id.clone())
+    let updated_turn: AcpTurnState = turn.clone()
+    let ordinal: u64 = updated_turn.ordinal("approval:${request_id}".clone())
+    this.turns[idx] = updated_turn
+    let now: str = now_iso()
+    let native_item_ref: std.json.Value = native_ref(this.driver.clone(), native_request_id.clone(), "weak".clone())
+    let request_json: std.json.Value = obj([
+        ("id".clone(), s(request_id.clone())),
+        ("nodeId".clone(), s(node_id.clone())),
+        ("providerTurnId".clone(), s(turn.provider_turn_id.clone())),
+        ("nativeRequestRef".clone(), native_item_ref.clone()),
+        ("kind".clone(), s(request_kind.clone())),
+        ("status".clone(), s("pending".clone())),
+        ("responseCapability".clone(), obj([
+            ("type".clone(), s("live".clone())),
+            ("providerSessionId".clone(), s(this.provider_session_id.clone())),
+        ])),
+        ("createdAt".clone(), s(now.clone())),
+        ("resolvedAt".clone(), null()),
+    ])
+    let node: std.json.Value = obj([
+        ("id".clone(), s(node_id.clone())),
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("runId".clone(), s(turn.run_id.clone())),
+        ("parentNodeId".clone(), s(turn.node_id.clone())),
+        ("rootNodeId".clone(), s(turn.node_id.clone())),
+        ("kind".clone(), s("approval_request".clone())),
+        ("status".clone(), s("waiting".clone())),
+        ("countsForRun".clone(), b(false)),
+        ("providerThreadId".clone(), s(this.provider_thread_id.clone())),
+        ("providerTurnId".clone(), s(turn.provider_turn_id.clone())),
+        ("nativeItemRef".clone(), native_item_ref.clone()),
+        ("runtimeRequestId".clone(), s(request_id.clone())),
+        ("checkpointScopeId".clone(), null()),
+        ("startedAt".clone(), s(now.clone())),
+        ("completedAt".clone(), null()),
+    ])
+    let item_builder: contracts.json_value.Obj = provider_acp.support.obj_new()
+    item_builder.append("id", s(item_id.clone()))
+    item_builder.append("threadId", s(this.thread_id.clone()))
+    item_builder.append("runId", s(turn.run_id.clone()))
+    item_builder.append("nodeId", s(node_id.clone()))
+    item_builder.append("providerThreadId", s(this.provider_thread_id.clone()))
+    item_builder.append("providerTurnId", s(turn.provider_turn_id.clone()))
+    item_builder.append("nativeItemRef", native_item_ref)
+    item_builder.append("parentItemId", null())
+    item_builder.append("ordinal", std.json.Value.from_i64(ordinal.to_i64()))
+    item_builder.append("status", s("waiting".clone()))
+    item_builder.append("title", opt_str_value(parsed.detail.clone()))
+    item_builder.append("startedAt", s(now.clone()))
+    item_builder.append("completedAt", null())
+    item_builder.append("updatedAt", s(now.clone()))
+    item_builder.append("type", s("approval_request".clone()))
+    item_builder.append("requestId", s(request_id.clone()))
+    item_builder.append("requestKind", s(request_kind.clone()))
+    match parsed.detail.clone() {
+        .Some(detail) => item_builder.append("prompt", s(detail)),
+        .None => (),
+    }
+    let options_value: Vec<std.json.Value> = provider_acp.support.get_list(params.clone(), "options".clone())
+    if options_value.len() > 0u64 { item_builder.append("options", arr(options_value.clone())) }
+    let item: std.json.Value = item_builder.to_value()
+    this.runtime_requests.push(AcpRuntimeRequestState {
+        id: request_id.clone(),
+        native_request_id: native_request_id,
+        kind: request_kind.clone(),
+        status: "pending".clone(),
+        turn_id: turn.provider_turn_id.clone(),
+        node_id: node_id.clone(),
+        item_id: item_id.clone(),
+        params: params.clone(),
+        response: Option.None,
+        created_at: now.clone(),
+        resolved_at: Option.None,
+    })
+    this.emit("node.updated".clone(), [("node".clone(), node.clone())])
+    this.emit_runtime_request(request_id.clone(), request_json)
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), item.clone())])
+    match response.clone() {
+        .Ok(_) => {
+            let decision: Option<str> = decision_from_permission_response(response.clone(), params.clone())
+            this.settle_request(request_id.clone(), response, decision, Option.None, item.clone(), node.clone())
+        },
+        .Err(_) => (),
+    }
+}
+
+fn AcpAdapterSession.settle_request(
+    mut this: AcpAdapterSession,
+    request_id: str,
+    response: Result<std.json.Value, effect_acp.errors.AcpRequestError>,
+    decision: Option<str>,
+    answers: Option<std.json.Value>,
+    item: std.json.Value,
+    node: std.json.Value,
+) {
+    let mut_index: Option<u64> = Option.None
+    for i in 0..this.runtime_requests.len() {
+        if this.runtime_requests[i].id == request_id { mut_index = .Some(i) }
+    }
+    let index: u64 = match mut_index {
+        .Some(value) => value,
+        .None => return,
+    }
+    let now: str = now_iso()
+    let mut_request: AcpRuntimeRequestState = this.runtime_requests[index].clone()
+    mut_request.status = "resolved".clone()
+    mut_request.resolved_at = .Some(now.clone())
+    match response.clone() {
+        .Ok(value) => mut_request.response = .Some(value),
+        .Err(_) => (),
+    }
+    this.runtime_requests[index] = mut_request.clone()
+    let base: std.json.Value = obj([
+        ("id".clone(), s(mut_request.id.clone())),
+        ("nodeId".clone(), s(mut_request.node_id.clone())),
+        ("providerTurnId".clone(), s(mut_request.turn_id.clone())),
+        ("nativeRequestRef".clone(), native_ref(this.driver.clone(), mut_request.native_request_id.clone(), "weak".clone())),
+        ("kind".clone(), s(mut_request.kind.clone())),
+        ("status".clone(), s("resolved".clone())),
+        ("responseCapability".clone(), obj([
+            ("type".clone(), s("live".clone())),
+            ("providerSessionId".clone(), s(this.provider_session_id.clone())),
+        ])),
+        ("createdAt".clone(), s(mut_request.created_at.clone())),
+        ("resolvedAt".clone(), s(now.clone())),
+    ])
+    let resolved: std.json.Value = match decision.clone() {
+        .Some(value) => provider_acp.support.set_key(base.clone(), "decision".clone(), s(value)),
+        .None => base.clone(),
+    }
+    let resolved: std.json.Value = match answers.clone() {
+        .Some(value) => provider_acp.support.set_key(resolved, "answers".clone(), value),
+        .None => resolved,
+    }
+    this.emit_runtime_request(mut_request.id.clone(), resolved)
+    let updated_item: std.json.Value = provider_acp.support.set_key(item, "status".clone(), s("completed".clone()))
+    let updated_item: std.json.Value = provider_acp.support.set_key(updated_item, "completedAt".clone(), s(now.clone()))
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), updated_item)])
+    let updated_node: std.json.Value = provider_acp.support.set_key(node, "status".clone(), s("completed".clone()))
+    let updated_node: std.json.Value = provider_acp.support.set_key(updated_node, "completedAt".clone(), s(now))
+    this.emit("node.updated".clone(), [("node".clone(), updated_node)])
+}
+
+fn AcpAdapterSession.process_elicitation(
+    mut this: AcpAdapterSession,
+    transport_request_id: str,
+    params: std.json.Value,
+    response: Result<std.json.Value, effect_acp.errors.AcpRequestError>,
+) {
+    let idx: u64 = match this.current_turn_index() {
+        .Some(value) => value,
+        .None => return,
+    }
+    let turn: AcpTurnState = this.turns[idx].clone()
+    let native_request_id: str = transport_request_id.clone()
+    let request_kind: str = "user_input".clone()
+    let request_id: str = this.allocate_request_id(native_request_id.clone())
+    let node_id: str = provider_core.id_allocator.derive_approval_node(request_id.clone())
+    let item_id: str = provider_core.id_allocator.derive_approval_turn_item(request_id.clone())
+    let updated_turn: AcpTurnState = turn.clone()
+    let ordinal: u64 = updated_turn.ordinal("elicitation:${request_id}".clone())
+    this.turns[idx] = updated_turn
+    let now: str = now_iso()
+    let native_item_ref: std.json.Value = native_ref(this.driver.clone(), native_request_id.clone(), "weak".clone())
+    let request_json: std.json.Value = obj([
+        ("id".clone(), s(request_id.clone())),
+        ("nodeId".clone(), s(node_id.clone())),
+        ("providerTurnId".clone(), s(turn.provider_turn_id.clone())),
+        ("nativeRequestRef".clone(), native_item_ref.clone()),
+        ("kind".clone(), s(request_kind.clone())),
+        ("status".clone(), s("pending".clone())),
+        ("responseCapability".clone(), obj([
+            ("type".clone(), s("live".clone())),
+            ("providerSessionId".clone(), s(this.provider_session_id.clone())),
+        ])),
+        ("createdAt".clone(), s(now.clone())),
+        ("resolvedAt".clone(), null()),
+    ])
+    let node: std.json.Value = obj([
+        ("id".clone(), s(node_id.clone())),
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("runId".clone(), s(turn.run_id.clone())),
+        ("parentNodeId".clone(), s(turn.node_id.clone())),
+        ("rootNodeId".clone(), s(turn.node_id.clone())),
+        ("kind".clone(), s("user_input_request".clone())),
+        ("status".clone(), s("waiting".clone())),
+        ("countsForRun".clone(), b(false)),
+        ("providerThreadId".clone(), s(this.provider_thread_id.clone())),
+        ("providerTurnId".clone(), s(turn.provider_turn_id.clone())),
+        ("nativeItemRef".clone(), native_item_ref.clone()),
+        ("runtimeRequestId".clone(), s(request_id.clone())),
+        ("checkpointScopeId".clone(), null()),
+        ("startedAt".clone(), s(now.clone())),
+        ("completedAt".clone(), null()),
+    ])
+    let item: std.json.Value = obj([
+        ("id".clone(), s(item_id.clone())),
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("runId".clone(), s(turn.run_id.clone())),
+        ("nodeId".clone(), s(node_id.clone())),
+        ("providerThreadId".clone(), s(this.provider_thread_id.clone())),
+        ("providerTurnId".clone(), s(turn.provider_turn_id.clone())),
+        ("nativeItemRef".clone(), native_item_ref),
+        ("parentItemId".clone(), null()),
+        ("ordinal".clone(), std.json.Value.from_i64(ordinal.to_i64())),
+        ("status".clone(), s("waiting".clone())),
+        ("title".clone(), null()),
+        ("startedAt".clone(), s(now.clone())),
+        ("completedAt".clone(), null()),
+        ("updatedAt".clone(), s(now.clone())),
+        ("type".clone(), s("user_input_request".clone())),
+        ("requestId".clone(), s(request_id.clone())),
+        ("questions".clone(), arr([])),
+    ])
+    this.runtime_requests.push(AcpRuntimeRequestState {
+        id: request_id.clone(),
+        native_request_id: native_request_id,
+        kind: request_kind,
+        status: "pending".clone(),
+        turn_id: turn.provider_turn_id.clone(),
+        node_id: node_id.clone(),
+        item_id: item_id.clone(),
+        params: params.clone(),
+        response: Option.None,
+        created_at: now.clone(),
+        resolved_at: Option.None,
+    })
+    this.emit("node.updated".clone(), [("node".clone(), node.clone())])
+    this.emit_runtime_request(request_id.clone(), request_json)
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), item.clone())])
+    match response.clone() {
+        .Ok(_) => {
+            let answers: Option<std.json.Value> = answers_from_elicitation_response(response.clone())
+            this.settle_request(request_id.clone(), response, Option.None, answers, item.clone(), node.clone())
+        },
+        .Err(_) => (),
+    }
+}
+
+pub fn AcpAdapterSession.respond_to_runtime_request(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterRuntimeRequestResponseInput,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> {
+    let mut_index: Option<u64> = Option.None
+    for i in 0..this.runtime_requests.len() {
+        if this.runtime_requests[i].id == input.request_id { mut_index = .Some(i) }
+    }
+    let index: u64 = match mut_index {
+        .Some(value) => value,
+        .None => {
+            return .Err(provider_core.provider_adapter.error_runtime_request_response(
+                this.driver.clone(),
+                this.provider_thread_id.clone(),
+                .Some(cause_json_text("Unknown runtime request ${input.request_id}.".clone())),
+            ))
+        },
+    }
+    let request: AcpRuntimeRequestState = this.runtime_requests[index].clone()
+    if request.status != "pending" {
+        this.duplicate_runtime_request_rejected = true
+        this.duplicate_runtime_request_typed_error = true
+        return .Err(provider_core.provider_adapter.error_runtime_request_response(
+            this.driver.clone(),
+            this.provider_thread_id.clone(),
+            .Some(cause_json_text("Runtime request ${input.request_id} was already settled.".clone())),
+        ))
+    }
+    let now: str = now_iso()
+    let mut_request: AcpRuntimeRequestState = request.clone()
+    mut_request.status = "resolved".clone()
+    mut_request.resolved_at = .Some(now.clone())
+    mut_request.response = .Some(input.response.clone())
+    this.runtime_requests[index] = mut_request.clone()
+    let base: std.json.Value = obj([
+        ("id".clone(), s(mut_request.id.clone())),
+        ("nodeId".clone(), s(mut_request.node_id.clone())),
+        ("providerTurnId".clone(), s(mut_request.turn_id.clone())),
+        ("nativeRequestRef".clone(), native_ref(this.driver.clone(), mut_request.native_request_id.clone(), "weak".clone())),
+        ("kind".clone(), s(mut_request.kind.clone())),
+        ("status".clone(), s("resolved".clone())),
+        ("responseCapability".clone(), obj([
+            ("type".clone(), s("live".clone())),
+            ("providerSessionId".clone(), s(this.provider_session_id.clone())),
+        ])),
+        ("createdAt".clone(), s(mut_request.created_at.clone())),
+        ("resolvedAt".clone(), s(now.clone())),
+    ])
+    let resolved: std.json.Value = match provider_acp.support.get(input.response.clone(), "decision".clone()) {
+        .Some(value) => provider_acp.support.set_key(base.clone(), "decision".clone(), value),
+        .None => base.clone(),
+    }
+    let resolved: std.json.Value = match provider_acp.support.get(input.response.clone(), "answers".clone()) {
+        .Some(value) => provider_acp.support.set_key(resolved, "answers".clone(), value),
+        .None => resolved,
+    }
+    this.emit_runtime_request(mut_request.id.clone(), resolved)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Turns
+// ---------------------------------------------------------------------------
+
+fn prompt_content_blocks(message: provider_core.provider_adapter.ProviderAdapterTurnMessage) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    if message.text.len > 0u64 {
+        blocks.push(obj([
+            ("type".clone(), s("text".clone())),
+            ("text".clone(), s(message.text.clone())),
+        ]))
+    }
+    for i in 0..message.attachments.len() {
+        let attachment: std.json.Value = message.attachments[i].clone()
+        let kind: str = provider_acp.support.get_str(attachment.clone(), "type".clone()) ?? "".clone()
+        if kind == "text" {
+            match provider_acp.support.get_str(attachment.clone(), "text".clone()) {
+                .Some(text) => blocks.push(obj([
+                    ("type".clone(), s("text".clone())),
+                    ("text".clone(), s(text)),
+                ])),
+                .None => (),
+            }
+        } else if kind == "image" {
+            match (provider_acp.support.get_str(attachment.clone(), "data".clone()), provider_acp.support.get_str(attachment, "mimeType".clone())) {
+                (.Some(data), .Some(mime)) => blocks.push(obj([
+                    ("type".clone(), s("image".clone())),
+                    ("data".clone(), s(data)),
+                    ("mimeType".clone(), s(mime)),
+                ])),
+                _ => (),
+            }
+        }
+    }
+    blocks
+}
+
+fn AcpAdapterSession.emit_user_message(mut this: AcpAdapterSession, turn: AcpTurnState, message: provider_core.provider_adapter.ProviderAdapterTurnMessage, ordinal: u64) {
+    let now: str = now_iso()
+    let attachments: Vec<std.json.Value> = message.attachments.clone()
+    let conversation: std.json.Value = obj([
+        ("createdBy".clone(), s(message.created_by.clone())),
+        ("creationSource".clone(), s(message.creation_source.clone())),
+        ("id".clone(), s(turn.user_message_id.clone())),
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("runId".clone(), s(turn.run_id.clone())),
+        ("nodeId".clone(), s(turn.node_id.clone())),
+        ("role".clone(), s("user".clone())),
+        ("text".clone(), s(message.text.clone())),
+        ("attachments".clone(), arr(attachments.clone())),
+        ("streaming".clone(), b(false)),
+        ("createdAt".clone(), s(turn.started_at.clone())),
+        ("updatedAt".clone(), s(now.clone())),
+    ])
+    this.emit("message.updated".clone(), [("message".clone(), conversation.clone())])
+    let item: std.json.Value = obj([
+        ("createdBy".clone(), s(message.created_by.clone())),
+        ("creationSource".clone(), s(message.creation_source.clone())),
+        ("id".clone(), s(turn.user_message_id.clone())),
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("runId".clone(), s(turn.run_id.clone())),
+        ("nodeId".clone(), s(turn.node_id.clone())),
+        ("providerThreadId".clone(), s(this.provider_thread_id.clone())),
+        ("providerTurnId".clone(), s(turn.provider_turn_id.clone())),
+        ("nativeItemRef".clone(), null()),
+        ("parentItemId".clone(), null()),
+        ("ordinal".clone(), std.json.Value.from_i64(ordinal.to_i64())),
+        ("status".clone(), s("completed".clone())),
+        ("title".clone(), null()),
+        ("startedAt".clone(), s(turn.started_at.clone())),
+        ("completedAt".clone(), s(now.clone())),
+        ("updatedAt".clone(), s(now)),
+        ("type".clone(), s("user_message".clone())),
+        ("messageId".clone(), s(turn.user_message_id.clone())),
+        ("inputIntent".clone(), s("turn_start".clone())),
+        ("text".clone(), s(message.text.clone())),
+        ("attachments".clone(), arr(attachments)),
+    ])
+    this.emit("turn_item.updated".clone(), [("turnItem".clone(), item)])
+}
+
+pub fn AcpAdapterSession.start_turn(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterTurnInput,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    this.start_turn_with_cancel(input, Option.None)
+}
+
+pub fn AcpAdapterSession.start_turn_with_cancel(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterTurnInput,
+    cancel_token: Option<std.tasks.CancelToken>,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    if this.closed {
+        return .Err(provider_core.provider_adapter.error_turn_start(
+            this.driver.clone(),
+            input.thread_id.clone(),
+            this.provider_thread_id.clone(),
+            input.run_id.clone(),
+            .Some(cause_json_text("The ACP provider session has stopped.".clone())),
+        ))
+    }
+    if input.thread_id.len > 0u64 { this.thread_id = input.thread_id.clone() }
+    this.prompt_offers = this.prompt_offers + 1u64
+    match this.configure(input.model_selection.clone(), input.runtime_policy.clone()) {
+        .Ok(_) => (),
+        .Err(error) => {
+            return .Err(provider_core.provider_adapter.error_turn_start(
+                this.driver.clone(),
+                input.thread_id.clone(),
+                this.provider_thread_id.clone(),
+                input.run_id.clone(),
+                .Some(cause_json_text(error.message.clone())),
+            ))
+        },
+    }
+    let run_ordinal: i64 = (this.turns.len() + 1u64).to_i64()
+    this.turn_counter = this.turn_counter + 1u64
+    let provider_turn_ordinal: i64 = run_ordinal
+    let native_turn_id: str = "${this.native_thread_id}:turn:${provider_turn_ordinal}"
+    let provider_turn_id: str = provider_core.id_allocator.derive_provider_turn(
+        this.driver.clone(),
+        provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), native_turn_id.clone()),
+    )
+    let node_id: str = provider_core.id_allocator.derive_root_node(input.run_id.clone())
+    let started_at: str = now_iso()
+    let assistant_native: str = "${native_turn_id}:assistant"
+    let reasoning_native: str = "${native_turn_id}:reasoning"
+    let assistant_message_id: str = provider_core.id_allocator.derive_message_from_provider_item(
+        this.driver.clone(),
+        provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), assistant_native),
+    )
+    let assistant_item_id: str = provider_core.id_allocator.derive_turn_item_from_provider_item(
+        this.driver.clone(),
+        provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), assistant_native),
+    )
+    let reasoning_item_id: str = provider_core.id_allocator.derive_turn_item_from_provider_item(
+        this.driver.clone(),
+        provider_acp.adapter_pure.acp_scoped_native_id(this.instance_id.clone(), reasoning_native),
+    )
+    let user_message_id: str = input.message.message_id.clone()
+    let mut_turn: AcpTurnState = AcpTurnState {
+        provider_turn_id: provider_turn_id.clone(),
+        native_turn_id: native_turn_id,
+        run_id: input.run_id.clone(),
+        run_ordinal: run_ordinal,
+        ordinal: provider_turn_ordinal,
+        node_id: node_id.clone(),
+        status: "running".clone(),
+        started_at: started_at.clone(),
+        user_message_id: user_message_id,
+        assistant_message_id: assistant_message_id,
+        assistant_item_id: assistant_item_id,
+        reasoning_item_id: reasoning_item_id,
+        prompt_text: input.message.text.clone(),
+    }
+    let user_ordinal: u64 = mut_turn.ordinal("user".clone())
+    let turn_index: u64 = this.turns.len()
+    this.turns.push(mut_turn.clone())
+    this.active_turn = .Some(turn_index)
+    this.emit_user_message(mut_turn.clone(), input.message.clone(), user_ordinal)
+    let running_turn: std.json.Value = provider_turn_json(
+        this.driver.clone(),
+        mut_turn.clone(),
+        this.provider_thread_id.clone(),
+        "running".clone(),
+        Option.None,
+        Option.None,
+    )
+    this.emit("provider_turn.updated".clone(), [
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("providerTurn".clone(), running_turn),
+    ])
+    this.record_run_ordinal(run_ordinal)
+    this.emit_provider_thread("active".clone())
+    let payload: std.json.Value = obj([
+        ("prompt".clone(), arr(prompt_content_blocks(input.message.clone()))),
+    ])
+    let prompt_result: Result<std.json.Value, effect_acp.errors.AcpError> = match cancel_token.clone() {
+        .Some(token) => this.runtime.prompt_with_cancel(payload, .Some(token)),
+        .None => match this.options.turn_cancel_after_ms.clone() {
+            .Some(delay) => {
+                let source = std.tasks.CancelSource.new()
+                let token = std.tasks.CancelSource.token(source)
+                let shared = std.tasks.CancelSource.share(source)
+                let res: Result<std.json.Value, effect_acp.errors.AcpError> = scope {
+                    let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                        std.tasks.sleep(std.time.millis(delay)) catch { _ => () }
+                        std.tasks.CancelSource.cancel(shared)
+                        true
+                    }
+                    let outcome = this.runtime.prompt_with_cancel(payload, .Some(token))
+                    let _joined: bool = std.tasks.Task.join_ok<bool>(move task)
+                    outcome
+                }
+                std.tasks.CancelSource.close(move shared)
+                std.tasks.CancelSource.close(move source)
+                this.interrupt_requested = true
+                res
+            },
+            .None => this.runtime.prompt(payload),
+        },
+    }
+    this.drain_callbacks()
+    this.finalize_turn(turn_index, prompt_result)
+    .Ok(())
+}
+
+fn AcpAdapterSession.finalize_turn(
+    mut this: AcpAdapterSession,
+    turn_index: u64,
+    prompt_result: Result<std.json.Value, effect_acp.errors.AcpError>,
+) {
+    let mut_turn: AcpTurnState = this.turns[turn_index].clone()
+    let now: str = now_iso()
+    let mut_status: str = "completed".clone()
+    let mut_failure: Option<std.json.Value> = Option.None
+    let mut_stop_reason: Option<str> = Option.None
+    let mut_usage: Option<std.json.Value> = Option.None
+    match prompt_result {
+        .Ok(response) => {
+            let stop_reason: str = provider_acp.support.get_str(response.clone(), "stopReason".clone()) ?? "end_turn".clone()
+            mut_stop_reason = .Some(stop_reason.clone())
+            this.last_stop_reason = .Some(stop_reason.clone())
+            if this.interrupt_requested || stop_reason == "cancelled" {
+                mut_status = "interrupted".clone()
+            } else if stop_reason == "error" {
+                mut_status = "failed".clone()
+                let message: str = match provider_acp.support.get(response.clone(), "error".clone()) {
+                    .Some(error_value) => match provider_acp.support.get_str(error_value.clone(), "message".clone()) {
+                        .Some(text) => text,
+                        .None => "Provider turn failed.".clone(),
+                    },
+                    .None => "Provider turn failed.".clone(),
+                }
+                mut_failure = .Some(provider_core.failure.make_provider_failure(
+                    provider_core.failure.ProviderFailureInput {
+                        message: .Some(message),
+                        class: .Some("provider_error".clone()),
+                        code: .Some(stop_reason.clone()),
+                    },
+                ))
+            } else {
+                match provider_acp.adapter_pure.acp_unfinished_stop_message(.Some(stop_reason.clone())) {
+                    .Some(message) => {
+                        mut_status = "failed".clone()
+                        mut_failure = .Some(provider_core.failure.make_provider_failure(
+                            provider_core.failure.ProviderFailureInput {
+                                message: .Some(message),
+                                class: .Some("provider_error".clone()),
+                                code: .Some(stop_reason.clone()),
+                            },
+                        ))
+                    },
+                    .None => (),
+                }
+            }
+            let usage_value: Option<std.json.Value> = provider_acp.support.get(response.clone(), "usage".clone())
+            match usage_value {
+                .Some(usage) => if !provider_acp.support.is_null(usage.clone()) {
+                    let usage_status: str = if mut_status == "completed" { "completed".clone() } else { "failed".clone() }
+                    mut_usage = .Some(provider_acp.adapter_pure.acp_per_turn_prompt_usage(
+                        .Some(usage),
+                        false,
+                        usage_status,
+                        false,
+                        false,
+                    ))
+                },
+                .None => (),
+            }
+        },
+        .Err(error) => {
+            this.last_runtime_error = .Some(error.clone())
+            if this.interrupt_requested {
+                mut_status = "interrupted".clone()
+                this.last_stop_reason = .Some("cancelled".clone())
+            } else {
+                mut_status = "failed".clone()
+                mut_failure = .Some(classify_prompt_failure(error.clone()))
+                match error {
+                    .Request { error: request_error } => mut_stop_reason = .Some("${request_error.code}"),
+                    _ => mut_stop_reason = .Some(effect_acp.errors.AcpError.tag(error.clone())),
+                }
+            }
+        },
+    }
+    mut_turn.assistant_ordinal = mut_turn.assistant_ordinal.clone()
+    if mut_turn.assistant_ordinal.is_some() {
+        this.emit_message(mut_turn.clone(), false, true)
+    }
+    if mut_turn.reasoning_ordinal.is_some() {
+        this.emit_reasoning(mut_turn.clone(), false, true)
+    }
+    mut_turn.status = mut_status.clone()
+    mut_turn.completed_at = .Some(now.clone())
+    mut_turn.stop_reason = mut_stop_reason.clone()
+    mut_turn.failure = mut_failure.clone()
+    mut_turn.finalized = true
+    let retained: Vec<str> = []
+    let mut_retained: Vec<str> = retained
+    for i in 0..this.runtime_requests.len() {
+        let request: AcpRuntimeRequestState = this.runtime_requests[i].clone()
+        if request.status == "pending" && request.turn_id == mut_turn.provider_turn_id {
+            mut_retained.push(request.id.clone())
+        }
+    }
+    mut_turn.retained_request_ids = mut_retained.clone()
+    this.turns[turn_index] = mut_turn.clone()
+    this.active_turn = Option.None
+    let terminal_turn: std.json.Value = provider_turn_json(
+        this.driver.clone(),
+        mut_turn.clone(),
+        this.provider_thread_id.clone(),
+        mut_status.clone(),
+        .Some(now.clone()),
+        mut_usage.clone(),
+    )
+    this.emit("provider_turn.updated".clone(), [
+        ("threadId".clone(), s(this.thread_id.clone())),
+        ("providerTurn".clone(), terminal_turn),
+    ])
+    let thread_status: str = match mut_failure.clone() {
+        .Some(failure) => if (provider_core.support.get_str(failure, "class".clone()) ?? "".clone()) == "transport_error" {
+            "error".clone()
+        } else {
+            "active".clone()
+        },
+        .None => "active".clone(),
+    }
+    this.record_run_ordinal(mut_turn.run_ordinal)
+    this.emit_provider_thread(thread_status)
+    let failure_value: std.json.Value = opt_value(mut_failure.clone())
+    this.emit("turn.terminal".clone(), [
+        ("providerThreadId".clone(), s(this.provider_thread_id.clone())),
+        ("providerTurnId".clone(), s(mut_turn.provider_turn_id.clone())),
+        ("runOrdinal".clone(), n(mut_turn.run_ordinal)),
+        ("status".clone(), s(mut_status.clone())),
+        ("failure".clone(), failure_value),
+        ("threadDisposition".clone(), s("reusable".clone())),
+        ("retainedRuntimeRequestIds".clone(), str_list_json(mut_retained)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt, runtime request response, lifecycle methods, shutdown
+// ---------------------------------------------------------------------------
+
+pub fn AcpAdapterSession.interrupt_turn(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterInterruptInput,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process } {
+    this.interrupt_requested = true
+    match this.runtime.cancel() {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(provider_core.provider_adapter.error_interrupt(
+            this.driver.clone(),
+            this.provider_thread_id.clone(),
+            .Some(acp_error_json(error)),
+        )),
+    }
+}
+
+pub fn AcpAdapterSession.steer_turn(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterSteerInput,
+) -> Result<(), provider_core.provider_adapter.ProviderAdapterError> {
+    .Err(provider_core.provider_adapter.error_steer_unsupported(
+        this.driver.clone(),
+        this.provider_thread_id.clone(),
+    ))
+}
+
+pub fn AcpAdapterSession.fork_thread(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterForkThreadInput,
+) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> {
+    .Err(provider_core.provider_adapter.error_fork_thread(
+        this.driver.clone(),
+        this.provider_thread_id.clone(),
+        .Some(cause_json_text("This provider cannot fork a thread.".clone())),
+    ))
+}
+
+pub fn AcpAdapterSession.rollback_thread(
+    mut this: AcpAdapterSession,
+    input: provider_core.provider_adapter.ProviderAdapterRollbackThreadInput,
+) -> Result<provider_core.provider_adapter.ProviderAdapterThreadSnapshot, provider_core.provider_adapter.ProviderAdapterError> {
+    if this.closed {
+        return .Err(provider_core.provider_adapter.error_rollback_thread(
+            this.driver.clone(),
+            this.provider_thread_id.clone(),
+            .Some(cause_json_text("The ACP provider session has stopped.".clone())),
+        ))
+    }
+    this.messages = []
+    for i in 0..this.turns.len() {
+        let turn: AcpTurnState = this.turns[i].clone()
+        if turn.finalized {
+            this.turns[i].status = "rolled_back".clone()
+        }
+    }
+    .Ok(provider_core.provider_adapter.ProviderAdapterThreadSnapshot {
+        provider_thread: this.provider_thread.clone(),
+        items: [],
+    })
+}
+
+pub fn AcpAdapterSession.list_sessions(
+    mut this: AcpAdapterSession,
+    cursor: Option<str>,
+) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    match this.runtime.list_sessions(cursor) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(provider_core.provider_adapter.error_protocol(
+            this.driver.clone(),
+            this.provider_thread_id.clone(),
+            effect_acp.errors.AcpError.tag(error.clone()),
+            effect_acp.errors.AcpError.message(error),
+            Option.None,
+        )),
+    }
+}
+
+pub fn AcpAdapterSession.close_provider_session(
+    mut this: AcpAdapterSession,
+    session_id: Option<str>,
+) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    match this.runtime.close_session(session_id) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(provider_core.provider_adapter.error_close_session(
+            this.driver.clone(),
+            this.provider_session_id.clone(),
+            .Some(acp_error_json(error)),
+        )),
+    }
+}
+
+pub fn AcpAdapterSession.delete_session(
+    mut this: AcpAdapterSession,
+    session_id: str,
+) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    match this.runtime.delete_session(session_id) {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(provider_core.provider_adapter.error_protocol(
+            this.driver.clone(),
+            this.provider_thread_id.clone(),
+            effect_acp.errors.AcpError.tag(error.clone()),
+            effect_acp.errors.AcpError.message(error),
+            Option.None,
+        )),
+    }
+}
+
+pub fn AcpAdapterSession.logout(
+    mut this: AcpAdapterSession,
+) -> Result<std.json.Value, provider_core.provider_adapter.ProviderAdapterError> needs { std.sys.Process, std.sys.Env } {
+    match this.runtime.logout() {
+        .Ok(value) => .Ok(value),
+        .Err(error) => .Err(provider_core.provider_adapter.error_protocol(
+            this.driver.clone(),
+            this.provider_thread_id.clone(),
+            effect_acp.errors.AcpError.tag(error.clone()),
+            effect_acp.errors.AcpError.message(error),
+            Option.None,
+        )),
+    }
+}
+
+pub fn AcpAdapterSession.close(move this: AcpAdapterSession) needs { std.sys.Process } {
+    this.runtime.dispose()
+}
