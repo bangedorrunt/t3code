@@ -1,0 +1,268 @@
+namespace orchestration_v2.sql_event_store_tests
+
+const OCCURRED: str = "2026-09-03T00:00:00.000Z"
+
+fn str_val(s: str) -> std.json.Value { orchestration_v2.support.str_val(s.clone()) }
+
+fn int_val(n: i64) -> std.json.Value { orchestration_v2.support.int_val(n) }
+
+fn null_val() -> std.json.Value { orchestration_v2.support.null_val() }
+
+fn obj_val(entries: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(entries) }
+
+fn list_val(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+
+fn detached_event(id: str, thread_id: str, session_id: str) -> std.json.Value {
+    orchestration_v2.sql_event_store_tests.obj_val([
+        ("id".clone(), orchestration_v2.sql_event_store_tests.str_val(id.clone())),
+        ("type".clone(), orchestration_v2.sql_event_store_tests.str_val("provider-session.detached".clone())),
+        ("threadId".clone(), orchestration_v2.sql_event_store_tests.str_val(thread_id.clone())),
+        ("occurredAt".clone(), orchestration_v2.sql_event_store_tests.str_val(OCCURRED.clone())),
+        ("payload".clone(), orchestration_v2.sql_event_store_tests.obj_val([
+            ("providerSessionId".clone(), orchestration_v2.sql_event_store_tests.str_val(session_id.clone())),
+            ("detachedAt".clone(), orchestration_v2.sql_event_store_tests.str_val(OCCURRED.clone())),
+        ])),
+    ])
+}
+
+fn project_payload(project_id: str) -> std.json.Value {
+    orchestration_v2.sql_event_store_tests.obj_val([
+        ("projectId".clone(), orchestration_v2.sql_event_store_tests.str_val(project_id.clone())),
+        ("title".clone(), orchestration_v2.sql_event_store_tests.str_val("Sequence fixture".clone())),
+        ("workspaceRoot".clone(), orchestration_v2.sql_event_store_tests.str_val("/tmp/sequence-fixture".clone())),
+        ("defaultModelSelection".clone(), orchestration_v2.sql_event_store_tests.null_val()),
+        ("scripts".clone(), orchestration_v2.sql_event_store_tests.list_val([])),
+        ("createdAt".clone(), orchestration_v2.sql_event_store_tests.str_val(OCCURRED.clone())),
+        ("updatedAt".clone(), orchestration_v2.sql_event_store_tests.str_val(OCCURRED.clone())),
+    ])
+}
+
+fn project_event(event_id: str, project_id: str, command_id: Option<str>) -> std.json.Value {
+    orchestration_v2.sql_event_store_tests.obj_val([
+        ("eventId".clone(), orchestration_v2.sql_event_store_tests.str_val(event_id.clone())),
+        ("aggregateId".clone(), orchestration_v2.sql_event_store_tests.str_val(project_id.clone())),
+        ("type".clone(), orchestration_v2.sql_event_store_tests.str_val("project.created".clone())),
+        ("occurredAt".clone(), orchestration_v2.sql_event_store_tests.str_val(OCCURRED.clone())),
+        ("commandId".clone(), match command_id {
+            .Some(id) => orchestration_v2.sql_event_store_tests.str_val(id.clone()),
+            .None => orchestration_v2.sql_event_store_tests.null_val(),
+        }),
+        ("causationEventId".clone(), orchestration_v2.sql_event_store_tests.null_val()),
+        ("correlationId".clone(), orchestration_v2.sql_event_store_tests.null_val()),
+        ("payload".clone(), orchestration_v2.sql_event_store_tests.project_payload(project_id.clone())),
+        ("metadata".clone(), orchestration_v2.sql_event_store_tests.obj_val([])),
+    ])
+}
+
+test "persistence event store appends atomically with sequence semantics and replay filters" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let mut_state = orchestration_v2.sql_event_store.open_state(mut db)?
+        let appended = orchestration_v2.sql_event_store.append_events(
+            mut db,
+            mut mut_state,
+            .Some("cmd-1".clone()),
+            [
+                orchestration_v2.sql_event_store_tests.detached_event("event:1", "thread-a", "session:1"),
+                orchestration_v2.sql_event_store_tests.detached_event("event:2", "thread-a", "session:2"),
+            ],
+        )?
+        assert appended.len() == 2u64
+        assert appended[0].sequence == 1u64
+        assert appended[1].sequence == 2u64
+        assert appended[0].command_id == .Some("cmd-1".clone())
+        assert orchestration_v2.sql_event_store.latest_sequence(mut db, .Some("thread-a".clone()))? == 2u64
+        assert orchestration_v2.sql_event_store.latest_sequence(mut db, .None)? == 2u64
+        assert orchestration_v2.sql_event_store.latest_application_sequence(mut db)? == 2u64
+        let second = orchestration_v2.sql_event_store.append_events(
+            mut db,
+            mut mut_state,
+            .None,
+            [orchestration_v2.sql_event_store_tests.detached_event("event:3", "thread-b", "session:3")],
+        )?
+        assert second[0].sequence == 3u64
+        assert second[0].command_id == .None
+        let project = orchestration_v2.sql_event_store.append_project_event(mut db, orchestration_v2.sql_event_store_tests.project_event("event:4", "project-a", .Some("client-cmd".clone())))?
+        assert project.sequence == 4u64
+        assert orchestration_v2.sql_event_store.latest_application_sequence(mut db)? == 4u64
+        assert orchestration_v2.sql_event_store.latest_sequence(mut db, .None)? == 3u64
+        let all = orchestration_v2.sql_event_store.read(mut db, 0u64, .None, .None, .None, .None)?
+        assert all.len() == 3u64
+        assert all[0].sequence == 1u64 && all[2].sequence == 3u64
+        let thread_a = orchestration_v2.sql_event_store.read(mut db, 0u64, .None, .Some("thread-a".clone()), .None, .None)?
+        assert thread_a.len() == 2u64
+        let window = orchestration_v2.sql_event_store.read(mut db, 1u64, .Some(2u64), .None, .None, .None)?
+        assert window.len() == 1u64 && window[0].sequence == 2u64
+        let limited = orchestration_v2.sql_event_store.read(mut db, 0u64, .None, .None, .None, .Some(2u64))?
+        assert limited.len() == 2u64 && limited[1].sequence == 2u64
+        let by_type = orchestration_v2.sql_event_store.read(mut db, 0u64, .None, .None, .Some("provider-session.detached".clone()), .None)?
+        assert by_type.len() == 3u64
+        let by_command = orchestration_v2.sql_event_store.read_by_command_id(mut db, "cmd-1".clone())?
+        assert by_command.len() == 2u64 && by_command[1].sequence == 2u64
+        assert orchestration_v2.sql_event_store.read_by_command_id(mut db, "missing".clone())?.len() == 0u64
+        orchestration_v2.sql_event_store.publish_committed(mut mut_state, appended.clone())
+        assert persistence.orchestration_event_store.committed_events_after(mut_state, 0i64).len() == 2u64
+        assert persistence.orchestration_event_store.committed_events_after(mut_state, 1i64).len() == 1u64
+    }
+}
+
+test "a failing multi-event append rolls back the whole batch and leaves sequences untouched" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let mut_state = orchestration_v2.sql_event_store.open_state(mut db)?
+        let first = orchestration_v2.sql_event_store.append_events(
+            mut db,
+            mut mut_state,
+            .None,
+            [orchestration_v2.sql_event_store_tests.detached_event("event:dup", "thread-a", "session:1")],
+        )?
+        assert first[0].sequence == 1u64
+        // Second event reuses the first batch's event id: the UNIQUE(event_id) insert fails.
+        let failed: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            .Ok(orchestration_v2.sql_event_store.append_events(
+                mut db,
+                mut mut_state,
+                .None,
+                [
+                    orchestration_v2.sql_event_store_tests.detached_event("event:new", "thread-a", "session:2"),
+                    orchestration_v2.sql_event_store_tests.detached_event("event:dup", "thread-a", "session:3"),
+                ],
+            )?)
+        } catch { e => .Err(e) }
+        assert failed is .Err
+        assert orchestration_v2.sql_event_store.latest_sequence(mut db, .Some("thread-a".clone()))? == 1u64
+        let stored = orchestration_v2.sql_event_store.read(mut db, 0u64, .None, .None, .None, .None)?
+        assert stored.len() == 1u64
+        assert stored[0].sequence == 1u64
+        let next = orchestration_v2.sql_event_store.append_events(
+            mut db,
+            mut mut_state,
+            .None,
+            [orchestration_v2.sql_event_store_tests.detached_event("event:new", "thread-a", "session:2")],
+        )?
+        assert next[0].sequence == 2u64
+    }
+}
+
+test "service layer exposes the SQL event store over its own database" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Memory } {
+            assert orchestration_v2.sql_event_store.SqlEventStoreV2.latest_application_sequence()? == 0u64
+            let stored = orchestration_v2.sql_event_store.SqlEventStoreV2.append(
+                .Some("cmd-service".clone()),
+                [
+                    orchestration_v2.sql_event_store_tests.detached_event("event:s1", "thread-s", "session:s1"),
+                    orchestration_v2.sql_event_store_tests.detached_event("event:s2", "thread-s", "session:s2"),
+                ],
+            )?
+            assert stored.len() == 2u64
+            assert stored[1].sequence == 2u64
+            let project = orchestration_v2.sql_event_store.SqlEventStoreV2.append_project_event(orchestration_v2.sql_event_store_tests.project_event("event:s3", "project-s", .None))?
+            assert project.sequence == 3u64
+            assert orchestration_v2.sql_event_store.SqlEventStoreV2.latest_sequence(.Some("thread-s".clone()))? == 2u64
+            assert orchestration_v2.sql_event_store.SqlEventStoreV2.latest_application_sequence()? == 3u64
+            let read = orchestration_v2.sql_event_store.SqlEventStoreV2.read(0u64, .Some(2u64), .Some("thread-s".clone()), .None, .None)?
+            assert read.len() == 2u64
+            let by_command = orchestration_v2.sql_event_store.SqlEventStoreV2.read_by_command_id("cmd-service".clone())?
+            assert by_command.len() == 2u64
+            orchestration_v2.sql_event_store.SqlEventStoreV2.publish_committed(stored.clone())
+            let after = orchestration_v2.sql_event_store.SqlEventStoreV2.append(.None, [orchestration_v2.sql_event_store_tests.detached_event("event:s4", "thread-s", "session:s4")])?
+            assert after[0].sequence == 4u64
+        }
+    }
+}
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-orch-sql-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "live event store layer persists to a statev2 database file across restarts" {
+    provide { std.sys.Host } {
+        let dir = orchestration_v2.sql_event_store_tests.temp_dir("event-store".clone())?
+        defer orchestration_v2.sql_event_store_tests.remove_dir_quiet(dir.clone())
+        let path = "${dir}/statev2.sqlite"
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            let stored = orchestration_v2.sql_event_store.SqlEventStoreV2.append(
+                .Some("cmd-live".clone()),
+                [orchestration_v2.sql_event_store_tests.detached_event("event:l1", "thread-live", "session:l1")],
+            )?
+            assert stored[0].sequence == 1u64
+        }
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            assert orchestration_v2.sql_event_store.SqlEventStoreV2.latest_sequence(.Some("thread-live".clone()))? == 1u64
+            let read = orchestration_v2.sql_event_store.SqlEventStoreV2.read(0u64, .None, .Some("thread-live".clone()), .None, .None)?
+            assert read.len() == 1u64
+            assert orchestration_v2.sql_event_store.SqlEventStoreV2.read_by_command_id("cmd-live".clone())?.len() == 1u64
+        }
+        let db = persistence.sqlite.open_database(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let rows = (try db.query("SELECT COUNT(*) FROM orchestration_events WHERE stream_id = 'thread-live' AND application_event_version = 2"))?
+        assert persistence.sql_util.cell_i64(rows, 0u64, 0u64) == .Some(1i64)
+    }
+}
+
+fn golden_path(relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let candidates: Vec<str> = []
+    candidates.push("../parity/goldens/${relative}")
+    candidates.push("../../parity/goldens/${relative}")
+    candidates.push("../../../../parity/goldens/${relative}")
+    candidates.push("../../../../../parity/goldens/${relative}")
+    for i in 0..candidates.len() {
+        if std.sys.Fs.exists(candidates[i].clone())? {
+            return candidates[i].clone()
+        }
+    }
+    candidates[candidates.len() - 1u64].clone()
+}
+
+fn golden_json(relative: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(orchestration_v2.sql_event_store_tests.golden_path(relative.clone())?)?
+    std.json.Value.parse(text)?
+}
+
+test "L1 canonical DomainEventJson fixture round-trips through the SQL event store" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let mut_state = orchestration_v2.sql_event_store.open_state(mut db)?
+        let fixtures = orchestration_v2.sql_event_store_tests.golden_json("L1-contracts/canonical-json-fixtures.json".clone())?
+        let cases = orchestration_v2.support.get_list(fixtures.clone(), "cases".clone())
+        let event: Vec<std.json.Value> = []
+        let expected: Vec<std.json.Value> = []
+        for i in 0..cases.len() {
+            let c = cases[i].clone()
+            if orchestration_v2.support.get_str(c.clone(), "schema".clone()) == .Some("DomainEventJson".clone()) && orchestration_v2.support.get_str(c.clone(), "mode".clone()) == .Some("roundtrip".clone()) {
+                match orchestration_v2.support.get(c.clone(), "decodeInput".clone()) {
+                    .Some(v) => event.push(v),
+                    .None => (),
+                }
+                match orchestration_v2.support.get(c.clone(), "expectedEncoded".clone()) {
+                    .Some(v) => expected.push(v),
+                    .None => (),
+                }
+            }
+        }
+        assert event.len() >= 1u64
+        let appended = orchestration_v2.sql_event_store.append_events(mut db, mut mut_state, .Some("cmd-l1".clone()), event.clone())?
+        assert appended.len() == event.len()
+        let thread_id = orchestration_v2.support.get_str(event[0].clone(), "threadId".clone()) ?? ""
+        let replayed = orchestration_v2.sql_event_store.read(mut db, 0u64, .None, .Some(thread_id.clone()), .None, .None)?
+        assert replayed.len() == appended.len()
+        for i in 0..replayed.len() {
+            assert orchestration_v2.support.json_equal(replayed[i].event.clone(), expected[i].clone())
+            assert replayed[i].sequence == appended[i].sequence
+        }
+    }
+}

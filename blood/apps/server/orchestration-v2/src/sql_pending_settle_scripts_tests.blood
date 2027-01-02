@@ -1,0 +1,139 @@
+namespace orchestration_v2.sql_pending_settle_scripts_tests
+
+const OLDER: str = "2026-01-02T00:00:00.000Z"
+const NEWER: str = "2026-01-03T00:00:00.000Z"
+
+fn insert_row(mut db: bsqlite.Database, thread_id: str, settled_at: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.exec_params(
+        "INSERT INTO pending_settle_scripts (thread_id, settled_at) VALUES (?, ?) ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at",
+        [persistence.db_util.text(thread_id.clone()), persistence.db_util.text(settled_at.clone())],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("test.insert_row", e, db),
+    }
+}
+
+fn exec_quiet(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } {
+    let outcome: Result<(), bsqlite.Error> = try {
+        let _ = db.exec(sql.clone())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+test "pending settle scripts continue protecting a worktree when the durable dequeue fails" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let thread_id = "dequeue-failed"
+        orchestration_v2.sql_pending_settle_scripts_tests.insert_row(mut db, thread_id.clone(), OLDER.clone())?
+        let mirror = orchestration_v2.sql_pending_settle_scripts.open(mut db)?
+        assert orchestration_v2.pending_settle_scripts.PendingSettleScripts.is_queued(mirror.clone(), thread_id.clone(), OLDER.clone())
+        assert orchestration_v2.sql_pending_settle_scripts.is_persisted(mut db, thread_id.clone())?
+        assert orchestration_v2.sql_pending_settle_scripts_tests.exec_quiet(mut db, "CREATE TRIGGER reject_dequeue BEFORE DELETE ON pending_settle_scripts BEGIN SELECT RAISE(ABORT, 'dequeue failed'); END".clone())
+        let settled = orchestration_v2.sql_pending_settle_scripts.settle(mut db, mut mirror, thread_id.clone(), OLDER.clone())
+        assert !settled
+        assert orchestration_v2.sql_pending_settle_scripts.is_persisted(mut db, thread_id.clone())?
+        assert orchestration_v2.pending_settle_scripts.PendingSettleScripts.is_queued(mirror.clone(), thread_id.clone(), OLDER.clone())
+        assert orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(mirror.clone(), thread_id.clone())
+        assert orchestration_v2.sql_pending_settle_scripts_tests.exec_quiet(mut db, "DROP TRIGGER reject_dequeue".clone())
+        let settled_after = orchestration_v2.sql_pending_settle_scripts.settle(mut db, mut mirror, thread_id.clone(), OLDER.clone())
+        assert settled_after
+        assert !orchestration_v2.sql_pending_settle_scripts.is_persisted(mut db, thread_id.clone())?
+        assert !orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(mirror.clone(), thread_id.clone())
+    }
+}
+
+test "pending settle scripts keep a queued settle script across restarts until it is settled" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let queued = "queued"
+        let started = "started"
+        let resettled = "resettled"
+        let moved = "moved"
+        let mirror = orchestration_v2.sql_pending_settle_scripts.open(mut db)?
+        let ids: Vec<str> = [queued.clone(), started.clone(), resettled.clone()]
+        for thread_id in ids.clone() {
+            orchestration_v2.sql_pending_settle_scripts.persist_settlement(mut db, mut mirror, thread_id.clone(), OLDER.clone())?
+            assert orchestration_v2.sql_pending_settle_scripts.enqueue(mut db, mut mirror, thread_id.clone(), OLDER.clone())?
+        }
+        orchestration_v2.sql_pending_settle_scripts.persist_settlement(mut db, mut mirror, resettled.clone(), NEWER.clone())?
+        assert orchestration_v2.sql_pending_settle_scripts.enqueue(mut db, mut mirror, resettled.clone(), NEWER.clone())?
+        // A move deleted the row before its settlement was handled: it must not be queued again.
+        assert !orchestration_v2.sql_pending_settle_scripts.enqueue(mut db, mut mirror, moved.clone(), OLDER.clone())?
+        assert !orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(mirror.clone(), moved.clone())
+        assert orchestration_v2.sql_pending_settle_scripts.settle(mut db, mut mirror, started.clone(), OLDER.clone())
+        // A run for the older settlement must not clear the newer one.
+        assert orchestration_v2.sql_pending_settle_scripts.settle(mut db, mut mirror, resettled.clone(), OLDER.clone())
+        assert orchestration_v2.sql_pending_settle_scripts.is_persisted(mut db, resettled.clone())?
+        let after_restart = orchestration_v2.sql_pending_settle_scripts.open(mut db)?
+        let unstarted = orchestration_v2.pending_settle_scripts.PendingSettleScripts.unstarted(after_restart.clone())
+        assert unstarted.len() == 2u64
+        assert unstarted[0].0 == queued && unstarted[0].1 == OLDER
+        assert unstarted[1].0 == resettled && unstarted[1].1 == NEWER
+        assert orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(after_restart.clone(), queued.clone())
+        assert !orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(after_restart.clone(), started.clone())
+        assert orchestration_v2.pending_settle_scripts.PendingSettleScripts.is_queued(after_restart.clone(), resettled.clone(), NEWER.clone())
+        assert !orchestration_v2.pending_settle_scripts.PendingSettleScripts.is_queued(after_restart.clone(), resettled.clone(), OLDER.clone())
+        // A run that ends without starting the script keeps the worktree until a run settles it.
+        orchestration_v2.pending_settle_scripts.PendingSettleScripts.track_begin(mut after_restart, queued.clone())
+        orchestration_v2.pending_settle_scripts.PendingSettleScripts.track_end(mut after_restart, queued.clone())
+        assert orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(after_restart.clone(), queued.clone())
+        assert orchestration_v2.sql_pending_settle_scripts.settle(mut db, mut after_restart, queued.clone(), OLDER.clone())
+        assert !orchestration_v2.pending_settle_scripts.PendingSettleScripts.has(after_restart.clone(), queued.clone())
+        assert !orchestration_v2.sql_pending_settle_scripts.is_persisted(mut db, queued.clone())?
+    }
+}
+
+test "service layer exposes the persistence pending settle scripts store over its own database" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScriptsMemory } {
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.unstarted().len() == 0u64
+            orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.persist_settlement("thread-s".clone(), OLDER.clone())?
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_persisted("thread-s".clone())?
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-s".clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.enqueue("thread-s".clone(), OLDER.clone())?
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-s".clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_queued("thread-s".clone(), OLDER.clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.unstarted().len() == 1u64
+            orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.track_begin("thread-s".clone())
+            orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.track_end("thread-s".clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-s".clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.settle("thread-s".clone(), OLDER.clone())
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-s".clone())
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_persisted("thread-s".clone())?
+            orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.persist_settlement("thread-s".clone(), NEWER.clone())?
+            orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.remove_settlement("thread-s".clone())?
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_persisted("thread-s".clone())?
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.enqueue("thread-s".clone(), NEWER.clone())?
+        }
+    }
+}
+
+test "live pending settle scripts layer loads persisted rows across restarts" {
+    provide { std.sys.Host } {
+        let dir = orchestration_v2.sql_event_store_tests.temp_dir("pending-settle".clone())?
+        defer orchestration_v2.sql_event_store_tests.remove_dir_quiet(dir.clone())
+        let path = "${dir}/statev2.sqlite"
+        provide { orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScriptsLive(path.clone()) } {
+            orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.persist_settlement("thread-live".clone(), OLDER.clone())?
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.enqueue("thread-live".clone(), OLDER.clone())?
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-live".clone())
+        }
+        provide { orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScriptsLive(path.clone()) } {
+            // Building the layer reads the database as a server start does.
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-live".clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_queued("thread-live".clone(), OLDER.clone())
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_persisted("thread-live".clone())?
+            assert orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.settle("thread-live".clone(), OLDER.clone())
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.is_persisted("thread-live".clone())?
+        }
+        provide { orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScriptsLive(path.clone()) } {
+            assert !orchestration_v2.sql_pending_settle_scripts.SqlPendingSettleScripts.has("thread-live".clone())
+        }
+    }
+}

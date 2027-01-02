@@ -1,0 +1,423 @@
+namespace orchestration_v2.sql_event_store
+
+// Persistence-backed EventStoreV2 (apps/server/src/orchestration-v2/EventStore.ts over
+// apps/server/src/persistence/OrchestrationEventStore.ts).
+//
+// `append_events`/`append_project_event` run each call in one `BEGIN IMMEDIATE` transaction so a
+// multi-event append is atomic (a failing event rolls the batch back, including the
+// stream_version and sequence advances). Sequence semantics, stream replay filtering
+// (after/through/thread/command/event type/limit), high-water marks and live committed
+// buffering come straight from the persistence store; the returned stored events have the
+// orchestration-v2 `StoredEvent` shape ({sequence, commandId, event}).
+
+pub fn append_error(event_count: u64, cause: persistence.errors.StoreError) -> orchestration_v2.event_store.EventStoreError {
+    orchestration_v2.event_store.EventStoreError {
+        operation: "append".clone(),
+        event_count,
+        detail: "Failed to append ${event_count} agent orchestration event(s): ${persistence.errors.store_error_message(cause)}".clone(),
+    }
+}
+
+pub fn read_error(thread_id: Option<str>, cause: persistence.errors.StoreError) -> orchestration_v2.event_store.EventStoreError {
+    let message: str = match thread_id.clone() {
+        .Some(id) => "Failed to read agent orchestration events for thread ${id}: ${persistence.errors.store_error_message(cause)}".clone(),
+        .None => "Failed to read agent orchestration events: ${persistence.errors.store_error_message(cause)}".clone(),
+    }
+    orchestration_v2.event_store.EventStoreError {
+        operation: "read".clone(),
+        event_count: 0u64,
+        detail: message,
+    }
+}
+
+pub fn open_state(
+    mut db: bsqlite.Database,
+) -> persistence.orchestration_event_store.EventLogState needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    persistence.orchestration_event_store.open_state(mut db)?
+}
+
+/// Atomic append: all events commit together or none do. Returns the stored events with their
+/// assigned sequences and command id, in input order.
+pub fn append_events(
+    mut db: bsqlite.Database,
+    mut state: persistence.orchestration_event_store.EventLogState,
+    command_id: Option<str>,
+    events: Vec<std.json.Value>,
+) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    if events.len() == 0u64 {
+        return []
+    }
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("OrchestrationEventStore.appendAgentEvents:begin", e, db),
+    }
+    let outcome: Result<Vec<std.json.Value>, persistence.errors.StoreError> = try {
+        .Ok(persistence.orchestration_event_store.append_agent_events(mut db, mut state, command_id.clone(), events.clone())?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(appended) => {
+            match (try persistence.db_util.commit(mut db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    persistence.db_util.rollback_quietly(mut db)
+                    fail orchestration_v2.sql_support.sql_error("OrchestrationEventStore.appendAgentEvents:commit", e, db)
+                },
+            }
+            orchestration_v2.sql_support.stored_events_from_json(appended)
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            fail e
+        },
+    }
+}
+
+pub fn append_project_event(
+    mut db: bsqlite.Database,
+    event: std.json.Value,
+) -> orchestration_v2.event_store.ProjectStoredEvent needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("OrchestrationEventStore.appendProjectEvent:begin", e, db),
+    }
+    let outcome: Result<std.json.Value, persistence.errors.StoreError> = try {
+        .Ok(persistence.orchestration_event_store.append_project_event(mut db, event.clone())?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(stored) => {
+            match (try persistence.db_util.commit(mut db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    persistence.db_util.rollback_quietly(mut db)
+                    fail orchestration_v2.sql_support.sql_error("OrchestrationEventStore.appendProjectEvent:commit", e, db)
+                },
+            }
+            orchestration_v2.sql_support.project_stored_from_json(stored)
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            fail e
+        },
+    }
+}
+
+pub fn read(
+    mut db: bsqlite.Database,
+    after_sequence: u64,
+    through_sequence: Option<u64>,
+    thread_id: Option<str>,
+    event_type: Option<str>,
+    limit: Option<u64>,
+) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let through: Option<i64> = match through_sequence {
+        .Some(v) => .Some(v.to_i64()),
+        .None => .None,
+    }
+    let max: Option<i64> = match limit {
+        .Some(v) => .Some(v.to_i64()),
+        .None => .None,
+    }
+    let stored = persistence.orchestration_event_store.read_agent_events(mut db, persistence.orchestration_event_store.ReadAgentEventsInput {
+        after_sequence: after_sequence.to_i64(),
+        through_sequence: through,
+        thread_id: thread_id.clone(),
+        command_id: .None,
+        event_type: event_type.clone(),
+        limit: max,
+        skip_unknown_event_types: false,
+    })?
+    orchestration_v2.sql_support.stored_events_from_json(stored)
+}
+
+pub fn read_by_command_id(
+    mut db: bsqlite.Database,
+    command_id: str,
+) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let stored = persistence.orchestration_event_store.read_agent_events(mut db, persistence.orchestration_event_store.ReadAgentEventsInput {
+        after_sequence: 0i64,
+        through_sequence: .None,
+        thread_id: .None,
+        command_id: .Some(command_id.clone()),
+        event_type: .None,
+        limit: .None,
+        skip_unknown_event_types: false,
+    })?
+    orchestration_v2.sql_support.stored_events_from_json(stored)
+}
+
+pub fn latest_sequence(mut db: bsqlite.Database, thread_id: Option<str>) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let latest = persistence.orchestration_event_store.latest_agent_sequence(mut db, thread_id.clone())?
+    if latest < 0i64 { 0u64 } else { latest.to_u64() }
+}
+
+pub fn latest_application_sequence(mut db: bsqlite.Database) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let latest = persistence.orchestration_event_store.latest_application_sequence(mut db)?
+    if latest < 0i64 { 0u64 } else { latest.to_u64() }
+}
+
+pub fn publish_committed(
+    mut state: persistence.orchestration_event_store.EventLogState,
+    events: Vec<orchestration_v2.event_store.StoredEvent>,
+) -> () {
+    let json_events: Vec<std.json.Value> = []
+    for i in 0..events.len() {
+        json_events.push(orchestration_v2.sql_support.stored_event_to_json(events[i].clone()))
+    }
+    persistence.orchestration_event_store.publish_committed(mut state, json_events)
+}
+
+pub struct SqlEventStoreHandle {
+    pub db: bsqlite.Database
+    pub state: persistence.orchestration_event_store.EventLogState
+}
+
+fn open_handle_from_db(move db: bsqlite.Database) -> std.sync.Mutex<SqlEventStoreHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let opened: Result<persistence.orchestration_event_store.EventLogState, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.open_state(mut db)?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(state) => std.sync.Mutex.new(SqlEventStoreHandle { db: db, state: state }),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            fail e
+        },
+    }
+}
+
+fn open_memory_handle() -> std.sync.Mutex<SqlEventStoreHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_event_store.open_handle_from_db(move db)?,
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.openMemory", .None, .None),
+    }
+}
+
+fn open_path_handle(path: str) -> std.sync.Mutex<SqlEventStoreHandle> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(path.clone())?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_event_store.open_handle_from_db(move db)?,
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.open", .None, .None),
+    }
+}
+
+pub fn close_handle(move m: std.sync.Mutex<SqlEventStoreHandle>) needs { std.sys.Fs } {
+    let handle = std.sync.Mutex.into_inner<SqlEventStoreHandle>(move m)
+    bsqlite.Database.close(move handle.db)
+}
+
+pub service SqlEventStoreV2 {
+    fn append(command_id: Option<str>, events: Vec<std.json.Value>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError }
+    fn append_project_event(event: std.json.Value) -> orchestration_v2.event_store.ProjectStoredEvent fails { orchestration_v2.event_store.EventStoreError }
+    fn read(after_sequence: u64, through_sequence: Option<u64>, thread_id: Option<str>, event_type: Option<str>, limit: Option<u64>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError }
+    fn read_by_command_id(command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError }
+    fn latest_sequence(thread_id: Option<str>) -> u64 fails { orchestration_v2.event_store.EventStoreError }
+    fn latest_application_sequence() -> u64 fails { orchestration_v2.event_store.EventStoreError }
+    fn publish_committed(events: Vec<orchestration_v2.event_store.StoredEvent>) -> ()
+}
+
+fn locked_append(
+    mut handle: SqlEventStoreHandle,
+    command_id: Option<str>,
+    events: Vec<std.json.Value>,
+) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_event_store.append_events(mut handle.db, mut handle.state, command_id.clone(), events.clone())?
+}
+
+fn locked_append_project(mut handle: SqlEventStoreHandle, event: std.json.Value) -> orchestration_v2.event_store.ProjectStoredEvent needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_event_store.append_project_event(mut handle.db, event.clone())?
+}
+
+fn locked_read(
+    mut handle: SqlEventStoreHandle,
+    after_sequence: u64,
+    through_sequence: Option<u64>,
+    thread_id: Option<str>,
+    event_type: Option<str>,
+    limit: Option<u64>,
+) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_event_store.read(mut handle.db, after_sequence, through_sequence.clone(), thread_id.clone(), event_type.clone(), limit)?
+}
+
+fn locked_read_by_command_id(mut handle: SqlEventStoreHandle, command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_event_store.read_by_command_id(mut handle.db, command_id.clone())?
+}
+
+fn locked_latest_sequence(mut handle: SqlEventStoreHandle, thread_id: Option<str>) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_event_store.latest_sequence(mut handle.db, thread_id.clone())?
+}
+
+fn locked_latest_application_sequence(mut handle: SqlEventStoreHandle) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_event_store.latest_application_sequence(mut handle.db)?
+}
+
+fn locked_publish_committed(mut handle: SqlEventStoreHandle, events: Vec<orchestration_v2.event_store.StoredEvent>) -> () {
+    orchestration_v2.sql_event_store.publish_committed(mut handle.state, events.clone())
+}
+
+pub layer SqlEventStoreV2Memory: SqlEventStoreV2 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlEventStoreHandle> = orchestration_v2.sql_event_store.open_memory_handle()?
+    defer orchestration_v2.sql_event_store.close_handle(move store)
+    fn append(command_id: Option<str>, events: Vec<std.json.Value>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+                orchestration_v2.sql_event_store.locked_append(mut handle, command_id.clone(), events.clone())?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.append_error(events.len(), e),
+        }
+    }
+    fn append_project_event(event: std.json.Value) -> orchestration_v2.event_store.ProjectStoredEvent fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<orchestration_v2.event_store.ProjectStoredEvent, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> orchestration_v2.event_store.ProjectStoredEvent {
+                orchestration_v2.sql_event_store.locked_append_project(mut handle, event.clone())?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.append_error(1u64, e),
+        }
+    }
+    fn read(after_sequence: u64, through_sequence: Option<u64>, thread_id: Option<str>, event_type: Option<str>, limit: Option<u64>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+                orchestration_v2.sql_event_store.locked_read(mut handle, after_sequence, through_sequence.clone(), thread_id.clone(), event_type.clone(), limit)?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(thread_id.clone(), e),
+        }
+    }
+    fn read_by_command_id(command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+                orchestration_v2.sql_event_store.locked_read_by_command_id(mut handle, command_id.clone())?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(.None, e),
+        }
+    }
+    fn latest_sequence(thread_id: Option<str>) -> u64 fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let seq = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> u64 {
+                orchestration_v2.sql_event_store.locked_latest_sequence(mut handle, thread_id.clone())?
+            })
+            .Ok(seq)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(seq) => seq,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(thread_id.clone(), e),
+        }
+    }
+    fn latest_application_sequence() -> u64 fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let seq = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> u64 {
+                orchestration_v2.sql_event_store.locked_latest_application_sequence(mut handle)?
+            })
+            .Ok(seq)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(seq) => seq,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(.None, e),
+        }
+    }
+    fn publish_committed(events: Vec<orchestration_v2.event_store.StoredEvent>) -> () {
+        store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| {
+            orchestration_v2.sql_event_store.locked_publish_committed(mut handle, events.clone())
+        })
+    }
+}
+
+pub layer SqlEventStoreV2Live(path: str): SqlEventStoreV2 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlEventStoreHandle> = orchestration_v2.sql_event_store.open_path_handle(path)?
+    defer orchestration_v2.sql_event_store.close_handle(move store)
+    fn append(command_id: Option<str>, events: Vec<std.json.Value>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+                orchestration_v2.sql_event_store.locked_append(mut handle, command_id.clone(), events.clone())?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.append_error(events.len(), e),
+        }
+    }
+    fn append_project_event(event: std.json.Value) -> orchestration_v2.event_store.ProjectStoredEvent fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<orchestration_v2.event_store.ProjectStoredEvent, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> orchestration_v2.event_store.ProjectStoredEvent {
+                orchestration_v2.sql_event_store.locked_append_project(mut handle, event.clone())?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.append_error(1u64, e),
+        }
+    }
+    fn read(after_sequence: u64, through_sequence: Option<u64>, thread_id: Option<str>, event_type: Option<str>, limit: Option<u64>) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+                orchestration_v2.sql_event_store.locked_read(mut handle, after_sequence, through_sequence.clone(), thread_id.clone(), event_type.clone(), limit)?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(thread_id.clone(), e),
+        }
+    }
+    fn read_by_command_id(command_id: str) -> Vec<orchestration_v2.event_store.StoredEvent> fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+            let stored = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> Vec<orchestration_v2.event_store.StoredEvent> {
+                orchestration_v2.sql_event_store.locked_read_by_command_id(mut handle, command_id.clone())?
+            })
+            .Ok(stored)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(stored) => stored,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(.None, e),
+        }
+    }
+    fn latest_sequence(thread_id: Option<str>) -> u64 fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let seq = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> u64 {
+                orchestration_v2.sql_event_store.locked_latest_sequence(mut handle, thread_id.clone())?
+            })
+            .Ok(seq)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(seq) => seq,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(thread_id.clone(), e),
+        }
+    }
+    fn latest_application_sequence() -> u64 fails { orchestration_v2.event_store.EventStoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let seq = store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| -> u64 {
+                orchestration_v2.sql_event_store.locked_latest_application_sequence(mut handle)?
+            })
+            .Ok(seq)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(seq) => seq,
+            .Err(e) => fail orchestration_v2.sql_event_store.read_error(.None, e),
+        }
+    }
+    fn publish_committed(events: Vec<orchestration_v2.event_store.StoredEvent>) -> () {
+        store.with(|mut handle: orchestration_v2.sql_event_store.SqlEventStoreHandle| {
+            orchestration_v2.sql_event_store.locked_publish_committed(mut handle, events.clone())
+        })
+    }
+}

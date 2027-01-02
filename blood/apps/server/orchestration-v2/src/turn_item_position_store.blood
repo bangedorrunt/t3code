@@ -1,0 +1,318 @@
+namespace orchestration_v2.turn_item_position_store
+
+// Persistence-backed TurnItemPositionStoreV2 (apps/server/src/orchestration-v2/TurnItemPositionStore.ts).
+//
+// Positions live in `orchestration_v2_turn_item_positions(thread_id, turn_item_id, ordinal)` with
+// per-run ranges of 1,000,000 ordinals (`run_ordinal * 1_000_000` .. +999_999). The allocation
+// reads the range's last ordinal, updates an out-of-range/moved row, and inserts only when the
+// item has no position yet (`WHERE NOT EXISTS`), all in one `BEGIN IMMEDIATE` transaction so no
+// concurrent writer can take the same ordinal. `run_start` takes the run's unused first slot;
+// `newest_run` puts run-less items after the newest run that left the queue.
+
+@derive(std.Show)
+pub struct TurnItemPositionStoreError {
+    pub thread_id: str,
+    pub turn_item_id: str,
+    pub detail: str,
+}
+
+pub fn position_error(thread_id: str, turn_item_id: str, cause: persistence.errors.StoreError) -> TurnItemPositionStoreError {
+    TurnItemPositionStoreError {
+        thread_id: thread_id.clone(),
+        turn_item_id: turn_item_id.clone(),
+        detail: "TurnItemPositionStore allocation failed: ${persistence.errors.store_error_message(cause)}".clone(),
+    }
+}
+
+pub struct AllocateInput {
+    pub thread_id: str
+    pub turn_item_id: str
+    pub run_id: Option<str> = Option.None
+    pub run_ordinal: Option<i64> = Option.None
+    pub placement: str = "append"
+    pub keep_existing: bool = false
+    pub move_to_end: bool = false
+}
+
+pub fn allocate_input(thread_id: str, turn_item_id: str, run_id: Option<str>) -> AllocateInput {
+    AllocateInput { thread_id: thread_id.clone(), turn_item_id: turn_item_id.clone(), run_id: run_id.clone() }
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Pure port of `positionInput`: picks `keepExisting`, `moveToEnd`, `runOrdinal`, and the
+/// `newest_run` placement for run-less news items (requests, replies, user messages, errors).
+pub fn position_input(item: std.json.Value, run_ordinal: Option<i64>, move_to_end: bool) -> AllocateInput {
+    let thread_id = orchestration_v2.support.get_str(item.clone(), "threadId".clone()) ?? ""
+    let turn_item_id = orchestration_v2.support.get_str(item.clone(), "id".clone()) ?? ""
+    let run_id: Option<str> = match orchestration_v2.support.get(item.clone(), "runId".clone()) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let status = orchestration_v2.support.get_str(item.clone(), "status".clone()) ?? ""
+    let item_type = orchestration_v2.support.get_str(item.clone(), "type".clone()) ?? ""
+    let node_id_null = orchestration_v2.support.is_null(orchestration_v2.turn_item_position_store.jget(item.clone(), "nodeId".clone()))
+    let is_news_type = item_type == "approval_request" || item_type == "user_input_request" || item_type == "user_message" || item_type == "error"
+    let placement = if run_id is Option.None && !node_id_null && is_news_type { "newest_run".clone() } else { "append".clone() }
+    AllocateInput {
+        thread_id: thread_id.clone(),
+        turn_item_id: turn_item_id.clone(),
+        run_id: run_id.clone(),
+        run_ordinal: run_ordinal.clone(),
+        placement: placement.clone(),
+        keep_existing: status == "pending",
+        move_to_end: move_to_end,
+    }
+}
+
+fn query_i64_opt(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal], op: str) -> Option<i64> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = match (try db.query_params(sql, params)) {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_support.sql_error(op.clone(), e, db),
+    }
+    persistence.sql_util.cell_i64(rows, 0u64, 0u64)
+}
+
+fn run_range(mut db: bsqlite.Database, input: AllocateInput) -> (i64, Option<i64>) needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let run: Option<i64> = match input.run_ordinal.clone() {
+        .Some(n) => .Some(n),
+        .None => if input.placement == "newest_run" {
+            orchestration_v2.turn_item_position_store.query_i64_opt(
+                mut db,
+                "SELECT MAX(ordinal) FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status <> 'queued'",
+                [persistence.db_util.text(input.thread_id.clone())],
+                "TurnItemPositionStore.allocate:run".clone(),
+            )?
+        } else {
+            match input.run_id.clone() {
+                .Some(run_id) => orchestration_v2.turn_item_position_store.query_i64_opt(
+                    mut db,
+                    "SELECT ordinal FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?",
+                    [persistence.db_util.text(input.thread_id.clone()), persistence.db_util.text(run_id.clone())],
+                    "TurnItemPositionStore.allocate:run".clone(),
+                )?,
+                .None => .None,
+            }
+        },
+    }
+    let lo: i64 = match run {
+        .Some(r) => r * 1000000i64,
+        .None => 0i64,
+    }
+    (lo, run)
+}
+
+pub fn allocate(
+    mut db: bsqlite.Database,
+    input: AllocateInput,
+) -> i64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("TurnItemPositionStore.allocate:begin", e, db),
+    }
+    let outcome: Result<i64, persistence.errors.StoreError> = try {
+        let (lo, run) = orchestration_v2.turn_item_position_store.run_range(mut db, input.clone())?
+        let hi = lo + 999999i64
+        let last = orchestration_v2.turn_item_position_store.query_i64_opt(
+            mut db,
+            "SELECT MAX(ordinal) FROM orchestration_v2_turn_item_positions WHERE thread_id = ? AND ordinal BETWEEN ? AND ?",
+            [persistence.db_util.text(input.thread_id.clone()), persistence.db_util.int(lo), persistence.db_util.int(hi)],
+            "TurnItemPositionStore.allocate:last".clone(),
+        )?
+        let next: i64 = match last {
+            .Some(l) => if l > lo { l + 1i64 } else { lo + 1i64 },
+            .None => lo + 1i64,
+        }
+        let allocate: i64 = if input.placement == "run_start" {
+            let existing = orchestration_v2.turn_item_position_store.query_i64_opt(
+                mut db,
+                "SELECT 1 FROM orchestration_v2_turn_item_positions WHERE thread_id = ? AND ordinal = ?",
+                [persistence.db_util.text(input.thread_id.clone()), persistence.db_util.int(lo)],
+                "TurnItemPositionStore.allocate:runStart".clone(),
+            )?
+            match existing {
+                .Some(_) => next,
+                .None => lo,
+            }
+        } else {
+            next
+        }
+        let has_run = input.run_id is Option.Some || input.run_ordinal is Option.Some
+        let should_update = input.move_to_end || (!input.keep_existing && has_run)
+        if should_update {
+            if input.move_to_end {
+                match last {
+                    .Some(l) => {
+                        match (try db.exec_params(
+                            "UPDATE orchestration_v2_turn_item_positions SET ordinal = ? WHERE thread_id = ? AND turn_item_id = ? AND ordinal IS NOT ?",
+                            [persistence.db_util.int(allocate), persistence.db_util.text(input.thread_id.clone()), persistence.db_util.text(input.turn_item_id.clone()), persistence.db_util.int(l)],
+                        )) {
+                            .Ok(_) => (),
+                            .Err(e) => fail orchestration_v2.sql_support.sql_error("TurnItemPositionStore.allocate:move", e, db),
+                        }
+                    },
+                    .None => {
+                        match (try db.exec_params(
+                            "UPDATE orchestration_v2_turn_item_positions SET ordinal = ? WHERE thread_id = ? AND turn_item_id = ? AND ordinal IS NOT NULL",
+                            [persistence.db_util.int(allocate), persistence.db_util.text(input.thread_id.clone()), persistence.db_util.text(input.turn_item_id.clone())],
+                        )) {
+                            .Ok(_) => (),
+                            .Err(e) => fail orchestration_v2.sql_support.sql_error("TurnItemPositionStore.allocate:move", e, db),
+                        }
+                    },
+                }
+            } else {
+                match (try db.exec_params(
+                    "UPDATE orchestration_v2_turn_item_positions SET ordinal = ? WHERE thread_id = ? AND turn_item_id = ? AND ordinal NOT BETWEEN ? AND ?",
+                    [persistence.db_util.int(allocate), persistence.db_util.text(input.thread_id.clone()), persistence.db_util.text(input.turn_item_id.clone()), persistence.db_util.int(lo), persistence.db_util.int(hi)],
+                )) {
+                    .Ok(_) => (),
+                    .Err(e) => fail orchestration_v2.sql_support.sql_error("TurnItemPositionStore.allocate:move", e, db),
+                }
+            }
+        }
+        match (try db.exec_params(
+            "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT ordinal FROM orchestration_v2_turn_item_positions WHERE thread_id = ? AND turn_item_id = ?)",
+            [
+                persistence.db_util.text(input.thread_id.clone()),
+                persistence.db_util.text(input.turn_item_id.clone()),
+                persistence.db_util.int(allocate),
+                persistence.db_util.text(input.thread_id.clone()),
+                persistence.db_util.text(input.turn_item_id.clone()),
+            ],
+        )) {
+            .Ok(_) => (),
+            .Err(e) => fail orchestration_v2.sql_support.sql_error("TurnItemPositionStore.allocate:insert", e, db),
+        }
+        let _ = run
+        let ordinal = match orchestration_v2.turn_item_position_store.query_i64_opt(
+            mut db,
+            "SELECT ordinal FROM orchestration_v2_turn_item_positions WHERE thread_id = ? AND turn_item_id = ?",
+            [persistence.db_util.text(input.thread_id.clone()), persistence.db_util.text(input.turn_item_id.clone())],
+            "TurnItemPositionStore.allocate:position".clone(),
+        )? {
+            .Some(v) => v,
+            .None => fail persistence.errors.store_decode_error("TurnItemPositionStore.allocate:position", "InvalidType", .None),
+        }
+        .Ok(ordinal)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(ordinal) => {
+            match (try persistence.db_util.commit(mut db)) {
+                .Ok(_) => ordinal,
+                .Err(e) => {
+                    persistence.db_util.rollback_quietly(mut db)
+                    fail orchestration_v2.sql_support.sql_error("TurnItemPositionStore.allocate:commit", e, db)
+                },
+            }
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            fail e
+        },
+    }
+}
+
+pub fn normalize(
+    mut db: bsqlite.Database,
+    item: std.json.Value,
+    run_ordinal: Option<i64>,
+    move_to_end: bool,
+) -> std.json.Value needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let input = orchestration_v2.turn_item_position_store.position_input(item.clone(), run_ordinal.clone(), move_to_end)
+    let ordinal = orchestration_v2.turn_item_position_store.allocate(mut db, input)?
+    let current = orchestration_v2.support.get_i64(item.clone(), "ordinal".clone()) ?? -1i64
+    if current == ordinal {
+        return item.clone()
+    }
+    orchestration_v2.support.set_key(item.clone(), "ordinal".clone(), orchestration_v2.support.int_val(ordinal))
+}
+
+pub struct TurnItemPositionStoreHandle {
+    pub db: bsqlite.Database
+}
+
+fn open_memory_handle() -> std.sync.Mutex<TurnItemPositionStoreHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => std.sync.Mutex.new(TurnItemPositionStoreHandle { db: db }),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.openMemory", .None, .None),
+    }
+}
+
+fn open_path_handle(path: str) -> std.sync.Mutex<TurnItemPositionStoreHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(path.clone())?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => std.sync.Mutex.new(TurnItemPositionStoreHandle { db: db }),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.open", .None, .None),
+    }
+}
+
+pub fn close_handle(move m: std.sync.Mutex<TurnItemPositionStoreHandle>) needs { std.sys.Fs } {
+    let handle = std.sync.Mutex.into_inner<TurnItemPositionStoreHandle>(move m)
+    bsqlite.Database.close(move handle.db)
+}
+
+fn svc_allocate(store: view std.sync.Mutex<TurnItemPositionStoreHandle>, input: AllocateInput) -> i64 needs { std.sys.Fs } fails { TurnItemPositionStoreError } {
+    let outcome: Result<i64, persistence.errors.StoreError> = try {
+        let ordinal = store.with(|mut handle: TurnItemPositionStoreHandle| -> i64 {
+            orchestration_v2.turn_item_position_store.allocate(mut handle.db, input.clone())?
+        })
+        .Ok(ordinal)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(ordinal) => ordinal,
+        .Err(e) => fail orchestration_v2.turn_item_position_store.position_error(input.thread_id.clone(), input.turn_item_id.clone(), e),
+    }
+}
+
+fn svc_normalize(store: view std.sync.Mutex<TurnItemPositionStoreHandle>, item: std.json.Value, run_ordinal: Option<i64>, move_to_end: bool) -> std.json.Value needs { std.sys.Fs } fails { TurnItemPositionStoreError } {
+    let thread_id = orchestration_v2.support.get_str(item.clone(), "threadId".clone()) ?? ""
+    let turn_item_id = orchestration_v2.support.get_str(item.clone(), "id".clone()) ?? ""
+    let outcome: Result<std.json.Value, persistence.errors.StoreError> = try {
+        let normalized = store.with(|mut handle: TurnItemPositionStoreHandle| -> std.json.Value {
+            orchestration_v2.turn_item_position_store.normalize(mut handle.db, item.clone(), run_ordinal.clone(), move_to_end)?
+        })
+        .Ok(normalized)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.turn_item_position_store.position_error(thread_id.clone(), turn_item_id.clone(), e),
+    }
+}
+
+pub service TurnItemPositionStoreV2 {
+    fn allocate(input: orchestration_v2.turn_item_position_store.AllocateInput) -> i64 fails { orchestration_v2.turn_item_position_store.TurnItemPositionStoreError }
+    fn normalize(item: std.json.Value, run_ordinal: Option<i64>, move_to_end: bool) -> std.json.Value fails { orchestration_v2.turn_item_position_store.TurnItemPositionStoreError }
+}
+
+pub layer TurnItemPositionStoreV2Memory: TurnItemPositionStoreV2 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<TurnItemPositionStoreHandle> = orchestration_v2.turn_item_position_store.open_memory_handle()?
+    defer orchestration_v2.turn_item_position_store.close_handle(move store)
+    fn allocate(input: orchestration_v2.turn_item_position_store.AllocateInput) -> i64 fails { orchestration_v2.turn_item_position_store.TurnItemPositionStoreError } {
+        orchestration_v2.turn_item_position_store.svc_allocate(store, input.clone())?
+    }
+    fn normalize(item: std.json.Value, run_ordinal: Option<i64>, move_to_end: bool) -> std.json.Value fails { orchestration_v2.turn_item_position_store.TurnItemPositionStoreError } {
+        orchestration_v2.turn_item_position_store.svc_normalize(store, item.clone(), run_ordinal.clone(), move_to_end)?
+    }
+}
+
+pub layer TurnItemPositionStoreV2Live(path: str): TurnItemPositionStoreV2 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<TurnItemPositionStoreHandle> = orchestration_v2.turn_item_position_store.open_path_handle(path)?
+    defer orchestration_v2.turn_item_position_store.close_handle(move store)
+    fn allocate(input: orchestration_v2.turn_item_position_store.AllocateInput) -> i64 fails { orchestration_v2.turn_item_position_store.TurnItemPositionStoreError } {
+        orchestration_v2.turn_item_position_store.svc_allocate(store, input.clone())?
+    }
+    fn normalize(item: std.json.Value, run_ordinal: Option<i64>, move_to_end: bool) -> std.json.Value fails { orchestration_v2.turn_item_position_store.TurnItemPositionStoreError } {
+        orchestration_v2.turn_item_position_store.svc_normalize(store, item.clone(), run_ordinal.clone(), move_to_end)?
+    }
+}

@@ -585,6 +585,67 @@ SQLite persistence stay deferred. Telemetry is stripped. **37 new tests** (7 new
 - Effect/provider orchestration: `SubagentProjection.endOrphanedNativeSubagent`/`endRunlessRootTurns`, `RuntimePolicy` layers/settings decoding, full Effect `Schema` compilation in `runOutput.checkOutput`, `ThreadImportService` write service, remaining Orchestrator/provider-session suites.
 - Telemetry/analytics export paths are stripped per crew policy.
 
+
+## Orchestration-v2 persistence integration slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive persistence integration of the orchestration-v2 stores over the existing
+`t3.server.persistence` SQLite layer (`bsqlite`; verified on Blood 0.0.28 and 0.0.30). The new modules keep the pure traits and
+in-memory mirrors from slices 1–3 and add SQL-backed plain functions over `mut db: bsqlite.Database`
+plus `service`/`layer` pairs (`...Memory` / `...Live(path)`) mirroring the TS Effect Service+Layer
+shape. **27 new tests** (7 new test files, 34 test files in the package, **185 tests total** in
+`apps/server/orchestration-v2`). Telemetry is stripped: `RunMetrics` SQL prepare/record returns the
+outcomes that would have been exported instead of emitting OTLP metrics.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `EventStore.ts`, `persistence/OrchestrationEventStore.ts` | `src/sql_event_store.blood`, `src/sql_support.blood` | `open_state`, `append_events` (BEGIN IMMEDIATE, rollback on failure), `append_project_event`, `read` (after/through/thread/event_type/limit), `read_by_command_id`, `latest_sequence`, `latest_application_sequence`, `publish_committed`; `SqlEventStoreV2` service + Memory/Live(path) layers; error messages matching TS |
+| `CommandReceiptStore.ts`, `persistence/OrchestrationCommandReceipts.ts` | `src/sql_command_receipt_store.blood`, `src/command_receipt_store.blood` (extended) | `insert_if_absent_thread`/`_project`, `upsert_thread`/`_project`, `get_by_command_id`/`get_project_by_command_id` (cross-kind reads are None), `reserve_thread`/`reserve_project`, `settle` (`result_sequence` = MAX `orchestration_events.sequence`); `SqlCommandReceiptStoreV2` service + Memory/Live layers; pure trait + `MemoryCommandReceiptStore` gained reserve/settle |
+| `ProjectStore.ts` | `src/project_store.blood` | `projection_projects` row JSON shape, `upsert_row` (CASE + MAX custom-title preservation), `get`, `list` (`json_each` filters, limit/offset), `find_active_by_workspace_root` (exact then Windows case-insensitive via shared path helpers), `apply` (`project.created`/`deleted`/`meta-updated`), `get_shell`/`list_shells`; `ProjectStoreV2` service + Memory/Live layers |
+| `PendingSettleScripts.ts` | `src/sql_pending_settle_scripts.blood` | `open` (rows → pure mirror), `persist_settlement`, `remove_settlement`, `enqueue` (only when the settlement row is still persisted), `settle` (3 DELETE attempts; keeps protecting on failure), `is_persisted`; `SqlPendingSettleScripts` service + Memory/Live layers |
+| `TurnItemPositionStore.ts` | `src/turn_item_position_store.blood` | `AllocateInput`, `allocate_input`, `position_input` (`keepExisting`, `newest_run`, run ranges), `allocate` (BEGIN IMMEDIATE; `run_start` slot, out-of-range/move UPDATE, WHERE NOT EXISTS INSERT, SELECT), `normalize`; `TurnItemPositionStoreV2` service + Memory/Live layers |
+| `RunMetrics.ts` | `src/run_metrics_sql.blood`, `src/run_metrics.blood` (fixed) | `is_subagent_thread` (`orchestration_v2_projection_threads.payload_json` lineage), `prepare_run_outcomes_sql`, `record_committed_outcomes` (lineage read inside BEGIN IMMEDIATE, record after commit); `delegatedTaskId` now requires a non-null string like TS `!== undefined` |
+| `CommandOutputHub.ts`, `packages/shared/src/commandOutput.ts` | `src/command_output_hub.blood` | `PersistedCommandOutput`, `persisted_command_output` (4x tail source window, newline cut when remainder ≥ 64K tail, JS UTF-16 slicing, SGR normalize, truncation), `command_item_output` (early Claude raw Bash envelope unwrap before the 2026-10-08 cutoff), `read_persisted_command_output`; live hub constants |
+
+### Wired vs remaining
+
+Wired (SQL-backed + tests): event store (append/atomic rollback/read filters/sequences/project
+events/service/live restart, L1 canonical `DomainEventJson` fixture roundtrip), command receipts
+(idempotency, cross-kind reads, reserve conflict/receipt race, settle = MAX sequence), project store
+(pin/archive/tracked folders, Windows root case-insensitive match, list/shell/soft delete, custom
+title preservation, live restart), pending settle scripts (dequeue-failure protection via BEFORE
+DELETE trigger, restart/enqueue/settle/newer settlement, live restart), turn item positions (reuse
+without redundant insert via trigger, run ranges/`run_start`/`newest_run`/`move_to_end`, service,
+live restart), run metrics (clock skew, dedup, lineage from projection row, `delegatedTaskId`,
+prepare vs record), command output (bounded tail, Claude envelope, persisted read).
+
+Remaining (not in this slice): `ProjectionStore.ts` SQL persistence/maintenance (~15.7k LOC TS):
+`apply` across projection tables, control reads, projection recovery/settlement,
+`ProjectionMaintenance` prune/rebuild (uses `WITH RECURSIVE`, unsupported in bsqlite 0.0.28 — needs
+iterative queries); `EffectOutbox` SQL; `CommandOutputHub` live tail ring/subscribers/frame
+throttling (Effect streams); EventSink/Orchestrator wiring over these stores. The pure traits
+(`EventStore`, `CommandReceiptStore`, `ProjectionStore`) remain pure/in-memory; SQL-backed stores
+expose services + layers instead because Blood trait `impl` ops cannot declare `needs` and
+`bsqlite` needs `std.sys.Fs`.
+
+### bsqlite / Blood notes
+
+- Blood trait `impl` ops are pure (no `needs`), so SQL stores cannot implement the pure traits;
+  they use plain `needs { std.sys.Fs }` functions over `mut db: bsqlite.Database` plus
+  `service`/`layer` pairs owning `std.sync.Mutex<Handle>`.
+- `bsqlite.Database` is a `linear struct`: structs holding it are closed via
+  `defer close_handle(move store)` and error paths consume the db.
+- `WITH RECURSIVE` fails in bsqlite 0.0.28 (`Error.Unsupported`); `ProjectionMaintenance` must be
+  rewritten iteratively when ported.
+- `CREATE TEMP TRIGGER` fails via `exec`; non-TEMP `CREATE TRIGGER ... BEFORE DELETE/INSERT ...
+  RAISE(ABORT, ...)` works in-memory (used by tests).
+- JS `undefined` vs `null` matters for JSON: `delegatedTaskId` counts as delegated only when
+  present as a non-null string.
+- L2 replay goldens in this fork are provider-replay fingerprints (`L2-fixtures`), not persisted
+  event sequences, so the golden cross-check is L1 canonical `DomainEventJson` roundtrip through
+  the SQL store plus the L5 migration-head schema used by every SQL test.
+
 ## Running checks
 
 ```sh
@@ -594,10 +655,10 @@ blood check
 blood test
 ```
 
-`blood test` runs **657** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **684** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 21 in `apps/web/ui`, 6 in `apps/web/server`
-(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 158 in
+(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 185 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, and 26 in
 `packages/provider-testing`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
@@ -622,14 +683,16 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (158 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3)
+The orchestration-v2 suite (185 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1)
 covers the effect outbox/worker, event sink/receipts, projection store/settlement, maintenance
 pruning, startup recovery, queued-run ordering, dispatch-mode limits, command policy, project
 commands, guest-share decisions, thread fork/deletion planning, shell change logs/stream
 filters, notification mailbox prompts, live-stream budget sizing, live-event coalescing,
 pending settle scripts, run outcome accounting, subagent projection, runtime-policy decisions,
 run-output schema/command helpers, restart background notes, imported-history/thread-import
-planning, thread-management run/provenance helpers, and thread tags.
+planning, thread-management run/provenance helpers, thread tags, and the persistence-backed event
+store, command receipts, project store, pending settle scripts, turn item positions, run metrics
+lineage, and persisted command output.
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
@@ -1187,9 +1250,9 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
+## agnogad parity harness (`parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_position_input`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
 
-Eleven pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Twelve pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
@@ -1262,6 +1325,12 @@ $AG gate scheduled_task --json  # PASS: 112/112 replay, 16/16 held-out different
 $AG drift scheduled_task        # OK: 112/112 recorded cases unchanged
 $AG canary scheduled_task       # 112/112 accepted; altered outputs/exits rejected
 $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
+cd blood/parity/orchestration_v2_position_input
+$AG gate orchestration_v2_position_input --json # PASS: 109/109 replay, 16/16 held-out differential
+$AG drift orchestration_v2_position_input       # OK: 109/109 recorded cases unchanged
+$AG canary orchestration_v2_position_input      # 109/109 accepted; altered outputs/exits rejected
+$AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 matched
+
 ```
 
 - **`agent_tools`**: the default function is `suggestMcpServerName` from `agentTools.ts`; the
@@ -1359,7 +1428,18 @@ $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
   335-case digest and 2-file source fingerprint (`rpc_definitions.mts` + `manual_cases.jsonl`).
   Result fields are named `*Ref` because the json-function comparator rejects any success value
   containing an `"error"` key.
-- Each unit pins `toolchain: "0.0.28"`. See
+- **`orchestration_v2_position_input`**: `positionInput` from `TurnItemPositionStore.ts`;
+  109 cases = 20 generated edge cases + 89 manual cases (`manual_cases.jsonl`) covering the four
+  `newest_run` news types with `runId: null` / non-null / missing / `$undefined`, `nodeId` null /
+  missing / `$undefined` / number / empty string, `keepExisting` statuses, `runOrdinal` missing /
+  `$undefined` / null / numbers / string, `moveToEnd` missing / null / markers, non-object and
+  marker items, `$object` wrappers, and V8 `Cannot read properties of null/undefined (reading
+  'threadId')` TypeErrors. The port mirrors the driver's marker round trip (`$undefined`, `$bytes`)
+  and JS `JSON.stringify` number formatting for pass-through values. `recorded-from.json` records
+  the 109-case digest and 2-file source fingerprint (`orchestration_v2_position_input.mts` +
+  `manual_cases.jsonl`).
+- Each unit pins its toolchain (`0.0.28`; `orchestration_v2_position_input` pins `0.0.30`, verified
+  on both). See
   `parity/agent_tools/blood/agent_tools/REPORT.md`,
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
@@ -1367,6 +1447,7 @@ $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
   `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
   `parity/orchestration_v2_core/blood/orchestration_v2_core/REPORT.md`,
   `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/REPORT.md`,
+  `parity/orchestration_v2_position_input/blood/orchestration_v2_position_input/REPORT.md`,
   `parity/orchestration_v2_was_cut_owing_output/blood/orchestration_v2_was_cut_owing_output/REPORT.md`,
   `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`,
   `parity/rpc_definitions/blood/rpc_definitions/REPORT.md`, and

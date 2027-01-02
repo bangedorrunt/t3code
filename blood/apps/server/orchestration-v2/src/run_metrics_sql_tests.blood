@@ -1,0 +1,167 @@
+namespace orchestration_v2.run_metrics_sql_tests
+
+const NOW: str = "2026-10-19T12:00:00.000Z"
+
+fn sv(s: str) -> std.json.Value { orchestration_v2.support.str_val(s.clone()) }
+
+fn null_v() -> std.json.Value { orchestration_v2.support.null_val() }
+
+fn run_updated(
+    sequence: i64,
+    provider: str,
+    run_id: str,
+    thread_id: str,
+    status: str,
+    requested_at: str,
+    started_at: str,
+    completed_at: Option<str>,
+    delegated_task_id: Option<str>,
+) -> std.json.Value {
+    let mut_fields: Vec<(str, std.json.Value)> = [
+        ("id".clone(), orchestration_v2.run_metrics_sql_tests.sv(run_id.clone())),
+        ("threadId".clone(), orchestration_v2.run_metrics_sql_tests.sv(thread_id.clone())),
+        ("ordinal".clone(), orchestration_v2.support.int_val(1i64)),
+        ("providerInstanceId".clone(), orchestration_v2.run_metrics_sql_tests.sv(provider.clone())),
+        ("modelSelection".clone(), orchestration_v2.support.obj_with([
+            ("instanceId".clone(), orchestration_v2.run_metrics_sql_tests.sv(provider.clone())),
+            ("model".clone(), orchestration_v2.run_metrics_sql_tests.sv("claude-opus-5-5".clone())),
+        ])),
+        ("status".clone(), orchestration_v2.run_metrics_sql_tests.sv(status.clone())),
+        ("requestedAt".clone(), orchestration_v2.run_metrics_sql_tests.sv(requested_at.clone())),
+        ("startedAt".clone(), orchestration_v2.run_metrics_sql_tests.sv(started_at.clone())),
+        ("completedAt".clone(), match completed_at {
+            .Some(v) => orchestration_v2.run_metrics_sql_tests.sv(v.clone()),
+            .None => orchestration_v2.run_metrics_sql_tests.null_v(),
+        }),
+    ]
+    match delegated_task_id {
+        .Some(v) => mut_fields.push(("delegatedTaskId".clone(), orchestration_v2.run_metrics_sql_tests.sv(v.clone()))),
+        .None => mut_fields.push(("delegatedTaskId".clone(), orchestration_v2.run_metrics_sql_tests.null_v())),
+    }
+    orchestration_v2.support.obj_with([
+        ("sequence".clone(), orchestration_v2.support.int_val(sequence)),
+        ("commandId".clone(), orchestration_v2.run_metrics_sql_tests.null_v()),
+        ("event".clone(), orchestration_v2.support.obj_with([
+            ("type".clone(), orchestration_v2.run_metrics_sql_tests.sv("run.updated".clone())),
+            ("id".clone(), orchestration_v2.run_metrics_sql_tests.sv("event:${provider}:${sequence}".clone())),
+            ("threadId".clone(), orchestration_v2.run_metrics_sql_tests.sv(thread_id.clone())),
+            ("occurredAt".clone(), orchestration_v2.run_metrics_sql_tests.sv(NOW.clone())),
+            ("payload".clone(), orchestration_v2.support.obj_with(mut_fields)),
+        ])),
+    ])
+}
+
+fn insert_thread(mut db: bsqlite.Database, thread_id: str, payload_json: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.exec_params(
+        "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            persistence.db_util.text(thread_id.clone()),
+            persistence.db_util.text("project:metrics".clone()),
+            persistence.db_util.text(thread_id.clone()),
+            persistence.db_util.text("codex".clone()),
+            persistence.db_util.text("full-access".clone()),
+            persistence.db_util.text("default".clone()),
+            persistence.db_util.text(NOW.clone()),
+            persistence.db_util.text(NOW.clone()),
+            persistence.db_util.text(payload_json.clone()),
+        ],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("test.insert_thread", e, db),
+    }
+}
+
+test "run metrics count completed runs without recording negative latency" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let recorder = orchestration_v2.run_metrics.RunOutcomeRecorder.new(orchestration_v2.run_metrics.REMEMBERED_RUNS)
+        let emitted = orchestration_v2.run_metrics_sql.record_committed_outcomes(
+            mut db,
+            mut recorder,
+            [orchestration_v2.run_metrics_sql_tests.run_updated(
+                1i64,
+                "clock-skew".clone(),
+                "run:metrics:skew".clone(),
+                "thread:metrics".clone(),
+                "completed".clone(),
+                "2026-10-19T12:00:00.000Z".clone(),
+                "2026-10-19T11:59:55.000Z".clone(),
+                .Some("2026-10-19T11:59:50.000Z".clone()),
+                .None,
+            )],
+        )?
+        assert emitted.len() == 1u64
+        assert emitted[0].run_id == "run:metrics:skew"
+        assert emitted[0].outcome == "completed"
+        assert emitted[0].queue_wait_ms is .None
+        assert emitted[0].duration_ms is .None
+        assert emitted[0].provider == "clock-skew"
+    }
+}
+
+test "run metrics record a finished run once, labelled, with its queue wait and duration" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        // A subagent thread's first run carries no delegatedTaskId; only its lineage says delegated.
+        orchestration_v2.run_metrics_sql_tests.insert_thread(mut db, "thread:metrics".clone(), "{\"lineage\":{\"relationshipToParent\":\"subagent\"}}".clone())?
+        let recorder = orchestration_v2.run_metrics.RunOutcomeRecorder.new(orchestration_v2.run_metrics.REMEMBERED_RUNS)
+        let waiting = orchestration_v2.run_metrics_sql.record_committed_outcomes(
+            mut db,
+            mut recorder,
+            [orchestration_v2.run_metrics_sql_tests.run_updated(1i64, "p1".clone(), "run:metrics:once".clone(), "thread:metrics".clone(), "running".clone(), NOW.clone(), "2026-10-19T12:00:30.000Z".clone(), .None, .None)],
+        )?
+        assert waiting.len() == 0u64
+        // A transaction that rolls back prepares and never records; it must not reserve the run.
+        let finished_event = orchestration_v2.run_metrics_sql_tests.run_updated(2i64, "p1".clone(), "run:metrics:once".clone(), "thread:metrics".clone(), "completed".clone(), NOW.clone(), "2026-10-19T12:00:30.000Z".clone(), .Some("2026-10-19T12:10:30.000Z".clone()), .None)
+        let prepared = orchestration_v2.run_metrics_sql.prepare_run_outcomes_sql(mut db, [finished_event.clone()])?
+        assert prepared.len() == 1u64
+        assert prepared[0].delegated
+        let emitted = orchestration_v2.run_metrics_sql.record_committed_outcomes(mut db, mut recorder, [finished_event.clone()])?
+        assert emitted.len() == 1u64
+        assert emitted[0].run_id == "run:metrics:once"
+        assert emitted[0].provider == "p1"
+        assert emitted[0].model_family == .Some("claude".clone())
+        assert emitted[0].outcome == "completed"
+        assert emitted[0].delegated
+        assert emitted[0].queue_wait_ms == .Some(30000i64)
+        assert emitted[0].duration_ms == .Some(600000i64)
+        // Later updates to a finished run, such as its checkpoint, are not another run.
+        let duplicate = orchestration_v2.run_metrics_sql.record_committed_outcomes(
+            mut db,
+            mut recorder,
+            [orchestration_v2.run_metrics_sql_tests.run_updated(3i64, "p1".clone(), "run:metrics:once".clone(), "thread:metrics".clone(), "completed".clone(), NOW.clone(), "2026-10-19T12:00:30.000Z".clone(), .Some("2026-10-19T12:10:30.000Z".clone()), .None)],
+        )?
+        assert duplicate.len() == 0u64
+        assert recorder.counted.len() == 1u64
+    }
+}
+
+test "run metrics resolve subagent lineage from the persisted projection thread row" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.run_metrics_sql_tests.insert_thread(mut db, "thread:parent".clone(), "{\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null,\"rootThreadId\":\"thread:parent\"}}".clone())?
+        orchestration_v2.run_metrics_sql_tests.insert_thread(mut db, "thread:child".clone(), "{\"lineage\":{\"parentThreadId\":\"thread:parent\",\"relationshipToParent\":\"subagent\",\"rootThreadId\":\"thread:parent\"}}".clone())?
+        orchestration_v2.run_metrics_sql_tests.insert_thread(mut db, "thread:malformed".clone(), "not-json".clone())?
+        assert !orchestration_v2.run_metrics_sql.is_subagent_thread(mut db, "thread:parent".clone())?
+        assert orchestration_v2.run_metrics_sql.is_subagent_thread(mut db, "thread:child".clone())?
+        assert !orchestration_v2.run_metrics_sql.is_subagent_thread(mut db, "thread:malformed".clone())?
+        assert !orchestration_v2.run_metrics_sql.is_subagent_thread(mut db, "thread:missing".clone())?
+        let events: Vec<std.json.Value> = [
+            orchestration_v2.run_metrics_sql_tests.run_updated(1i64, "p".clone(), "run:child".clone(), "thread:child".clone(), "completed".clone(), NOW.clone(), NOW.clone(), .Some(NOW.clone()), .None),
+            orchestration_v2.run_metrics_sql_tests.run_updated(2i64, "p".clone(), "run:parent".clone(), "thread:parent".clone(), "failed".clone(), NOW.clone(), NOW.clone(), .Some(NOW.clone()), .None),
+            orchestration_v2.run_metrics_sql_tests.run_updated(3i64, "p".clone(), "run:delegated".clone(), "thread:parent".clone(), "cancelled".clone(), NOW.clone(), NOW.clone(), .Some(NOW.clone()), .Some("task-1".clone())),
+            orchestration_v2.run_metrics_sql_tests.run_updated(4i64, "p".clone(), "run:missing".clone(), "thread:missing".clone(), "interrupted".clone(), NOW.clone(), NOW.clone(), .Some(NOW.clone()), .None),
+        ]
+        let outcomes = orchestration_v2.run_metrics_sql.prepare_run_outcomes_sql(mut db, events)?
+        assert outcomes.len() == 4u64
+        assert outcomes[0].delegated
+        assert !outcomes[1].delegated
+        assert outcomes[2].delegated
+        assert outcomes[2].outcome == "cancelled"
+        assert !outcomes[3].delegated
+        assert outcomes[3].outcome == "interrupted"
+    }
+}

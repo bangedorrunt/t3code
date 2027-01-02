@@ -1,0 +1,152 @@
+namespace orchestration_v2.turn_item_position_store_tests
+
+fn insert_run(mut db: bsqlite.Database, run_id: str, thread_id: str, ordinal: i64, status: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.exec_params(
+        "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            persistence.db_util.text(run_id.clone()),
+            persistence.db_util.text(thread_id.clone()),
+            persistence.db_util.int(ordinal),
+            persistence.db_util.text("codex".clone()),
+            persistence.db_util.text(status.clone()),
+            persistence.db_util.text("2026-01-02T00:00:00.000Z".clone()),
+            persistence.db_util.text("{}".clone()),
+        ],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("test.insert_run", e, db),
+    }
+}
+
+fn exec_quiet(mut db: bsqlite.Database, sql: str) -> bool needs { std.sys.Fs } {
+    let outcome: Result<(), bsqlite.Error> = try {
+        let _ = db.exec(sql.clone())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn item_json(id: str, thread_id: str, item_type: str, status: str, run_id: Option<str>, node_id: Option<str>, ordinal: Option<i64>) -> std.json.Value {
+    let mut_entries: Vec<(str, std.json.Value)> = [
+        ("id".clone(), orchestration_v2.support.str_val(id.clone())),
+        ("threadId".clone(), orchestration_v2.support.str_val(thread_id.clone())),
+        ("type".clone(), orchestration_v2.support.str_val(item_type.clone())),
+        ("status".clone(), orchestration_v2.support.str_val(status.clone())),
+    ]
+    match run_id {
+        .Some(v) => mut_entries.push(("runId".clone(), orchestration_v2.support.str_val(v.clone()))),
+        .None => (),
+    }
+    match node_id {
+        .Some(v) => mut_entries.push(("nodeId".clone(), orchestration_v2.support.str_val(v.clone()))),
+        .None => mut_entries.push(("nodeId".clone(), orchestration_v2.support.null_val())),
+    }
+    match ordinal {
+        .Some(v) => mut_entries.push(("ordinal".clone(), orchestration_v2.support.int_val(v))),
+        .None => (),
+    }
+    orchestration_v2.support.obj_with(mut_entries)
+}
+
+test "turn item positions reuse an item's position without attempting another allocation insert" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let input = orchestration_v2.turn_item_position_store.allocate_input("thread:position-reuse".clone(), "item:streaming".clone(), .None)
+        let first = orchestration_v2.turn_item_position_store.allocate(mut db, input.clone())?
+        assert first == 1i64
+        // BEFORE INSERT runs even when ON CONFLICT would discard the allocation.
+        assert orchestration_v2.turn_item_position_store_tests.exec_quiet(mut db, "CREATE TRIGGER reject_redundant_position_insert BEFORE INSERT ON orchestration_v2_turn_item_positions WHEN EXISTS (SELECT 1 FROM orchestration_v2_turn_item_positions WHERE thread_id = NEW.thread_id AND turn_item_id = NEW.turn_item_id) BEGIN SELECT RAISE(ABORT, 'Existing item positions must be reused'); END".clone())
+        let next_input = orchestration_v2.turn_item_position_store.allocate_input("thread:position-reuse".clone(), "item:next".clone(), .None)
+        let next = orchestration_v2.turn_item_position_store.allocate(mut db, next_input)?
+        assert next == first + 1i64
+        assert orchestration_v2.turn_item_position_store.allocate(mut db, input.clone())? == first
+        let moved_input = input.clone()
+        moved_input.run_id = .Some("run:moved".clone())
+        moved_input.run_ordinal = .Some(2i64)
+        assert orchestration_v2.turn_item_position_store.allocate(mut db, moved_input)? == 2000001i64
+        let other_input = orchestration_v2.turn_item_position_store.allocate_input("thread:other".clone(), "item:streaming".clone(), .None)
+        assert orchestration_v2.turn_item_position_store.allocate(mut db, other_input)? == 1i64
+    }
+}
+
+test "turn item position service normalizes items across run ranges, run_start, newest_run, and move_to_end" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.turn_item_position_store_tests.insert_run(mut db, "run-1".clone(), "thread:runs".clone(), 4i64, "running".clone())?
+        orchestration_v2.turn_item_position_store_tests.insert_run(mut db, "run-queued".clone(), "thread:runs".clone(), 9i64, "queued".clone())?
+        // A run-less request item with a node lands after the newest non-queued run (ordinal 4, not 9).
+        let news = orchestration_v2.turn_item_position_store_tests.item_json("item:news".clone(), "thread:runs".clone(), "user_message".clone(), "pending".clone(), .None, .Some("node-1".clone()), .None)
+        let input = orchestration_v2.turn_item_position_store.position_input(news.clone(), .None, false)
+        assert input.keep_existing
+        assert input.placement == "newest_run"
+        let news_position = orchestration_v2.turn_item_position_store.allocate(mut db, input)?
+        assert news_position == 4000001i64
+        // A run-scoped item uses that run's range.
+        let run_item = orchestration_v2.turn_item_position_store.allocate_input("thread:runs".clone(), "item:run-1".clone(), .Some("run-1".clone()))
+        let run_position = orchestration_v2.turn_item_position_store.allocate(mut db, run_item)?
+        assert run_position == 4000002i64
+        // run_start takes the run's first slot (lo) when it is free.
+        let run_start = orchestration_v2.turn_item_position_store.AllocateInput {
+            thread_id: "thread:runs".clone(),
+            turn_item_id: "item:start".clone(),
+            run_id: .Some("run-1".clone()),
+            run_ordinal: .Some(4i64),
+            placement: "run_start".clone(),
+        }
+        assert orchestration_v2.turn_item_position_store.allocate(mut db, run_start.clone())? == 4000000i64
+        let run_start_next = orchestration_v2.turn_item_position_store.AllocateInput {
+            thread_id: "thread:runs".clone(),
+            turn_item_id: "item:start-2".clone(),
+            run_id: .Some("run-1".clone()),
+            run_ordinal: .Some(4i64),
+            placement: "run_start".clone(),
+        }
+        assert orchestration_v2.turn_item_position_store.allocate(mut db, run_start_next)? == 4000003i64
+        // A plain item at the root range, then move_to_end moves it after the last root item.
+        let root = orchestration_v2.turn_item_position_store.allocate_input("thread:runs".clone(), "item:root".clone(), .None)
+        let root_position = orchestration_v2.turn_item_position_store.allocate(mut db, root)?
+        assert root_position == 1i64
+        let root_next = orchestration_v2.turn_item_position_store.allocate_input("thread:runs".clone(), "item:root-2".clone(), .None)
+        assert orchestration_v2.turn_item_position_store.allocate(mut db, root_next)? == 2i64
+        let root_item = orchestration_v2.turn_item_position_store_tests.item_json("item:root".clone(), "thread:runs".clone(), "assistant_message".clone(), "completed".clone(), .None, .None, .Some(root_position))
+        let moved = orchestration_v2.turn_item_position_store.normalize(mut db, root_item, .None, true)?
+        assert orchestration_v2.support.get_i64(moved.clone(), "ordinal".clone()) == .Some(3i64)
+        // A pending item keeps its existing position instead of reallocating.
+        let pending_item = orchestration_v2.turn_item_position_store_tests.item_json("item:root".clone(), "thread:runs".clone(), "assistant_message".clone(), "pending".clone(), .None, .None, .Some(3i64))
+        let kept = orchestration_v2.turn_item_position_store.normalize(mut db, pending_item, .None, false)?
+        assert orchestration_v2.support.get_i64(kept, "ordinal".clone()) == .Some(3i64)
+    }
+}
+
+test "service layer exposes the persistence turn item position store over its own database" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2Memory } {
+            let first = orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2.allocate(orchestration_v2.turn_item_position_store.allocate_input("thread:svc".clone(), "item:svc-1".clone(), .None))?
+            assert first == 1i64
+            let item = orchestration_v2.turn_item_position_store_tests.item_json("item:svc-2".clone(), "thread:svc".clone(), "assistant_message".clone(), "streaming".clone(), .None, .None, .None)
+            let normalized = orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2.normalize(item, .None, false)?
+            assert orchestration_v2.support.get_i64(normalized.clone(), "ordinal".clone()) == .Some(2i64)
+            assert orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2.allocate(orchestration_v2.turn_item_position_store.allocate_input("thread:svc".clone(), "item:svc-2".clone(), .None))? == 2i64
+        }
+    }
+}
+
+test "live turn item position layer persists positions across restarts" {
+    provide { std.sys.Host } {
+        let dir = orchestration_v2.sql_event_store_tests.temp_dir("positions".clone())?
+        defer orchestration_v2.sql_event_store_tests.remove_dir_quiet(dir.clone())
+        let path = "${dir}/statev2.sqlite"
+        provide { orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2Live(path.clone()) } {
+            assert orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2.allocate(orchestration_v2.turn_item_position_store.allocate_input("thread:live".clone(), "item:live-1".clone(), .None))? == 1i64
+        }
+        provide { orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2Live(path.clone()) } {
+            assert orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2.allocate(orchestration_v2.turn_item_position_store.allocate_input("thread:live".clone(), "item:live-1".clone(), .None))? == 1i64
+            assert orchestration_v2.turn_item_position_store.TurnItemPositionStoreV2.allocate(orchestration_v2.turn_item_position_store.allocate_input("thread:live".clone(), "item:live-2".clone(), .None))? == 2i64
+        }
+    }
+}

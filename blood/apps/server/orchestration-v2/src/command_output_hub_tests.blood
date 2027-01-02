@@ -1,0 +1,139 @@
+namespace orchestration_v2.command_output_hub_tests
+
+fn sv(s: str) -> std.json.Value { orchestration_v2.support.str_val(s.clone()) }
+
+fn item_json(thread_id: str, item_id: str, item_type: str, status: str, output: Option<str>, driver: Option<str>, started_at: Option<str>, updated_at: Option<str>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id".clone(), orchestration_v2.command_output_hub_tests.sv(item_id.clone())),
+        ("threadId".clone(), orchestration_v2.command_output_hub_tests.sv(thread_id.clone())),
+        ("type".clone(), orchestration_v2.command_output_hub_tests.sv(item_type.clone())),
+        ("status".clone(), orchestration_v2.command_output_hub_tests.sv(status.clone())),
+    ]
+    match output {
+        .Some(v) => fields.push(("output".clone(), orchestration_v2.command_output_hub_tests.sv(v.clone()))),
+        .None => (),
+    }
+    match driver {
+        .Some(v) => fields.push(("nativeItemRef".clone(), orchestration_v2.support.obj_with([
+            ("driver".clone(), orchestration_v2.command_output_hub_tests.sv(v.clone())),
+            ("nativeId".clone(), orchestration_v2.command_output_hub_tests.sv("tool-1".clone())),
+            ("strength".clone(), orchestration_v2.command_output_hub_tests.sv("strong".clone())),
+        ]))),
+        .None => (),
+    }
+    match started_at {
+        .Some(v) => fields.push(("startedAt".clone(), orchestration_v2.command_output_hub_tests.sv(v.clone()))),
+        .None => (),
+    }
+    match updated_at {
+        .Some(v) => fields.push(("updatedAt".clone(), orchestration_v2.command_output_hub_tests.sv(v.clone()))),
+        .None => (),
+    }
+    orchestration_v2.support.obj_with(fields)
+}
+
+fn insert_turn_item(mut db: bsqlite.Database, thread_id: str, item_id: str, item_type: str, status: str, payload_json: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.exec_params(
+        "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            persistence.db_util.text(item_id.clone()),
+            persistence.db_util.text(thread_id.clone()),
+            persistence.db_util.int(1i64),
+            persistence.db_util.text(item_type.clone()),
+            persistence.db_util.text(status.clone()),
+            persistence.db_util.text("2026-10-19T12:00:00.000Z".clone()),
+            persistence.db_util.text(payload_json.clone()),
+        ],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("test.insert_turn_item", e, db),
+    }
+}
+
+test "persisted command output keeps only the bounded final output tail" {
+    provide { std.sys.Host } {
+        let empty = orchestration_v2.command_output_hub.persisted_command_output(.None)
+        assert empty.text == "" && !empty.truncated
+        let small = orchestration_v2.command_output_hub.persisted_command_output(.Some("hello\nworld\n".clone()))
+        assert small.text == "hello\nworld\n" && !small.truncated
+        let huge = ""
+        for i in 0..40000 {
+            std.text.push(mut huge, "line ${i}\n")
+        }
+        assert shared.text.utf16_len(huge.clone()) > orchestration_v2.command_output_hub.MAX_FINAL_SOURCE_CHARS
+        let bounded = orchestration_v2.command_output_hub.persisted_command_output(.Some(huge.clone()))
+        assert bounded.truncated
+        assert shared.text.utf16_len(bounded.text.clone()) <= shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS
+        assert std.text.ends_with(bounded.text.clone(), "line 39999\n".clone())
+        // SGR escapes stay in the normalized tail (plain text strips them).
+        let colored = orchestration_v2.command_output_hub.persisted_command_output(.Some("\u{1b}[32mbuilding\u{1b}[0m\ndone\n".clone()))
+        assert colored.text == "\u{1b}[32mbuilding\u{1b}[0m\ndone\n"
+        assert !colored.truncated
+        assert shared.terminal_output.terminal_output_plain_text(colored.text.clone()) == "building\ndone\n"
+    }
+}
+
+test "command item output unwraps early Claude raw Bash result envelopes" {
+    provide { std.sys.Host } {
+        let before = "2026-10-01T00:00:00.000Z".clone()
+        let after = "2026-10-09T00:00:00.000Z".clone()
+        let envelope = "{\"stdout\":\"hello\\n\",\"stderr\":\"\",\"interrupted\":false}".clone()
+        let plain = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some("raw".clone()), .Some("codex".clone()), .Some(before.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(plain) == .Some("raw".clone())
+        let claude = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some(envelope.clone()), .Some("claudeAgent".clone()), .Some(before.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(claude) == .Some("hello\n".clone())
+        let combined = "{\"stdout\":\"out\",\"stderr\":\"err\",\"interrupted\":false}".clone()
+        let claude_combined = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some(combined.clone()), .Some("claudeAgent".clone()), .Some(before.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(claude_combined) == .Some("out\nerr".clone())
+        let combined_newline = "{\"stdout\":\"out\\n\",\"stderr\":\"err\",\"interrupted\":false}".clone()
+        let claude_newline = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some(combined_newline.clone()), .Some("claudeAgent".clone()), .Some(before.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(claude_newline) == .Some("out\nerr".clone())
+        // Rows started at or after the cutoff keep the raw envelope.
+        let claude_late = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some(envelope.clone()), .Some("claudeAgent".clone()), .Some(after.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(claude_late) == .Some(envelope.clone())
+        // Missing startedAt falls back to updatedAt.
+        let claude_updated = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some(envelope.clone()), .Some("claudeAgent".clone()), .None, .Some(before.clone()))
+        assert orchestration_v2.command_output_hub.command_item_output(claude_updated) == .Some("hello\n".clone())
+        let claude_no_stamp = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some(envelope.clone()), .Some("claudeAgent".clone()), .None, .None)
+        assert orchestration_v2.command_output_hub.command_item_output(claude_no_stamp) == .Some(envelope.clone())
+        let claude_malformed = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "completed".clone(), .Some("not json".clone()), .Some("claudeAgent".clone()), .Some(before.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(claude_malformed) == .Some("not json".clone())
+        let no_output = orchestration_v2.command_output_hub_tests.item_json("thread:c".clone(), "item:1".clone(), "command_execution".clone(), "running".clone(), .None, .Some("codex".clone()), .Some(before.clone()), .None)
+        assert orchestration_v2.command_output_hub.command_item_output(no_output) is .None
+    }
+}
+
+test "persisted command output reads settled command rows from the projection table" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let huge = ""
+        for i in 0..40000 {
+            std.text.push(mut huge, "line ${i}\n")
+        }
+        let completed = orchestration_v2.command_output_hub_tests.item_json("thread:read".clone(), "item:done".clone(), "command_execution".clone(), "completed".clone(), .Some("done\n".clone()), .Some("codex".clone()), .Some("2026-10-19T12:00:00.000Z".clone()), .None)
+        orchestration_v2.command_output_hub_tests.insert_turn_item(mut db, "thread:read".clone(), "item:done".clone(), "command_execution".clone(), "completed".clone(), std.json.encode(completed))?
+        let huge_item = orchestration_v2.command_output_hub_tests.item_json("thread:read".clone(), "item:huge".clone(), "command_execution".clone(), "failed".clone(), .Some(huge.clone()), .Some("codex".clone()), .Some("2026-10-19T12:00:00.000Z".clone()), .None)
+        orchestration_v2.command_output_hub_tests.insert_turn_item(mut db, "thread:read".clone(), "item:huge".clone(), "command_execution".clone(), "failed".clone(), std.json.encode(huge_item))?
+        let message = orchestration_v2.command_output_hub_tests.item_json("thread:read".clone(), "item:msg".clone(), "assistant_message".clone(), "completed".clone(), .Some("hi".clone()), .None, .None, .Some("2026-10-19T12:00:00.000Z".clone()))
+        orchestration_v2.command_output_hub_tests.insert_turn_item(mut db, "thread:read".clone(), "item:msg".clone(), "assistant_message".clone(), "completed".clone(), std.json.encode(message))?
+        let done = orchestration_v2.command_output_hub.read_persisted_command_output(mut db, "thread:read".clone(), "item:done".clone())?
+        assert done is .Some
+        match done {
+            .Some(v) => assert v.text == "done\n" && !v.truncated,
+            .None => (),
+        }
+        let bounded = orchestration_v2.command_output_hub.read_persisted_command_output(mut db, "thread:read".clone(), "item:huge".clone())?
+        assert bounded is .Some
+        match bounded {
+            .Some(v) => {
+                assert v.truncated
+                assert shared.text.utf16_len(v.text.clone()) <= shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS
+                assert std.text.ends_with(v.text.clone(), "line 39999\n".clone())
+            },
+            .None => (),
+        }
+        assert orchestration_v2.command_output_hub.read_persisted_command_output(mut db, "thread:read".clone(), "item:msg".clone())? is .None
+        assert orchestration_v2.command_output_hub.read_persisted_command_output(mut db, "thread:read".clone(), "item:missing".clone())? is .None
+    }
+}
