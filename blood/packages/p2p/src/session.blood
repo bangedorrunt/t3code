@@ -1,0 +1,263 @@
+/// Scoped t3code sessions issued after pairing redemption and validated on the first stream
+/// message of every `t3code/*` stream, plus the stream-auth envelope codec. The registry is an
+/// in-memory stub mirroring the auth-session store seam (`AuthSessions` in persistence).
+namespace p2p.session
+
+pub const SESSION_TOKEN_BYTES: u64 = 32u64
+pub const DEFAULT_SESSION_INACTIVITY_MS: u64 = 2_592_000_000u64
+pub const STREAM_AUTH_TAG: str = "T3StreamAuth"
+pub const STREAM_AUTH_VERSION: u64 = 1u64
+
+pub const SCOPE_ORCHESTRATION_READ: str = "orchestration:read"
+pub const SCOPE_ORCHESTRATION_OPERATE: str = "orchestration:operate"
+pub const SCOPE_ACCESS_WRITE: str = "access:write"
+
+@derive(Eq, Show)
+pub enum SessionError {
+    RandomUnavailable
+    InvalidToken
+    NotFound
+    Revoked
+    Expired
+    InactivityExpired
+    Full
+    InvalidScope
+}
+
+/// t3code standard client scopes (mirrors contracts.auth_standard_client_scopes).
+pub fn standard_client_scopes() -> Vec<str> {
+    [
+        "orchestration:read", "orchestration:operate", "settings:write", "providers:manage",
+        "environment:maintain", "preview:operate", "diagnostics:read", "terminal:read",
+        "terminal:operate", "source-control:write", "filesystem:read", "filesystem:write",
+        "relay:read", "access:read", "access:write", "relay:write",
+    ]
+}
+
+/// Default scopes granted to a session minted from a pairing token.
+pub fn pairing_session_scopes() -> Vec<str> {
+    standard_client_scopes()
+}
+
+pub fn scope_is_valid(scope: str) -> bool {
+    for s in standard_client_scopes() {
+        if s == scope { return true }
+    }
+    scope == "relay:configure"
+}
+
+/// A scoped session bound to the p2p peer key that redeemed the pairing token.
+@derive(Eq, Show)
+pub struct ScopedSession {
+    pub session_id: str
+    pub token: str
+    pub token_hash: str
+    pub peer_key_hex: str
+    pub scopes: Vec<str>
+    pub created_at_ns: u64
+    pub last_connected_at_ns: u64
+    pub expires_at_ns: u64
+    pub revoked: bool
+}
+
+pub fn ScopedSession.has_scope(s: ScopedSession, scope: str) -> bool {
+    for sc in s.scopes {
+        if sc == scope { return true }
+    }
+    false
+}
+
+/// Result of validating a stream-auth credential.
+@derive(Eq, Show)
+pub struct StreamPrincipal {
+    pub session_id: str
+    pub peer_key_hex: str
+    pub scopes: Vec<str>
+}
+
+pub fn StreamPrincipal.has_scope(p: StreamPrincipal, scope: str) -> bool {
+    for sc in p.scopes {
+        if sc == scope { return true }
+    }
+    false
+}
+
+pub fn StreamPrincipal.to_session_principal(p: StreamPrincipal) -> StreamPrincipal {
+    StreamPrincipal { session_id: p.session_id.clone(), peer_key_hex: p.peer_key_hex.clone(), scopes: p.scopes.clone() }
+}
+
+/// In-memory session registry (stub for the persistence-backed `AuthSessions` store).
+pub struct SessionRegistry {
+    sessions: Vec<ScopedSession>
+    max_sessions: u64
+    inactivity_ms: u64
+}
+
+pub fn SessionRegistry.new() -> SessionRegistry {
+    SessionRegistry { sessions: [], max_sessions: 4096u64, inactivity_ms: DEFAULT_SESSION_INACTIVITY_MS }
+}
+
+pub fn SessionRegistry.with_limits(max_sessions: u64, inactivity_ms: u64) -> SessionRegistry {
+    SessionRegistry {
+        sessions: [],
+        max_sessions: if max_sessions == 0u64 { 4096u64 } else { max_sessions },
+        inactivity_ms: if inactivity_ms == 0u64 { DEFAULT_SESSION_INACTIVITY_MS } else { inactivity_ms },
+    }
+}
+
+priv fn session_hex_of(bytes: [u8]) -> str {
+    p2p_core.mc_hex_encode(bytes)
+}
+
+priv fn session_hash_token(token: str) -> str {
+    let raw = std.bytes.of_str(token)
+    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
+    p2p_core.mc_hex_encode(digest)
+}
+
+priv fn session_random_token() -> str needs { std.sys.Random } fails { SessionError } {
+    let raw = std.sys.Random.bytes(SESSION_TOKEN_BYTES) catch { std.os.Errno { .. } => fail .RandomUnavailable }
+    if raw.len() < SESSION_TOKEN_BYTES { fail .RandomUnavailable }
+    session_hex_of(raw.view_of())
+}
+
+pub fn SessionRegistry.issue(
+    mut reg: SessionRegistry,
+    peer_key_hex: str,
+    scopes: Vec<str>,
+    now_ns: u64,
+) -> ScopedSession needs { std.sys.Random } fails { SessionError } {
+    for sc in scopes {
+        if !scope_is_valid(sc) { fail .InvalidScope }
+    }
+    if reg.sessions.len() >= reg.max_sessions { fail .Full }
+    let token = session_random_token()?
+    let token_hash = session_hash_token(token.clone())
+    let session_id = "ses_${token_hash[0..16]}"
+    let session = ScopedSession {
+        session_id,
+        token,
+        token_hash,
+        peer_key_hex: peer_key_hex.clone(),
+        scopes: scopes.clone(),
+        created_at_ns: now_ns,
+        last_connected_at_ns: now_ns,
+        expires_at_ns: 0u64,
+        revoked: false,
+    }
+    reg.sessions.push(session.clone())
+    session
+}
+
+pub fn SessionRegistry.find_by_id(reg: SessionRegistry, session_id: str) -> Option<ScopedSession> {
+    for s in reg.sessions {
+        if s.session_id == session_id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// Validates a session token, enforcing revocation, absolute expiry and inactivity expiry,
+/// then refreshes `last_connected_at_ns`.
+pub fn SessionRegistry.validate(mut reg: SessionRegistry, token: str, now_ns: u64) -> ScopedSession fails { SessionError } {
+    if token.is_empty() { fail .InvalidToken }
+    let hash = session_hash_token(token.clone())
+    let idx: Option<u64> = .None
+    for i in 0u64..reg.sessions.len() {
+        if reg.sessions[i].token_hash == hash { idx = .Some(i); break }
+    }
+    let .Some(i) = idx else { fail .NotFound }
+    if reg.sessions[i].revoked { fail .Revoked }
+    if reg.sessions[i].expires_at_ns > 0u64 && now_ns >= reg.sessions[i].expires_at_ns { fail .Expired }
+    let idle_ns = reg.inactivity_ms.saturating_mul(1_000_000u64)
+    if idle_ns > 0u64 && reg.sessions[i].last_connected_at_ns > 0u64
+        && now_ns >= p2p_core.mc_sat_add(reg.sessions[i].last_connected_at_ns, idle_ns) {
+        fail .InactivityExpired
+    }
+    reg.sessions[i].last_connected_at_ns = now_ns
+    reg.sessions[i].clone()
+}
+
+/// Validates a session token and returns the stream principal for authorization.
+pub fn SessionRegistry.authenticate_stream(mut reg: SessionRegistry, token: str, peer_key_hex: str, now_ns: u64) -> StreamPrincipal fails { SessionError } {
+    let s = reg.validate(token, now_ns)?
+    if s.peer_key_hex != peer_key_hex { fail .Revoked }
+    StreamPrincipal { session_id: s.session_id, peer_key_hex: s.peer_key_hex, scopes: s.scopes }
+}
+
+pub fn SessionRegistry.revoke(mut reg: SessionRegistry, session_id: str) -> bool {
+    for i in 0u64..reg.sessions.len() {
+        if reg.sessions[i].session_id == session_id {
+            reg.sessions[i].revoked = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn SessionRegistry.revoke_by_peer(mut reg: SessionRegistry, peer_key_hex: str) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..reg.sessions.len() {
+        if !reg.sessions[i].revoked && reg.sessions[i].peer_key_hex == peer_key_hex {
+            reg.sessions[i].revoked = true
+            n += 1u64
+        }
+    }
+    n
+}
+
+pub fn SessionRegistry.count_active(reg: SessionRegistry, now_ns: u64) -> u64 {
+    let n: u64 = 0
+    for s in reg.sessions {
+        if s.revoked { continue }
+        if s.expires_at_ns > 0u64 && now_ns >= s.expires_at_ns { continue }
+        n += 1u64
+    }
+    n
+}
+
+/// First stream message on a `t3code/*` stream carrying the session credential.
+@derive(Eq, Show, std.Json)
+pub struct StreamAuthMessage {
+    @std.Json(rename: "_tag")
+    tag: str
+    version: u64
+    @std.Json(rename: "sessionToken")
+    session_token: str
+    protocol: str
+}
+
+/// Builds the JSON auth envelope sent as the first message of every `t3code/*` stream.
+pub fn build_stream_auth(session: ScopedSession, protocol: str) -> str {
+    let msg = StreamAuthMessage {
+        tag: STREAM_AUTH_TAG,
+        version: STREAM_AUTH_VERSION,
+        session_token: session.token.clone(),
+        protocol: protocol.clone(),
+    }
+    std.json.encode(msg)
+}
+
+pub fn build_stream_auth_token(token: str, protocol: str) -> str {
+    let msg = StreamAuthMessage {
+        tag: STREAM_AUTH_TAG,
+        version: STREAM_AUTH_VERSION,
+        session_token: token.clone(),
+        protocol: protocol.clone(),
+    }
+    std.json.encode(msg)
+}
+
+/// Parses a stream-auth envelope; rejects wrong tag/version/empty token/protocol mismatch.
+pub fn parse_stream_auth(text: str, expected_protocol: str) -> StreamAuthMessage fails { SessionError } {
+    let msg: StreamAuthMessage = std.json.decode<StreamAuthMessage>(text) catch { _ => fail .InvalidToken }
+    if msg.tag != STREAM_AUTH_TAG { fail .InvalidToken }
+    if msg.version != STREAM_AUTH_VERSION { fail .InvalidToken }
+    if msg.session_token.is_empty() { fail .InvalidToken }
+    if !expected_protocol.is_empty() && msg.protocol != expected_protocol { fail .InvalidToken }
+    msg
+}
+
+/// Looks like an auth envelope (first message classifier without full decode).
+pub fn is_stream_auth(text: str) -> bool {
+    text.contains(STREAM_AUTH_TAG)
+}

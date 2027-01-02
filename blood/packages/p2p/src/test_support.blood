@@ -1,0 +1,286 @@
+/// Shared in-memory relay + two-endpoint harness for p2p adapter tests. Drives the real
+/// `p2p_relay.SigServer` sans-IO signaling server and routes its outputs to two `p2p.endpoint.Endpoint`s.
+namespace p2p.testsupport
+
+pub struct Harness {
+    pub srv: p2p_relay.SigServer,
+    pub a: p2p.endpoint.Endpoint,
+    pub b: p2p.endpoint.Endpoint,
+    pub pid_a: Option<p2p_core.PeerId>,
+    pub pid_b: Option<p2p_core.PeerId>,
+    pub now_ns: u64
+}
+
+pub fn mem_sig_config() -> p2p_relay.SigConfig {
+    p2p_relay.SigConfig {
+        max_peers: 32u64,
+        max_queue_per_peer: 512u64,
+        rate_burst: 10_000u32,
+        rate_per_sec: 10_000u32,
+        auth_timeout_ms: 30_000u64,
+        idle_timeout_ms: 600_000u64,
+    }
+}
+
+pub fn harness_new(
+    move cfg_a: p2p.endpoint.EndpointConfig,
+    move cfg_b: p2p.endpoint.EndpointConfig,
+) -> Result<Harness, p2p.endpoint.EndpointError> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let a = p2p.endpoint.ep_bind(move cfg_a)?
+    let b = match p2p.endpoint.ep_bind(move cfg_b) {
+        .Ok(v) => v,
+        .Err(e) => {
+            p2p.endpoint.ep_close(move a, .None, 0u64)
+            return .Err(e)
+        },
+    }
+    let seed: [u8; 32] = [7u8; 32]
+    let h = Harness {
+        srv: p2p_relay.mr_sig_new(mem_sig_config(), seed),
+        a: move a,
+        b: move b,
+        pid_a: .None,
+        pid_b: .None,
+        now_ns: std.sys.Clock.now(),
+    }
+    .Ok(h)
+}
+
+pub fn harness_attach(mut h: Harness) -> Result<(), p2p.endpoint.EndpointError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let ra = p2p.endpoint.ep_relay_begin(mut h.a, now)
+    if ra is .None { return .Err(.Offline) }
+    let acc_a = p2p_relay.mr_sig_accept(mut h.srv, now)
+    let .Ok(pair_a) = acc_a else { return .Err(.Full) }
+    let (pid_a, outs_a) = pair_a
+    h.pid_a = .Some(pid_a)
+    let _ = deliver_outs(mut h, move outs_a, now)
+    let rb = p2p.endpoint.ep_relay_begin(mut h.b, now)
+    if rb is .None { return .Err(.Offline) }
+    let acc_b = p2p_relay.mr_sig_accept(mut h.srv, now)
+    let .Ok(pair_b) = acc_b else { return .Err(.Full) }
+    let (pid_b, outs_b) = pair_b
+    h.pid_b = .Some(pid_b)
+    let _ = deliver_outs(mut h, move outs_b, now)
+    let _ = harness_pump(mut h)
+    .Ok(())
+}
+
+priv fn deliver_outs(mut h: Harness, move outs: Vec<p2p_relay.SigOut>, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } {
+    let did = false
+    for out in move outs {
+        match move out {
+            .SendJson { peer, json, discardable } => {
+                let _ = discardable
+                if h.pid_a is .Some(pa) && pa == peer {
+                    p2p.endpoint.ep_relay_feed_text(mut h.a, json, now_ns)
+                    did = true
+                } else if h.pid_b is .Some(pb) && pb == peer {
+                    p2p.endpoint.ep_relay_feed_text(mut h.b, json, now_ns)
+                    did = true
+                }
+            },
+            .SendBinary { peer, data } => {
+                if h.pid_a is .Some(pa) && pa == peer {
+                    p2p.endpoint.ep_relay_feed_binary(mut h.a, data.view_of(), now_ns)
+                    did = true
+                } else if h.pid_b is .Some(pb) && pb == peer {
+                    p2p.endpoint.ep_relay_feed_binary(mut h.b, data.view_of(), now_ns)
+                    did = true
+                }
+            },
+            .Disconnect { peer, reason } => {
+                if h.pid_a is .Some(pa) && pa == peer {
+                    p2p.endpoint.ep_relay_feed_disconnect(mut h.a, reason, now_ns)
+                    did = true
+                } else if h.pid_b is .Some(pb) && pb == peer {
+                    p2p.endpoint.ep_relay_feed_disconnect(mut h.b, reason, now_ns)
+                    did = true
+                }
+            },
+            .ClusterSend { .. } => (),
+        }
+    }
+    did
+}
+
+/// Drains queued endpoint relay frames through the in-memory SigServer and back to peers.
+pub fn harness_pump(mut h: Harness) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } {
+    let did = false
+    let guard = 0u64
+    while guard < 512u64 {
+        let progressed = false
+        let now = std.sys.Clock.now()
+        let txs_a = p2p.endpoint.ep_relay_drain_tx(mut h.a)
+        for tx in move txs_a {
+            match move tx {
+                .Text { text } => if h.pid_a is .Some(pid) {
+                    let outs = p2p_relay.mr_sig_on_text(mut h.srv, pid, text, now)
+                    if deliver_outs(mut h, move outs, now) { progressed = true }
+                },
+                .Binary { data } => if h.pid_a is .Some(pid) {
+                    let outs = p2p_relay.mr_sig_on_binary(mut h.srv, pid, data.view_of(), now)
+                    if deliver_outs(mut h, move outs, now) { progressed = true }
+                },
+            }
+        }
+        let txs_b = p2p.endpoint.ep_relay_drain_tx(mut h.b)
+        for tx in move txs_b {
+            match move tx {
+                .Text { text } => if h.pid_b is .Some(pid) {
+                    let outs = p2p_relay.mr_sig_on_text(mut h.srv, pid, text, now)
+                    if deliver_outs(mut h, move outs, now) { progressed = true }
+                },
+                .Binary { data } => if h.pid_b is .Some(pid) {
+                    let outs = p2p_relay.mr_sig_on_binary(mut h.srv, pid, data.view_of(), now)
+                    if deliver_outs(mut h, move outs, now) { progressed = true }
+                },
+            }
+        }
+        if !progressed { break }
+        did = true
+        guard += 1u64
+    }
+    did
+}
+
+/// Steps both endpoints and pumps the relay until `done` is true or the deadline passes.
+pub fn harness_run_until(mut h: Harness, timeout_ms: u64, mode: str, target_conn: p2p_core.ConnId, want_mode: p2p_core.PathMode) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        let _ = harness_pump(mut h)
+        let _ = p2p.endpoint.ep_step(mut h.a, 2u64)
+        let _ = p2p.endpoint.ep_step(mut h.b, 2u64)
+        let _ = harness_pump(mut h)
+        if mode == "connect" {
+            if p2p.endpoint.ep_conn_is_connected(h.a, target_conn) && p2p.endpoint.ep_conn_is_connected(h.b, target_conn) { return true }
+            if p2p.endpoint.ep_conn_is_closed(h.a, target_conn) || p2p.endpoint.ep_conn_is_closed(h.b, target_conn) { return false }
+        } else if mode == "direct" {
+            if p2p.endpoint.ep_conn_is_connected(h.a, target_conn) {
+                match p2p.endpoint.ep_conn_describe(h.a, target_conn) {
+                    .Some(info) => if info.mode == want_mode && p2p.endpoint.ep_conn_is_connected(h.b, target_conn) { return true },
+                    .None => (),
+                }
+            }
+            if p2p.endpoint.ep_conn_is_closed(h.a, target_conn) || p2p.endpoint.ep_conn_is_closed(h.b, target_conn) { return false }
+        }
+        if std.sys.Clock.now() >= deadline { return false }
+    }
+}
+
+pub fn harness_close(move h: Harness) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let now = std.sys.Clock.now()
+    let Harness { a, b, .. } = move h
+    p2p.endpoint.ep_close(move a, .None, now)
+    p2p.endpoint.ep_close(move b, .None, now)
+}
+
+pub fn test_secret_key(fill: u8) -> [u8; 32] {
+    let k: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { k[i] = fill.wrapping_add(i.to_u8()) }
+    k
+}
+
+pub fn base_config(secret_key: [u8; 32]) -> p2p.endpoint.EndpointConfig {
+    p2p.endpoint.EndpointConfig {
+        secret_key,
+        relay_urls: ["ws://mem/ws".clone()],
+        live_relay: false,
+        udp: true,
+        stun_addr: "",
+        idle_timeout_ms: 60_000u64,
+        drain_timeout_ms: 5_000u64,
+        keepalive_ms: 15_000u64,
+        min_backoff_ms: 100u64,
+        max_backoff_ms: 1_000u64,
+        reconnect: true,
+    }
+}
+
+/// Drains endpoint events looking for a Frame on `stream_id`, returning its bytes.
+pub fn wait_frame(mut h: Harness, which: u64, conn: p2p_core.ConnId, stream_id: u16, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        let _ = harness_pump(mut h)
+        let _ = p2p.endpoint.ep_step(mut h.a, 2u64)
+        let _ = p2p.endpoint.ep_step(mut h.b, 2u64)
+        let _ = harness_pump(mut h)
+        let guard = 0u64
+        while guard < 64u64 {
+            let ev = if which == 0u64 { p2p.endpoint.ep_poll_event(mut h.a) } else { p2p.endpoint.ep_poll_event(mut h.b) }
+            let .Some(e) = ev else { break }
+            match move e {
+                .Frame { conn: c, stream_id: sid, bytes } => {
+                    if c == conn && sid == stream_id { return .Some(bytes) }
+                },
+                _ => (),
+            }
+        }
+        if std.sys.Clock.now() >= deadline { return .None }
+    }
+}
+
+/// Drains endpoint events on one side, accumulating Frame bytes for conn/stream until expected_len.
+pub fn collect_bytes(mut h: Harness, which: u64, conn: p2p_core.ConnId, stream_id: u16, expected_len: u64, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), timeout_ms.saturating_mul(1_000_000u64))
+    let acc = std.bytes.Bytes.with_capacity(expected_len + 64u64)
+    loop {
+        let _ = harness_pump(mut h)
+        let _ = p2p.endpoint.ep_step(mut h.a, 2u64)
+        let _ = p2p.endpoint.ep_step(mut h.b, 2u64)
+        let _ = harness_pump(mut h)
+        let guard = 0u64
+        while guard < 64u64 {
+            let ev = if which == 0u64 { p2p.endpoint.ep_poll_event(mut h.a) } else { p2p.endpoint.ep_poll_event(mut h.b) }
+            let .Some(e) = ev else { break }
+            match move e {
+                .Frame { conn: c, stream_id: sid, bytes } => {
+                    if c == conn && sid == stream_id { acc.push_bytes(bytes.view_of()) }
+                },
+                .Closed { conn: c, .. } => if c == conn { return .None },
+                _ => (),
+            }
+        }
+        if acc.len() >= expected_len { return .Some(acc.into_vec()) }
+        if std.sys.Clock.now() >= deadline { return .None }
+    }
+}
+
+/// Sends all bytes on a stream, chunked to stay under the relay payload cap, retrying on backpressure.
+pub fn send_all(mut h: Harness, which: u64, conn: p2p_core.ConnId, stream_id: u16, data: [u8], timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), timeout_ms.saturating_mul(1_000_000u64))
+    let chunk: u64 = 16_000u64
+    let off = 0u64
+    let total = data.len()
+    if total == 0u64 {
+        let now = std.sys.Clock.now()
+        let res = if which == 0u64 { p2p.endpoint.ep_stream_send(mut h.a, conn, stream_id, [], now) } else { p2p.endpoint.ep_stream_send(mut h.b, conn, stream_id, [], now) }
+        return res is .Ok(_)
+    }
+    while off < total {
+        let n = std.num.min(chunk, total - off)
+        let part: Vec<u8> = []
+        part.push_bytes(data[off..off + n])
+        let now = std.sys.Clock.now()
+        let res = if which == 0u64 { p2p.endpoint.ep_stream_send(mut h.a, conn, stream_id, part.view_of(), now) } else { p2p.endpoint.ep_stream_send(mut h.b, conn, stream_id, part.view_of(), now) }
+        match res {
+            .Ok(status) => {
+                if status is .Sent { off += n } else { let _ = harness_pump(mut h); let _ = p2p.endpoint.ep_step(mut h.a, 2u64); let _ = p2p.endpoint.ep_step(mut h.b, 2u64) }
+            },
+            .Err(_) => return false,
+        }
+        if std.sys.Clock.now() >= deadline { return false }
+    }
+    true
+}
+
+pub fn write_bench_line(text: str) needs { std.sys.Fs } {
+    let path = "/tmp/t3code-p2p-bench.txt"
+    let exists = std.sys.Fs.exists(path.clone()) catch { _ => false }
+    let prev = if exists { std.sys.Fs.read_text(path.clone()) catch { _ => "" } } else { "" }
+    let b = std.text.Builder.with_capacity(prev.len() + text.len() + 2u64)
+    b.push_str(prev)
+    b.push_str(text)
+    b.push_byte(10u8)
+    std.sys.write_text(path, b.to_str()) catch { _ => () }
+}

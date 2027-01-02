@@ -1,0 +1,788 @@
+/// End-to-end loopback integration tests for the p2p adapter: relay-only path, direct upgrade,
+/// relay pair rendezvous, pair-token redemption over a p2p stream, and the authenticated WS/HTTP
+/// stream bridge.
+namespace p2p.integration
+
+priv fn it_bench(label: str, bytes: u64, elapsed_ns: u64) needs { std.sys.Fs } {
+    let b = std.text.Builder.with_capacity(128u64)
+    b.push_str("bench ")
+    b.push_str(label)
+    b.push_byte(32u8)
+    b.push_u64(bytes)
+    b.push_str(" bytes in ")
+    b.push_u64(elapsed_ns)
+    b.push_str(" ns")
+    p2p.testsupport.write_bench_line(b.to_str())
+}
+
+test "relay-only path carries stream frames with udp disabled" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let ka = p2p.testsupport.test_secret_key(31u8)
+        let kb = p2p.testsupport.test_secret_key(32u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        cfg_a.udp = false
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.udp = false
+        let h = p2p.testsupport.harness_new(cfg_a, cfg_b)?
+        let attached = p2p.testsupport.harness_attach(mut h)
+        let ok = match attached {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_pub = p2p.endpoint.ep_public_key(h.a)
+        let client_pub = p2p.endpoint.ep_public_key(h.b)
+        let now = std.sys.Clock.now()
+        let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_WS.clone(), timeout_ms: 10_000u64, idle_timeout_ms: 60_000u64 }
+        let dialed = p2p.endpoint.ep_dial_start(mut h.b, host_pub, opts, now)
+        let ch = match dialed {
+            .Ok(c) => c,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let connected = p2p.testsupport.harness_run_until(mut h, 8_000u64, "connect", ch.id, p2p_core.PathMode.None)
+        if !connected {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let mode_ok = match p2p.endpoint.ep_conn_describe(h.b, ch.id) {
+            .Some(info) => info.mode is .Relay,
+            .None => false,
+        }
+        assert mode_ok
+        let host_conn = match p2p.endpoint.ep_find_conn(h.a, client_pub) {
+            .Some(c) => c,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let sid = match p2p.endpoint.ep_open_stream(mut h.b, ch.id, std.sys.Clock.now()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let size: u64 = 64_000u64
+        let payload = std.bytes.Bytes.with_capacity(size)
+        for i in 0u64..size { payload.push_byte((i % 251u64).to_u8()) }
+        let t0 = std.sys.Clock.now()
+        let sent = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, payload.view_of(), 8_000u64)
+        assert sent
+        let got = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, size, 8_000u64)
+        let t1 = std.sys.Clock.now()
+        match got {
+            .Some(bytes) => {
+                assert bytes.len() == size
+                assert bytes == payload.into_vec()
+            },
+            .None => assert false,
+        }
+        it_bench("relay-only", size, p2p_core.mc_sat_sub(t1, t0))
+        p2p.testsupport.harness_close(move h)
+    }
+    }
+}
+
+test "direct path upgrades from relay and carries bulk stream frames" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let ka = p2p.testsupport.test_secret_key(41u8)
+        let kb = p2p.testsupport.test_secret_key(42u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        let cfg_b = p2p.testsupport.base_config(kb)
+        let h = p2p.testsupport.harness_new(cfg_a, cfg_b)?
+        let attached = p2p.testsupport.harness_attach(mut h)
+        let ok = match attached {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_pub = p2p.endpoint.ep_public_key(h.a)
+        let client_pub = p2p.endpoint.ep_public_key(h.b)
+        let now = std.sys.Clock.now()
+        let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_WS.clone(), timeout_ms: 10_000u64, idle_timeout_ms: 60_000u64 }
+        let dialed = p2p.endpoint.ep_dial_start(mut h.b, host_pub, opts, now)
+        let ch = match dialed {
+            .Ok(c) => c,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let connected = p2p.testsupport.harness_run_until(mut h, 8_000u64, "connect", ch.id, p2p_core.PathMode.None)
+        if !connected {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let direct = p2p.testsupport.harness_run_until(mut h, 8_000u64, "direct", ch.id, p2p_core.PathMode.DirectLan)
+        if !direct {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_conn = match p2p.endpoint.ep_find_conn(h.a, client_pub) {
+            .Some(c) => c,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let sid = match p2p.endpoint.ep_open_stream(mut h.b, ch.id, std.sys.Clock.now()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let size: u64 = 262_144u64
+        let payload = std.bytes.Bytes.with_capacity(size)
+        for i in 0u64..size { payload.push_byte(((i * 7u64 + 3u64) % 251u64).to_u8()) }
+        let t0 = std.sys.Clock.now()
+        let sent = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, payload.view_of(), 15_000u64)
+        assert sent
+        let got = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, size, 15_000u64)
+        let t1 = std.sys.Clock.now()
+        match got {
+            .Some(bytes) => {
+                assert bytes.len() == size
+                assert bytes == payload.into_vec()
+            },
+            .None => assert false,
+        }
+        it_bench("direct", size, p2p_core.mc_sat_sub(t1, t0))
+        p2p.testsupport.harness_close(move h)
+    }
+    }
+}
+
+test "relay pair rendezvous publishes and looks up the host key" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let ka = p2p.testsupport.test_secret_key(51u8)
+        let kb = p2p.testsupport.test_secret_key(52u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        cfg_a.udp = false
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.udp = false
+        let h = p2p.testsupport.harness_new(cfg_a, cfg_b)?
+        let attached = p2p.testsupport.harness_attach(mut h)
+        let ok = match attached {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let lookup_seed: [u8; 32] = [0x44u8; 32]
+        let ticket = match p2p.endpoint.ep_pair_publish_start(mut h.a, lookup_seed, 1u64, p2p.relay.PairStatus.Open, 60u64) {
+            .Ok(t) => t,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), 5_000_000_000u64)
+        let published = false
+        loop {
+            let _ = p2p.testsupport.harness_pump(mut h)
+            let res = p2p.endpoint.ep_pair_take_result(mut h.a, ticket)
+            match res {
+                .Some(outcome) => {
+                    assert outcome.settled
+                    match outcome.published {
+                        .Some(rec) => {
+                            assert rec.seq == 1u64
+                            assert rec.status is .Open
+                            published = true
+                        },
+                        .None => (),
+                    }
+                    break
+                },
+                .None => (),
+            }
+            if std.sys.Clock.now() >= deadline { break }
+            let _ = p2p.endpoint.ep_step(mut h.a, 2u64)
+            let _ = p2p.endpoint.ep_step(mut h.b, 2u64)
+        }
+        assert published
+        let lticket = match p2p.endpoint.ep_pair_lookup_start(mut h.b, ticket.lookup_pub) {
+            .Ok(t) => t,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let found = false
+        let deadline2 = p2p_core.mc_sat_add(std.sys.Clock.now(), 5_000_000_000u64)
+        loop {
+            let _ = p2p.testsupport.harness_pump(mut h)
+            let res = p2p.endpoint.ep_pair_take_result(mut h.b, lticket)
+            match res {
+                .Some(outcome) => {
+                    match outcome.found {
+                        .Some(rec) => {
+                            assert rec.peer_key == p2p.endpoint.ep_public_key(h.a)
+                            assert rec.status is .Open
+                            assert p2p.relay.verify_pair_found(rec)
+                            found = true
+                        },
+                        .None => assert outcome.err_code == "not_found",
+                    }
+                    break
+                },
+                .None => (),
+            }
+            if std.sys.Clock.now() >= deadline2 { break }
+            let _ = p2p.endpoint.ep_step(mut h.a, 2u64)
+            let _ = p2p.endpoint.ep_step(mut h.b, 2u64)
+        }
+        assert found
+        p2p.testsupport.harness_close(move h)
+    }
+    }
+}
+
+test "pair-token redemption completes over a p2p stream" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.LiteralLookup,
+    } {
+        let ka = p2p.testsupport.test_secret_key(61u8)
+        let kb = p2p.testsupport.test_secret_key(62u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        cfg_a.udp = false
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.udp = false
+        let h = p2p.testsupport.harness_new(cfg_a, cfg_b)?
+        let attached = p2p.testsupport.harness_attach(mut h)
+        let ok = match attached {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_pub = p2p.endpoint.ep_public_key(h.a)
+        let client_pub = p2p.endpoint.ep_public_key(h.b)
+        let relays: Vec<str> = ["ws://mem/ws".clone()]
+        let host = p2p.pairing.pair_host_new(ka, "dev-7", "host-seven", relays, 4u64)
+        let now = std.sys.Clock.now()
+        let issued = p2p.pairing.pair_host_issue_fresh(mut host, 60_000_000_000u64, now) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        let (token, id, keys) = issued
+        let _ = id
+        let _ = keys
+        let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_PAIR.clone(), timeout_ms: 10_000u64, idle_timeout_ms: 60_000u64 }
+        let dialed = p2p.endpoint.ep_dial_start(mut h.b, host_pub, opts, now)
+        let ch = match dialed {
+            .Ok(c) => c,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let connected = p2p.testsupport.harness_run_until(mut h, 8_000u64, "connect", ch.id, p2p_core.PathMode.None)
+        if !connected {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_conn = match p2p.endpoint.ep_find_conn(h.a, client_pub) {
+            .Some(c) => c,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let sid = match p2p.endpoint.ep_open_stream(mut h.b, ch.id, std.sys.Clock.now()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let joiner_seed = p2p.testsupport.test_secret_key(63u8)
+        let r64 = p2p.pairing.pair_rand64() catch { _ => [0u8; 64] }
+        let started = p2p.pairing.pair_joiner_start(token, joiner_seed, "client", "laptop", "macos", r64) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        let (joiner, req_frame) = started
+        let cstream = p2p.pairing.PairStream.new()
+        let queued = p2p.pairing.PairStream.send_frame(mut cstream, req_frame.view_of())
+        let _ = queued
+        let msg_opt = p2p.pairing.PairStream.pop_message(mut cstream)
+        let .Some(msg) = msg_opt else {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let sent = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, msg.view_of(), 8_000u64)
+        assert sent
+        let got_req = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, req_frame.len() + 4u64, 8_000u64)
+        let req_bytes = match got_req {
+            .Some(b) => b,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let hstream = p2p.pairing.PairStream.new()
+        let frames = p2p.pairing.PairStream.feed(mut hstream, req_bytes.view_of()) catch { _ => [] }
+        assert frames.len() == 1u64
+        let hr = p2p.pairing.pair_rand64() catch { _ => [0u8; 64] }
+        let accepted = p2p.pairing.pair_host_accept(mut host, frames[0].view_of(), hr, std.sys.Clock.now()) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        let (req, resp_frame) = accepted
+        assert req.role == "client"
+        let hq = p2p.pairing.PairStream.send_frame(mut hstream, resp_frame.view_of())
+        let _ = hq
+        let hmsg_opt = p2p.pairing.PairStream.pop_message(mut hstream)
+        let .Some(hmsg) = hmsg_opt else {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let sent2 = p2p.testsupport.send_all(mut h, 0u64, host_conn, sid, hmsg.view_of(), 8_000u64)
+        assert sent2
+        let got_resp = p2p.testsupport.collect_bytes(mut h, 1u64, ch.id, sid, resp_frame.len() + 4u64, 8_000u64)
+        let resp_bytes = match got_resp {
+            .Some(b) => b,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let cstream2 = p2p.pairing.PairStream.new()
+        let cframes = p2p.pairing.PairStream.feed(mut cstream2, resp_bytes.view_of()) catch { _ => [] }
+        assert cframes.len() == 1u64
+        let finished = p2p.pairing.pair_joiner_finish(mut joiner, cframes[0].view_of()) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        assert finished.device_id == "dev-7"
+        assert finished.server_name == "host-seven"
+        assert finished.server_pub == host_pub
+        p2p.pairing.pair_host_wipe(mut host)
+        p2p.testsupport.harness_close(move h)
+    }
+    }
+}
+
+test "WS bridge authenticates stream auth first frame then carries RPC frames" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.LiteralLookup,
+    } {
+        let ka = p2p.testsupport.test_secret_key(71u8)
+        let kb = p2p.testsupport.test_secret_key(72u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        cfg_a.udp = false
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.udp = false
+        let h = p2p.testsupport.harness_new(cfg_a, cfg_b)?
+        let attached = p2p.testsupport.harness_attach(mut h)
+        let ok = match attached {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_pub = p2p.endpoint.ep_public_key(h.a)
+        let client_pub = p2p.endpoint.ep_public_key(h.b)
+        let client_hex = p2p_core.mc_hex_encode(client_pub)
+        let reg = p2p.session.SessionRegistry.new()
+        let now = std.sys.Clock.now()
+        let sess = p2p.session.SessionRegistry.issue(mut reg, client_hex, p2p.session.pairing_session_scopes(), now) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_WS.clone(), timeout_ms: 10_000u64, idle_timeout_ms: 60_000u64 }
+        let dialed = p2p.endpoint.ep_dial_start(mut h.b, host_pub, opts, now)
+        let ch = match dialed {
+            .Ok(c) => c,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let connected = p2p.testsupport.harness_run_until(mut h, 8_000u64, "connect", ch.id, p2p_core.PathMode.None)
+        if !connected {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_conn = match p2p.endpoint.ep_find_conn(h.a, client_pub) {
+            .Some(c) => c,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let sid = match p2p.endpoint.ep_open_stream(mut h.b, ch.id, std.sys.Clock.now()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let client_codec = p2p.bridge.StreamCodec.client(p2p.streams.PROTOCOL_WS, sess.token.clone(), 1_000_000u64)
+        let auth_msg = p2p.bridge.StreamCodec.pop_message(mut client_codec)
+        let .Some(auth_bytes) = auth_msg else {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let sent_auth = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, auth_bytes.view_of(), 8_000u64)
+        assert sent_auth
+        let got_auth = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, auth_bytes.len(), 8_000u64)
+        let auth_in = match got_auth {
+            .Some(b) => b,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let server_codec = p2p.bridge.StreamCodec.server(p2p.streams.PROTOCOL_WS, 1_000_000u64)
+        let evs = p2p.bridge.StreamCodec.feed(mut server_codec, mut reg, auth_in.view_of(), client_hex, now + 1_000u64) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        assert evs.len() == 1u64
+        assert p2p.bridge.StreamCodec.is_authed(server_codec)
+        let req_text = "{\"_tag\":\"Ping\"}"
+        let st = p2p.bridge.StreamCodec.send_text(mut client_codec, req_text)
+        let _ = st
+        let req_msg = p2p.bridge.StreamCodec.pop_message(mut client_codec)
+        let .Some(req_bytes) = req_msg else {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let sent_req = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, req_bytes.view_of(), 8_000u64)
+        assert sent_req
+        let got_req = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, req_bytes.len(), 8_000u64)
+        let req_in = match got_req {
+            .Some(b) => b,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let evs2 = p2p.bridge.StreamCodec.feed(mut server_codec, mut reg, req_in.view_of(), client_hex, now + 2_000u64) catch { _ => [] }
+        assert evs2.len() == 1u64
+        match evs2[0] {
+            .Text { text } => assert text == req_text,
+            _ => assert false,
+        }
+        let reply = "{\"_tag\":\"Pong\"}"
+        let st2 = p2p.bridge.StreamCodec.send_text(mut server_codec, reply)
+        let _ = st2
+        let reply_msg = p2p.bridge.StreamCodec.pop_message(mut server_codec)
+        let .Some(reply_bytes) = reply_msg else {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let sent_reply = p2p.testsupport.send_all(mut h, 0u64, host_conn, sid, reply_bytes.view_of(), 8_000u64)
+        assert sent_reply
+        let got_reply = p2p.testsupport.collect_bytes(mut h, 1u64, ch.id, sid, reply_bytes.len(), 8_000u64)
+        let reply_in = match got_reply {
+            .Some(b) => b,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let creg = p2p.session.SessionRegistry.new()
+        let evs3 = p2p.bridge.StreamCodec.feed(mut client_codec, mut creg, reply_in.view_of(), client_hex, now + 3_000u64) catch { _ => [] }
+        assert evs3.len() == 1u64
+        match evs3[0] {
+            .Text { text } => assert text == reply,
+            _ => assert false,
+        }
+        p2p.testsupport.harness_close(move h)
+    }
+    }
+}
+
+test "HTTP stream bridge authenticates and carries request and response over p2p" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        http.LiteralLookup,
+    } {
+        let ka = p2p.testsupport.test_secret_key(73u8)
+        let kb = p2p.testsupport.test_secret_key(74u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        cfg_a.udp = false
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.udp = false
+        let h = p2p.testsupport.harness_new(cfg_a, cfg_b)?
+        let attached = p2p.testsupport.harness_attach(mut h)
+        let ok = match attached {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if !ok {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_pub = p2p.endpoint.ep_public_key(h.a)
+        let client_pub = p2p.endpoint.ep_public_key(h.b)
+        let client_hex = p2p_core.mc_hex_encode(client_pub)
+        let reg = p2p.session.SessionRegistry.new()
+        let now = std.sys.Clock.now()
+        let sess = p2p.session.SessionRegistry.issue(mut reg, client_hex, p2p.session.pairing_session_scopes(), now) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_HTTP.clone(), timeout_ms: 10_000u64, idle_timeout_ms: 60_000u64 }
+        let dialed = p2p.endpoint.ep_dial_start(mut h.b, host_pub, opts, now)
+        let ch = match dialed {
+            .Ok(c) => c,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let connected = p2p.testsupport.harness_run_until(mut h, 8_000u64, "connect", ch.id, p2p_core.PathMode.None)
+        if !connected {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let host_conn = match p2p.endpoint.ep_find_conn(h.a, client_pub) {
+            .Some(c) => c,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let sid = match p2p.endpoint.ep_open_stream(mut h.b, ch.id, std.sys.Clock.now()) {
+            .Ok(s) => s,
+            .Err(_) => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let client_codec = p2p.bridge.StreamCodec.client(p2p.streams.PROTOCOL_HTTP, sess.token.clone(), 1_000_000u64)
+        let auth_msg = p2p.bridge.StreamCodec.pop_message(mut client_codec)
+        let .Some(auth_bytes) = auth_msg else {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        }
+        let sent_auth = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, auth_bytes.view_of(), 8_000u64)
+        assert sent_auth
+        let got_auth = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, auth_bytes.len(), 8_000u64)
+        let auth_in = match got_auth {
+            .Some(b) => b,
+            .None => {
+                p2p.testsupport.harness_close(move h)
+                assert false
+                return
+            },
+        }
+        let server_codec = p2p.bridge.StreamCodec.server(p2p.streams.PROTOCOL_HTTP, 1_000_000u64)
+        let evs = p2p.bridge.StreamCodec.feed(mut server_codec, mut reg, auth_in.view_of(), client_hex, now + 1_000u64) catch { _ => {
+            p2p.testsupport.harness_close(move h)
+            assert false
+            return
+        } }
+        assert evs.len() == 1u64
+        assert p2p.bridge.StreamCodec.is_authed(server_codec)
+        let req_body = std.bytes.of_str("hello")
+        let raw_req = p2p.bridge.build_http_request("POST", "/rpc", ["Host: t3code.local".clone(), "X-Test: 1".clone()], req_body.view_of())
+        let req_frames = p2p.bridge.split_http_frames(raw_req.view_of())
+        let req_parser = p2p.bridge.HttpStream.new(false)
+        let req_ok = false
+        for frame in req_frames {
+            let _ = p2p.bridge.StreamCodec.send_binary(mut client_codec, frame.view_of())
+            let msg_opt = p2p.bridge.StreamCodec.pop_message(mut client_codec)
+            let .Some(wire) = msg_opt else { continue }
+            let sent_f = p2p.testsupport.send_all(mut h, 1u64, ch.id, sid, wire.view_of(), 8_000u64)
+            if !sent_f { continue }
+            let got_f = p2p.testsupport.collect_bytes(mut h, 0u64, host_conn, sid, wire.len(), 8_000u64)
+            let .Some(in_bytes) = got_f else { continue }
+            let sevs = p2p.bridge.StreamCodec.feed(mut server_codec, mut reg, in_bytes.view_of(), client_hex, now + 2_000u64) catch { _ => [] }
+            for sev in move sevs {
+                match move sev {
+                    .Binary { bytes } => {
+                        let parsed = p2p.bridge.HttpStream.feed(mut req_parser, bytes.view_of()) catch { _ => [] }
+                        for pm in move parsed {
+                            match move pm {
+                                .Request { method, path, headers, body } => {
+                                    assert method == "POST"
+                                    assert path == "/rpc"
+                                    let hv = p2p.bridge.http_header_get(headers.view_of(), "x-test")
+                                    match hv {
+                                        .Some(v) => assert v == "1",
+                                        .None => assert false,
+                                    }
+                                    let bt = std.text.from_utf8_slice(body.view_of()) catch { _ => "" }
+                                    assert bt == "hello"
+                                    req_ok = true
+                                },
+                                _ => assert false,
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        assert req_ok
+        let resp_body = std.bytes.of_str("{\"ok\":true}")
+        let raw_resp = p2p.bridge.build_http_response(200u16, "OK", ["Content-Type: application/json".clone()], resp_body.view_of())
+        let resp_frames = p2p.bridge.split_http_frames(raw_resp.view_of())
+        let resp_parser = p2p.bridge.HttpStream.new(true)
+        let resp_ok = false
+        let creg = p2p.session.SessionRegistry.new()
+        for frame in resp_frames {
+            let _ = p2p.bridge.StreamCodec.send_binary(mut server_codec, frame.view_of())
+            let msg_opt = p2p.bridge.StreamCodec.pop_message(mut server_codec)
+            let .Some(wire) = msg_opt else { continue }
+            let sent_f = p2p.testsupport.send_all(mut h, 0u64, host_conn, sid, wire.view_of(), 8_000u64)
+            if !sent_f { continue }
+            let got_f = p2p.testsupport.collect_bytes(mut h, 1u64, ch.id, sid, wire.len(), 8_000u64)
+            let .Some(in_bytes) = got_f else { continue }
+            let cevs = p2p.bridge.StreamCodec.feed(mut client_codec, mut creg, in_bytes.view_of(), client_hex, now + 3_000u64) catch { _ => [] }
+            for cev in move cevs {
+                match move cev {
+                    .Binary { bytes } => {
+                        let parsed = p2p.bridge.HttpStream.feed(mut resp_parser, bytes.view_of()) catch { _ => [] }
+                        for pm in move parsed {
+                            match move pm {
+                                .Response { status, reason, headers, body } => {
+                                    assert status == 200u16
+                                    assert reason == "OK"
+                                    let ct = p2p.bridge.http_header_get(headers.view_of(), "content-type")
+                                    match ct {
+                                        .Some(v) => assert v == "application/json",
+                                        .None => assert false,
+                                    }
+                                    let bt = std.text.from_utf8_slice(body.view_of()) catch { _ => "" }
+                                    assert bt == "{\"ok\":true}"
+                                    resp_ok = true
+                                },
+                                _ => assert false,
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+        assert resp_ok
+        p2p.testsupport.harness_close(move h)
+    }
+    }
+}

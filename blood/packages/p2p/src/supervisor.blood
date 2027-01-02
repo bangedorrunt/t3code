@@ -1,0 +1,262 @@
+/// Client-side peer connection supervisor for the t3code P2P adapter: dial scheduling,
+/// exponential backoff with jitter, reconnect on retryable closes, direct-upgrade tracking, and
+/// failover to the relay-only path when a direct path is lost.
+namespace p2p.supervisor
+
+pub const DEFAULT_BASE_DELAY_MS: u64 = 1_000u64
+pub const DEFAULT_MAX_DELAY_MS: u64 = 30_000u64
+pub const DEFAULT_BACKOFF_RESET_MS: u64 = 30_000u64
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000u64
+pub const FIRST_LOSS_DELAY_MS: u64 = 250u64
+
+@derive(Copy, Eq, Show)
+pub enum PeerPhase {
+    Idle
+    Connecting
+    Connected
+    Direct
+    Backoff
+    Stopped
+}
+
+@derive(Copy, Eq, Show)
+pub enum SupervisorAction {
+    None
+    Dial
+}
+
+@derive(Copy, Eq, Show)
+pub enum SupervisorError {
+    BadConfig
+}
+
+pub struct SupervisorConfig {
+    pub protocol: str
+    pub base_delay_ms: u64
+    pub max_delay_ms: u64
+    pub reset_after_ms: u64
+    pub connect_timeout_ms: u64
+    pub max_attempts: u64
+}
+
+pub fn SupervisorConfig.default(protocol: str) -> SupervisorConfig {
+    SupervisorConfig {
+        protocol: protocol.clone(),
+        base_delay_ms: DEFAULT_BASE_DELAY_MS,
+        max_delay_ms: DEFAULT_MAX_DELAY_MS,
+        reset_after_ms: DEFAULT_BACKOFF_RESET_MS,
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        max_attempts: 0u64,
+    }
+}
+
+pub fn SupervisorConfig.validate(cfg: SupervisorConfig) -> Result<(), SupervisorError> {
+    if cfg.base_delay_ms == 0u64 || cfg.max_delay_ms < cfg.base_delay_ms { return .Err(.BadConfig) }
+    if cfg.protocol.is_empty() { return .Err(.BadConfig) }
+    .Ok(())
+}
+
+/// Backoff ceiling `min(max_delay, base_delay * 2^(ladder+1))` and jittered delay in `[half, full]`.
+pub fn backoff_delay_ms(cfg: SupervisorConfig, ladder: u64, rand01: u64) -> u64 {
+    let ceiling: u64 = cfg.base_delay_ms
+    let step = 0u64
+    let target = ladder + 1u64
+    while step < target && ceiling < cfg.max_delay_ms {
+        if ceiling > cfg.max_delay_ms / 2u64 {
+            ceiling = cfg.max_delay_ms
+            break
+        }
+        ceiling *= 2u64
+        step += 1u64
+    }
+    if ceiling > cfg.max_delay_ms { ceiling = cfg.max_delay_ms }
+    let r = if rand01 > 999_999u64 { 999_999u64 } else { rand01 }
+    let half = ceiling / 2u64
+    let span = ceiling - half
+    half + ((span * r + 500_000u64) / 1_000_000u64)
+}
+
+pub fn first_loss_delay_ms(rand01: u64) -> u64 {
+    let r = if rand01 > 999_999u64 { 999_999u64 } else { rand01 }
+    let half = FIRST_LOSS_DELAY_MS / 2u64
+    let span = FIRST_LOSS_DELAY_MS - half
+    half + ((span * r + 500_000u64) / 1_000_000u64)
+}
+
+pub struct PeerSupervisor {
+    pub config: SupervisorConfig
+    pub peer_key: [u8; 32]
+    pub phase: PeerPhase
+    pub conn: Option<p2p_core.ConnId>
+    pub attempts: u64
+    pub failures: u64
+    pub ladder: u64
+    pub next_retry_ns: u64
+    pub attempt_started_ns: u64
+    pub connected_since_ns: u64
+    pub last_mode: p2p_core.PathMode
+    pub last_close: Option<p2p_conn.CloseReason>
+    rng: p2p_core.McPrng
+}
+
+pub fn PeerSupervisor.new(cfg: SupervisorConfig, peer_key: [u8; 32], rng_seed: [u8; 32]) -> PeerSupervisor {
+    PeerSupervisor {
+        config: cfg.clone(),
+        peer_key,
+        phase: .Idle,
+        conn: .None,
+        attempts: 0u64,
+        failures: 0u64,
+        ladder: 0u64,
+        next_retry_ns: 0u64,
+        attempt_started_ns: 0u64,
+        connected_since_ns: 0u64,
+        last_mode: p2p_core.PathMode.None,
+        last_close: .None,
+        rng: p2p_core.mc_prng(rng_seed),
+    }
+}
+
+pub fn PeerSupervisor.phase(s: PeerSupervisor) -> PeerPhase { s.phase }
+pub fn PeerSupervisor.conn_id(s: PeerSupervisor) -> Option<p2p_core.ConnId> { s.conn }
+pub fn PeerSupervisor.is_connected(s: PeerSupervisor) -> bool {
+    s.phase is .Connected || s.phase is .Direct
+}
+pub fn PeerSupervisor.is_direct(s: PeerSupervisor) -> bool { s.phase is .Direct }
+pub fn PeerSupervisor.is_stopped(s: PeerSupervisor) -> bool { s.phase is .Stopped }
+
+/// Starts supervising: moves to Connecting and asks the caller to dial now.
+pub fn PeerSupervisor.start(mut s: PeerSupervisor, now_ns: u64) -> bool {
+    if s.phase is .Stopped { return false }
+    if s.phase is .Connecting || s.is_connected() { return false }
+    s.phase = .Connecting
+    s.attempts += 1u64
+    s.attempt_started_ns = now_ns
+    s.next_retry_ns = 0u64
+    true
+}
+
+/// Records a successful connection and its initial path mode.
+pub fn PeerSupervisor.on_connected(mut s: PeerSupervisor, conn: p2p_core.ConnId, mode: p2p_core.PathMode, now_ns: u64) {
+    if s.phase is .Stopped { return }
+    s.conn = .Some(conn)
+    s.phase = if is_direct_mode(mode) { .Direct } else { .Connected }
+    s.last_mode = mode
+    s.connected_since_ns = now_ns
+    s.failures = 0u64
+    s.ladder = 0u64
+    s.next_retry_ns = 0u64
+}
+
+/// Updates the phase when p2p_conn reports a path upgrade or failover.
+pub fn PeerSupervisor.on_path_changed(mut s: PeerSupervisor, mode: p2p_core.PathMode) {
+    if s.phase is .Stopped || s.conn is .None { return }
+    s.last_mode = mode
+    s.phase = if is_direct_mode(mode) { .Direct } else { .Connected }
+}
+
+/// Records a close; returns true when a retry is scheduled (phase becomes Backoff).
+pub fn PeerSupervisor.on_closed(
+    mut s: PeerSupervisor,
+    reason: p2p_conn.CloseReason,
+    retryable: bool,
+    now_ns: u64,
+) -> bool {
+    s.conn = .None
+    s.last_close = .Some(reason)
+    if s.phase is .Stopped { return false }
+    let was_connected = s.connected_since_ns > 0u64
+    s.connected_since_ns = 0u64
+    if !retryable {
+        s.phase = .Stopped
+        return false
+    }
+    if s.config.max_attempts > 0u64 && s.attempts >= s.config.max_attempts {
+        s.phase = .Stopped
+        return false
+    }
+    s.failures += 1u64
+    let rand01 = s.rng.next_u64() % 1_000_000u64
+    let delay_ms = if was_connected && s.failures == 1u64 {
+        first_loss_delay_ms(rand01)
+    } else {
+        let d = backoff_delay_ms(s.config, s.ladder, rand01)
+        s.ladder += 1u64
+        d
+    }
+    s.phase = .Backoff
+    s.next_retry_ns = p2p_core.mc_sat_add(now_ns, delay_ms.saturating_mul(1_000_000u64))
+    true
+}
+
+/// Records a dial failure (no connection was ever established).
+pub fn PeerSupervisor.on_dial_failed(mut s: PeerSupervisor, now_ns: u64) -> bool {
+    s.on_closed(.Transient, true, now_ns)
+}
+
+/// Returns the action due at `now_ns`; Dial increments attempts and moves to Connecting.
+pub fn PeerSupervisor.tick(mut s: PeerSupervisor, now_ns: u64) -> SupervisorAction {
+    if s.phase is .Stopped { return .None }
+    if s.phase is .Connecting {
+        let limit = s.config.connect_timeout_ms.saturating_mul(1_000_000u64)
+        if limit > 0u64 && now_ns >= p2p_core.mc_sat_add(s.attempt_started_ns, limit) {
+            let _ = s.on_closed(.Transient, true, now_ns)
+        }
+        return .None
+    }
+    if s.phase is .Backoff && now_ns >= s.next_retry_ns {
+        if s.config.max_attempts > 0u64 && s.attempts >= s.config.max_attempts {
+            s.phase = .Stopped
+            return .None
+        }
+        s.phase = .Connecting
+        s.attempts += 1u64
+        s.attempt_started_ns = now_ns
+        s.next_retry_ns = 0u64
+        return .Dial
+    }
+    .None
+}
+
+/// Forces an immediate dial from Backoff/Idle/Connected (not from Stopped).
+pub fn PeerSupervisor.retry_now(mut s: PeerSupervisor, now_ns: u64) -> bool {
+    if s.phase is .Stopped { return false }
+    if s.phase is .Connecting { return false }
+    s.phase = .Connecting
+    s.attempts += 1u64
+    s.attempt_started_ns = now_ns
+    s.next_retry_ns = 0u64
+    s.connected_since_ns = 0u64
+    s.conn = .None
+    true
+}
+
+pub fn PeerSupervisor.stop(mut s: PeerSupervisor) {
+    s.phase = .Stopped
+    s.conn = .None
+    s.next_retry_ns = 0u64
+}
+
+pub fn is_direct_mode(mode: p2p_core.PathMode) -> bool {
+    mode is .DirectV4 || mode is .DirectV6 || mode is .DirectLan
+}
+
+/// Recommended wait until the next supervisor deadline, capped at `max_ms`.
+pub fn PeerSupervisor.next_wait_ms(s: PeerSupervisor, now_ns: u64, max_ms: u64) -> u64 {
+    match s.phase {
+        .Backoff => {
+            if s.next_retry_ns <= now_ns { return 0u64 }
+            let rem_ms = p2p_core.mc_sat_sub(s.next_retry_ns, now_ns) / 1_000_000u64
+            if rem_ms > max_ms { max_ms } else { rem_ms }
+        },
+        .Connecting => {
+            let limit = s.config.connect_timeout_ms.saturating_mul(1_000_000u64)
+            if limit == 0u64 { return max_ms }
+            let deadline = p2p_core.mc_sat_add(s.attempt_started_ns, limit)
+            if deadline <= now_ns { return 0u64 }
+            let rem_ms = p2p_core.mc_sat_sub(deadline, now_ns) / 1_000_000u64
+            if rem_ms > max_ms { max_ms } else { rem_ms }
+        },
+        _ => max_ms,
+    }
+}

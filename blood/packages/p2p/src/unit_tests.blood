@@ -1,0 +1,473 @@
+/// Unit tests for the pure p2p adapter modules: identity, close mapping, session scopes and
+/// stream auth, framing, relay signaling core, pairing tokens, bridge codecs, supervisor.
+namespace p2p.tests
+
+test "identity derives deterministic key and hex roundtrips" {
+    provide { crypto.Unaudited } {
+        let seed: [u8; 32] = [3u8; 32]
+        let id = p2p.identity.identity_from_seed(seed)
+        assert p2p.identity.Identity.public_key(id) == p2p_core.mc_ed25519_public(seed)
+        let hex = p2p.identity.Identity.peer_hex(id)
+        assert hex.len() == 64u64
+        let parsed = p2p.identity.parse_peer_hex(hex)
+        assert parsed is .Some(_)
+        let bad = p2p.identity.parse_peer_hex("zz")
+        assert bad is .None
+        let seed_hex = p2p.identity.seed_hex(seed)
+        assert seed_hex.len() == 64u64
+        let back = p2p.identity.parse_seed_hex(seed_hex) catch { _ => [0u8; 32] }
+        assert back == seed
+    }
+}
+
+test "identity file store persists and reloads the same key" {
+    provide { crypto.Unaudited, std.sys.Random.Live, std.sys.SystemFs } {
+        let dir = "/tmp/t3code-p2p-identity-unit-test"
+        let store = p2p.identity.FileIdentityStore.new(dir)
+        let removed = p2p.identity.file_delete_seed(store) catch { _ => false }
+        let _ = removed
+        let id1 = p2p.identity.file_load_or_create(store) catch { _ => {
+            assert false
+            return
+        } }
+        let id2 = p2p.identity.file_load_or_create(store) catch { _ => {
+            assert false
+            return
+        } }
+        assert p2p.identity.Identity.public_key(id1) == p2p.identity.Identity.public_key(id2)
+        assert p2p.identity.Identity.seed(id1) == p2p.identity.Identity.seed(id2)
+        let deleted = p2p.identity.file_delete_seed(store) catch { _ => false }
+        assert deleted
+    }
+}
+
+test "close reason mapping is total and codes roundtrip" {
+    let reasons: Vec<p2p_conn.CloseReason> = [
+        p2p_conn.CloseReason.LocalClose, p2p_conn.CloseReason.RemoteClose,
+        p2p_conn.CloseReason.DrainTimeout, p2p_conn.CloseReason.IdleTimeout,
+        p2p_conn.CloseReason.IceFailed, p2p_conn.CloseReason.DtlsFailed,
+        p2p_conn.CloseReason.SctpFailed, p2p_conn.CloseReason.IdentityMismatch,
+        p2p_conn.CloseReason.Aborted, p2p_conn.CloseReason.Revoked,
+        p2p_conn.CloseReason.PolicyDenied, p2p_conn.CloseReason.Transient,
+        p2p_conn.CloseReason.WrongRole, p2p_conn.CloseReason.Busy,
+        p2p_conn.CloseReason.Shutdown,
+    ]
+    for r in reasons {
+        let ci = p2p.close.info(r)
+        assert ci.reason == r
+        let from_code_reason = p2p_conn.mn_close_reason_from_code(ci.code)
+        match from_code_reason {
+            .Some(back) => assert back == r,
+            .None => assert false,
+        }
+        assert !ci.message.is_empty()
+        let from_code = p2p.close.info_from_code(ci.code)
+        assert from_code.reason == r
+    }
+    assert p2p.close.supervisor_retryable(.RemoteClose)
+    assert p2p.close.supervisor_retryable(.Transient)
+    assert !p2p.close.supervisor_retryable(.Revoked)
+    assert !p2p.close.supervisor_retryable(.PolicyDenied)
+    assert p2p.close.requires_repair(.IdentityMismatch)
+    assert p2p.close.requires_repair(.Revoked)
+    assert !p2p.close.requires_repair(.Transient)
+    assert p2p.close.identity_untrusted(.IdentityMismatch)
+}
+
+test "session registry issues validates revokes and authenticates streams" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let reg = p2p.session.SessionRegistry.new()
+        let scopes = p2p.session.pairing_session_scopes()
+        let sess = p2p.session.SessionRegistry.issue(mut reg, "peerhex", scopes, 1_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        assert sess.scopes.contains("orchestration:read")
+        assert p2p.session.ScopedSession.has_scope(sess, "orchestration:operate")
+        let validated = p2p.session.SessionRegistry.validate(mut reg, sess.token.clone(), 2_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        assert validated.session_id == sess.session_id
+        let principal = p2p.session.SessionRegistry.authenticate_stream(mut reg, sess.token.clone(), "peerhex", 3_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        assert principal.has_scope("orchestration:read")
+        assert p2p.session.StreamPrincipal.to_session_principal(principal).peer_key_hex == "peerhex"
+        let wrong_peer: Option<p2p.session.StreamPrincipal> = try {
+            .Some(p2p.session.SessionRegistry.authenticate_stream(mut reg, sess.token.clone(), "other", 4_000u64)?)
+        } catch { _ => .None }
+        assert wrong_peer is .None
+        let revoked = p2p.session.SessionRegistry.revoke(mut reg, sess.session_id.clone())
+        assert revoked
+        let after_revoke: Option<p2p.session.StreamPrincipal> = try {
+            .Some(p2p.session.SessionRegistry.authenticate_stream(mut reg, sess.token.clone(), "peerhex", 5_000u64)?)
+        } catch { _ => .None }
+        assert after_revoke is .None
+    }
+}
+
+test "stream auth envelope roundtrips and rejects wrong protocol" {
+    let json = p2p.session.build_stream_auth_token("tok123", p2p.streams.PROTOCOL_WS)
+    let parsed = p2p.session.parse_stream_auth(json, p2p.streams.PROTOCOL_WS) catch { _ => {
+        assert false
+        return
+    } }
+    assert parsed.session_token == "tok123"
+    assert parsed.protocol == p2p.streams.PROTOCOL_WS
+    let mismatch: Option<p2p.session.StreamAuthMessage> = try {
+        .Some(p2p.session.parse_stream_auth(json, p2p.streams.PROTOCOL_HTTP)?)
+    } catch { _ => .None }
+    assert mismatch is .None
+}
+
+test "stream framing chunking and reassembly" {
+    let payload: Vec<u8> = []
+    for i in 0u64..1000u64 { payload.push((i % 251u64).to_u8()) }
+    let chunks = p2p.streams.encode_frame(payload.view_of(), 200u64) catch { _ => [] }
+    assert chunks.len() == 6u64
+    let re = p2p.streams.FrameReassembler.new()
+    let got: Vec<Vec<u8>> = []
+    for c in chunks {
+        let out = p2p.streams.FrameReassembler.feed(mut re, c.view_of()) catch { _ => [] }
+        for f in move out { got.push(move f) }
+    }
+    assert got.len() == 1u64
+    assert got[0] == payload
+    assert !p2p.streams.FrameReassembler.has_partial(re)
+    assert p2p.streams.FrameReassembler.frames_decoded(re) == 1u64
+    let q = p2p.streams.OutboundQueue.new(4096u64)
+    let pushed = p2p.streams.OutboundQueue.push_text(mut q, "hello") catch { _ => {
+        assert false
+        return
+    } }
+    let _ = pushed
+    assert !p2p.streams.OutboundQueue.is_empty(q)
+    let msg = p2p.streams.OutboundQueue.pop_front(mut q)
+    assert msg is .Some(_)
+    assert p2p.streams.OutboundQueue.is_empty(q)
+    assert p2p.streams.t3code_accept_config().max_total == 512u64
+    assert p2p.streams.is_reserved_protocol(p2p.streams.PROTOCOL_WS)
+    assert p2p.streams.protocol_class(p2p.streams.PROTOCOL_HTTP) == "http"
+    assert p2p.streams.protocol_class("x/y") == "unknown"
+}
+
+test "relay core authenticates against in-memory SigServer and signs auth" {
+    provide { crypto.Unaudited } {
+        let seed: [u8; 32] = [9u8; 32]
+        let pub_key = p2p_core.mc_ed25519_public(seed)
+        let urls: Vec<str> = ["ws://mem/ws".clone()]
+        let core = p2p.relay.relay_core_new(seed, pub_key, urls, 15_000u64, 100u64, 1_000u64, true, [5u8; 32])
+        let srv = p2p_relay.mr_sig_new(p2p.testsupport.mem_sig_config(), [7u8; 32])
+        let now = 1_000_000u64
+        let accepted = p2p_relay.mr_sig_accept(mut srv, now)
+        let .Ok(pair) = accepted else {
+            assert false
+            return
+        }
+        let (pid, outs) = pair
+        let url_opt = p2p.relay.relay_core_begin_connect(mut core, now)
+        assert url_opt is .Some(_)
+        p2p.relay.relay_core_on_transport_open(mut core, now)
+        // Deliver challenge from server to core.
+        for out in move outs {
+            match move out {
+                .SendJson { json, .. } => p2p.relay.relay_core_on_text(mut core, json, now),
+                _ => (),
+            }
+        }
+        // Core should have queued auth; feed it to server.
+        let txs = p2p.relay.relay_core_take_tx(mut core)
+        assert txs.len() == 1u64
+        for tx in move txs {
+            match move tx {
+                .Text { text } => {
+                    let outs2 = p2p_relay.mr_sig_on_text(mut srv, pid, text, now)
+                    for out2 in move outs2 {
+                        match move out2 {
+                            .SendJson { json, .. } => p2p.relay.relay_core_on_text(mut core, json, now),
+                            _ => (),
+                        }
+                    }
+                },
+                .Binary { .. } => (),
+            }
+        }
+        assert p2p.relay.relay_core_is_authed(core)
+        let lim = p2p.relay.relay_core_limits(core)
+        assert lim is .Some(_)
+        assert p2p.relay.relay_core_phase(core) is .Open
+        // Event queue has Authed.
+        let ev = p2p.relay.relay_core_pop_event(mut core)
+        assert ev is .Some(_)
+        // URL validation and STUN derivation.
+        assert p2p.relay.validate_relay_url("wss://relay.example/ws")
+        assert !p2p.relay.validate_relay_url("http://relay.example")
+        let stun = p2p.relay.derive_stun_addr(["wss://relay.example/ws".clone()])
+        assert stun is .Some(_)
+        // Reject message encoding carries reason code.
+        let rej = p2p.relay.build_reject_json(pub_key, .PolicyDenied, p2p.streams.PROTOCOL_WS)
+        assert rej.contains("reject")
+    }
+}
+
+test "pairing token host and joiner complete single-use redemption" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let host_seed = p2p.testsupport.test_secret_key(21u8)
+        let joiner_seed = p2p.testsupport.test_secret_key(22u8)
+        let relays: Vec<str> = ["ws://mem/ws".clone()]
+        let host = p2p.pairing.pair_host_new(host_seed, "dev-1", "host-a", relays, 8u64)
+        let now = 10_000_000_000u64
+        let issued = p2p.pairing.pair_host_issue_fresh(mut host, 60_000_000_000u64, now) catch { _ => {
+            assert false
+            return
+        } }
+        let (token, id, keys) = issued
+        assert token.len() == p2p.pairing.PAIR_TOKEN_LEN
+        assert p2p.pairing.pair_host_active(host) == 1u64
+        let r64 = p2p.pairing.pair_rand64() catch { _ => [0u8; 64] }
+        let started = p2p.pairing.pair_joiner_start(token.clone(), joiner_seed, "client", "laptop", "macos", r64) catch { _ => {
+            assert false
+            return
+        } }
+        let (joiner, req_frame) = started
+        assert req_frame.len() >= 98u64
+        let hr = p2p.pairing.pair_rand64() catch { _ => [0u8; 64] }
+        let accepted = p2p.pairing.pair_host_accept(mut host, req_frame.view_of(), hr, now + 1_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        let (req, resp_frame) = accepted
+        assert req.role == "client"
+        assert req.name == "laptop"
+        assert p2p.pairing.pair_host_state(host, id) is .Some(.Completed)
+        let finished = p2p.pairing.pair_joiner_finish(mut joiner, resp_frame.view_of()) catch { _ => {
+            assert false
+            return
+        } }
+        assert finished.device_id == "dev-1"
+        assert finished.server_name == "host-a"
+        assert finished.server_pub == p2p_core.mc_ed25519_public(host_seed)
+        assert finished.relay_urls.len() == 1u64
+        // Replay of the same request is rejected.
+        let hr2 = p2p.pairing.pair_rand64() catch { _ => [0u8; 64] }
+        let replay = p2p.pairing.pair_host_accept(mut host, req_frame.view_of(), hr2, now + 2_000u64)
+        match replay {
+            .Err(e) => assert p2p.pairing.pairing_error_code(e) == "already_claimed" || p2p.pairing.pairing_error_code(e) == "unknown_lookup",
+            .Ok(_) => assert false,
+        }
+        // Wrong token fails.
+        let bad_start = p2p.pairing.pair_joiner_start("AAAAAAAAAAAAAAAAAAAAAA", joiner_seed, "client", "x", "y", r64)
+        match bad_start {
+            .Ok(pair) => {
+                let (bad_joiner, bad_req) = pair
+                let bad_accept = p2p.pairing.pair_host_accept(mut host, bad_req.view_of(), hr2, now + 3_000u64)
+                match bad_accept {
+                    .Err(e) => assert p2p.pairing.pairing_error_code(e) == "unknown_lookup",
+                    .Ok(_) => assert false,
+                }
+                p2p.pairing.pair_joiner_finish(mut bad_joiner, [])
+            },
+            .Err(_) => assert false,
+        }
+        p2p.pairing.pair_host_wipe(mut host)
+    }
+}
+
+test "bridge stream codec authenticates then carries typed frames" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let reg = p2p.session.SessionRegistry.new()
+        let sess = p2p.session.SessionRegistry.issue(mut reg, "peerhex", p2p.session.pairing_session_scopes(), 1_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        let client = p2p.bridge.StreamCodec.client(p2p.streams.PROTOCOL_WS, sess.token.clone(), 1_000_000u64)
+        let server = p2p.bridge.StreamCodec.server(p2p.streams.PROTOCOL_WS, 1_000_000u64)
+        let msg = p2p.bridge.StreamCodec.pop_message(mut client)
+        let .Some(auth_msg) = msg else {
+            assert false
+            return
+        }
+        let evs = p2p.bridge.StreamCodec.feed(mut server, mut reg, auth_msg.view_of(), "peerhex", 2_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        assert evs.len() == 1u64
+        assert p2p.bridge.StreamCodec.is_authed(server)
+        let sent = p2p.bridge.StreamCodec.send_text(mut client, "{\"_tag\":\"Ping\"}") catch { _ => {
+            assert false
+            return
+        } }
+        let _ = sent
+        let m2 = p2p.bridge.StreamCodec.pop_message(mut client)
+        let .Some(frame2) = m2 else {
+            assert false
+            return
+        }
+        let evs2 = p2p.bridge.StreamCodec.feed(mut server, mut reg, frame2.view_of(), "peerhex", 3_000u64) catch { _ => {
+            assert false
+            return
+        } }
+        assert evs2.len() == 1u64
+        match evs2[0] {
+            .Text { text } => assert text == "{\"_tag\":\"Ping\"}",
+            _ => assert false,
+        }
+        let bin: Vec<u8> = [1u8, 2u8, 3u8]
+        let _ = p2p.bridge.StreamCodec.send_binary(mut client, bin.view_of())
+        let m3 = p2p.bridge.StreamCodec.pop_message(mut client)
+        let .Some(frame3) = m3 else {
+            assert false
+            return
+        }
+        let evs3 = p2p.bridge.StreamCodec.feed(mut server, mut reg, frame3.view_of(), "peerhex", 4_000u64) catch { _ => [] }
+        assert evs3.len() == 1u64
+        match evs3[0] {
+            .Binary { bytes } => assert bytes.len() == 3u64,
+            _ => assert false,
+        }
+        // Unauthenticated server codec rejects non-auth first frame.
+        let raw_server = p2p.bridge.StreamCodec.server(p2p.streams.PROTOCOL_WS, 100_000u64)
+        let raw_client = p2p.bridge.StreamCodec.server(p2p.streams.PROTOCOL_WS, 100_000u64)
+        let _ = raw_client
+        let _ = p2p.bridge.StreamCodec.feed(mut raw_server, mut reg, frame2.view_of(), "peerhex", 5_000u64)
+        assert !p2p.bridge.StreamCodec.is_authed(raw_server)
+    }
+}
+
+test "bridge HTTP request and response roundtrip over chunks" {
+    let body = std.bytes.of_str("{\"ok\":true}")
+    let headers: Vec<str> = ["Content-Type: application/json".clone(), "X-Test: 1".clone()]
+    let raw_req = p2p.bridge.build_http_request("POST", "/rpc", headers, body.view_of())
+    let parser = p2p.bridge.HttpStream.new(false)
+    let frames = p2p.bridge.split_http_frames(raw_req.view_of())
+    assert frames.len() == 1u64
+    let evs = p2p.bridge.HttpStream.feed(mut parser, frames[0].view_of()) catch { _ => [] }
+    assert evs.len() == 1u64
+    match evs[0] {
+        .Request { method, path, headers: hs, body: b } => {
+            assert method == "POST"
+            assert path == "/rpc"
+            assert p2p.bridge.http_header_get(hs.view_of(), "content-length") is .Some("11")
+            assert b.len() == 11u64
+        },
+        _ => assert false,
+    }
+    let raw_resp = p2p.bridge.build_http_response(200u16, "OK", ["X-Test: 1".clone()], body.view_of())
+    let rparser = p2p.bridge.HttpStream.new(true)
+    // Feed in two pieces to exercise buffering.
+    let cut = 10u64
+    let first: Vec<u8> = []
+    first.push_bytes(raw_resp[0..cut])
+    let second: Vec<u8> = []
+    second.push_bytes(raw_resp[cut..raw_resp.len()])
+    let e1 = p2p.bridge.HttpStream.feed(mut rparser, first.view_of()) catch { _ => [] }
+    assert e1.len() == 0u64
+    let e2 = p2p.bridge.HttpStream.feed(mut rparser, second.view_of()) catch { _ => [] }
+    assert e2.len() == 1u64
+    match e2[0] {
+        .Response { status, headers: hs, body: b, .. } => {
+            assert status == 200u16
+            assert p2p.bridge.http_header_get(hs.view_of(), "content-length") is .Some("11")
+            assert b.len() == 11u64
+        },
+        _ => assert false,
+    }
+}
+
+test "supervisor backoff, direct upgrade and reconnect transitions" {
+    let cfg = p2p.supervisor.SupervisorConfig.default(p2p.streams.PROTOCOL_WS)
+    assert p2p.supervisor.backoff_delay_ms(cfg, 0u64, 0u64) == 1_000u64
+    assert p2p.supervisor.backoff_delay_ms(cfg, 0u64, 999_999u64) == 2_000u64
+    assert p2p.supervisor.backoff_delay_ms(cfg, 1u64, 0u64) == 2_000u64
+    assert p2p.supervisor.backoff_delay_ms(cfg, 2u64, 0u64) == 4_000u64
+    assert p2p.supervisor.backoff_delay_ms(cfg, 20u64, 0u64) == 15_000u64
+    assert p2p.supervisor.first_loss_delay_ms(0u64) == 125u64
+    assert p2p.supervisor.first_loss_delay_ms(999_999u64) == 250u64
+    let peer: [u8; 32] = [5u8; 32]
+    let sup = p2p.supervisor.PeerSupervisor.new(cfg, peer, [6u8; 32])
+    assert p2p.supervisor.PeerSupervisor.start(mut sup, 1_000u64)
+    assert p2p.supervisor.PeerSupervisor.phase(sup) is .Connecting
+    assert !p2p.supervisor.PeerSupervisor.start(mut sup, 1_010u64)
+    let cid = p2p_core.ConnId { slot: 1u32, gen: 1u64 }
+    p2p.supervisor.PeerSupervisor.on_connected(mut sup, cid, .Relay, 1_100u64)
+    assert p2p.supervisor.PeerSupervisor.is_connected(sup)
+    assert !p2p.supervisor.PeerSupervisor.is_direct(sup)
+    p2p.supervisor.PeerSupervisor.on_path_changed(mut sup, .DirectLan)
+    assert p2p.supervisor.PeerSupervisor.is_direct(sup)
+    let retry = p2p.supervisor.PeerSupervisor.on_closed(mut sup, .IceFailed, true, 1_200u64)
+    assert retry
+    assert p2p.supervisor.PeerSupervisor.phase(sup) is .Backoff
+    assert p2p.supervisor.PeerSupervisor.tick(mut sup, 1_250u64) is .None
+    assert p2p.supervisor.PeerSupervisor.tick(mut sup, 2_000_000_000u64) is .Dial
+    assert p2p.supervisor.PeerSupervisor.phase(sup) is .Connecting
+    // Non-retryable close stops the supervisor.
+    let retry2 = p2p.supervisor.PeerSupervisor.on_closed(mut sup, .Revoked, false, 2_100u64)
+    assert !retry2
+    assert p2p.supervisor.PeerSupervisor.is_stopped(sup)
+    assert p2p.supervisor.PeerSupervisor.tick(mut sup, 99_000u64) is .None
+    // A fresh supervisor with max_attempts=1 stops after first failure.
+    let cfg2 = p2p.supervisor.SupervisorConfig {
+        protocol: p2p.streams.PROTOCOL_WS.clone(),
+        base_delay_ms: 100u64,
+        max_delay_ms: 1_000u64,
+        reset_after_ms: 30_000u64,
+        connect_timeout_ms: 5_000u64,
+        max_attempts: 1u64,
+    }
+    let sup2 = p2p.supervisor.PeerSupervisor.new(cfg2, peer, [6u8; 32])
+    assert p2p.supervisor.PeerSupervisor.start(mut sup2, 0u64)
+    let r = p2p.supervisor.PeerSupervisor.on_dial_failed(mut sup2, 10u64)
+    assert !r
+    assert p2p.supervisor.PeerSupervisor.is_stopped(sup2)
+}
+
+test "pair rendezvous server replies pair_found to our lookup json" {
+    provide { crypto.Unaudited, std.sys.SystemFs } {
+        let seed: [u8; 32] = [9u8; 32]
+        let pub_key = p2p_core.mc_ed25519_public(seed)
+        let urls: Vec<str> = ["ws://mem/ws".clone()]
+        let core = p2p.relay.relay_core_new(seed, pub_key, urls, 15_000u64, 100u64, 1_000u64, true, [5u8; 32])
+        let srv = p2p_relay.mr_sig_new(p2p.testsupport.mem_sig_config(), [7u8; 32])
+        let now = 1_000_000_000_000u64
+        let accepted = p2p_relay.mr_sig_accept(mut srv, now)
+        let .Ok(pair) = accepted else { assert false; return }
+        let (pid, outs) = pair
+        let _ = p2p.relay.relay_core_begin_connect(mut core, now)
+        p2p.relay.relay_core_on_transport_open(mut core, now)
+        for out in move outs { match move out { .SendJson { json, .. } => p2p.relay.relay_core_on_text(mut core, json, now), _ => () } }
+        let txs = p2p.relay.relay_core_take_tx(mut core)
+        for tx in move txs { match move tx { .Text { text } => { let outs2 = p2p_relay.mr_sig_on_text(mut srv, pid, text, now); for out2 in move outs2 { match move out2 { .SendJson { json, .. } => p2p.relay.relay_core_on_text(mut core, json, now), _ => () } } }, .Binary { .. } => () } }
+        assert p2p.relay.relay_core_is_authed(core)
+        let ev0 = p2p.relay.relay_core_pop_event(mut core)
+        match ev0 {
+            .Some(.Authed { .. }) => (),
+            _ => assert false,
+        }
+        let lookup_seed: [u8; 32] = [0x44u8; 32]
+        let built = p2p.relay.build_pair_publish_json(lookup_seed, pub_key, 1u64, p2p.relay.PairStatus.Open, 60u64)
+        let (lookup_pub, publish_json) = built
+        let sent = p2p.relay.relay_core_send_json(mut core, publish_json)
+        assert sent
+        let txs2 = p2p.relay.relay_core_take_tx(mut core)
+        for tx in move txs2 { match move tx { .Text { text } => { let outs2 = p2p_relay.mr_sig_on_text(mut srv, pid, text, now); for out2 in move outs2 { match move out2 { .SendJson { json, .. } => p2p.relay.relay_core_on_text(mut core, json, now), _ => () } } }, .Binary { .. } => () } }
+        let ev1 = p2p.relay.relay_core_pop_event(mut core)
+        match ev1 {
+            .Some(.PairPublished { record }) => assert record.seq == 1u64,
+            .Some(.Error { .. }) => assert false,
+            _ => assert false,
+        }
+        let lookup_json = p2p.relay.build_pair_lookup_json(lookup_pub)
+        let sent2 = p2p.relay.relay_core_send_json(mut core, lookup_json)
+        assert sent2
+        let txs3 = p2p.relay.relay_core_take_tx(mut core)
+        for tx in move txs3 { match move tx { .Text { text } => { let outs2 = p2p_relay.mr_sig_on_text(mut srv, pid, text, now + 1_000_000u64); for out2 in move outs2 { match move out2 { .SendJson { json, .. } => p2p.relay.relay_core_on_text(mut core, json, now + 1_000_000u64), _ => () } } }, .Binary { .. } => () } }
+        let ev2 = p2p.relay.relay_core_pop_event(mut core)
+        match ev2 {
+            .Some(.PairFound { record }) => assert record.seq == 1u64 && record.peer_key == pub_key,
+            .Some(.Error { .. }) => assert false,
+            _ => assert false,
+        }
+    }
+}

@@ -1,0 +1,177 @@
+/// Ed25519 peer identity for the t3code P2P adapter plus the secret-store seam that persists
+/// the 32-byte seed (in-memory stub now; a ServerSecretStore-backed implementation lands with
+/// the auth/persistence integration).
+namespace p2p.identity
+
+pub const SEED_BYTES: u64 = 32u64
+pub const DEFAULT_IDENTITY_KEY: str = "t3code/p2p/identity/ed25519"
+
+@derive(Eq, Show)
+pub enum IdentityError {
+    RandomUnavailable
+    InvalidSeed
+    SecretStore { msg: str }
+}
+
+/// Ed25519 identity: 32-byte seed, derived public key, lowercase hex peer id.
+@derive(Eq, Show)
+pub struct Identity {
+    seed: [u8; 32]
+    public_key: [u8; 32]
+    peer_hex: str
+}
+
+/// Derives the public key and hex peer id from a 32-byte Ed25519 seed.
+pub fn identity_from_seed(seed: [u8; 32]) -> Identity needs { crypto.Crypto } {
+    let public_key = p2p_core.mc_ed25519_public(seed)
+    let peer_hex = p2p_core.mc_hex_encode(public_key)
+    Identity { seed, public_key, peer_hex }
+}
+
+pub fn Identity.seed(id: Identity) -> [u8; 32] { id.seed }
+pub fn Identity.public_key(id: Identity) -> [u8; 32] { id.public_key }
+pub fn Identity.peer_hex(id: Identity) -> str { id.peer_hex.clone() }
+
+/// Draws a fresh 32-byte seed from the OS random source.
+pub fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { IdentityError } {
+    let raw = std.sys.Random.bytes(SEED_BYTES) catch { std.os.Errno { .. } => fail .RandomUnavailable }
+    if raw.len() < SEED_BYTES { fail .RandomUnavailable }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..SEED_BYTES { seed[i] = raw[i] }
+    seed
+}
+
+/// Parses a 64-char lowercase/uppercase hex seed.
+pub fn parse_seed_hex(hex: str) -> [u8; 32] fails { IdentityError } {
+    if hex.len() != 64u64 { fail .InvalidSeed }
+    let raw = p2p_core.mc_hex_decode(hex) catch { _ => fail .InvalidSeed }
+    if raw.len() != SEED_BYTES { fail .InvalidSeed }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..SEED_BYTES { seed[i] = raw[i] }
+    seed
+}
+
+pub fn seed_hex(seed: [u8; 32]) -> str {
+    p2p_core.mc_hex_encode(seed)
+}
+
+/// Parses a 64-char hex Ed25519 public key.
+pub fn parse_peer_hex(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64u64 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { _ => return .None }
+    if raw.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    .Some(out)
+}
+
+pub fn peer_hex_of(key: [u8; 32]) -> str {
+    p2p_core.mc_hex_encode(key)
+}
+
+/// Secret-store seam for identity seeds. Implementations may be in-memory (stub), file-backed
+/// (local development), or backed by t3code's `ServerSecretStore` / OS keychain later.
+pub trait IdentitySecretStore {
+    fn load_seed(this: Self, key: str) -> Option<[u8; 32]> fails { IdentityError }
+    fn save_seed(mut this: Self, key: str, seed: [u8; 32]) -> () fails { IdentityError }
+    fn delete_seed(mut this: Self, key: str) -> bool fails { IdentityError }
+}
+
+/// Loads the identity for `key`, generating and saving a fresh seed when absent.
+pub fn load_or_create<S: IdentitySecretStore>(mut store: S, key: str) -> Identity needs { crypto.Crypto, std.sys.Random } fails { IdentityError } {
+    let loaded: Option<[u8; 32]> = store.load_seed(key.clone())?
+    match loaded {
+        .Some(seed) => identity_from_seed(seed),
+        .None => {
+            let seed = random_seed()?
+            store.save_seed(key, seed)?
+            identity_from_seed(seed)
+        }
+    }
+}
+
+pub struct MemoryIdentityStore {
+    entries: Vec<SecretEntry>
+}
+
+pub struct SecretEntry {
+    key: str
+    seed: [u8; 32]
+}
+
+pub fn MemoryIdentityStore.new() -> MemoryIdentityStore {
+    MemoryIdentityStore { entries: [] }
+}
+
+impl IdentitySecretStore for MemoryIdentityStore {
+    fn load_seed(this: Self, key: str) -> Option<[u8; 32]> fails { IdentityError } {
+        for e in this.entries {
+            if e.key == key { return .Some(e.seed) }
+        }
+        .None
+    }
+
+    fn save_seed(mut this: Self, key: str, seed: [u8; 32]) -> () fails { IdentityError } {
+        for e in mut this.entries {
+            if e.key == key { e.seed = seed; return }
+        }
+        this.entries.push(SecretEntry { key: key.clone(), seed })
+    }
+
+    fn delete_seed(mut this: Self, key: str) -> bool fails { IdentityError } {
+        let old = std.mem.take(mut this.entries)
+        let kept: Vec<SecretEntry> = []
+        let removed = false
+        for e in move old {
+            if e.key == key { removed = true } else { kept.push(move e) }
+        }
+        this.entries = kept
+        removed
+    }
+}
+
+/// Local-development file stub: stores the seed as 64 hex chars in `<dir>/identity.seed`.
+pub struct FileIdentityStore {
+    dir: str
+}
+
+pub fn FileIdentityStore.new(dir: str) -> FileIdentityStore {
+    FileIdentityStore { dir: dir.clone() }
+}
+
+pub fn file_load_seed(store: FileIdentityStore) -> Option<[u8; 32]> needs { std.sys.Fs } fails { IdentityError } {
+    let path = "${store.dir}/identity.seed"
+    let exists = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => fail .SecretStore { msg: "identity exists check failed" } }
+    if !exists { return .None }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail .SecretStore { msg: "identity read failed" } }
+    let seed = parse_seed_hex(text.trim_view()) catch { _ => fail .SecretStore { msg: "identity seed file is malformed" } }
+    .Some(seed)
+}
+
+pub fn file_save_seed(store: FileIdentityStore, seed: [u8; 32]) -> () needs { std.sys.Fs } fails { IdentityError } {
+    let made = std.sys.Fs.make_dir_all(store.dir.clone()) catch { std.sys.IoError { .. } => fail .SecretStore { msg: "identity dir create failed" } }
+    let _ = made
+    let path = "${store.dir}/identity.seed"
+    std.sys.write_text(path, "${seed_hex(seed)}\n") catch { _ => fail .SecretStore { msg: "identity write failed" } }
+}
+
+pub fn file_delete_seed(store: FileIdentityStore) -> bool needs { std.sys.Fs } fails { IdentityError } {
+    let path = "${store.dir}/identity.seed"
+    let exists = std.sys.Fs.exists(path.clone()) catch { std.sys.IoError { .. } => fail .SecretStore { msg: "identity exists check failed" } }
+    if !exists { return false }
+    std.sys.Fs.remove(path) catch { _ => fail .SecretStore { msg: "identity delete failed" } }
+    true
+}
+
+/// File-stub convenience: loads the seed or generates and persists one.
+pub fn file_load_or_create(store: FileIdentityStore) -> Identity needs { crypto.Crypto, std.sys.Random, std.sys.Fs } fails { IdentityError } {
+    let loaded = file_load_seed(store.clone())?
+    match loaded {
+        .Some(seed) => identity_from_seed(seed),
+        .None => {
+            let seed = random_seed()?
+            file_save_seed(store, seed)?
+            identity_from_seed(seed)
+        }
+    }
+}

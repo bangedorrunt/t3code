@@ -1,0 +1,206 @@
+/// Stream multiplexing contract for the t3code P2P adapter: protocol tags, AcceptPool budgets,
+/// and length-prefixed logical-frame chunking over message-oriented `p2p_conn` streams.
+namespace p2p.streams
+
+/// One WebSocket RPC connection per `t3code/ws/1` stream.
+pub const PROTOCOL_WS: str = "t3code/ws/1"
+/// HTTP request/response exchange per `t3code/http/1` stream.
+pub const PROTOCOL_HTTP: str = "t3code/http/1"
+/// Reserved for peer-link MCP/thread streams.
+pub const PROTOCOL_PEER: str = "t3code/peer/1"
+/// Reserved for guest browser streams.
+pub const PROTOCOL_GUEST: str = "t3code/guest/1"
+/// `p2p_pair` token enrollment protocol (opencode-pair-token/1).
+pub const PROTOCOL_PAIR: str = "opencode-pair-token/1"
+
+/// Per-message chunk size kept well below the negotiated relay payload cap (65 511 B).
+pub const MAX_CHUNK_BYTES: u64 = 60_000u64
+/// Upper bound for one reassembled logical frame (WS message / HTTP body).
+pub const MAX_FRAME_BYTES: u64 = 8_388_608u64
+
+/// AcceptPool configuration covering the t3code protocol tags with per-protocol budgets.
+pub fn t3code_accept_config() -> p2p_conn.AcceptConfig {
+    p2p_conn.AcceptConfig {
+        budgets: [
+            p2p_conn.ProtoBudget { protocol: PROTOCOL_PAIR, max_pending: 16u64 },
+            p2p_conn.ProtoBudget { protocol: PROTOCOL_WS, max_pending: 128u64 },
+            p2p_conn.ProtoBudget { protocol: PROTOCOL_HTTP, max_pending: 128u64 },
+            p2p_conn.ProtoBudget { protocol: PROTOCOL_PEER, max_pending: 64u64 },
+            p2p_conn.ProtoBudget { protocol: PROTOCOL_GUEST, max_pending: 32u64 },
+        ],
+        max_total: 512u64,
+        ttl_ns: 15_000_000_000u64,
+        max_per_source: 8u64,
+    }
+}
+
+pub fn is_reserved_protocol(protocol: str) -> bool {
+    protocol == PROTOCOL_WS || protocol == PROTOCOL_HTTP || protocol == PROTOCOL_PEER
+        || protocol == PROTOCOL_GUEST || protocol == PROTOCOL_PAIR
+}
+
+pub fn is_known_protocol(protocol: str) -> bool {
+    is_reserved_protocol(protocol)
+}
+
+/// Protocol tag classification for authorize() callbacks.
+pub fn protocol_class(protocol: str) -> str {
+    if protocol == PROTOCOL_WS { "ws" }
+    else if protocol == PROTOCOL_HTTP { "http" }
+    else if protocol == PROTOCOL_PEER { "peer" }
+    else if protocol == PROTOCOL_GUEST { "guest" }
+    else if protocol == PROTOCOL_PAIR { "pair" }
+    else { "unknown" }
+}
+
+@derive(Eq, Show)
+pub enum FrameError {
+    TooLarge
+    Malformed
+    Truncated
+}
+
+/// Encodes one logical frame into ordered p2p stream messages. The first message carries the
+/// 4-byte big-endian total length; continuation messages carry raw payload bytes.
+pub fn encode_frame(payload: [u8], max_chunk: u64) -> Vec<Vec<u8>> fails { FrameError } {
+    let total = payload.len()
+    if total > MAX_FRAME_BYTES { fail .TooLarge }
+    let chunk = if max_chunk < 16u64 { 16u64 } else if max_chunk > MAX_CHUNK_BYTES { MAX_CHUNK_BYTES } else { max_chunk }
+    let out: Vec<Vec<u8>> = []
+    let first_cap = chunk - 4u64
+    let first_n = std.num.min(total, first_cap)
+    let b0 = std.bytes.Bytes.with_capacity(4u64 + first_n)
+    b0.push_u32_be(total.to_u32())
+    if first_n > 0u64 { b0.push_bytes(payload[0..first_n]) }
+    out.push(b0.into_vec())
+    let off = first_n
+    while off < total {
+        let n = std.num.min(chunk, total - off)
+        let b = std.bytes.Bytes.with_capacity(n)
+        b.push_bytes(payload[off..off + n])
+        out.push(b.into_vec())
+        off += n
+    }
+    out
+}
+
+pub fn encode_text_frame(text: str, max_chunk: u64) -> Vec<Vec<u8>> fails { FrameError } {
+    let raw = std.bytes.of_str(text)
+    encode_frame(raw.view_of(), max_chunk)?
+}
+
+/// Incremental reassembler for length-prefixed frames over ordered stream messages.
+pub struct FrameReassembler {
+    expected: Option<u64>
+    buf: Vec<u8>
+    frames: u64
+}
+
+pub fn FrameReassembler.new() -> FrameReassembler {
+    FrameReassembler { expected: .None, buf: [], frames: 0u64 }
+}
+
+pub fn FrameReassembler.reset(mut r: FrameReassembler) {
+    r.expected = .None
+    r.buf = []
+}
+
+pub fn FrameReassembler.has_partial(r: FrameReassembler) -> bool {
+    r.expected is .Some(_)
+}
+
+pub fn FrameReassembler.frames_decoded(r: FrameReassembler) -> u64 { r.frames }
+
+/// Feeds one stream message; returns any completed logical frames.
+pub fn FrameReassembler.feed(mut r: FrameReassembler, msg: [u8]) -> Vec<Vec<u8>> fails { FrameError } {
+    let out: Vec<Vec<u8>> = []
+    match r.expected {
+        .None => {
+            if msg.len() < 4u64 { fail .Malformed }
+            let total = std.bytes.load_u32_be(msg, 0).to_u64()
+            if total > MAX_FRAME_BYTES { fail .TooLarge }
+            if total == 0u64 {
+                r.frames += 1u64
+                out.push([])
+                return out
+            }
+            let rest = msg.len() - 4u64
+            if rest > total { fail .Malformed }
+            let b = std.bytes.Bytes.with_capacity(total)
+            if rest > 0u64 { b.push_bytes(msg[4..msg.len()]) }
+            if rest == total {
+                r.frames += 1u64
+                out.push(b.into_vec())
+            } else {
+                r.expected = .Some(total)
+                r.buf = b.into_vec()
+            }
+        },
+        .Some(total) => {
+            let have = r.buf.len()
+            if have + msg.len() > total { fail .Malformed }
+            let b = std.bytes.Bytes.with_capacity(have + msg.len())
+            if have > 0u64 { b.push_bytes(r.buf.view_of()) }
+            if msg.len() > 0u64 { b.push_bytes(msg) }
+            if have + msg.len() == total {
+                r.expected = .None
+                r.buf = []
+                r.frames += 1u64
+                out.push(b.into_vec())
+            } else {
+                r.buf = b.into_vec()
+            }
+        },
+    }
+    out
+}
+
+/// Outbound logical-frame queue for one stream, chunked for `mn_send`.
+pub struct OutboundQueue {
+    messages: std.VecDeque<Vec<u8>>,
+    bytes: u64,
+    max_bytes: u64
+}
+
+pub fn OutboundQueue.new(max_bytes: u64) -> OutboundQueue {
+    OutboundQueue { messages: std.VecDeque.new(), bytes: 0u64, max_bytes: if max_bytes == 0u64 { MAX_FRAME_BYTES } else { max_bytes } }
+}
+
+pub fn OutboundQueue.pending_bytes(q: OutboundQueue) -> u64 { q.bytes }
+pub fn OutboundQueue.is_empty(q: OutboundQueue) -> bool { q.messages.is_empty() }
+
+/// Queues one logical frame (chunked); fails `TooLarge` when it would exceed the queue budget.
+pub fn OutboundQueue.push_frame(mut q: OutboundQueue, payload: [u8]) -> () fails { FrameError } {
+    if payload.len() > MAX_FRAME_BYTES { fail .TooLarge }
+    let need = payload.len() + 4u64
+    if q.bytes + need > q.max_bytes { fail .TooLarge }
+    let chunks = encode_frame(payload, MAX_CHUNK_BYTES)?
+    for c in move chunks {
+        q.bytes += c.len()
+        q.messages.push_back(move c)
+    }
+}
+
+pub fn OutboundQueue.push_text(mut q: OutboundQueue, text: str) -> () fails { FrameError } {
+    let raw = std.bytes.of_str(text)
+    q.push_frame(raw.view_of())?
+}
+
+pub fn OutboundQueue.pop_front(mut q: OutboundQueue) -> Option<Vec<u8>> {
+    let got = q.messages.pop_front()
+    match got {
+        .Some(m) => {
+            q.bytes = p2p_core.mc_sat_sub(q.bytes, m.len())
+            .Some(move m)
+        },
+        .None => .None,
+    }
+}
+
+pub fn OutboundQueue.push_front(mut q: OutboundQueue, move msg: Vec<u8>) {
+    q.bytes = p2p_core.mc_sat_add(q.bytes, msg.len())
+    q.messages.push_front(move msg)
+}
+
+/// Stream-level RX admission caps (bytes/messages buffered per stream and per connection).
+pub const DEFAULT_STREAM_RX_HIGH_WATER: u64 = 2_097_152u64

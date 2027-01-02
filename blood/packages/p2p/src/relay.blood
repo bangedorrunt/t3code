@@ -1,0 +1,689 @@
+/// Sans-IO relay signaling client core for `p2p_relay` (challenge/auth, authed limits,
+/// offer/answer/candidate/reject, binary relay_data + relay_bp, pair_publish/pair_lookup),
+/// plus relay URL validation and reconnect/backoff state. Live WebSocket I/O lives in
+/// `p2p.relay_ws`; tests drive the same core against the pure `p2p_relay.SigServer`.
+namespace p2p.relay
+
+pub const DEFAULT_RELAY_URL: str = "wss://p2p.anoma.ly/ws"
+pub const DEFAULT_KEEPALIVE_MS: u64 = 15_000u64
+pub const DEFAULT_MIN_BACKOFF_MS: u64 = 250u64
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 16_000u64
+pub const DEFAULT_AUTH_TIMEOUT_MS: u64 = 15_000u64
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10_000u64
+pub const DEFAULT_STUN_PORT: u16 = 3478u16
+pub const PAIR_MAX_TTL_SECS: u64 = 300u64
+
+@derive(Eq, Show)
+pub enum RelayError {
+    BadUrl { url: str }
+    Offline
+    NotAuthed
+    TooLarge
+    Closed
+    AuthFailed
+    Signal { code: str, message: str }
+    Fatal { code: str, message: str }
+}
+
+@derive(Eq, Show)
+pub enum RelayTx {
+    Text { text: str }
+    Binary { data: Vec<u8> }
+}
+
+@derive(Eq, Show)
+pub enum RelayPhase {
+    Offline
+    Idle
+    Handshaking { deadline_ns: u64 }
+    Open
+    Backoff { next_ns: u64 }
+    Closed
+}
+
+@derive(Eq, Show, Copy)
+pub enum PairStatus {
+    Open
+    Used
+    Closed
+}
+
+pub fn pair_status_str(status: PairStatus) -> str {
+    match status {
+        .Open => "open"
+        .Used => "used"
+        .Closed => "closed"
+    }
+}
+
+pub fn pair_status_parse(s: str) -> Option<PairStatus> {
+    if s == "open" { .Some(.Open) }
+    else if s == "used" { .Some(.Used) }
+    else if s == "closed" { .Some(.Closed) }
+    else { .None }
+}
+
+pub fn pair_status_byte(status: PairStatus) -> u8 {
+    match status {
+        .Open => 0x01u8
+        .Used => 0x02u8
+        .Closed => 0x03u8
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct PairPublished {
+    pub lookup_pub: [u8; 32]
+    pub seq: u64
+    pub status: PairStatus
+    pub ttl_secs: u64
+}
+
+@derive(Eq, Show)
+pub struct PairFound {
+    pub lookup_pub: [u8; 32]
+    pub peer_key: [u8; 32]
+    pub seq: u64
+    pub status: PairStatus
+    pub sig: [u8; 64]
+}
+
+@derive(Eq, Show)
+pub struct SignalError {
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum RelayEvent {
+    Authed { url: str, limits: p2p_relay.RelayLimits }
+    Disconnected { url: str, fatal: bool }
+    Offer { from: [u8; 32], sdp: str, protocol: str }
+    Answer { from: [u8; 32], sdp: str }
+    IceRestart { from: [u8; 32], sdp: str }
+    Candidate { from: [u8; 32], candidate: str, sdp_mid: Option<str> }
+    Reject { from: [u8; 32], reason: p2p_conn.CloseReason, protocol: str }
+    RelayData { from: [u8; 32], payload: Vec<u8> }
+    RelayBp { bp: p2p_relay.RelayBp }
+    PairPublished { record: PairPublished }
+    PairFound { record: PairFound }
+    Error { code: str, message: str, fatal: bool }
+}
+
+/// Validates a `ws://` or `wss://` relay URL (host required, no userinfo/fragment).
+pub fn validate_relay_url(url: str) -> bool {
+    let rest = if url.starts_with("wss://") { url[6..url.len()] } else if url.starts_with("ws://") { url[5..url.len()] } else { return false }
+    if rest.is_empty() || rest.len() > 512u64 { return false }
+    let host_len: u64 = 0u64
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' { break }
+        if b == '#' || b == '@' || b == ' ' || b < 0x21u8 || b >= 0x7fu8 { return false }
+        host_len += 1u64
+    }
+    if host_len == 0u64 { return false }
+    let host = rest[0..host_len]
+    if host == ":" || host.starts_with(":") { return false }
+    true
+}
+
+/// Derives the default STUN target `host:3478` from the first valid relay URL.
+pub fn derive_stun_addr(urls: [str]) -> Option<str> {
+    for url in urls {
+        if !validate_relay_url(url) { continue }
+        let rest = if url.starts_with("wss://") { url[6..url.len()] } else { url[5..url.len()] }
+        let host_len: u64 = 0u64
+        for i in 0u64..rest.len() {
+            let b = rest.byte(i)
+            if b == '/' || b == '?' { break }
+            host_len += 1u64
+        }
+        let authority = rest[0..host_len]
+        let host = if authority.starts_with("[") {
+            let close = authority.find("]") catch { std.NotFound => return .None }
+            authority[0..close + 1u64]
+        } else if authority.contains(":") {
+            let colon = authority.find(":") catch { std.NotFound => return .None }
+            authority[0..colon]
+        } else {
+            authority
+        }
+        if host.is_empty() { continue }
+        return .Some("${host}:3478")
+    }
+    .None
+}
+
+/// Jittered exponential backoff in `[ceil/2, ceil]` where `ceil = min(max, min << attempt)`.
+pub fn jittered_backoff_ms(attempt: u32, min_ms: u64, max_ms: u64, rand_u64: u64) -> u64 {
+    let base = if min_ms == 0u64 { 250u64 } else { min_ms }
+    let cap = if max_ms < base { base } else { max_ms }
+    let ceil = base
+    let step: u32 = 0u32
+    while step < attempt && ceil < cap {
+        if ceil > cap / 2u64 { ceil = cap; break }
+        ceil *= 2u64
+        step += 1u32
+    }
+    if ceil > cap { ceil = cap }
+    let half = ceil / 2u64
+    let span = ceil - half + 1u64
+    half + (rand_u64 % span)
+}
+
+/// Signaling client state machine (transport independent).
+pub struct RelayCore {
+    seed: [u8; 32]
+    pub_key: [u8; 32]
+    urls: Vec<str>
+    url_idx: u64
+    keepalive_ms: u64
+    min_backoff_ms: u64
+    max_backoff_ms: u64
+    reconnect: bool
+    phase: RelayPhase
+    authed: bool
+    limits: Option<p2p_relay.RelayLimits>
+    attempt: u32
+    started: bool
+    closed: bool
+    fatal: bool
+    fatal_err: Option<SignalError>
+    last_err: Option<SignalError>
+    next_ping_ns: u64
+    rng: p2p_core.McPrng
+    tx: Vec<RelayTx>
+    events: std.VecDeque<RelayEvent>
+}
+
+pub fn relay_core_new(
+    seed: [u8; 32],
+    pub_key: [u8; 32],
+    urls: Vec<str>,
+    keepalive_ms: u64,
+    min_backoff_ms: u64,
+    max_backoff_ms: u64,
+    reconnect: bool,
+    rng_seed: [u8; 32],
+) -> RelayCore {
+    let valid: Vec<str> = []
+    for u in urls {
+        if validate_relay_url(u) { valid.push(u.clone()) }
+    }
+    let offline = valid.len() == 0u64
+    RelayCore {
+        seed,
+        pub_key,
+        urls: valid,
+        url_idx: 0u64,
+        keepalive_ms,
+        min_backoff_ms,
+        max_backoff_ms,
+        reconnect,
+        phase: if offline { .Offline } else { .Idle },
+        authed: false,
+        limits: .None,
+        attempt: 0u32,
+        started: false,
+        closed: false,
+        fatal: false,
+        fatal_err: .None,
+        last_err: .None,
+        next_ping_ns: 0u64,
+        rng: p2p_core.mc_prng(rng_seed),
+        tx: [],
+        events: std.VecDeque.new(),
+    }
+}
+
+pub fn relay_core_current_url(core: RelayCore) -> str {
+    if core.urls.len() == 0u64 { return "" }
+    core.urls[core.url_idx % core.urls.len()].clone()
+}
+
+pub fn relay_core_urls(core: RelayCore) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in core.urls { out.push(u.clone()) }
+    out
+}
+
+pub fn relay_core_phase(core: RelayCore) -> RelayPhase { core.phase }
+pub fn relay_core_is_authed(core: RelayCore) -> bool { core.authed }
+pub fn relay_core_is_offline(core: RelayCore) -> bool { core.phase is .Offline || core.urls.len() == 0u64 }
+pub fn relay_core_is_closed(core: RelayCore) -> bool { core.closed }
+pub fn relay_core_is_fatal(core: RelayCore) -> bool { core.fatal }
+pub fn relay_core_limits(core: RelayCore) -> Option<p2p_relay.RelayLimits> { core.limits }
+pub fn relay_core_attempt(core: RelayCore) -> u32 { core.attempt }
+pub fn relay_core_fatal_error(core: RelayCore) -> Option<SignalError> { core.fatal_err.clone() }
+pub fn relay_core_last_error(core: RelayCore) -> Option<SignalError> { core.last_err.clone() }
+
+pub fn relay_core_pop_event(mut core: RelayCore) -> Option<RelayEvent> {
+    core.events.pop_front()
+}
+
+pub fn relay_core_take_tx(mut core: RelayCore) -> Vec<RelayTx> {
+    std.mem.take(mut core.tx)
+}
+
+pub fn relay_core_next_deadline(core: RelayCore) -> Option<u64> {
+    if core.closed { return .None }
+    match core.phase {
+        .Handshaking { deadline_ns } => .Some(deadline_ns),
+        .Backoff { next_ns } => .Some(next_ns),
+        .Open => if core.keepalive_ms > 0u64 && core.next_ping_ns > 0u64 { .Some(core.next_ping_ns) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Starts a connection attempt when idle (or when backoff elapsed); returns the URL to dial.
+pub fn relay_core_begin_connect(mut core: RelayCore, now_ns: u64) -> Option<str> {
+    if core.closed || core.fatal || core.urls.len() == 0u64 { return .None }
+    match core.phase {
+        .Idle => (),
+        .Backoff { next_ns } => if now_ns >= next_ns { () } else { return .None },
+        _ => return .None,
+    }
+    core.started = true
+    core.phase = .Handshaking { deadline_ns: p2p_core.mc_sat_add(now_ns, DEFAULT_AUTH_TIMEOUT_MS.saturating_mul(1_000_000u64)) }
+    .Some(relay_core_current_url(core))
+}
+
+/// Marks the transport open (WS upgrade finished); the relay is expected to send `challenge`.
+pub fn relay_core_on_transport_open(mut core: RelayCore, now_ns: u64) {
+    if core.closed || core.fatal { return }
+    if core.phase is .Idle || core.phase is .Backoff { .. } {
+        core.started = true
+    }
+    core.authed = false
+    core.limits = .None
+    core.phase = .Handshaking { deadline_ns: p2p_core.mc_sat_add(now_ns, DEFAULT_AUTH_TIMEOUT_MS.saturating_mul(1_000_000u64)) }
+}
+
+priv fn relay_hex_to_32(hex: str) -> Option<[u8; 32]> {
+    if hex.len() != 64u64 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { _ => return .None }
+    if raw.len() != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv fn relay_hex_to_64(hex: str) -> Option<[u8; 64]> {
+    if hex.len() != 128u64 { return .None }
+    let raw = p2p_core.mc_hex_decode(hex) catch { _ => return .None }
+    if raw.len() != 64u64 { return .None }
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = raw[i] }
+    .Some(out)
+}
+
+/// Builds the signed `auth` JSON message for a 32-byte challenge nonce.
+pub fn build_auth_json(seed: [u8; 32], pub_key: [u8; 32], nonce: [u8; 32]) -> str needs { crypto.Crypto } {
+    let nc = nonce
+    defer p2p_core.mc_wipe(mut nc)
+    let sig = p2p_relay.mr_sig_sign_challenge(seed, nc)
+    let m = p2p_relay.mr_sig_msg("auth")
+    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(pub_key))
+    m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    std.json.encode(m)
+}
+
+pub fn build_offer_json(to: [u8; 32], sdp: str, protocol: str) -> str {
+    let m = p2p_relay.mr_sig_msg("offer")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.sdp = .Some(sdp.clone())
+    if !protocol.is_empty() { m.protocol = .Some(protocol.clone()) }
+    std.json.encode(m)
+}
+
+pub fn build_sdp_json(kind: str, to: [u8; 32], sdp: str) -> str {
+    let m = p2p_relay.mr_sig_msg(kind)
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.sdp = .Some(sdp.clone())
+    std.json.encode(m)
+}
+
+pub fn build_candidate_json(to: [u8; 32], candidate: str, sdp_mid: Option<str>) -> str {
+    let m = p2p_relay.mr_sig_msg("candidate")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.candidate = .Some(candidate.clone())
+    match sdp_mid {
+        .Some(mid) => m.sdp_mid = .Some(mid.clone()),
+        .None => (),
+    }
+    std.json.encode(m)
+}
+
+pub fn build_reject_json(to: [u8; 32], reason: p2p_conn.CloseReason, protocol: str) -> str {
+    let m = p2p_relay.mr_sig_msg("reject")
+    m.to = .Some(p2p_core.mc_hex_encode(to))
+    m.reason = .Some(p2p_conn.mn_close_reason_code(reason).to_u64())
+    if !protocol.is_empty() { m.protocol = .Some(protocol.clone()) }
+    std.json.encode(m)
+}
+
+/// 63-byte `pair_publish` signing preimage.
+pub fn pair_preimage(seq: u64, status: PairStatus, host_pub: [u8; 32]) -> [u8; 63] {
+    let msg: [u8; 63] = [0u8; 63]
+    let domain = "blood-p2p.v1.pair-pub"
+    for i in 0u64..21u64 { msg[i] = domain.byte(i) }
+    msg[21] = 0x00u8
+    msg[22] = ((seq >> 56u64) & 0xFFu64).to_u8()
+    msg[23] = ((seq >> 48u64) & 0xFFu64).to_u8()
+    msg[24] = ((seq >> 40u64) & 0xFFu64).to_u8()
+    msg[25] = ((seq >> 32u64) & 0xFFu64).to_u8()
+    msg[26] = ((seq >> 24u64) & 0xFFu64).to_u8()
+    msg[27] = ((seq >> 16u64) & 0xFFu64).to_u8()
+    msg[28] = ((seq >> 8u64) & 0xFFu64).to_u8()
+    msg[29] = (seq & 0xFFu64).to_u8()
+    msg[30] = pair_status_byte(status)
+    for i in 0u64..32u64 { msg[31u64 + i] = host_pub[i] }
+    msg
+}
+
+/// Signs and encodes a `pair_publish` message, clamping TTL to `1..=300`.
+pub fn build_pair_publish_json(
+    lookup_seed: [u8; 32], host_pub: [u8; 32], seq: u64, status: PairStatus, ttl_secs: u64,
+) -> ([u8; 32], str) needs { crypto.Crypto } {
+    let ttl = std.num.min(std.num.max(ttl_secs, 1u64), PAIR_MAX_TTL_SECS)
+    let lookup_pub = p2p_core.mc_ed25519_public(lookup_seed)
+    let pre = pair_preimage(seq, status, host_pub)
+    let sig = p2p_core.mc_ed25519_sign(lookup_seed, pre)
+    let m = p2p_relay.mr_sig_msg("pair_publish")
+    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
+    m.peer_key_hex = .Some(p2p_core.mc_hex_encode(host_pub))
+    m.seq = .Some(seq)
+    m.status = .Some(pair_status_str(status).clone())
+    m.ttl_secs = .Some(ttl)
+    m.sig_hex = .Some(p2p_core.mc_hex_encode(sig))
+    (lookup_pub, std.json.encode(m))
+}
+
+pub fn build_pair_lookup_json(lookup_pub: [u8; 32]) -> str {
+    let m = p2p_relay.mr_sig_msg("pair_lookup")
+    m.lookup_pub_hex = .Some(p2p_core.mc_hex_encode(lookup_pub))
+    std.json.encode(m)
+}
+
+/// Verifies the host signature on a `pair_found` record under `lookup_pub`.
+pub fn verify_pair_found(rec: PairFound) -> bool needs { crypto.Crypto } {
+    let pre = pair_preimage(rec.seq, rec.status, rec.peer_key)
+    p2p_core.mc_ed25519_verify(rec.lookup_pub, pre, rec.sig)
+}
+
+priv fn relay_push_tx(mut core: RelayCore, move tx: RelayTx) {
+    core.tx.push(move tx)
+}
+
+/// Feeds one inbound signaling text frame (JSON) into the core.
+pub fn relay_core_on_text(mut core: RelayCore, text: str, now_ns: u64) needs { crypto.Crypto } {
+    if core.closed || core.fatal { return }
+    if text.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return }
+    let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(text) catch { _ => return }
+    if msg.kind == "challenge" {
+        if core.authed { return }
+        let .Some(nonce_hex) = msg.nonce_hex else { return }
+        let .Some(nonce) = relay_hex_to_32(nonce_hex) else { return }
+        let nc = nonce
+        defer p2p_core.mc_wipe(mut nc)
+        let json = build_auth_json(core.seed, core.pub_key, nc)
+        core.tx.push(RelayTx.Text { text: json })
+        return
+    }
+    if msg.kind == "authed" {
+        match p2p_relay.mr_sig_parse_authed_limits(msg) {
+            .Ok(limits) => {
+                core.authed = true
+                core.phase = .Open
+                core.attempt = 0u32
+                core.last_err = .None
+                core.limits = .Some(limits)
+                core.next_ping_ns = if core.keepalive_ms > 0u64 {
+                    p2p_core.mc_sat_add(now_ns, core.keepalive_ms.saturating_mul(1_000_000u64))
+                } else { 0u64 }
+                let url = relay_core_current_url(core)
+                core.events.push_back(RelayEvent.Authed { url, limits })
+            },
+            .Err(_) => {
+                let err = SignalError { code: "invalid_authed".clone(), message: "authed missing or invalid relay limits".clone() }
+                core.last_err = .Some(err.clone())
+                core.events.push_back(RelayEvent.Error { code: err.code.clone(), message: err.message.clone(), fatal: false })
+                core.authed = false
+                core.phase = .Idle
+            },
+        }
+        return
+    }
+    if !core.authed { return }
+    if msg.kind == "offer" {
+        let .Some(from_hex) = msg.from_peer else { return }
+        let .Some(sdp) = msg.sdp else { return }
+        let .Some(from) = relay_hex_to_32(from_hex) else { return }
+        let protocol = ""
+        if msg.protocol is .Some(p) {
+            if !p2p_relay.mr_sig_valid_protocol(p) { return }
+            protocol = p.clone()
+        }
+        core.events.push_back(RelayEvent.Offer { from, sdp: sdp.clone(), protocol })
+        return
+    }
+    if msg.kind == "answer" || msg.kind == "ice_restart" {
+        let .Some(from_hex) = msg.from_peer else { return }
+        let .Some(sdp) = msg.sdp else { return }
+        let .Some(from) = relay_hex_to_32(from_hex) else { return }
+        if msg.kind == "answer" {
+            core.events.push_back(RelayEvent.Answer { from, sdp: sdp.clone() })
+        } else {
+            core.events.push_back(RelayEvent.IceRestart { from, sdp: sdp.clone() })
+        }
+        return
+    }
+    if msg.kind == "candidate" {
+        let .Some(from_hex) = msg.from_peer else { return }
+        let .Some(candidate) = msg.candidate else { return }
+        let .Some(from) = relay_hex_to_32(from_hex) else { return }
+        let sdp_mid: Option<str> = match msg.sdp_mid {
+            .Some(mid) => .Some(mid.clone()),
+            .None => .None,
+        }
+        core.events.push_back(RelayEvent.Candidate { from, candidate: candidate.clone(), sdp_mid })
+        return
+    }
+    if msg.kind == "reject" {
+        let .Some(from_hex) = msg.from_peer else { return }
+        let .Some(reason_raw) = msg.reason else { return }
+        if reason_raw > 255u64 { return }
+        let .Some(from) = relay_hex_to_32(from_hex) else { return }
+        let protocol = ""
+        if msg.protocol is .Some(p) {
+            if !p2p_relay.mr_sig_valid_protocol(p) { return }
+            protocol = p.clone()
+        }
+        let reason: p2p_conn.CloseReason = match p2p_conn.mn_close_reason_from_code(reason_raw.to_u8()) {
+            .Some(r) => r,
+            .None => .Aborted,
+        }
+        core.events.push_back(RelayEvent.Reject { from, reason, protocol })
+        return
+    }
+    if msg.kind == "pair_published" {
+        let .Some(lookup_hex) = msg.lookup_pub_hex else { return }
+        let .Some(seq) = msg.seq else { return }
+        let .Some(status_str) = msg.status else { return }
+        let .Some(ttl_secs) = msg.ttl_secs else { return }
+        let .Some(lookup_pub) = relay_hex_to_32(lookup_hex) else { return }
+        let .Some(status) = pair_status_parse(status_str) else { return }
+        core.events.push_back(RelayEvent.PairPublished { record: PairPublished { lookup_pub, seq, status, ttl_secs } })
+        return
+    }
+    if msg.kind == "pair_found" {
+        let .Some(lookup_hex) = msg.lookup_pub_hex else { return }
+        let .Some(peer_hex) = msg.peer_key_hex else { return }
+        let .Some(sig_hex) = msg.sig_hex else { return }
+        let .Some(seq) = msg.seq else { return }
+        let .Some(status_str) = msg.status else { return }
+        let .Some(lookup_pub) = relay_hex_to_32(lookup_hex) else { return }
+        let .Some(peer_key) = relay_hex_to_32(peer_hex) else { return }
+        let .Some(sig) = relay_hex_to_64(sig_hex) else { return }
+        let .Some(status) = pair_status_parse(status_str) else { return }
+        core.events.push_back(RelayEvent.PairFound { record: PairFound { lookup_pub, peer_key, seq, status, sig } })
+        return
+    }
+    if msg.kind == "pong" || msg.kind == "ping" { return }
+    if msg.kind == "error" {
+        let code = match msg.code { .Some(c) => c.clone(), .None => "unknown".clone() }
+        let message = match msg.message { .Some(m) => m.clone(), .None => "".clone() }
+        let fatal = code == "auth_failed" || code == "duplicate_login"
+        core.last_err = .Some(SignalError { code: code.clone(), message: message.clone() })
+        if fatal {
+            core.fatal = true
+            core.fatal_err = .Some(SignalError { code: code.clone(), message: message.clone() })
+        }
+        core.events.push_back(RelayEvent.Error { code, message, fatal })
+        return
+    }
+}
+
+/// Feeds one inbound binary WebSocket frame (`relay_data` or `relay_bp`).
+pub fn relay_core_on_binary(mut core: RelayCore, data: [u8]) {
+    if core.closed || core.fatal || !core.authed { return }
+    if data.len() == 0u64 { return }
+    if data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_DATA {
+        match p2p_relay.mr_sig_decode_relay_bin(data) {
+            .Ok(pair) => {
+                let (from, payload) = pair
+                core.events.push_back(RelayEvent.RelayData { from, payload: move payload })
+            },
+            .Err(_) => (),
+        }
+        return
+    }
+    if data[0] == p2p_relay.MR_SIG_BIN_TAG_RELAY_BP {
+        match p2p_relay.mr_sig_decode_relay_bp(data) {
+            .Ok(bp) => core.events.push_back(RelayEvent.RelayBp { bp }),
+            .Err(_) => (),
+        }
+    }
+}
+
+/// Queues one authenticated JSON signaling message.
+pub fn relay_core_send_json(mut core: RelayCore, json: str) -> bool {
+    if core.closed || core.fatal || !core.authed || !(core.phase is .Open) { return false }
+    if json.len() > p2p_relay.MR_SIG_MAX_JSON_BYTES { return false }
+    core.tx.push(RelayTx.Text { text: json.clone() })
+    true
+}
+
+/// Queues one binary `relay_data` frame addressed to `dst_key`.
+pub fn relay_core_send_relay(mut core: RelayCore, dst_key: [u8; 32], payload: [u8]) -> bool {
+    if core.closed || core.fatal || !core.authed || !(core.phase is .Open) { return false }
+    if payload.len() > p2p_relay.MR_SIG_MAX_RELAY_DATA { return false }
+    let data = p2p_relay.mr_sig_encode_relay_bin(dst_key, payload)
+    core.tx.push(RelayTx.Binary { data: move data })
+    true
+}
+
+/// Schedules reconnect/backoff after the transport drops (or fails a handshake).
+pub fn relay_core_on_disconnect(mut core: RelayCore, now_ns: u64, fatal_reason: str) {
+    if core.closed { return }
+    let was_authed = core.authed
+    let was_handshaking = core.phase is .Handshaking { .. }
+    if was_handshaking || was_authed {
+        let url = relay_core_current_url(core)
+        if !fatal_reason.is_empty() && !core.fatal {
+            core.fatal = true
+            let msg = "signal closed ($fatal_reason)"
+            core.fatal_err = .Some(SignalError { code: fatal_reason.clone(), message: msg.clone() })
+            core.last_err = .Some(SignalError { code: fatal_reason.clone(), message: msg.clone() })
+            core.events.push_back(RelayEvent.Error { code: fatal_reason.clone(), message: msg, fatal: true })
+        }
+        if core.last_err is .None {
+            core.last_err = .Some(SignalError { code: "disconnected".clone(), message: "signal disconnected".clone() })
+        }
+        core.authed = false
+        core.limits = .None
+        core.events.push_back(RelayEvent.Disconnected { url, fatal: core.fatal })
+    }
+    if core.fatal || core.closed {
+        core.phase = .Idle
+        return
+    }
+    if !core.reconnect || core.urls.len() == 0u64 {
+        core.phase = if core.urls.len() == 0u64 { .Offline } else { .Idle }
+        return
+    }
+    let m = core.urls.len()
+    if m > 1u64 { core.url_idx = (core.url_idx + 1u64) % m }
+    let delay_ms = 0u64
+    if m == 1u64 || core.url_idx == 0u64 {
+        let r = core.rng.next_u64()
+        delay_ms = jittered_backoff_ms(core.attempt, core.min_backoff_ms, core.max_backoff_ms, r)
+        if core.attempt < std.u32.MAX { core.attempt += 1u32 }
+    }
+    core.phase = .Backoff { next_ns: p2p_core.mc_sat_add(now_ns, delay_ms.saturating_mul(1_000_000u64)) }
+}
+
+/// Runs timers: handshake timeout, keepalive ping, and backoff wakeups.
+pub fn relay_core_on_timer(mut core: RelayCore, now_ns: u64) -> bool {
+    if core.closed || core.fatal { return false }
+    match core.phase {
+        .Handshaking { deadline_ns } => {
+            if now_ns >= deadline_ns {
+                relay_core_on_disconnect(mut core, now_ns, "")
+                return true
+            }
+        },
+        .Backoff { next_ns } => {
+            if now_ns >= next_ns {
+                core.phase = .Idle
+                return true
+            }
+        },
+        .Open => {
+            if core.keepalive_ms > 0u64 && core.next_ping_ns > 0u64 && now_ns >= core.next_ping_ns {
+                core.next_ping_ns = p2p_core.mc_sat_add(now_ns, core.keepalive_ms.saturating_mul(1_000_000u64))
+                core.tx.push(RelayTx.Text { text: "{\"type\":\"ping\"}".clone() })
+                return true
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
+/// Replaces the relay URL list; resets the current transport attempt if the URL set changes.
+pub fn relay_core_update_urls(mut core: RelayCore, urls: Vec<str>) -> bool {
+    let valid: Vec<str> = []
+    for u in urls {
+        if validate_relay_url(u) { valid.push(u.clone()) }
+    }
+    if valid.len() == 0u64 {
+        core.urls = valid
+        core.phase = .Offline
+        core.authed = false
+        core.limits = .None
+        return true
+    }
+    core.urls = valid
+    core.url_idx = 0u64
+    core.attempt = 0u32
+    core.authed = false
+    core.limits = .None
+    core.phase = .Idle
+    true
+}
+
+/// Marks the core closed and drops queued messages/events.
+pub fn relay_core_close(mut core: RelayCore) {
+    core.closed = true
+    core.authed = false
+    core.phase = .Closed
+    let old = std.mem.take(mut core.tx)
+    for t in move old {
+        match move t {
+            .Text { .. } => (),
+            .Binary { data } => p2p_core.mc_wipe_vec(mut data),
+        }
+    }
+    core.events = std.VecDeque.new()
+}

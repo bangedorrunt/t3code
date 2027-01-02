@@ -1,0 +1,373 @@
+/// Stream bridge for `t3code/ws/1` and `t3code/http/1`: authenticated stream codecs whose first
+/// frame is the `T3StreamAuth` JSON envelope (so the existing RPC authorization model stays
+/// unchanged), typed WS message frames (text/binary/close), and a minimal HTTP/1.1 parser and
+/// serializer that runs over a stream.
+namespace p2p.bridge
+
+pub const KIND_TEXT: u8 = 0x01u8
+pub const KIND_BINARY: u8 = 0x02u8
+pub const KIND_CLOSE: u8 = 0x03u8
+
+pub const MAX_HTTP_HEAD_BYTES: u64 = 65_536u64
+pub const MAX_HTTP_BODY_BYTES: u64 = 8_388_608u64
+
+@derive(Eq, Show)
+pub enum BridgeError {
+    Frame(p2p.streams.FrameError)
+    Auth(p2p.session.SessionError)
+    TooLarge
+    BadUtf8
+    BadKind
+    BadHead
+    NotAuthenticated
+    Closed
+}
+
+@derive(Eq, Show)
+pub enum StreamEvent {
+    Auth { session_id: str, scopes: Vec<str> }
+    Text { text: str }
+    Binary { bytes: Vec<u8> }
+    Close { code: u16, reason: str }
+}
+
+/// One authenticated stream endpoint. Client side queues the auth frame on construction;
+/// server side requires the first inbound frame to be a valid auth envelope.
+pub struct StreamCodec {
+    protocol: str
+    reassembler: p2p.streams.FrameReassembler
+    out: p2p.streams.OutboundQueue
+    authed: bool
+    principal: Option<p2p.session.StreamPrincipal>
+    closed: bool
+}
+
+pub fn StreamCodec.client(protocol: str, token: str, max_queue_bytes: u64) -> StreamCodec {
+    let c = StreamCodec {
+        protocol: protocol.clone(),
+        reassembler: p2p.streams.FrameReassembler.new(),
+        out: p2p.streams.OutboundQueue.new(max_queue_bytes),
+        authed: false,
+        principal: .None,
+        closed: false,
+    }
+    let auth_text = p2p.session.build_stream_auth_token(token, protocol)
+    let pushed = c.push_text_raw(auth_text) catch { _ => () }
+    let _ = pushed
+    c.authed = true
+    c
+}
+
+pub fn StreamCodec.server(protocol: str, max_queue_bytes: u64) -> StreamCodec {
+    StreamCodec {
+        protocol: protocol.clone(),
+        reassembler: p2p.streams.FrameReassembler.new(),
+        out: p2p.streams.OutboundQueue.new(max_queue_bytes),
+        authed: false,
+        principal: .None,
+        closed: false,
+    }
+}
+
+priv fn StreamCodec.push_text_raw(mut c: StreamCodec, text: str) -> Result<(), BridgeError> {
+    let raw = std.bytes.of_str(text)
+    let payload = std.bytes.Bytes.with_capacity(1u64 + raw.len())
+    payload.push_byte(KIND_TEXT)
+    payload.push_bytes(raw.view_of())
+    let queued = try { c.out.push_frame(payload.view_of())? } catch {
+        fe => return .Err(.Frame(fe)),
+    }
+    let _ = queued
+    .Ok(())
+}
+
+pub fn StreamCodec.is_authed(c: StreamCodec) -> bool { c.authed }
+pub fn StreamCodec.is_closed(c: StreamCodec) -> bool { c.closed }
+pub fn StreamCodec.principal(c: StreamCodec) -> Option<p2p.session.StreamPrincipal> { c.principal.clone() }
+pub fn StreamCodec.pending_bytes(c: StreamCodec) -> u64 { c.out.pending_bytes() }
+
+pub fn StreamCodec.send_text(mut c: StreamCodec, text: str) -> Result<(), BridgeError> {
+    if c.closed { return .Err(.Closed) }
+    if !c.authed { return .Err(.NotAuthenticated) }
+    c.push_text_raw(text)
+}
+
+pub fn StreamCodec.send_binary(mut c: StreamCodec, bytes: [u8]) -> Result<(), BridgeError> {
+    if c.closed { return .Err(.Closed) }
+    if !c.authed { return .Err(.NotAuthenticated) }
+    let payload = std.bytes.Bytes.with_capacity(1u64 + bytes.len())
+    payload.push_byte(KIND_BINARY)
+    payload.push_bytes(bytes)
+    let queued = try { c.out.push_frame(payload.view_of())? } catch {
+        fe => return .Err(.Frame(fe)),
+    }
+    let _ = queued
+    .Ok(())
+}
+
+pub fn StreamCodec.send_close(mut c: StreamCodec, code: u16, reason: str) -> Result<(), BridgeError> {
+    if c.closed { return .Err(.Closed) }
+    let raw = std.bytes.of_str(reason)
+    let payload = std.bytes.Bytes.with_capacity(3u64 + raw.len())
+    payload.push_byte(KIND_CLOSE)
+    payload.push_byte(((code >> 8u16) & 0xffu16).to_u8())
+    payload.push_byte((code & 0xffu16).to_u8())
+    payload.push_bytes(raw.view_of())
+    let queued = try { c.out.push_frame(payload.view_of())? } catch {
+        fe => return .Err(.Frame(fe)),
+    }
+    let _ = queued
+    c.closed = true
+    .Ok(())
+}
+
+pub fn StreamCodec.pop_message(mut c: StreamCodec) -> Option<Vec<u8>> {
+    c.out.pop_front()
+}
+
+pub fn StreamCodec.reset(mut c: StreamCodec) {
+    c.reassembler.reset()
+    c.closed = true
+}
+
+/// Feeds one p2p stream message; authenticates the first frame on server codecs and decodes
+/// typed WS frames afterwards.
+pub fn StreamCodec.feed(
+    mut c: StreamCodec,
+    mut reg: p2p.session.SessionRegistry,
+    msg: [u8],
+    peer_key_hex: str,
+    now_ns: u64,
+) -> Result<Vec<StreamEvent>, BridgeError> {
+    let frames = try { c.reassembler.feed(msg)? } catch {
+        fe => return .Err(.Frame(fe)),
+    }
+    let events: Vec<StreamEvent> = []
+    for frame in frames {
+        if frame.len() == 0u64 { return .Err(.BadKind) }
+        if !c.authed {
+            if frame[0] != KIND_TEXT { return .Err(.NotAuthenticated) }
+            let text = try { std.text.from_utf8_slice(frame[1..frame.len()])? } catch {
+                _ => return .Err(.BadUtf8),
+            }
+            let env = try { p2p.session.parse_stream_auth(text, c.protocol)? } catch {
+                se => return .Err(.Auth(se)),
+            }
+            let principal = try { reg.authenticate_stream(env.session_token, peer_key_hex, now_ns)? } catch {
+                se => return .Err(.Auth(se)),
+            }
+            c.authed = true
+            c.principal = .Some(principal.clone())
+            events.push(StreamEvent.Auth { session_id: principal.session_id, scopes: principal.scopes })
+            continue
+        }
+        let kind = frame[0]
+        if kind == KIND_TEXT {
+            let text = try { std.text.from_utf8_slice(frame[1..frame.len()])? } catch {
+                _ => return .Err(.BadUtf8),
+            }
+            events.push(StreamEvent.Text { text })
+        } else if kind == KIND_BINARY {
+            let bytes: Vec<u8> = []
+            if frame.len() > 1u64 { bytes.push_bytes(frame[1..frame.len()]) }
+            events.push(StreamEvent.Binary { bytes })
+        } else if kind == KIND_CLOSE {
+            if frame.len() < 3u64 { return .Err(.BadKind) }
+            let code = std.bytes.load_u16_be(frame, 1)
+            let reason = try { std.text.from_utf8_slice(frame[3..frame.len()])? } catch {
+                _ => return .Err(.BadUtf8),
+            }
+            c.closed = true
+            events.push(StreamEvent.Close { code, reason })
+        } else {
+            return .Err(.BadKind)
+        }
+    }
+    .Ok(events)
+}
+
+// ── HTTP/1.1 over stream ─────────────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub enum HttpMessage {
+    Request { method: str, path: str, headers: Vec<str>, body: Vec<u8> }
+    Response { status: u16, reason: str, headers: Vec<str>, body: Vec<u8> }
+}
+
+pub struct HttpStream {
+    buf: Vec<u8>,
+    response_mode: bool
+}
+
+pub fn HttpStream.new(response_mode: bool) -> HttpStream {
+    HttpStream { buf: [], response_mode }
+}
+
+pub fn http_header_get(headers: [str], name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    for h in headers {
+        let colon = h.find(":") catch { std.NotFound => continue }
+        let key = std.text.ascii_lower_str(std.text.trim(h[0..colon]))
+        if key == want {
+            let value = std.text.trim(h[colon + 1u64..h.len()])
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+priv fn http_find_head_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    let i = 0u64
+    while i + 4u64 <= buf.len() {
+        if buf[i] == '\r' && buf[i + 1u64] == '\n' && buf[i + 2u64] == '\r' && buf[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses the next complete HTTP message from `buf`, returning the message plus consumed length.
+priv fn http_parse_one(buf: [u8], response_mode: bool) -> Result<(HttpMessage, u64), BridgeError> {
+    let head_end = match http_find_head_end(buf) {
+        .Some(i) => i,
+        .None => if buf.len() > MAX_HTTP_HEAD_BYTES { return .Err(.TooLarge) } else { return .Err(.Frame(.Truncated)) },
+    }
+    let head_text = try { std.text.from_utf8_slice(buf[0..head_end])? } catch {
+        _ => return .Err(.BadUtf8),
+    }
+    let lines = std.text.split(head_text, "\r\n")
+    if lines.len() == 0u64 { return .Err(.BadHead) }
+    let first = lines[0]
+    let parts = std.text.split(first, " ")
+    let headers: Vec<str> = []
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.is_empty() { continue }
+        headers.push(line.clone())
+    }
+    let cl_opt = http_header_get(headers.view_of(), "content-length")
+    let content_len: u64 = match cl_opt {
+        .Some(v) => std.num.parse_u64(v) catch { _ => return .Err(.BadHead) },
+        .None => 0u64,
+    }
+    if content_len > MAX_HTTP_BODY_BYTES { return .Err(.TooLarge) }
+    let total = p2p_core.mc_sat_add(head_end + 4u64, content_len)
+    if buf.len() < total { return .Err(.Frame(.Truncated)) }
+    let body: Vec<u8> = []
+    if content_len > 0u64 { body.push_bytes(buf[head_end + 4u64..total]) }
+    if response_mode {
+        if parts.len() < 2u64 { return .Err(.BadHead) }
+        let status_u64 = std.num.parse_u64(parts[1]) catch { _ => return .Err(.BadHead) }
+        if status_u64 > 999u64 { return .Err(.BadHead) }
+        let reason = if parts.len() >= 3u64 { parts[2].clone() } else { "".clone() }
+        let msg = HttpMessage.Response { status: status_u64.to_u16(), reason, headers, body: move body }
+        return .Ok((msg, total))
+    }
+    if parts.len() < 2u64 { return .Err(.BadHead) }
+    let msg = HttpMessage.Request { method: parts[0].clone(), path: parts[1].clone(), headers, body: move body }
+    .Ok((msg, total))
+}
+
+/// Feeds stream bytes into the HTTP/1.1 parser; emits every complete request/response.
+pub fn HttpStream.feed(mut h: HttpStream, chunk: [u8]) -> Result<Vec<HttpMessage>, BridgeError> {
+    if chunk.len() > 0u64 {
+        let grown = std.bytes.Bytes.with_capacity(h.buf.len() + chunk.len())
+        if h.buf.len() > 0u64 { grown.push_bytes(h.buf.view_of()) }
+        grown.push_bytes(chunk)
+        h.buf = grown.into_vec()
+    }
+    let out: Vec<HttpMessage> = []
+    let guard = 0u64
+    while guard < 256u64 {
+        if h.buf.len() == 0u64 { break }
+        let parsed = http_parse_one(h.buf.view_of(), h.response_mode)
+        match parsed {
+            .Err(e) => {
+                if e is .Frame(.Truncated) { break }
+                return .Err(e)
+            },
+            .Ok(pair) => {
+                let (msg, consumed) = pair
+                let rest: Vec<u8> = []
+                if consumed < h.buf.len() { rest.push_bytes(h.buf.view_of()[consumed..h.buf.len()]) }
+                h.buf = rest
+                out.push(move msg)
+            },
+        }
+    }
+    .Ok(out)
+}
+
+pub fn HttpStream.pending_bytes(h: HttpStream) -> u64 { h.buf.len() }
+
+/// Serializes an HTTP/1.1 request head and body into stream bytes.
+pub fn build_http_request(method: str, path: str, headers: [str], body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + body.len())
+    b.push_str(method)
+    b.push_byte(' ')
+    b.push_str(path)
+    b.push_str(" HTTP/1.1\r\n")
+    let has_cl = http_header_get(headers, "content-length") is .Some(_)
+    for h in headers {
+        b.push_str(h)
+        b.push_str("\r\n")
+    }
+    if !has_cl {
+        let tb = std.text.Builder.with_capacity(32u64)
+        tb.push_str("Content-Length: ")
+        tb.push_u64(body.len())
+        b.push_str(tb.to_str())
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if body.len() > 0u64 { b.push_bytes(body) }
+    b.into_vec()
+}
+
+/// Serializes an HTTP/1.1 response head and body into stream bytes.
+pub fn build_http_response(status: u16, reason: str, headers: [str], body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64 + body.len())
+    b.push_str("HTTP/1.1 ")
+    let tb = std.text.Builder.with_capacity(32u64)
+    tb.push_u64(status.to_u64())
+    b.push_str(tb.to_str())
+    b.push_byte(' ')
+    b.push_str(reason)
+    b.push_str("\r\n")
+    let has_cl = http_header_get(headers, "content-length") is .Some(_)
+    for h in headers {
+        b.push_str(h)
+        b.push_str("\r\n")
+    }
+    if !has_cl {
+        let cb = std.text.Builder.with_capacity(32u64)
+        cb.push_str("Content-Length: ")
+        cb.push_u64(body.len())
+        b.push_str(cb.to_str())
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if body.len() > 0u64 { b.push_bytes(body) }
+    b.into_vec()
+}
+
+/// Splits an HTTP payload into logical stream frames (one stream message per chunk).
+pub fn split_http_frames(payload: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let total = payload.len()
+    let off = 0u64
+    if total == 0u64 {
+        out.push([])
+        return out
+    }
+    while off < total {
+        let n = std.num.min(p2p.streams.MAX_CHUNK_BYTES, total - off)
+        let part: Vec<u8> = []
+        part.push_bytes(payload[off..off + n])
+        out.push(move part)
+        off += n
+    }
+    out
+}

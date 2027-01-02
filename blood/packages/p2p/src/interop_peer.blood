@@ -1,0 +1,106 @@
+/// Runnable live-relay peer used by the TS SDK interop harness (`interop/ts_sdk_peer.ts`).
+/// Connects to `P2P_RELAY_URL`, authenticates with `P2P_PEER_SEED`, waits for an inbound p2p
+/// stream frame containing `ping`, and replies `pong` on the same stream.
+namespace p2p.interop_peer
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(text)?; true } catch { _ => false }
+}
+
+priv fn env_or(name: str, default: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len() > 0u64 { v } else { default },
+        .None => default,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let url = env_or("P2P_RELAY_URL", "ws://127.0.0.1:28080/ws")
+    let seed_hex = env_or("P2P_PEER_SEED", "5151515151515151515151515151515151515151515151515151515151515151")
+    let raw = p2p_core.mc_hex_decode(seed_hex) catch { _ => return 2u8 }
+    if raw.len() != 32u64 { return 2u8 }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { seed[i] = raw[i] }
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let cfg = p2p.endpoint.EndpointConfig {
+            secret_key: seed,
+            relay_urls: [url.clone()],
+            live_relay: true,
+            udp: false,
+            stun_addr: "",
+        }
+        let ep = match p2p.endpoint.ep_bind(move cfg) {
+            .Ok(e) => e,
+            .Err(_) => {
+                say("ERR bind\n")
+                return 3u8
+            },
+        }
+        let now = std.sys.Clock.now()
+        let deadline = p2p_core.mc_sat_add(now, 15_000_000_000u64)
+        let authed = false
+        loop {
+            let _ = p2p.endpoint.ep_step(mut ep, 5u64)
+            if p2p.endpoint.ep_relay_authed(ep) { authed = true; break }
+            if p2p.endpoint.ep_relay_fatal(ep) { break }
+            if std.sys.Clock.now() >= deadline { break }
+        }
+        if !authed {
+            p2p.endpoint.ep_close(move ep, .None, std.sys.Clock.now())
+            say("ERR auth\n")
+            return 4u8
+        }
+        let pub_hex = p2p_core.mc_hex_encode(p2p.endpoint.ep_public_key(ep))
+        say("READY ${pub_hex}\n")
+        let done = false
+        let exit_code = 0u8
+        let end = p2p_core.mc_sat_add(std.sys.Clock.now(), 30_000_000_000u64)
+        while !done && std.sys.Clock.now() < end {
+            let _ = p2p.endpoint.ep_step(mut ep, 5u64)
+            let guard = 0u64
+            while guard < 64u64 {
+                let ev = p2p.endpoint.ep_poll_event(mut ep)
+                let .Some(e) = ev else { break }
+                match move e {
+                    .Frame { conn, stream_id, bytes } => {
+                        let txt = std.text.from_utf8_slice(bytes.view_of()) catch { _ => "" }
+                        if txt == "ping" {
+                            let reply = std.bytes.of_str("pong")
+                            let res = p2p.endpoint.ep_stream_send(mut ep, conn, stream_id, reply.view_of(), std.sys.Clock.now())
+                            match res {
+                                .Ok(_) => say("PONG\n"),
+                                .Err(_) => {
+                                    exit_code = 5u8
+                                    say("ERR send\n")
+                                },
+                            }
+                            let flush_end = p2p_core.mc_sat_add(std.sys.Clock.now(), 1_500_000_000u64)
+                            while std.sys.Clock.now() < flush_end {
+                                let _ = p2p.endpoint.ep_step(mut ep, 5u64)
+                            }
+                            done = true
+                            break
+                        }
+                    },
+                    _ => (),
+                }
+                guard += 1u64
+            }
+        }
+        p2p.endpoint.ep_close(move ep, .None, std.sys.Clock.now())
+        if !done { return 6u8 }
+        exit_code
+    }
+    }
+}
