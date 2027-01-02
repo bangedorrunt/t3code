@@ -67,7 +67,7 @@ blood/
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
       fixtures/                generate_migrations.mts (TS oracle -> migrations_data.blood)
-    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–3)
+    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–3 + persistence integration + command dispatch slice 1)
       package.blood            Package { name: "t3.server.orchestration-v2", caps: [], test_caps: [.Fs], deps: contracts }
       src/                     .blood sources + *_tests.blood (see orchestration-v2 core slice below)
   parity/
@@ -898,6 +898,49 @@ projection rows and the CJK bigram column instead of `MATCH` queries.
   held-out differential, 30/30 fuzz), including JS `String()` coercion for non-string protocol
   arguments.
 
+## Orchestration-v2 command dispatch slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive port of the Orchestrator command-dispatch slice of
+`apps/server/src/orchestration-v2/Orchestrator.ts` over the SQL-backed stores (verified on Blood
+0.0.30): one `OrchestratorHandle` (SQL event sink handle + command-output hub state + shell
+change log) behind a `std.sync.Mutex`, planning each command against the SQL projection,
+committing events/effects/receipts atomically through the SQL event sink and recording shell
+changes for the read side. **19 new tests** in `src/orchestrator_dispatch_tests.blood` (39 test
+files in the package, **237 tests total** in `apps/server/orchestration-v2`). Telemetry remains
+stripped; see `apps/server/orchestration-v2/README.md` for the source map and the full gap list.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `Orchestrator.ts` dispatch switch, `dispatchCommandWithReceipt`, `commandThreadId` | `src/orchestrator_dispatch.blood` | `OrchestratorV2` service (`dispatch`, `dispatch_with_limit`, `dispatch_project` + read side + command-output hub) with `OrchestratorConfig { providers, dispatch_limit, runtime_mode_ceiling }` and Memory/MemoryWith/Live/LiveWith layers; receipt replay/rejection/conflict, cross-thread and project/thread command-id conflicts, no-event commands (`thread.visit`, `thread.stop`, `queued-run.reorder`, `thread.guest-share.close`, settled `run.interrupt`, unused `thread.delete`), unsupported-command errors |
+| `Orchestrator.ts` `dispatchThreadCreate` / `dispatchThreadMutation` | `src/orchestrator_dispatch.blood` | `thread.create` (optional `initialMessage`, workspace strategy, provider/model validation), `thread.metadata.update` (title, expected-state guards, title effects), `thread.runtime-mode.set` / `thread.interaction-mode.set`, `thread.model-selection.set` / `provider.switch`, `thread.archive` (queue cancel, active interrupt, session detach, cleanup effects), `thread.unarchive`, `thread.delete` (`onlyIfUnused`, run cancellation), dispatch-mode limit and managed runtime-mode ceiling rechecks |
+| `Orchestrator.ts` `dispatchThreadFork`, `ThreadForkService.ts` | `src/orchestrator_dispatch.blood` | `thread.fork` over `run` / `latest_stable` source points and side chats: target thread + lineage, pending `context-transfer.created`, forkable-status and missing-source refusals, replay and duplicate-target refusal |
+| `Orchestrator.ts` `dispatchMessage`, `dispatchQueuedRun*`, `startNextQueuedRun` | `src/orchestrator_dispatch.blood` | `message.dispatch` (`start_immediately`, `queue_after_active`, `defer_start` with workspace preparation item, active steering resolution), user turn items with ordinals, queued runs with positions/held flags/steer-when-ready, `queued-run.start` / `queue.resume` starting the next queued run through guarded `EventSink.write` with a `provider-turn.start` effect, `queued-run.reorder`, `queued-run.cancel` |
+| `Orchestrator.ts` `dispatchSteerIntoRun`, `dispatchRunInterrupt`, `dispatchThreadStop` | `src/orchestrator_dispatch.blood` | active steering message + user turn item (`inputIntent: "steer"`) with `provider-turn.steer` effect; slash/maintenance commands queue instead of steering; `run.interrupt` request/result turn items, settlement before provider start and `allowAlreadySettled`; `thread.stop` interrupts active runs and holds the queue |
+| `Orchestrator.ts` guest-share commands, `GuestShareDecider.ts` | `src/orchestrator_dispatch.blood` | `thread.guest-share.open` / `redeem` / `close`, `thread.guest-message.submit` / `dismiss`, released guest attachments queued as `guest-attachment.cleanup` effects |
+| `Orchestrator.ts` project dispatch, `ProjectCommands.ts`, `ProjectStore.ts` | `src/orchestrator_dispatch.blood`, `src/project_store.blood` (`apply`) | `project.create` / `project.meta.update` / `project.delete` committed atomically (event log + project row apply + receipt), active workspace-root conflicts, idempotent replay, remembered rejected receipts, project/thread command-id collisions |
+| `Orchestrator.ts` shell/read side, `ShellChangeLog.ts` | `src/orchestrator_dispatch.blood` | `get_thread_shell`, `get_shell_snapshot`, `get_thread_snapshot`, `get_thread_projection`, `get_thread_records(threadId, fields, RecordFilter)`, `get_thread`, `find_thread`, `get_thread_event_sequence`, `latest_sequence`, `list_thread_ids`, `count_threads`, `stream_events(after, through, threadId, eventType)`, `shell_changes_after(cursor)`, `apply_projection_event` |
+| `CommandOutputHub.ts` | `src/orchestrator_dispatch.blood` | `append_command_output`, `finish_command_output`, `subscribe_command_output`, `next_command_output_frame(subscription, nowMs)`, `with_live_command_output`; defer-start preparation items stream through the SQL-backed hub |
+
+### Wired vs remaining
+
+Wired (SQL-backed + tests): thread lifecycle create/rename/modes/model selection/archive/
+unarchive/delete/fork; message dispatch immediate/queue/defer-start/steer; run interrupt and
+thread stop with queue hold/resume; queued-run start/reorder/cancel; guest share; project
+commands with conflicts and replay; read side shell/snapshot/records/sequences/stream/shell
+deltas; command-output hub integration; receipt replay/rejection/conflict; dispatch-mode limits
+and managed runtime-mode ceiling; persistence across database reopen.
+
+Remaining (not in this slice): live provider runtimes (`ProviderSessionManager`,
+`ProviderTurnManager`, `ProviderAdapterRegistry` processes) and provider event ingestion; effect
+worker execution (effects stay queued in the SQL outbox); restart steering and provider-side
+interrupt acknowledgement/unresponsive escalation; usage-limit continuations, delegated
+completion updates/cohort settlement, snooze/settle/pin/reorder/visit/unread/active-reorder/tag/
+tool-override commands, pull-request/issue sync, thread handoff/move-back, workspace moves,
+thread groups, checkpoint scope creation events, citation expansion for input limits, live-fork
+attachment retention and side-chat archive/delete cascades.
+
 ## Running checks
 
 ```sh
@@ -907,11 +950,11 @@ blood check
 blood test
 ```
 
-`blood test` runs **945** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **964** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 17 in `packages/connect`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
 `apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
-(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 218 in
+(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 237 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, 26 in
 `packages/provider-testing`, 25 in `packages/effect-acp`, 121 in `packages/provider-acp`, and 22
 in `packages/provider-acp-registry`). The
@@ -937,7 +980,7 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (218 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1 + 33 from persistence integration slice 2)
+The orchestration-v2 suite (237 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1 + 33 from persistence integration slice 2 + 19 from command dispatch slice 1)
 covers the effect outbox/worker, event sink/receipts, projection store/settlement, maintenance
 pruning, startup recovery, queued-run ordering, dispatch-mode limits, command policy, project
 commands, guest-share decisions, thread fork/deletion planning, shell change logs/stream
@@ -947,8 +990,10 @@ run-output schema/command helpers, restart background notes, imported-history/th
 planning, thread-management run/provenance helpers, thread tags, and the persistence-backed event
 store, command receipts, project store, pending settle scripts, turn item positions, run metrics
 lineage, persisted command output, SQL projection store apply/reads/recovery, SQL effect outbox,
-command output hub live tail/frames, SQL event sink commit/replay/stream, and projection
-maintenance purge/prune/rebuild/verify.
+command output hub live tail/frames, SQL event sink commit/replay/stream, projection
+maintenance purge/prune/rebuild/verify, and the SQL-backed Orchestrator command dispatch core
+(thread lifecycle, message/queued-run dispatch, run interrupt/stop, guest share, project
+commands, read side, shell change deltas and command-output hub integration).
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
