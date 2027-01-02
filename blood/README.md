@@ -40,13 +40,13 @@ blood/
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
-    web/                       t3code web client (C1 slice 2; see apps/web/README.md)
-      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props
+    web/                       t3code web client (C1 slice 3; see apps/web/README.md)
+      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props, orchestration command builders
       client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
-      ui/                      t3web.ui: shell, thread list/view + rich timeline (markdown/code/math/mermaid), Settings Appearance, diagnostics, /ui-kit demo
+      ui/                      t3web.ui: shell, thread list/view + rich timeline (markdown/code/math/mermaid), real composer (markdown toolbar/preview, mentions, slash commands/skills, attachments, model/permission pickers, queue/steer, drafts), Settings Appearance, diagnostics, /ui-kit demo
       wasm/                    t3web.wasm: zero-import island cdylib
-      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend
-      public/                  app.css + fonts
+      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend + composer catalog
+      public/                  app.css, composer.js (composer DOM bridge) + fonts
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
@@ -712,9 +712,10 @@ blood check
 blood test
 ```
 
-`blood test` runs **707** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **727** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 8 in `packages/i18n`,
-5 in `packages/ui-kit`, 3 in `packages/web-host`, 21 in `apps/web/ui`, 6 in `apps/web/server`
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
+`apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
 (mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 185 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, and 26 in
 `packages/provider-testing`). The
@@ -1561,6 +1562,18 @@ changes versus 0.0.29; the 0.0.29 changes apply.
   symbols). Upstream blood-p2p's pinned `package.blood` files still declare `caps: []` for
   `crypto.awslc`, so TCOD-29's `blood/packages/p2p` will need that caps update when it moves to
   0.0.30.
+- **C1 web slice 3 (composer) on 0.0.30**: the real thread composer landed on top of the bumped
+  toolchain: markdown-aware editing with format toolbar + preview, @/#/$/: trigger menus (files,
+  threads, projects, PRs, models, slash commands, skills), attachments from picker/paste/drop with
+  image thumbnails and attachment JSON dispatch, model/permissions/Plan-Default/Steer-Queue pickers,
+  queued-message strip (send now/edit/remove), Stop, and localStorage drafts/history/stash/prefs.
+  Mock backend adds `/rpc/mock.composerCatalog` plus runtime-mode/interaction-mode/model-selection
+  commands and run/stop/`/clear`/`/compact`/`/goal` dispatch handling. Verification after merging
+  `origin/blood` (05ad8a2f): `blood check --all-errors` ok; `blood test` **727/727**; web
+  `build.sh` ok; `apps/web/scripts/smoke.mjs` 157/157; `capture-goldens.mjs --check` (web/home,
+  web/ui-kit) and `capture-shell-goldens.mjs --check` (15 shell/timeline/composer goldens);
+  `validate-ui-ledgers.mjs` (12,991 checks, 17 web feature cells partial). See
+  `apps/web/README.md`.
 - **Left as-is**: the ten standalone agnogad units under `blood/parity/*/blood/*/package.blood`
   still pin `toolchain: "0.0.28"` (outside the workspace members; run on their own 0.0.28
   toolchain), and `parity/ui/goldens/web/manifest.json` + `parity/ui/scripts/lib/web-golden.mjs`
