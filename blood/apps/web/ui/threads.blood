@@ -1,18 +1,26 @@
-/// Scoped store: per-thread drafts kept in a `web.Keyed` cache so navigating between
-/// routes keeps in-progress text (no island remount).
+/// Scoped store: per-thread/per-route drafts kept in a `web.Keyed` cache so navigating between
+/// routes keeps in-progress text, attachments, prompt history, and stashed prompts alive (no island
+/// remount). Drafts persist to localStorage as JSON (`t3code:drafts`).
 namespace t3web.threads
 
-@derive(Eq, Show, Default, web.Wire)
+@derive(Eq, Show, web.Wire)
 pub struct Draft {
     pub id: str = "",
     pub body: str = "",
     pub dirty: bool = false,
+    pub attachments: Vec<t3web.composer.Attachment> = [],
+    pub history: Vec<str> = [],
+    pub stash_body: str = "",
+    pub stash_attachments: Vec<t3web.composer.Attachment> = [],
+    pub has_stash: bool = false,
 }
 
 @derive(Eq, Show, web.Wire)
 pub struct Store {
     pub drafts: web.Keyed<str, Draft>,
 }
+
+pub const HISTORY_LIMIT: u64 = 20u64
 
 pub fn Store.new() -> Store {
     Store { drafts: web.Keyed.new<str, Draft>() }
@@ -26,14 +34,150 @@ pub fn Store.body_for(s: Store, key: str) -> str {
     }
 }
 
+pub fn Store.attachments_for(s: Store, key: str) -> Vec<t3web.composer.Attachment> {
+    if key.is_empty() { return [] }
+    match s.drafts.get(key) {
+        .Some(d) => d.attachments.clone(),
+        .None => [],
+    }
+}
+
+pub fn Store.history_for(s: Store, key: str) -> Vec<str> {
+    if key.is_empty() { return [] }
+    match s.drafts.get(key) {
+        .Some(d) => d.history.clone(),
+        .None => [],
+    }
+}
+
+pub fn Store.has_stash(s: Store, key: str) -> bool {
+    if key.is_empty() { return false }
+    match s.drafts.get(key) {
+        .Some(d) => d.has_stash,
+        .None => false,
+    }
+}
+
+pub fn Store.stash_body(s: Store, key: str) -> str {
+    if key.is_empty() { return "" }
+    match s.drafts.get(key) {
+        .Some(d) => d.stash_body.clone(),
+        .None => "",
+    }
+}
+
+priv fn draft_of(s: Store, key: str) -> Draft {
+    match s.drafts.get(key) {
+        .Some(d) => Draft {
+            id: d.id.clone(), body: d.body.clone(), dirty: d.dirty,
+            attachments: d.attachments.clone(), history: d.history.clone(),
+            stash_body: d.stash_body.clone(), stash_attachments: d.stash_attachments.clone(),
+            has_stash: d.has_stash,
+        },
+        .None => Draft { id: key.clone(), body: "", dirty: false },
+    }
+}
+
 pub fn Store.set_body(mut s: Store, key: str, move body: str) {
     if key.is_empty() { return }
-    s.drafts.upsert(key.clone(), Draft { id: key.clone(), body: move body, dirty: true })
+    let d = draft_of(s, key.clone())
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: move body, dirty: true,
+        attachments: d.attachments, history: d.history,
+        stash_body: d.stash_body, stash_attachments: d.stash_attachments, has_stash: d.has_stash,
+    })
 }
 
 pub fn Store.clear(mut s: Store, key: str) {
     if key.is_empty() { return }
-    s.drafts.upsert(key.clone(), Draft { id: key.clone(), body: "", dirty: false })
+    let d = draft_of(s, key.clone())
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: "", dirty: false,
+        attachments: [], history: d.history,
+        stash_body: d.stash_body, stash_attachments: d.stash_attachments, has_stash: d.has_stash,
+    })
+}
+
+pub fn Store.add_attachment(mut s: Store, key: str, a: t3web.composer.Attachment) {
+    if key.is_empty() { return }
+    let d = draft_of(s, key.clone())
+    let next: Vec<t3web.composer.Attachment> = []
+    let replaced = false
+    for i in 0..d.attachments.len() {
+        if d.attachments[i].id == a.id {
+            next.push(a.clone())
+            replaced = true
+        } else {
+            next.push(d.attachments[i].clone())
+        }
+    }
+    if !replaced { next.push(a.clone()) }
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: d.body, dirty: true,
+        attachments: next, history: d.history,
+        stash_body: d.stash_body, stash_attachments: d.stash_attachments, has_stash: d.has_stash,
+    })
+}
+
+pub fn Store.remove_attachment(mut s: Store, key: str, id: str) {
+    if key.is_empty() { return }
+    let d = draft_of(s, key.clone())
+    let next: Vec<t3web.composer.Attachment> = []
+    for i in 0..d.attachments.len() {
+        if d.attachments[i].id != id { next.push(d.attachments[i].clone()) }
+    }
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: d.body, dirty: true,
+        attachments: next, history: d.history,
+        stash_body: d.stash_body, stash_attachments: d.stash_attachments, has_stash: d.has_stash,
+    })
+}
+
+pub fn Store.push_history(mut s: Store, key: str, text: str) {
+    if key.is_empty() { return }
+    let t = text.trim()
+    if t.is_empty() { return }
+    let d = draft_of(s, key.clone())
+    let next: Vec<str> = []
+    let dup = d.history.len() > 0u64 && d.history[d.history.len() - 1u64] == t
+    if !dup {
+        let start = if d.history.len() >= HISTORY_LIMIT { d.history.len() - HISTORY_LIMIT + 1u64 } else { 0u64 }
+        for i in start..d.history.len() { next.push(d.history[i].clone()) }
+        next.push(t.clone())
+    } else {
+        for i in 0..d.history.len() { next.push(d.history[i].clone()) }
+    }
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: d.body, dirty: d.dirty,
+        attachments: d.attachments, history: next,
+        stash_body: d.stash_body, stash_attachments: d.stash_attachments, has_stash: d.has_stash,
+    })
+}
+
+/// Moves the current draft (body + attachments) into the stash. Returns false when empty.
+pub fn Store.stash(mut s: Store, key: str) -> bool {
+    if key.is_empty() { return false }
+    let d = draft_of(s, key.clone())
+    if d.body.trim().is_empty() && d.attachments.len() == 0u64 { return false }
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: "", dirty: false,
+        attachments: [], history: d.history,
+        stash_body: d.body, stash_attachments: d.attachments, has_stash: true,
+    })
+    true
+}
+
+/// Restores the stashed prompt into an empty composer. Returns false when there is no stash.
+pub fn Store.restore_stash(mut s: Store, key: str) -> bool {
+    if key.is_empty() { return false }
+    let d = draft_of(s, key.clone())
+    if !d.has_stash { return false }
+    s.drafts.upsert(key.clone(), Draft {
+        id: d.id, body: d.stash_body, dirty: true,
+        attachments: d.stash_attachments, history: d.history,
+        stash_body: "", stash_attachments: [], has_stash: false,
+    })
+    true
 }
 
 pub fn Store.len(s: Store) -> u64 {
@@ -48,4 +192,147 @@ pub fn Store.keys(s: Store) -> str {
         out.push_str(entries[i].key)
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+// ── draft persistence (localStorage JSON) ───────────────────────────────────────────────────
+
+priv fn attachment_to_json(a: t3web.composer.Attachment) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", contracts.json_value.str_value(a.id.clone()))
+    o.set("kind", contracts.json_value.str_value(a.kind.clone()))
+    o.set("name", contracts.json_value.str_value(a.name.clone()))
+    o.set("mimeType", contracts.json_value.str_value(a.mime_type.clone()))
+    o.set("sizeBytes", std.json.Value.from_i64(a.size_bytes.to_i64()))
+    if !a.preview.is_empty() { o.set("preview", contracts.json_value.str_value(a.preview.clone())) }
+    o.to_value()
+}
+
+priv fn attachment_from_json(v: std.json.Value) -> Option<t3web.composer.Attachment> {
+    let id = contracts.json_value.get_str(v.clone(), "id") ?? ""
+    if id.is_empty() { return Option.None }
+    let kind = contracts.json_value.get_str(v.clone(), "kind") ?? "file"
+    let name = contracts.json_value.get_str(v.clone(), "name") ?? ""
+    let mime = contracts.json_value.get_str(v.clone(), "mimeType") ?? "application/octet-stream"
+    let preview = contracts.json_value.get_str(v.clone(), "preview") ?? ""
+    let size = match contracts.json_value.get(v, "sizeBytes") {
+        .Some(x) => match contracts.json_value.as_i64(x) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    Option.Some(t3web.composer.Attachment { id: id, kind: kind, name: name, mime_type: mime, size_bytes: size, preview: preview })
+}
+
+priv fn attachments_to_json(items: Vec<t3web.composer.Attachment>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(attachment_to_json(items[i].clone())) }
+    contracts.json_value.list_from(move out)
+}
+
+priv fn attachments_from_json(v: std.json.Value) -> Vec<t3web.composer.Attachment> {
+    let out: Vec<t3web.composer.Attachment> = []
+    let items = contracts.json_value.list_items(v) ?? []
+    for i in 0..items.len() {
+        match attachment_from_json(items[i].clone()) {
+            .Some(a) => out.push(a),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn Store.encode(s: Store) -> str {
+    let root: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    let map: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    let entries = s.drafts.as_slice()
+    for i in 0..entries.len() {
+        let d = entries[i].value
+        let has_content = !d.body.trim().is_empty() || d.attachments.len() > 0u64 || d.has_stash
+        if !has_content { continue }
+        let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+        o.set("body", contracts.json_value.str_value(d.body.clone()))
+        o.set("attachments", attachments_to_json(d.attachments.clone()))
+        if d.history.len() > 0u64 {
+            let hist: Vec<std.json.Value> = []
+            for j in 0..d.history.len() { hist.push(contracts.json_value.str_value(d.history[j].clone())) }
+            o.set("history", contracts.json_value.list_from(move hist))
+        }
+        if d.has_stash {
+            let st: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            st.set("body", contracts.json_value.str_value(d.stash_body.clone()))
+            st.set("attachments", attachments_to_json(d.stash_attachments.clone()))
+            o.set("stash", st.to_value())
+        }
+        map.set(entries[i].key.clone(), o.to_value())
+    }
+    root.set("drafts", map.to_value())
+    std.json.encode(root.to_value())
+}
+
+/// Hydrates drafts from a persisted `t3code:drafts` JSON blob; returns the number restored.
+pub fn Store.apply_persisted(mut s: Store, raw: str) -> u64 {
+    let parsed = match try { std.json.decode<std.json.Value>(raw)? } {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let map = match contracts.json_value.get(parsed, "drafts") {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let obj = match contracts.json_value.Obj.from_value(map) {
+        .Some(o) => o,
+        .None => return 0u64,
+    }
+    let restored = 0u64
+    for i in 0..obj.keys.len() {
+        let key = obj.keys[i].clone()
+        let d = obj.values[i].clone()
+        let body = contracts.json_value.get_str(d.clone(), "body") ?? ""
+        let attachments = match contracts.json_value.get(d.clone(), "attachments") {
+            .Some(a) => attachments_from_json(a),
+            .None => [],
+        }
+        let history: Vec<str> = []
+        match contracts.json_value.get(d.clone(), "history") {
+            .Some(h) => {
+                let items = contracts.json_value.list_items(h) ?? []
+                for j in 0..items.len() {
+                    match contracts.json_value.as_str(items[j].clone()) {
+                        .Some(x) => history.push(x),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        let stash_body = match contracts.json_value.get(d.clone(), "stash") {
+            .Some(st) => contracts.json_value.get_str(st.clone(), "body") ?? "",
+            .None => "",
+        }
+        let stash_attachments = match contracts.json_value.get(d.clone(), "stash") {
+            .Some(st) => match contracts.json_value.get(st, "attachments") {
+                .Some(a) => attachments_from_json(a),
+                .None => [],
+            },
+            .None => [],
+        }
+        let has_stash = !stash_body.is_empty() || stash_attachments.len() > 0u64
+        if key.is_empty() { continue }
+        let existing = draft_of(s, key.clone())
+        let keep_body = if existing.body.is_empty() { body } else { existing.body.clone() }
+        let keep_atts = if existing.attachments.len() == 0u64 { attachments } else { existing.attachments.clone() }
+        s.drafts.upsert(key.clone(), Draft {
+            id: key,
+            body: keep_body,
+            dirty: true,
+            attachments: keep_atts,
+            history: if existing.history.len() > 0u64 { existing.history } else { history },
+            stash_body: if existing.has_stash { existing.stash_body } else { stash_body },
+            stash_attachments: if existing.has_stash { existing.stash_attachments } else { stash_attachments },
+            has_stash: existing.has_stash || has_stash,
+        })
+        restored += 1u64
+    }
+    restored
 }
