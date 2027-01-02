@@ -1,0 +1,371 @@
+// Blood port for the agnogad unit orchestration_v2_position_input.
+// Function port: positionInput (apps/server/src/orchestration-v2/TurnItemPositionStore.ts).
+// Self-contained (no workspace deps). Mirrors the `json-function` protocol envelope, the
+// `$undefined` / `$object` driver markers, and the V8 property-read TypeErrors for null and
+// undefined items.
+//
+//   positionInput(item, runOrdinal, moveToEnd) = {
+//     threadId: item.threadId,
+//     turnItemId: item.id,
+//     runId: item.runId,
+//     keepExisting: item.status === "pending",
+//     moveToEnd,
+//     ...(runOrdinal === undefined ? {} : { runOrdinal }),
+//     ...(item.runId === null && item.nodeId !== null && item.type is a news type
+//       ? { placement: "newest_run" } : {}),
+//   }
+
+namespace orchestration_v2_position_input
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn bool_value(b: bool) -> std.json.Value {
+    std.json.Value.Bool { value: b }
+}
+
+priv fn undefined_marker() -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("$$undefined", bool_value(true))
+    obj.finish()
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", bool_value(true))
+    obj.push("value", value)
+    obj.push("stdout", str_value(""))
+    obj.push("stderr", str_value(""))
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", str_value(kind.clone()))
+    err.push("message", str_value(message.clone()))
+    let obj = std.json.object()
+    obj.push("ok", bool_value(false))
+    obj.push("error", err.finish())
+    obj.push("stdout", str_value(""))
+    obj.push("stderr", str_value(""))
+    obj.finish()
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn is_driver_marker(key: str) -> bool {
+    key == "$$undefined"
+        || key == "$$num"
+        || key == "$$bigint"
+        || key == "$$utf16"
+        || key == "$$map"
+        || key == "$$set"
+        || key == "$$date"
+        || key == "$$regexp"
+        || key == "$$bytes"
+        || key == "$$buffer"
+        || key == "$$typed"
+        || key == "$$object"
+}
+
+priv fn marker_key(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            if keys.len() == 1u64 && is_driver_marker(keys[0].clone()) {
+                .Some(keys[0].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_undefined_marker(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => keys.len() == 1u64 && keys[0] == "$$undefined",
+        _ => false,
+    }
+}
+
+priv fn is_null_value(v: std.json.Value) -> bool {
+    match v {
+        .Null => true,
+        _ => false,
+    }
+}
+
+priv fn is_str_value(v: std.json.Value, target: str) -> bool {
+    match v {
+        .Str { value } => value == target,
+        _ => false,
+    }
+}
+
+/// 0 = null, 1 = undefined marker, 2 = primitive/array/other marker (no properties),
+/// 3 = plain object (including a `$object`-wrapped object).
+priv fn item_kind(item: std.json.Value) -> i64 {
+    match item {
+        .Null => 0i64,
+        .Object { keys, values } => {
+            if is_undefined_marker(item.clone()) {
+                1i64
+            } else {
+                match marker_key(item.clone()) {
+                    .Some(kind) => if kind == "$$object" { 3i64 } else { 2i64 },
+                    .None => 3i64,
+                }
+            }
+        },
+        _ => 2i64,
+    }
+}
+
+/// Reads a property as the driver-decoded value sees it: missing properties are `undefined`.
+priv fn prop(item: std.json.Value, key: str, kind: i64) -> std.json.Value {
+    if kind != 3i64 {
+        return undefined_marker()
+    }
+    let target: std.json.Value = match marker_key(item.clone()) {
+        .Some(kind_name) => if kind_name == "$$object" {
+            match obj_get(item.clone(), "$$object".clone()) {
+                .Some(inner) => inner,
+                .None => std.json.Value.Null,
+            }
+        } else {
+            item.clone()
+        },
+        .None => item.clone(),
+    }
+    match obj_get(target, key.clone()) {
+        .Some(v) => v,
+        .None => undefined_marker(),
+    }
+}
+
+priv fn is_news_type(item_type: std.json.Value) -> bool {
+    is_str_value(item_type.clone(), "approval_request".clone())
+        || is_str_value(item_type.clone(), "user_input_request".clone())
+        || is_str_value(item_type.clone(), "user_message".clone())
+        || is_str_value(item_type.clone(), "error".clone())
+}
+
+priv fn bytes_from_string(s: str) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..s.len {
+        let ch: u8 = s.byte(i)
+        let n: i64 = if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_i64() } else { 0i64 }
+        b.push(std.json.Value.from_i64(n))
+    }
+    std.json.Value.List { items: b }
+}
+
+
+/// Formats a JSON number token as JavaScript `JSON.stringify(JSON.parse(text))` does
+/// (copied from packages/contracts/src/canonical_digest.blood so the unit stays self-contained).
+priv fn js_number_text(text: str) -> str {
+    let x: f64 = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => return "null".clone() }
+    let bits: u64 = x.to_bits()
+    if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { return "null".clone() }
+    if x == 0.0 { return "0".clone() }
+    let neg: bool = x < 0.0
+    let absx: f64 = if neg { 0.0 - x } else { x }
+    let raw: str = ""
+    std.text.push_f64_shortest_compact(mut raw, absx)
+    let mant: str = ""
+    let exp_part: str = ""
+    let seen_e: bool = false
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b == 0x65u8 {
+            seen_e = true
+        } else if !seen_e {
+            std.text.push(mut mant, raw[i..i + 1u64])
+        } else {
+            std.text.push(mut exp_part, raw[i..i + 1u64])
+        }
+    }
+    let digits: str = ""
+    let dot_pos: i64 = -1i64
+    for i in 0..mant.len() {
+        let b: u8 = mant.byte(i)
+        if b == 0x2eu8 {
+            dot_pos = i.to_i64()
+        } else {
+            std.text.push(mut digits, mant[i..i + 1u64])
+        }
+    }
+    let int_digits: i64 = if dot_pos < 0i64 { digits.len().to_i64() } else { dot_pos }
+    let exp_val: i64 = if exp_part.len() == 0u64 {
+        0i64
+    } else {
+        try { std.num.parse_i64(exp_part)? } catch { _ => 0i64 }
+    }
+    let point: i64 = int_digits + exp_val
+    let out: str = ""
+    if neg { std.text.push(mut out, "-") }
+    if point >= -5i64 && point <= 21i64 {
+        if point <= 0i64 {
+            std.text.push(mut out, "0.")
+            for _ in 0..(0i64 - point).to_u64() { std.text.push(mut out, "0") }
+            std.text.push(mut out, digits)
+        } else if point >= digits.len().to_i64() {
+            std.text.push(mut out, digits)
+            for _ in 0..(point - digits.len().to_i64()).to_u64() { std.text.push(mut out, "0") }
+        } else {
+            let at: u64 = point.to_u64()
+            std.text.push(mut out, digits[0..at].clone())
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[at..].clone())
+        }
+    } else {
+        std.text.push(mut out, digits[0..1].clone())
+        if digits.len() > 1u64 {
+            std.text.push(mut out, ".")
+            std.text.push(mut out, digits[1..].clone())
+        }
+        let e: i64 = point - 1i64
+        if e >= 0i64 {
+            std.text.push(mut out, "e+")
+            std.text.push(mut out, "${e}")
+        } else {
+            std.text.push(mut out, "e-")
+            std.text.push(mut out, "${0i64 - e}")
+        }
+    }
+    out
+}
+
+/// Mirrors the driver's dec->enc round trip for marker values passed through unchanged.
+priv fn normalize_out(v: std.json.Value) -> std.json.Value {
+    match marker_key(v.clone()) {
+        .Some(kind) => if kind == "$$bytes" {
+            match obj_get(v.clone(), "$$bytes".clone()) {
+                .Some(inner) => match inner {
+                    .Str { value } => {
+                        let obj = std.json.object()
+                        obj.push("$$bytes", bytes_from_string(value.clone()))
+                        obj.finish()
+                    },
+                    _ => v.clone(),
+                },
+                .None => v.clone(),
+            }
+        } else {
+            v.clone()
+        },
+        .None => match v.clone() {
+            .Number { value: n } => std.json.Value.Number { value: std.json.Number { text: js_number_text(n.text.clone()) } },
+            .List { items } => {
+                let b = std.buf.new<std.json.Value>()
+                for i in 0..items.len() { b.push(normalize_out(items[i].clone())) }
+                std.json.Value.List { items: b }
+            },
+            _ => v.clone(),
+        },
+    }
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let is_object: bool = match request.clone() {
+        .Object { .. } => true,
+        _ => false,
+    }
+    if !is_object {
+        return response_err("ProtocolError", "request must be a JSON object".clone())
+    }
+    let fn_name: str = match obj_get(request.clone(), "fn".clone()) {
+        .Some(v) => match v {
+            .Str { value } => if value.len() > 0u64 { value.clone() } else { "positionInput".clone() },
+            _ => "positionInput".clone(),
+        },
+        .None => "positionInput".clone(),
+    }
+    if fn_name != "positionInput" {
+        return response_err("TypeError", "function '${fn_name}' not found".clone())
+    }
+    let args: Vec<std.json.Value> = match obj_get(request, "args".clone()) {
+        .Some(v) => match v {
+            .Null => [],
+            .List { items } => orchestration_v2_position_input.as_list(v.clone()),
+            _ => return response_err("BadRequest", "args must be an array".clone()),
+        },
+        .None => [],
+    }
+    let arg0: std.json.Value = if args.len() > 0u64 { args[0].clone() } else { undefined_marker() }
+    let arg1: std.json.Value = if args.len() > 1u64 { normalize_out(args[1].clone()) } else { undefined_marker() }
+    let arg2: std.json.Value = if args.len() > 2u64 { normalize_out(args[2].clone()) } else { undefined_marker() }
+    let kind = item_kind(arg0.clone())
+    if kind == 0i64 {
+        return response_err("TypeError", "Cannot read properties of null (reading 'threadId')".clone())
+    }
+    if kind == 1i64 {
+        return response_err("TypeError", "Cannot read properties of undefined (reading 'threadId')".clone())
+    }
+    let thread_id = normalize_out(prop(arg0.clone(), "threadId".clone(), kind))
+    let turn_item_id = normalize_out(prop(arg0.clone(), "id".clone(), kind))
+    let run_id = normalize_out(prop(arg0.clone(), "runId".clone(), kind))
+    let status = prop(arg0.clone(), "status".clone(), kind)
+    let keep_existing = is_str_value(status, "pending".clone())
+    let node_id = prop(arg0.clone(), "nodeId".clone(), kind)
+    let item_type = prop(arg0.clone(), "type".clone(), kind)
+    let placement = is_null_value(run_id.clone()) && !is_null_value(node_id) && is_news_type(item_type)
+    let out = std.json.object()
+    out.push("threadId", thread_id)
+    out.push("turnItemId", turn_item_id)
+    out.push("runId", run_id)
+    out.push("keepExisting", bool_value(keep_existing))
+    out.push("moveToEnd", arg2.clone())
+    if !is_undefined_marker(arg1.clone()) {
+        out.push("runOrdinal", arg1.clone())
+    }
+    if placement {
+        out.push("placement", str_value("newest_run".clone()))
+    }
+    response_ok(out.finish())
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "news placement and queued keepExisting" {
+    let request = std.json.Value.parse("{\"fn\":\"positionInput\",\"args\":[{\"id\":\"item:1\",\"threadId\":\"thread:x\",\"runId\":null,\"nodeId\":\"node:1\",\"status\":\"pending\",\"type\":\"user_message\"},null,false]}")?
+    let response = handle(request)
+    let value = response.get("value")?
+    assert value.get("placement")?.as_str() == .Some("newest_run".clone())
+    assert value.get("keepExisting")?.as_bool() == .Some(true)
+}

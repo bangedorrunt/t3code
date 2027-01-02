@@ -1,0 +1,129 @@
+namespace orchestration_v2.run_metrics_sql
+
+// SQLite lineage half of RunMetrics (apps/server/src/orchestration-v2/RunMetrics.ts):
+// `makeRunOutcomeRecorder` resolves whether a finished run's thread is a subagent through
+// `ProjectionStore.getThread` — one `orchestration_v2_projection_threads.payload_json` row that
+// still resolves a deleted child thread. `prepare` reads lineage inside the write transaction;
+// `record` deduplicates and emits after commit (OTLP `Metric.update` export is stripped; the
+// emitted outcomes are returned so callers and tests can assert what counted).
+
+pub fn is_subagent_thread(
+    mut db: bsqlite.Database,
+    thread_id: str,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = match (try db.query_params(
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?",
+        [persistence.db_util.text(thread_id.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("RunMetrics.isSubagentThread:query", e, db),
+    }
+    if rows.len() == 0u64 {
+        return false
+    }
+    let raw = persistence.db_util.row_text(rows, 0u64, 0u64) ?? ""
+    let payload = match persistence.db_util.parse_json(raw.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let lineage = match orchestration_v2.support.get(payload.clone(), "lineage".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    match orchestration_v2.support.get_str(lineage.clone(), "relationshipToParent".clone()) {
+        .Some(rel) => rel == "subagent",
+        .None => false,
+    }
+}
+
+/// Port of `prepareRunOutcomes` with SQLite lineage: `events` are stored-event JSON objects
+/// ({sequence, event}) or bare domain events; each thread's lineage is read once per batch and a
+/// failed/missing read counts as not delegated (matching `Effect.orElseSucceed(() => false)`).
+pub fn prepare_run_outcomes_sql(
+    mut db: bsqlite.Database,
+    events: Vec<std.json.Value>,
+) -> Vec<orchestration_v2.run_metrics.RunOutcome> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let outcomes: Vec<orchestration_v2.run_metrics.RunOutcome> = []
+    let lineage: std.Map<str, bool> = std.Map.new<str, bool>()
+    for i in 0..events.len() {
+        let event: std.json.Value = match orchestration_v2.support.get(events[i].clone(), "event".clone()) {
+            .Some(e) => e,
+            .None => events[i].clone(),
+        }
+        if orchestration_v2.support.get_str(event.clone(), "type".clone()) != .Some("run.updated") {
+            continue
+        }
+        let run: std.json.Value = orchestration_v2.support.get(event.clone(), "payload".clone()) ?? orchestration_v2.support.empty_obj()
+        let status: str = orchestration_v2.support.get_str(run.clone(), "status".clone()) ?? ""
+        if !orchestration_v2.run_metrics.is_outcome_status(status.clone()) {
+            continue
+        }
+        let thread_id: str = orchestration_v2.support.get_str(run.clone(), "threadId".clone()) ?? ""
+        let delegated: bool = if orchestration_v2.support.get_str(run.clone(), "delegatedTaskId".clone()) is .Some {
+            true
+        } else {
+            match lineage.lookup(thread_id.clone()) {
+                .Some(cached) => cached,
+                .None => {
+                    let resolved = orchestration_v2.run_metrics_sql.is_subagent_thread(mut db, thread_id.clone()) ?? false
+                    lineage.insert(thread_id.clone(), resolved)
+                    resolved
+                },
+            }
+        }
+        let provider: str = orchestration_v2.support.get_str(run.clone(), "providerInstanceId".clone()) ?? ""
+        let model: Option<str> = match orchestration_v2.support.get(run.clone(), "modelSelection".clone()) {
+            .Some(selection) => orchestration_v2.support.get_str(selection, "model".clone()),
+            .None => .None,
+        }
+        outcomes.push(orchestration_v2.run_metrics.RunOutcome {
+            run_id: orchestration_v2.support.get_str(run.clone(), "id".clone()) ?? "",
+            provider: provider,
+            model_family: orchestration_v2.run_metrics.model_family(model),
+            outcome: status,
+            delegated: delegated,
+            queue_wait_ms: orchestration_v2.run_metrics.elapsed(
+                orchestration_v2.support.parse_time_field(run.clone(), "requestedAt".clone()),
+                orchestration_v2.support.parse_time_field(run.clone(), "startedAt".clone()),
+            ),
+            duration_ms: orchestration_v2.run_metrics.elapsed(
+                orchestration_v2.support.parse_time_field(run.clone(), "startedAt".clone()),
+                orchestration_v2.support.parse_time_field(run.clone(), "completedAt".clone()),
+            ),
+        })
+    }
+    outcomes
+}
+
+/// Reads lineage inside one `BEGIN IMMEDIATE` transaction, commits, then records the outcomes:
+/// the prepare step sees the same transaction's uncommitted projection rows, and a rolled-back
+/// transaction reserves nothing in the recorder.
+pub fn record_committed_outcomes(
+    mut db: bsqlite.Database,
+    mut recorder: orchestration_v2.run_metrics.RunOutcomeRecorder,
+    events: Vec<std.json.Value>,
+) -> Vec<orchestration_v2.run_metrics.RunOutcome> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("RunMetrics.recordCommittedOutcomes:begin", e, db),
+    }
+    let prepared: Result<Vec<orchestration_v2.run_metrics.RunOutcome>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.run_metrics_sql.prepare_run_outcomes_sql(mut db, events.clone())?)
+    } catch { e => .Err(e) }
+    match prepared {
+        .Ok(outcomes) => {
+            match (try persistence.db_util.commit(mut db)) {
+                .Ok(_) => (),
+                .Err(e) => {
+                    persistence.db_util.rollback_quietly(mut db)
+                    fail orchestration_v2.sql_support.sql_error("RunMetrics.recordCommittedOutcomes:commit", e, db)
+                },
+            }
+            orchestration_v2.run_metrics.RunOutcomeRecorder.record(mut recorder, outcomes.clone())
+        },
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            fail e
+        },
+    }
+}
