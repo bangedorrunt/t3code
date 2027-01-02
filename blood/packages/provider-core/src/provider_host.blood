@@ -1,0 +1,221 @@
+namespace provider_core.provider_host
+
+// Port of packages/provider-core/src/server/ProviderHost.ts.
+//
+// The Effect `Context.Service` becomes a Blood `service` plus an in-memory `layer`; the
+// provider-testing `TestProviderHost.layer` provides the same service with temp-dir paths and
+// seeded credentials. `settings.withSnapshot(use)` is flattened to `settings_snapshot()` because
+// Blood closures are second-class; callers read one snapshot per check, which is the guarantee the
+// TS helper gives.
+
+@derive(std.Show)
+pub struct ProviderHostPaths {
+    pub cwd: str,
+    pub base_dir: str,
+    pub state_dir: str,
+    pub provider_status_cache_dir: str,
+    pub attachments_dir: str,
+}
+
+@derive(std.Show)
+pub struct CredentialBinding {
+    pub owner: str,
+    pub key: str,
+}
+
+/// `BackgroundScope` from `contracts/background.ts` (only the fields hosts branch on).
+@derive(std.Show)
+pub struct BackgroundScope {
+    pub scope_type: str,
+    pub instance_id: Option<str> = Option.None,
+    pub cwd: Option<str> = Option.None,
+    pub thread_id: Option<str> = Option.None,
+}
+
+pub fn provider_status_scope(instance_id: Option<str>) -> BackgroundScope {
+    BackgroundScope { scope_type: "provider-status".clone(), instance_id: instance_id.clone(), cwd: .None, thread_id: .None }
+}
+
+@derive(std.Show)
+pub struct CompatibilityAdvisoryEntry {
+    pub driver: str,
+    pub version: str,
+    pub advisory: std.json.Value,
+}
+
+/// Mutable state held by `ProviderHost.Memory`; tests hold the same `Shared` handle to change
+/// settings, credentials or readiness between steps.
+pub struct ProviderHostState {
+    pub settings: std.json.Value,
+    pub credentials: Vec<(str, Vec<u8>)>,
+    pub run_background_work: bool,
+    pub server_ready: bool,
+    pub base_dir_shared: bool,
+    pub can_read_attachments: bool,
+    pub advisories: Vec<CompatibilityAdvisoryEntry>,
+}
+
+@derive(std.Show)
+pub struct ProviderHostMemoryConfig {
+    pub paths: ProviderHostPaths,
+    pub settings: Option<std.json.Value> = Option.None,
+    pub run_background_work: bool = true,
+    pub server_ready: bool = true,
+    pub base_dir_shared: bool = false,
+    pub can_read_attachments: bool = false,
+    pub advisories: Vec<CompatibilityAdvisoryEntry> = [],
+}
+
+fn empty_settings() -> std.json.Value {
+    provider_core.support.empty_obj()
+}
+
+fn memory_state_value(config: ProviderHostMemoryConfig) -> ProviderHostState {
+    ProviderHostState {
+        settings: match config.settings.clone() {
+            .Some(settings) => settings.clone(),
+            .None => empty_settings(),
+        },
+        credentials: [],
+        run_background_work: config.run_background_work,
+        server_ready: config.server_ready,
+        base_dir_shared: config.base_dir_shared,
+        can_read_attachments: config.can_read_attachments,
+        advisories: config.advisories.clone(),
+    }
+}
+
+pub fn new_memory_state(config: ProviderHostMemoryConfig) -> Shared<Mutex<ProviderHostState>> {
+    Shared.new_mutex<ProviderHostState>(memory_state_value(config))
+}
+
+pub fn release_memory_state(move state: Shared<Mutex<ProviderHostState>>) {
+    state.release_mutex()
+}
+
+/// Joins `attachments_dir` and an attachment ID, refusing IDs that would escape the directory.
+pub fn resolve_attachment_path(attachments_dir: str, attachment_id: str) -> Option<str> {
+    if attachment_id.len == 0u64 { return .None }
+    if attachment_id == "." || attachment_id == ".." { return .None }
+    if provider_core.support.find_sub(attachment_id.clone(), "/".clone(), 0u64).is_some() { return .None }
+    if provider_core.support.find_sub(attachment_id.clone(), "\\".clone(), 0u64).is_some() { return .None }
+    if attachments_dir.ends_with("/") {
+        .Some("${attachments_dir}${attachment_id}")
+    } else {
+        .Some("${attachments_dir}/${attachment_id}")
+    }
+}
+
+fn credential_key(ns: str, binding_id: str) -> str {
+    "${ns}:${binding_id}"
+}
+
+fn advisory_for(advisories: Vec<CompatibilityAdvisoryEntry>, driver: str, version: str) -> Option<std.json.Value> {
+    for i in 0..advisories.len() {
+        if advisories[i].driver == driver && advisories[i].version == version {
+            return .Some(advisories[i].advisory.clone())
+        }
+    }
+    .None
+}
+
+/// Provider host seam (Effect `Context.Service ProviderHost`).
+pub service ProviderHost {
+    fn paths() -> ProviderHostPaths
+    fn settings_snapshot() -> std.json.Value
+    fn should_run_background_work(scope: BackgroundScope) -> bool
+    fn await_server_ready() -> ()
+    fn is_base_dir_shared() -> bool
+    fn resolve_attachment_path(attachment_id: str) -> Option<str>
+    fn can_read_thread_attachment(thread_id: str, attachment_path: str) -> bool
+    fn resolve_extracted_text_path(path: str) -> Option<str>
+    fn credential_binding(ns: str, binding_id: str) -> CredentialBinding
+    fn credential_get(ns: str, binding_id: str) -> Option<Vec<u8>>
+    fn credential_set(ns: str, binding_id: str, value: Vec<u8>) -> ()
+    fn credential_remove(ns: str, binding_id: str) -> ()
+    fn compatibility_advisory(driver: str, version: str) -> Option<std.json.Value>
+}
+
+/// In-memory host layer: no filesystem, credentials kept in memory, settings from the shared state.
+pub layer ProviderHost.Memory(state: Shared<Mutex<ProviderHostState>>, config: ProviderHostMemoryConfig): ProviderHost {
+    fn paths() -> ProviderHostPaths {
+        config.paths.clone()
+    }
+    fn settings_snapshot() -> std.json.Value {
+        state.with_mutex { s =>
+            s.settings.clone()
+        }
+    }
+    fn should_run_background_work(scope: BackgroundScope) -> bool {
+        state.with_mutex { s =>
+            s.run_background_work
+        }
+    }
+    fn await_server_ready() -> () {
+        state.with_mutex { s =>
+            s.server_ready
+        }
+        ()
+    }
+    fn is_base_dir_shared() -> bool {
+        state.with_mutex { s =>
+            s.base_dir_shared
+        }
+    }
+    fn resolve_attachment_path(attachment_id: str) -> Option<str> {
+        resolve_attachment_path(config.paths.attachments_dir.clone(), attachment_id)
+    }
+    fn can_read_thread_attachment(thread_id: str, attachment_path: str) -> bool {
+        state.with_mutex { s =>
+            s.can_read_attachments
+        }
+    }
+    fn resolve_extracted_text_path(path: str) -> Option<str> {
+        .None
+    }
+    fn credential_binding(ns: str, binding_id: str) -> CredentialBinding {
+        CredentialBinding { owner: "t3".clone(), key: credential_key(ns, binding_id) }
+    }
+    fn credential_get(ns: str, binding_id: str) -> Option<Vec<u8>> {
+        let key = credential_key(ns, binding_id)
+        state.with_mutex { s =>
+            let found: Option<Vec<u8>> = .None
+            for i in 0..s.credentials.len() {
+                if s.credentials[i].0 == key {
+                    found = .Some(s.credentials[i].1.clone())
+                }
+            }
+            found
+        }
+    }
+    fn credential_set(ns: str, binding_id: str, value: Vec<u8>) {
+        let key = credential_key(ns, binding_id)
+        state.with_mutex { s =>
+            let replaced = false
+            for i in 0..s.credentials.len() {
+                if s.credentials[i].0 == key {
+                    s.credentials[i].1 = value.clone()
+                    replaced = true
+                }
+            }
+            if !replaced { s.credentials.push((key.clone(), value.clone())) }
+        }
+    }
+    fn credential_remove(ns: str, binding_id: str) {
+        let key = credential_key(ns, binding_id)
+        state.with_mutex { s =>
+            let kept: Vec<(str, Vec<u8>)> = []
+            for i in 0..s.credentials.len() {
+                if s.credentials[i].0 != key {
+                    kept.push((s.credentials[i].0.clone(), s.credentials[i].1.clone()))
+                }
+            }
+            s.credentials = kept
+        }
+    }
+    fn compatibility_advisory(driver: str, version: str) -> Option<std.json.Value> {
+        state.with_mutex { s =>
+            advisory_for(s.advisories.clone(), driver, version)
+        }
+    }
+}

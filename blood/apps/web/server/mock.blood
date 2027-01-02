@@ -1,0 +1,893 @@
+/// Local in-memory backend for the C1 web slice: emits real `orchestrationV2` contract payloads
+/// (validated against `contracts.schema_runtime`) for the shell/thread subscriptions and the
+/// `orchestration.dispatchCommand` method. State is deterministic: timestamps derive from the
+/// snapshot sequence so native tests and golden renders are stable.
+namespace t3web.mock
+
+@derive(Eq, Show)
+pub struct MockAttachment {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub mime_type: str
+    pub size_bytes: u64
+}
+
+@derive(Eq, Show)
+pub struct MockMessage {
+    pub id: str
+    pub thread_id: str
+    pub role: str
+    pub text: str
+    pub created_at: str
+    pub updated_at: str
+    pub created_by: str
+    pub creation_source: str
+    pub attachments: Vec<MockAttachment>
+    pub streaming: bool
+}
+
+@derive(Eq, Show)
+pub struct MockThread {
+    pub id: str
+    pub title: str
+    pub project_id: str
+    pub status: str
+    pub created_at: str
+    pub updated_at: str
+    pub latest_user_message_at: str
+    pub archived_at: str
+    pub branch: str
+    pub worktree_path: str
+    pub messages: Vec<MockMessage>
+    pub turn_items: Vec<std.json.Value>
+}
+
+@derive(Eq, Show)
+pub struct MockProject {
+    pub id: str
+    pub title: str
+    pub workspace_root: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+@derive(Eq, Show)
+pub struct MockState {
+    pub seq: u64
+    pub threads: Vec<MockThread>
+    pub archived: Vec<MockThread>
+    pub projects: Vec<MockProject>
+}
+
+@derive(Eq, Show)
+pub struct MockEvent {
+    pub event: str
+    pub data: std.json.Value
+}
+
+@derive(Eq, Show)
+pub struct DispatchOutcome {
+    pub result: std.json.Value
+    pub events: Vec<MockEvent>
+}
+
+@derive(Copy, Eq, Show)
+pub enum MockError {
+    InvalidCommand
+    UnsupportedCommand
+    ThreadNotFound
+    ThreadExists
+    ProjectNotFound
+}
+
+pub fn MockError.code(e: MockError) -> str {
+    match e {
+        .InvalidCommand => "invalid_command",
+        .UnsupportedCommand => "unsupported_command",
+        .ThreadNotFound => "thread_not_found",
+        .ThreadExists => "thread_exists",
+        .ProjectNotFound => "project_not_found",
+    }
+}
+
+pub fn MockError.status(e: MockError) -> u16 {
+    match e {
+        .InvalidCommand | .UnsupportedCommand => 422u16,
+        .ThreadNotFound | .ProjectNotFound => 404u16,
+        .ThreadExists => 409u16,
+    }
+}
+
+pub fn MockError.message(e: MockError) -> str {
+    match e {
+        .InvalidCommand => "command does not match orchestrationV2.OrchestrationV2Command",
+        .UnsupportedCommand => "command type is not handled by the local backend",
+        .ThreadNotFound => "thread not found",
+        .ThreadExists => "thread already exists",
+        .ProjectNotFound => "project not found",
+    }
+}
+
+// ── deterministic timestamps ────────────────────────────────────────────────────────────────
+
+pub const MOCK_BASE_MS: i64 = 1_798_761_600_000i64
+
+pub fn mock_ts(seq: u64) -> str {
+    let ns: i64 = (MOCK_BASE_MS + seq.to_i64() * 1000i64) * 1_000_000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns })
+}
+
+// ── seed data ───────────────────────────────────────────────────────────────────────────────
+
+priv fn att(move id: str, move kind: str, move name: str, move mime_type: str, size_bytes: u64) -> MockAttachment {
+    MockAttachment { id: id, kind: kind, name: name, mime_type: mime_type, size_bytes: size_bytes }
+}
+
+priv fn msg_ex(move id: str, move thread_id: str, move role: str, move text: str, move at: str, move attachments: Vec<MockAttachment>, streaming: bool) -> MockMessage {
+    let by = if role == "user" { "user" } else { "agent" }
+    let src = if role == "user" { "web" } else { "provider" }
+    MockMessage {
+        id: id, thread_id: thread_id, role: role, text: text,
+        created_at: at.clone(), updated_at: at, created_by: by, creation_source: src,
+        attachments: attachments, streaming: streaming,
+    }
+}
+
+priv fn msg(move id: str, move thread_id: str, move role: str, move text: str, move at: str) -> MockMessage {
+    msg_ex(move id, move thread_id, move role, move text, move at, [], false)
+}
+
+// ── turn item builders (contract shapes) ─────────────────────────────────────────────────────
+
+priv fn turn_base(id: str, thread_id: str, ty: str, ordinal: u64, status: str, title: str, at: str, completed: str) -> contracts.json_value.Obj {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr(id))
+    o.set("threadId", jstr(thread_id))
+    o.set("type", jstr(ty))
+    o.set("runId", jnull())
+    o.set("nodeId", jnull())
+    o.set("providerThreadId", jnull())
+    o.set("providerTurnId", jnull())
+    o.set("nativeItemRef", jnull())
+    o.set("parentItemId", jnull())
+    o.set("ordinal", jint(ordinal))
+    o.set("status", jstr(status))
+    o.set("title", if title.is_empty() { jnull() } else { jstr(title) })
+    o.set("startedAt", jstr(at.clone()))
+    o.set("completedAt", if completed.is_empty() { jnull() } else { jstr(completed) })
+    o.set("updatedAt", jstr(at))
+    o
+}
+
+priv fn turn_reasoning(id: str, thread_id: str, ordinal: u64, status: str, title: str, at: str, completed: str, streaming: bool, text: str) -> std.json.Value {
+    let o = turn_base(id, thread_id, "reasoning", ordinal, status, title, at, completed)
+    o.set("text", jstr(text))
+    o.set("streaming", jbool(streaming))
+    o.to_value()
+}
+
+priv fn turn_command(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, input: str, description: str, output: str, exit_code: Option<i64>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "command_execution", ordinal, status, "", at, completed)
+    o.set("input", jstr(input))
+    o.set("description", jstr(description))
+    o.set("output", jstr(output))
+    match exit_code {
+        .Some(code) => o.set("exitCode", std.json.Value.from_i64(code)),
+        .None => (),
+    }
+    o.to_value()
+}
+
+priv fn turn_file_change(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, file_name: str, additions: u64, deletions: u64, operation: str, diff_str: str, changes: Vec<std.json.Value>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "file_change", ordinal, status, "", at, completed)
+    o.set("fileName", jstr(file_name))
+    o.set("additions", jint(additions))
+    o.set("deletions", jint(deletions))
+    o.set("operation", jstr(operation))
+    o.set("diffStr", jstr(diff_str))
+    o.set("changes", jlist(changes.clone()))
+    o.to_value()
+}
+
+priv fn file_change_detail(operation: str, path: str, file_type: str, mime_type: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("operation", jstr(operation))
+    o.set("path", jstr(path))
+    if !file_type.is_empty() { o.set("fileType", jstr(file_type)) }
+    if !mime_type.is_empty() { o.set("mimeType", jstr(mime_type)) }
+    o.to_value()
+}
+
+priv fn file_search_result(file_name: str, line: u64, column: u64, preview: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("fileName", jstr(file_name))
+    o.set("line", jint(line))
+    o.set("column", jint(column))
+    o.set("preview", jstr(preview))
+    o.to_value()
+}
+
+priv fn turn_file_search(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, pattern: str, results: Vec<std.json.Value>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "file_search", ordinal, status, "", at, completed)
+    o.set("pattern", jstr(pattern))
+    o.set("results", jlist(results.clone()))
+    o.to_value()
+}
+
+priv fn web_search_result(title: str, url: str, snippet: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("title", jstr(title))
+    o.set("url", jstr(url))
+    o.set("snippet", jstr(snippet))
+    o.to_value()
+}
+
+priv fn turn_web_search(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, patterns: Vec<str>, results: Vec<std.json.Value>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "web_search", ordinal, status, "", at, completed)
+    let ps: Vec<std.json.Value> = []
+    for i in 0..patterns.len() { ps.push(jstr(patterns[i].clone())) }
+    o.set("patterns", jlist(move ps))
+    o.set("results", jlist(results.clone()))
+    o.to_value()
+}
+
+priv fn turn_subagent(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, driver: str, origin: str, prompt: str, progress: str, result: str) -> std.json.Value {
+    let o = turn_base(id, thread_id, "subagent", ordinal, status, "", at, completed)
+    o.set("subagentId", jstr("subagent-${id}"))
+    o.set("origin", jstr(origin))
+    o.set("driver", jstr(driver))
+    o.set("providerInstanceId", jstr("codex"))
+    o.set("childThreadId", jnull())
+    o.set("prompt", jstr(prompt))
+    o.set("progress", jstr(progress))
+    o.set("result", jstr(result))
+    o.to_value()
+}
+
+priv fn json_obj1(k1: str, v1: std.json.Value) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set(k1, v1)
+    o.to_value()
+}
+
+priv fn json_obj2(k1: str, v1: std.json.Value, k2: str, v2: std.json.Value) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set(k1, v1)
+    o.set(k2, v2)
+    o.to_value()
+}
+
+priv fn turn_dynamic_tool(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, tool_name: str, input: std.json.Value, output: std.json.Value) -> std.json.Value {
+    let o = turn_base(id, thread_id, "dynamic_tool", ordinal, status, "", at, completed)
+    o.set("toolName", jstr(tool_name))
+    o.set("input", input)
+    o.set("output", output)
+    o.to_value()
+}
+
+priv fn turn_notice(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, message: str, level: str) -> std.json.Value {
+    let o = turn_base(id, thread_id, "system_notice", ordinal, status, "", at, completed)
+    o.set("message", jstr(message))
+    o.set("level", jstr(level))
+    o.to_value()
+}
+
+priv fn turn_error(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, class: str, message: str, code: str, retryable: bool, attempt: u64, max_attempts: u64, delay_ms: u64) -> std.json.Value {
+    let o = turn_base(id, thread_id, "error", ordinal, status, "", at, completed)
+    let f: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    f.set("class", jstr(class))
+    f.set("message", jstr(message))
+    f.set("code", if code.is_empty() { jnull() } else { jstr(code) })
+    f.set("retryable", jbool(retryable))
+    o.set("failure", f.to_value())
+    let r: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    r.set("attempt", jint(attempt))
+    r.set("maxAttempts", jint(max_attempts))
+    r.set("retryDelayMs", jint(delay_ms))
+    o.set("retry", r.to_value())
+    o.to_value()
+}
+
+priv fn approval_option(decision: str, label: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("decision", jstr(decision))
+    o.set("label", jstr(label))
+    o.to_value()
+}
+
+priv fn turn_approval(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, request_kind: str, prompt: str, reason: str, options: Vec<std.json.Value>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "approval_request", ordinal, status, "", at, completed)
+    o.set("requestId", jstr("req-${id}"))
+    o.set("requestKind", jstr(request_kind))
+    o.set("prompt", jstr(prompt))
+    o.set("reason", jstr(reason))
+    o.set("options", jlist(options.clone()))
+    o.to_value()
+}
+
+priv fn turn_plan(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, plan_id: str, markdown: str, streaming: bool) -> std.json.Value {
+    let o = turn_base(id, thread_id, "proposed_plan", ordinal, status, "", at, completed)
+    o.set("planId", jstr(plan_id))
+    o.set("markdown", jstr(markdown))
+    o.set("streaming", jbool(streaming))
+    o.to_value()
+}
+
+priv fn plan_step(id: str, text: str, status: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr(id))
+    o.set("text", jstr(text))
+    o.set("status", jstr(status))
+    o.to_value()
+}
+
+priv fn turn_todos(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, plan_id: str, explanation: str, steps: Vec<std.json.Value>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "todo_list", ordinal, status, "", at, completed)
+    o.set("planId", jstr(plan_id))
+    o.set("explanation", jstr(explanation))
+    o.set("steps", jlist(steps.clone()))
+    o.to_value()
+}
+
+priv fn checkpoint_file(path: str, kind: str, additions: u64, deletions: u64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("path", jstr(path))
+    o.set("kind", jstr(kind))
+    o.set("additions", jint(additions))
+    o.set("deletions", jint(deletions))
+    o.to_value()
+}
+
+priv fn turn_checkpoint(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, checkpoint_id: str, scope_id: str, files: Vec<std.json.Value>) -> std.json.Value {
+    let o = turn_base(id, thread_id, "checkpoint", ordinal, status, "", at, completed)
+    o.set("checkpointId", jstr(checkpoint_id))
+    o.set("scopeId", jstr(scope_id))
+    o.set("files", jlist(files.clone()))
+    o.to_value()
+}
+
+priv fn turn_compaction(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, driver: str, summary: str, before: u64, after: u64) -> std.json.Value {
+    let o = turn_base(id, thread_id, "compaction", ordinal, status, "", at, completed)
+    o.set("driver", if driver.is_empty() { jnull() } else { jstr(driver) })
+    o.set("summary", jstr(summary))
+    o.set("beforeTokenCount", jint(before))
+    o.set("afterTokenCount", jint(after))
+    o.to_value()
+}
+
+priv fn turn_interrupt_result(id: str, thread_id: str, ordinal: u64, status: str, at: str, completed: str, message: str) -> std.json.Value {
+    let o = turn_base(id, thread_id, "run_interrupt_result", ordinal, status, "", at, completed)
+    o.set("message", jstr(message))
+    o.to_value()
+}
+
+// ── seed data ───────────────────────────────────────────────────────────────────────────────
+
+pub fn seed() -> MockState {
+    let t1 = MockThread {
+        id: "thread-welcome", title: "Welcome to t3code", project_id: "project-1", status: "idle",
+        created_at: mock_ts(2u64), updated_at: mock_ts(4u64), latest_user_message_at: mock_ts(3u64),
+        archived_at: "", branch: "blood", worktree_path: "",
+        messages: [
+            msg("msg-welcome-1", "thread-welcome", "user", "How does the Blood web client work?", mock_ts(3u64)),
+            msg("msg-welcome-2", "thread-welcome", "assistant", "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.", mock_ts(4u64)),
+        ],
+        turn_items: [],
+    }
+    let t2 = MockThread {
+        id: "thread-appearance", title: "Theme and locale settings", project_id: "project-1", status: "idle",
+        created_at: mock_ts(5u64), updated_at: mock_ts(7u64), latest_user_message_at: mock_ts(6u64),
+        archived_at: "", branch: "", worktree_path: "",
+        messages: [
+            msg("msg-appearance-1", "thread-appearance", "user", "Can I switch themes without reloading?", mock_ts(6u64)),
+            msg("msg-appearance-2", "thread-appearance", "assistant", "Yes. The Appearance page applies ui-kit tokens and persists your choice in localStorage.", mock_ts(7u64)),
+        ],
+        turn_items: [],
+    }
+    let t3 = MockThread {
+        id: "thread-routes", title: "Porting the 49-route table", project_id: "project-1", status: "idle",
+        created_at: mock_ts(8u64), updated_at: mock_ts(10u64), latest_user_message_at: mock_ts(9u64),
+        archived_at: "", branch: "blood-c1-web-shell-1", worktree_path: "",
+        messages: [
+            msg("msg-routes-1", "thread-routes", "user", "Which upstream routes are addressable?", mock_ts(9u64)),
+            msg("msg-routes-2", "thread-routes", "assistant", "47 URL routes across 49 route files; __root and _chat are pathless layouts.", mock_ts(10u64)),
+        ],
+        turn_items: [],
+    }
+    let showcase_user = msg_ex(
+        "msg-showcase-1", "thread-showcase", "user",
+        "Show a rich timeline: **markdown**, a highlighted code block, inline math like $$E = mc^2$$, a display equation, a mermaid diagram, attachments, and collapsible tool activity.",
+        mock_ts(8u64),
+        [
+            att("att-showcase-image", "image", "timeline-sketch.png", "image/png", 48_213u64),
+            att("att-showcase-file", "file", "timeline-notes.md", "text/markdown", 2_048u64),
+        ],
+        false,
+    )
+    let showcase_assistant = msg_ex(
+        "msg-showcase-2", "thread-showcase", "assistant",
+        "## Timeline rendering\n\nThis message exercises the **markdown** pipeline end to end:\n\n- GFM tables, task lists, and autolinks like https://t3code.dev\n- Inline math: $$a^2 + b^2 = c^2$$\n- Fenced code with syntax highlighting\n\n```blood\npub fn greet(name: str) -> str {\n    \"hello $${name}\"\n}\n```\n\n| Capability | Source | Status |\n| --- | --- | --- |\n| Markdown | pkg/md | done |\n| Syntax | pkg/syntax | done |\n| Math | pkg/math/tex | done |\n| Diagrams | pkg/mermaid | done |\n\n- [x] Markdown messages\n- [ ] Rich composer\n\n![Timeline preview](/assets/timeline-preview.svg)\n\n$$$$E = mc^2$$$$\n\n```mermaid\nflowchart LR\n  A[Snapshot] --> B[Projection]\n  B --> C[Timeline rows]\n  C --> D[DOM]\n```\n\n```python\ndef fib(n: int) -> int:\n    return n if n < 2 else fib(n - 1) + fib(n - 2)\n```",
+        mock_ts(10u64),
+        [],
+        true,
+    )
+    let showcase_items: Vec<std.json.Value> = [
+        turn_reasoning("item-showcase-1", "thread-showcase", 1u64, "completed", "Inspect the web shell", mock_ts(9u64), mock_ts(9u64), false, "I'll inspect the current web shell, then draft the timeline renderer and seed every row kind."),
+        turn_command("item-showcase-2", "thread-showcase", 2u64, "running", mock_ts(9u64), "", "blood test 't3web.ui' --engine native", "Run web UI tests", "running 16 tests...\nok 16 passed", .None),
+        turn_file_change("item-showcase-3", "thread-showcase", 3u64, "completed", mock_ts(9u64), mock_ts(9u64), "blood/apps/web/ui/thread_view.blood", 142u64, 18u64, "edit",
+            "--- a/blood/apps/web/ui/thread_view.blood\n+++ b/blood/apps/web/ui/thread_view.blood\n@@ -272,7 +272,7 @@\n- v.div(class: \"msg-text\") { v => v.text(m.text.clone()) }\n+ v.div(class: \"msg-text msg-markdown\") { v => v.html(web.Html.trusted(html)) }",
+            [
+                file_change_detail("edit", "blood/apps/web/ui/thread_view.blood", "file", "text/plain"),
+                file_change_detail("create", "blood/apps/web/ui/timeline.blood", "file", "text/plain"),
+            ]),
+        turn_file_search("item-showcase-4", "thread-showcase", 4u64, "completed", mock_ts(9u64), mock_ts(9u64), "render_markdown",
+            [
+                file_search_result("blood/apps/web/ui/markdown.blood", 485u64, 1u64, "pub fn render_markdown(src: str, dark: bool) -> str {"),
+                file_search_result("blood/apps/web/ui/thread_view.blood", 573u64, 21u64, "let html = t3web.mdview.render_markdown(row.text.clone(), dark)"),
+            ]),
+        turn_web_search("item-showcase-5", "thread-showcase", 5u64, "completed", mock_ts(9u64), mock_ts(9u64), ["blood-web raw html"],
+            [web_search_result("blood-web View.html docs", "https://blood.dev/docs/web", "Trusted markup inside an island is wrapped in a span for adoption.")]),
+        turn_subagent("item-showcase-6", "thread-showcase", 6u64, "completed", mock_ts(9u64), mock_ts(9u64), "codex", "app_owned",
+            "Audit the timeline renderer for accessibility", "Checked landmarks, labels, and timestamps", "All rows expose status and timestamps, and collapsible rows use native details/summary."),
+        turn_dynamic_tool("item-showcase-7", "thread-showcase", 7u64, "completed", mock_ts(9u64), mock_ts(9u64), "read_file",
+            json_obj1("path", jstr("blood/apps/web/ui/thread_view.blood")),
+            json_obj2("lines", jint(890u64), "bytes", jint(28_412u64))),
+        turn_notice("item-showcase-8", "thread-showcase", 8u64, "completed", mock_ts(9u64), mock_ts(9u64), "The local backend is running with deterministic seed data.", "info"),
+        turn_error("item-showcase-9", "thread-showcase", 9u64, "failed", mock_ts(9u64), mock_ts(9u64), "provider_error", "Streaming response ended before the final chunk.", "stream_interrupted", true, 1u64, 3u64, 2000u64),
+        turn_approval("item-showcase-10", "thread-showcase", 10u64, "waiting", mock_ts(9u64), "", "command", "Run the full native test suite before merging?", "The command touches every package.", [
+            approval_option("accept", "Run tests"),
+            approval_option("acceptForSession", "Always run in this session"),
+            approval_option("decline", "Skip"),
+        ]),
+        turn_plan("item-showcase-11", "thread-showcase", 11u64, "completed", mock_ts(9u64), mock_ts(9u64), "plan-showcase", "1. Render timeline rows\n2. Add seeded mock items\n3. Capture goldens", false),
+        turn_todos("item-showcase-12", "thread-showcase", 12u64, "completed", mock_ts(9u64), mock_ts(9u64), "plan-showcase", "C1 web timeline slice", [
+            plan_step("step-1", "Projection -> rows", "completed"),
+            plan_step("step-2", "Markdown + syntax", "completed"),
+            plan_step("step-3", "Golden renders", "running"),
+        ]),
+        turn_checkpoint("item-showcase-13", "thread-showcase", 13u64, "completed", mock_ts(9u64), mock_ts(9u64), "checkpoint-showcase", "scope-showcase", [
+            checkpoint_file("blood/apps/web/ui/timeline.blood", "create", 620u64, 0u64),
+            checkpoint_file("blood/apps/web/public/app.css", "edit", 180u64, 4u64),
+        ]),
+        turn_compaction("item-showcase-14", "thread-showcase", 14u64, "completed", mock_ts(9u64), mock_ts(9u64), "codex", "Folded earlier exploration into a compact context.", 18_400u64, 6_200u64),
+        turn_interrupt_result("item-showcase-15", "thread-showcase", 15u64, "completed", mock_ts(9u64), mock_ts(9u64), "No active run was interrupted."),
+    ]
+    let showcase = MockThread {
+        id: "thread-showcase", title: "Timeline rendering showcase", project_id: "project-1", status: "running",
+        created_at: mock_ts(8u64), updated_at: mock_ts(10u64), latest_user_message_at: mock_ts(8u64),
+        archived_at: "", branch: "blood-c1-web-timeline-1", worktree_path: "",
+        messages: [showcase_user, showcase_assistant],
+        turn_items: showcase_items,
+    }
+    let archived = MockThread {
+        id: "thread-archived", title: "Archived research notes", project_id: "project-1", status: "idle",
+        created_at: mock_ts(1u64), updated_at: mock_ts(1u64), latest_user_message_at: mock_ts(1u64),
+        archived_at: mock_ts(1u64), branch: "", worktree_path: "",
+        messages: [
+            msg("msg-archived-1", "thread-archived", "user", "Old research note.", mock_ts(1u64)),
+        ],
+        turn_items: [],
+    }
+    let project = MockProject {
+        id: "project-1", title: "t3code", workspace_root: "/workspace/t3code",
+        created_at: mock_ts(1u64), updated_at: mock_ts(1u64),
+    }
+    MockState {
+        seq: 10u64,
+        threads: [t1, t2, t3, showcase],
+        archived: [archived],
+        projects: [project],
+    }
+}
+
+// ── JSON builders (contract shapes) ─────────────────────────────────────────────────────────
+
+priv fn jstr(x: str) -> std.json.Value { contracts.json_value.str_value(x) }
+priv fn jbool(x: bool) -> std.json.Value { std.json.Value.Bool { value: x } }
+priv fn jint(n: u64) -> std.json.Value { std.json.Value.from_i64(n.to_i64()) }
+priv fn jnull() -> std.json.Value { std.json.Value.Null }
+priv fn jlist(move items: Vec<std.json.Value>) -> std.json.Value { contracts.json_value.list_from(move items) }
+
+priv fn model_selection_json() -> std.json.Value {
+    let m: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    m.set("instanceId", jstr("codex"))
+    m.set("model", jstr("gpt-5-codex"))
+    m.to_value()
+}
+
+priv fn lineage_json(thread_id: str) -> std.json.Value {
+    let l: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    l.set("parentThreadId", jnull())
+    l.set("relationshipToParent", jnull())
+    l.set("rootThreadId", jstr(thread_id))
+    l.to_value()
+}
+
+pub fn thread_shell_json(t: MockThread) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("createdBy", jstr("user"))
+    o.set("creationSource", jstr("web"))
+    o.set("id", jstr(t.id))
+    o.set("projectId", jstr(t.project_id))
+    o.set("title", jstr(t.title))
+    o.set("providerInstanceId", jstr("codex"))
+    o.set("modelSelection", model_selection_json())
+    o.set("runtimeMode", jstr("full-access"))
+    o.set("interactionMode", jstr("default"))
+    o.set("branch", if t.branch.is_empty() { jnull() } else { jstr(t.branch) })
+    o.set("worktreePath", if t.worktree_path.is_empty() { jnull() } else { jstr(t.worktree_path) })
+    o.set("lineage", lineage_json(t.id))
+    o.set("forkedFrom", jnull())
+    o.set("activeProviderThreadId", jnull())
+    o.set("latestRunId", jnull())
+    o.set("activeRunId", jnull())
+    o.set("status", jstr(t.status))
+    o.set("pendingRuntimeRequest", jnull())
+    o.set("latestVisibleMessage", jnull())
+    o.set("latestUserMessageAt", if t.latest_user_message_at.is_empty() { jnull() } else { jstr(t.latest_user_message_at) })
+    o.set("hasActionableProposedPlan", jbool(false))
+    let item_count = t.messages.len() + t.turn_items.len()
+    o.set("itemCount", jint(item_count))
+    o.set("visibleItemCount", jint(item_count))
+    o.set("createdAt", jstr(t.created_at))
+    o.set("updatedAt", jstr(t.updated_at))
+    o.set("archivedAt", if t.archived_at.is_empty() { jnull() } else { jstr(t.archived_at) })
+    o.set("settledOverride", jnull())
+    o.set("settledAt", jnull())
+    o.set("deletedAt", jnull())
+    o.to_value()
+}
+
+pub fn app_thread_json(t: MockThread) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("createdBy", jstr("user"))
+    o.set("creationSource", jstr("web"))
+    o.set("id", jstr(t.id))
+    o.set("projectId", jstr(t.project_id))
+    o.set("title", jstr(t.title))
+    o.set("providerInstanceId", jstr("codex"))
+    o.set("modelSelection", model_selection_json())
+    o.set("runtimeMode", jstr("full-access"))
+    o.set("interactionMode", jstr("default"))
+    o.set("branch", if t.branch.is_empty() { jnull() } else { jstr(t.branch) })
+    o.set("worktreePath", if t.worktree_path.is_empty() { jnull() } else { jstr(t.worktree_path) })
+    o.set("activeProviderThreadId", jnull())
+    o.set("lineage", lineage_json(t.id))
+    o.set("forkedFrom", jnull())
+    o.set("createdAt", jstr(t.created_at))
+    o.set("updatedAt", jstr(t.updated_at))
+    o.set("archivedAt", if t.archived_at.is_empty() { jnull() } else { jstr(t.archived_at) })
+    o.set("settledOverride", jnull())
+    o.set("settledAt", jnull())
+    o.set("lastVisitedAt", jnull())
+    o.set("deletedAt", jnull())
+    o.to_value()
+}
+
+pub fn attachment_json(a: MockAttachment) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("type", jstr(a.kind))
+    o.set("id", jstr(a.id))
+    o.set("name", jstr(a.name))
+    o.set("mimeType", jstr(a.mime_type))
+    o.set("sizeBytes", jint(a.size_bytes))
+    o.to_value()
+}
+
+pub fn message_json(m: MockMessage) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("createdBy", jstr(m.created_by))
+    o.set("creationSource", jstr(m.creation_source))
+    o.set("id", jstr(m.id))
+    o.set("threadId", jstr(m.thread_id))
+    o.set("runId", jnull())
+    o.set("nodeId", jnull())
+    o.set("role", jstr(m.role))
+    o.set("text", jstr(m.text))
+    let atts: Vec<std.json.Value> = []
+    for i in 0..m.attachments.len() { atts.push(attachment_json(m.attachments[i].clone())) }
+    o.set("attachments", jlist(move atts))
+    o.set("streaming", jbool(m.streaming))
+    o.set("createdAt", jstr(m.created_at))
+    o.set("updatedAt", jstr(m.updated_at))
+    o.to_value()
+}
+
+pub fn project_json(p: MockProject) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr(p.id))
+    o.set("title", jstr(p.title))
+    o.set("workspaceRoot", jstr(p.workspace_root))
+    o.set("defaultModelSelection", jnull())
+    o.set("scripts", jlist([]))
+    o.set("createdAt", jstr(p.created_at))
+    o.set("updatedAt", jstr(p.updated_at))
+    o.to_value()
+}
+
+pub fn shell_snapshot_json(s: MockState) -> std.json.Value {
+    let threads: Vec<std.json.Value> = []
+    for i in 0..s.threads.len() { threads.push(thread_shell_json(s.threads[i].clone())) }
+    let archived: Vec<std.json.Value> = []
+    for i in 0..s.archived.len() { archived.push(thread_shell_json(s.archived[i].clone())) }
+    let projects: Vec<std.json.Value> = []
+    for i in 0..s.projects.len() { projects.push(project_json(s.projects[i].clone())) }
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("schemaVersion", jint(1u64))
+    o.set("snapshotSequence", jint(s.seq))
+    o.set("threads", jlist(move threads))
+    o.set("archivedThreads", jlist(move archived))
+    o.set("projects", jlist(move projects))
+    o.to_value()
+}
+
+pub fn shell_snapshot_item(s: MockState) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("kind", jstr("snapshot"))
+    o.set("snapshot", shell_snapshot_json(s))
+    o.to_value()
+}
+
+pub fn thread_projection_json(s: MockState, t: MockThread) -> std.json.Value {
+    let messages: Vec<std.json.Value> = []
+    for i in 0..t.messages.len() { messages.push(message_json(t.messages[i].clone())) }
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("thread", app_thread_json(t))
+    o.set("runs", jlist([]))
+    o.set("attempts", jlist([]))
+    o.set("nodes", jlist([]))
+    o.set("subagents", jlist([]))
+    o.set("providerSessions", jlist([]))
+    o.set("providerThreads", jlist([]))
+    o.set("providerTurns", jlist([]))
+    o.set("runtimeRequests", jlist([]))
+    o.set("messages", jlist(move messages))
+    o.set("plans", jlist([]))
+    let visible: Vec<std.json.Value> = []
+    for i in 0..t.turn_items.len() {
+        let item = t.turn_items[i].clone()
+        let wid = contracts.json_value.get_str(item.clone(), "id") ?? ""
+        let w: contracts.json_value.Obj = contracts.json_value.Obj.new()
+        w.set("position", jint(i))
+        w.set("visibility", jstr("local"))
+        w.set("sourceThreadId", jstr(t.id))
+        w.set("sourceItemId", jstr(wid))
+        w.set("item", item)
+        visible.push(w.to_value())
+    }
+    o.set("turnItems", jlist(t.turn_items.clone()))
+    o.set("checkpointScopes", jlist([]))
+    o.set("checkpoints", jlist([]))
+    o.set("contextHandoffs", jlist([]))
+    o.set("contextTransfers", jlist([]))
+    o.set("visibleTurnItems", jlist(move visible))
+    o.set("updatedAt", jstr(mock_ts(s.seq)))
+    o.to_value()
+}
+
+pub fn thread_snapshot_item(s: MockState, t: MockThread) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("kind", jstr("snapshot"))
+    o.set("snapshotSequence", jint(s.seq))
+    o.set("projection", thread_projection_json(s, t))
+    o.to_value()
+}
+
+pub fn thread_updated_item(seq: u64, location: str, t: MockThread) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("kind", jstr("thread.updated"))
+    o.set("sequence", jint(seq))
+    o.set("location", jstr(location))
+    o.set("thread", thread_shell_json(t))
+    o.to_value()
+}
+
+// ── subscriptions ───────────────────────────────────────────────────────────────────────────
+
+pub fn subscribe_shell(s: MockState, input_text: str) -> Result<std.json.Value, MockError> {
+    let input: std.json.Value = if input_text.trim().is_empty() {
+        jlist([])
+    } else {
+        match try { std.json.decode<std.json.Value>(input_text)? } {
+            .Ok(v) => v,
+            .Err(_) => return .Err(.InvalidCommand),
+        }
+    }
+    match try { contracts.schema_runtime.decode_named("orchestrationV2.OrchestrationV2SubscribeShellInput", input)? } {
+        .Ok(_) => (),
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    .Ok(shell_snapshot_item(s))
+}
+
+pub fn subscribe_thread(s: MockState, input_text: str) -> Result<std.json.Value, MockError> {
+    let input = match try { std.json.decode<std.json.Value>(input_text)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let normalized = match try { contracts.schema_runtime.decode_named("orchestrationV2.OrchestrationV2SubscribeThreadInput", input)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let thread_id = contracts.json_value.get_str(normalized, "threadId") ?? ""
+    match find_thread(s, thread_id) {
+        .Some((archived, idx)) => {
+            let t = if archived { s.archived[idx].clone() } else { s.threads[idx].clone() }
+            .Ok(thread_snapshot_item(s, t))
+        },
+        .None => .Err(.ThreadNotFound),
+    }
+}
+
+priv fn find_thread(s: MockState, id: str) -> Option<(bool, u64)> {
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == id { return .Some((false, i)) }
+    }
+    for i in 0..s.archived.len() {
+        if s.archived[i].id == id { return .Some((true, i)) }
+    }
+    .None
+}
+
+priv fn has_project(s: MockState, id: str) -> bool {
+    for i in 0..s.projects.len() {
+        if s.projects[i].id == id { return true }
+    }
+    false
+}
+
+// ── command dispatch ────────────────────────────────────────────────────────────────────────
+
+pub fn dispatch(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let normalized = match try { contracts.schema_runtime.decode_named("orchestrationV2.OrchestrationV2Command", cmd)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let kind = contracts.json_value.get_str(normalized.clone(), "type") ?? ""
+    match kind {
+        "message.dispatch" => dispatch_message(mut s, normalized),
+        "thread.create" => dispatch_thread_create(mut s, normalized),
+        "thread.archive" => dispatch_archive(mut s, normalized),
+        "thread.unarchive" => dispatch_unarchive(mut s, normalized),
+        "thread.delete" => dispatch_delete(mut s, normalized),
+        "thread.stop" => dispatch_stop(mut s, normalized),
+        _ => .Err(.UnsupportedCommand),
+    }
+}
+
+priv fn dispatch_result(seq: u64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("sequence", jint(seq))
+    o.to_value()
+}
+
+priv fn dispatch_message(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    let message_id = contracts.json_value.get_str(cmd.clone(), "messageId") ?? ""
+    let text = contracts.json_value.get_str(cmd.clone(), "text") ?? ""
+    let created_by = contracts.json_value.get_str(cmd.clone(), "createdBy") ?? "user"
+    let creation_source = contracts.json_value.get_str(cmd.clone(), "creationSource") ?? "web"
+    match find_thread(s, thread_id.clone()) {
+        .Some((true, _)) => return .Err(.ThreadNotFound),
+        .Some((false, idx)) => {
+            s.seq += 1u64
+            let seq = s.seq
+            let ts = mock_ts(seq)
+            let t = s.threads[idx].clone()
+            let exists = for i in 0..t.messages.len() {
+                if t.messages[i].id == message_id { break true }
+            } else { false }
+            if !exists {
+                t.messages.push(MockMessage {
+                    id: message_id, thread_id: thread_id.clone(), role: "user", text: text,
+                    created_at: ts.clone(), updated_at: ts.clone(),
+                    created_by: created_by, creation_source: creation_source,
+                    attachments: [], streaming: false,
+                })
+                t.updated_at = ts.clone()
+                t.latest_user_message_at = ts.clone()
+                s.threads[idx] = t.clone()
+            }
+            let shell_event = MockEvent { event: "shell", data: thread_updated_item(seq, "active", t.clone()) }
+            let thread_event = MockEvent { event: "thread", data: thread_snapshot_item(s, t) }
+            .Ok(DispatchOutcome { result: dispatch_result(seq), events: [shell_event, thread_event] })
+        },
+        .None => .Err(.ThreadNotFound),
+    }
+}
+
+priv fn dispatch_thread_create(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    let project_id = contracts.json_value.get_str(cmd.clone(), "projectId") ?? ""
+    let title = contracts.json_value.get_str(cmd.clone(), "title") ?? "New thread"
+    if find_thread(s, thread_id.clone()).is_some() { return .Err(.ThreadExists) }
+    if !has_project(s, project_id.clone()) { return .Err(.ProjectNotFound) }
+    let branch = contracts.json_value.get_str(cmd.clone(), "branch") ?? ""
+    let worktree_path = contracts.json_value.get_str(cmd.clone(), "worktreePath") ?? ""
+    s.seq += 1u64
+    let seq = s.seq
+    let ts = mock_ts(seq)
+    let t = MockThread {
+        id: thread_id, title: title, project_id: project_id, status: "idle",
+        created_at: ts.clone(), updated_at: ts.clone(), latest_user_message_at: "",
+        archived_at: "", branch: branch, worktree_path: worktree_path, messages: [], turn_items: [],
+    }
+    s.threads.push(t.clone())
+    let shell_event = MockEvent { event: "shell", data: thread_updated_item(seq, "active", t.clone()) }
+    let thread_event = MockEvent { event: "thread", data: thread_snapshot_item(s, t) }
+    .Ok(DispatchOutcome { result: dispatch_result(seq), events: [shell_event, thread_event] })
+}
+
+priv fn dispatch_archive(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    match find_thread(s, thread_id.clone()) {
+        .Some((false, idx)) => {
+            s.seq += 1u64
+            let seq = s.seq
+            let ts = mock_ts(seq)
+            let t = try { s.threads.remove(idx)? } catch { std.NotFound { .. } => return .Err(.ThreadNotFound) }
+            t.archived_at = ts.clone()
+            t.updated_at = ts
+            s.archived.push(t.clone())
+            let event = MockEvent { event: "shell", data: thread_updated_item(seq, "archive", t) }
+            .Ok(DispatchOutcome { result: dispatch_result(seq), events: [event] })
+        },
+        _ => .Err(.ThreadNotFound),
+    }
+}
+
+priv fn dispatch_unarchive(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    match find_thread(s, thread_id.clone()) {
+        .Some((true, idx)) => {
+            s.seq += 1u64
+            let seq = s.seq
+            let ts = mock_ts(seq)
+            let t = try { s.archived.remove(idx)? } catch { std.NotFound { .. } => return .Err(.ThreadNotFound) }
+            t.archived_at = ""
+            t.updated_at = ts
+            s.threads.push(t.clone())
+            let event = MockEvent { event: "shell", data: thread_updated_item(seq, "active", t) }
+            .Ok(DispatchOutcome { result: dispatch_result(seq), events: [event] })
+        },
+        _ => .Err(.ThreadNotFound),
+    }
+}
+
+priv fn dispatch_delete(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    let found = find_thread(s, thread_id.clone())
+    match found {
+        .Some((archived, idx)) => {
+            if archived {
+                let _removed = try { s.archived.remove(idx)? } catch { std.NotFound { .. } => return .Err(.ThreadNotFound) }
+            } else {
+                let _removed = try { s.threads.remove(idx)? } catch { std.NotFound { .. } => return .Err(.ThreadNotFound) }
+            }
+            s.seq += 1u64
+            let seq = s.seq
+            let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            o.set("kind", jstr("thread.removed"))
+            o.set("sequence", jint(seq))
+            o.set("location", jstr(if archived { "archive" } else { "active" }))
+            o.set("threadId", jstr(thread_id))
+            o.set("deleted", jbool(true))
+            let event = MockEvent { event: "shell", data: o.to_value() }
+            .Ok(DispatchOutcome { result: dispatch_result(seq), events: [event] })
+        },
+        .None => .Err(.ThreadNotFound),
+    }
+}
+
+priv fn dispatch_stop(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    match find_thread(s, thread_id) {
+        .Some(_) => {
+            s.seq += 1u64
+            let seq = s.seq
+            .Ok(DispatchOutcome { result: dispatch_result(seq), events: [] })
+        },
+        .None => .Err(.ThreadNotFound),
+    }
+}

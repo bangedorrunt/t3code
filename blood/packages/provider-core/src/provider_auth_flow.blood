@@ -1,0 +1,629 @@
+namespace provider_core.provider_auth_flow
+
+// Port of packages/provider-core/src/server/providerAuthFlow.ts as a synchronous state machine.
+// Fibers, scopes and pub-sub become explicit state: `operation` (idle/auth/stopping/closed), the
+// active flow, published `ProviderAuthState` JSON and owner-masked subscribe views.
+
+@derive(std.Show)
+pub struct ActiveAuthFlow {
+    pub id: str,
+    pub owner: str,
+    pub expires_at_ms: i64,
+    pub has_respond: bool = false,
+    pub has_complete: bool = false,
+    pub response_in_progress: bool = false,
+}
+
+@derive(std.Show)
+pub struct AuthFlowState {
+    pub instance_id: str,
+    pub credential_owner: str,
+    pub owner: Option<str> = Option.None,
+    pub state: std.json.Value,
+    pub methods: Option<Vec<std.json.Value>> = Option.None,
+    pub operation: str,
+    pub closed: bool = false,
+    pub active: Option<ActiveAuthFlow> = Option.None,
+    pub timeout_ms: i64 = 300_000i64,
+}
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+fn null() -> std.json.Value { std.json.Value.Null }
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => Option.None,
+    }
+}
+
+fn json_opt_str(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(v) => s(v),
+        .None => null(),
+    }
+}
+
+fn empty_state(state: AuthFlowState, include_methods: bool) -> std.json.Value {
+    let out = obj([
+        ("instanceId", s(state.instance_id.clone())),
+        ("phase", s("idle".clone())),
+        ("flowId", null()),
+        ("authorizationUrl", null()),
+        ("expiresAt", null()),
+        ("message", null()),
+        ("interaction", null()),
+        ("credentialOwner", s(state.credential_owner.clone())),
+    ])
+    if include_methods {
+        let methods: Vec<std.json.Value> = match state.methods.clone() {
+            .Some(v) => v,
+            .None => [],
+        }
+        provider_core.support.set_key(out, "methods".clone(), provider_core.support.list_val(methods))
+    } else {
+        match state.methods.clone() {
+            .Some(methods) => provider_core.support.set_key(out, "methods".clone(), provider_core.support.list_val(methods)),
+            .None => out,
+        }
+    }
+}
+
+fn current_methods(state: AuthFlowState) -> Vec<std.json.Value> {
+    match state.methods.clone() {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+pub fn new_state(instance_id: str, credential_owner: str) -> AuthFlowState {
+    let initial = obj([
+        ("instanceId", s(instance_id.clone())),
+        ("phase", s("idle".clone())),
+        ("flowId", null()),
+        ("authorizationUrl", null()),
+        ("expiresAt", null()),
+        ("message", null()),
+        ("interaction", null()),
+        ("credentialOwner", s(credential_owner.clone())),
+    ])
+    AuthFlowState {
+        instance_id: instance_id.clone(),
+        credential_owner: credential_owner.clone(),
+        owner: Option.None,
+        state: initial,
+        methods: Option.None,
+        operation: "idle".clone(),
+        closed: false,
+        active: Option.None,
+        timeout_ms: 300_000i64,
+    }
+}
+
+pub fn snapshot(state: AuthFlowState) -> std.json.Value {
+    state.state.clone()
+}
+
+/// Safe failure text: `describeFailure` may add bounded diagnostics, otherwise the error detail;
+/// non-setup causes never expose native data.
+pub fn failure_message(error: Option<provider_core.auth.ProviderSetupError>, describe: Option<str>) -> str {
+    match error {
+        .Some(err) => match describe {
+            .Some(text) => text.clone(),
+            .None => err.detail.clone(),
+        },
+        .None => "Sign-in failed. Start again.".clone(),
+    }
+}
+
+pub fn flow_expired_error(instance_id: str) -> provider_core.auth.ProviderSetupError {
+    provider_core.auth.setup_error(instance_id.clone(), "start".clone(), "Sign-in expired. Start again.".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Methods refresh
+// ---------------------------------------------------------------------------
+
+pub fn refresh_methods(mut state: AuthFlowState, result: Result<Vec<std.json.Value>, str>) {
+    match result {
+        .Ok(methods) => {
+            state.methods = .Some(methods.clone())
+            state.state = provider_core.support.set_key(state.state.clone(), "methods".clone(), provider_core.support.list_val(methods.clone()))
+        },
+        .Err(detail) => {
+            let methods: Vec<std.json.Value> = current_methods(state.clone())
+            state.methods = .Some(methods.clone())
+            let next = provider_core.support.set_key(state.state.clone(), "methods".clone(), provider_core.support.list_val(methods.clone()))
+            state.state = provider_core.support.set_key(next, "message".clone(), s(detail))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flow publication helpers
+// ---------------------------------------------------------------------------
+
+fn active_matches(state: AuthFlowState, flow_id: str) -> bool {
+    match state.active.clone() {
+        .Some(flow) => flow.id == flow_id,
+        .None => false,
+    }
+}
+
+fn publish_flow(
+    mut state: AuthFlowState,
+    phase: str,
+    interaction: std.json.Value,
+    authorization_url: std.json.Value,
+    expires_at: std.json.Value,
+    message: std.json.Value,
+) -> Option<std.json.Value> {
+    let active: ActiveAuthFlow = match state.active.clone() {
+        .Some(flow) => flow,
+        .None => return Option.None,
+    }
+    let mut_next = state.state.clone()
+    mut_next = provider_core.support.set_key(mut_next, "phase".clone(), s(phase))
+    mut_next = provider_core.support.set_key(mut_next, "interaction".clone(), interaction)
+    mut_next = provider_core.support.set_key(mut_next, "authorizationUrl".clone(), authorization_url)
+    mut_next = provider_core.support.set_key(mut_next, "expiresAt".clone(), expires_at)
+    mut_next = provider_core.support.set_key(mut_next, "message".clone(), message)
+    mut_next = provider_core.support.set_key(mut_next, "methods".clone(), provider_core.support.list_val(current_methods(state.clone())))
+    state.owner = .Some(active.owner.clone())
+    state.state = mut_next.clone()
+    .Some(mut_next)
+}
+
+pub fn set_interaction(
+    mut state: AuthFlowState,
+    flow_id: str,
+    interaction: std.json.Value,
+    has_respond: bool,
+    has_complete: bool,
+) -> Option<std.json.Value> {
+    if !active_matches(state.clone(), flow_id.clone()) { return Option.None }
+    match state.active.clone() {
+        .Some(flow) => {
+            state.active = .Some(ActiveAuthFlow {
+                id: flow.id,
+                owner: flow.owner,
+                expires_at_ms: flow.expires_at_ms,
+                has_respond: has_respond,
+                has_complete: has_complete,
+                response_in_progress: flow.response_in_progress,
+            })
+        },
+        .None => (),
+    }
+    let kind: str = opt_str(interaction.clone(), "type".clone()) ?? "".clone()
+    let auth_url: std.json.Value = if kind == "browser".clone() || kind == "deviceCode".clone() {
+        provider_core.support.get(interaction.clone(), "url".clone()) ?? null()
+    } else {
+        null()
+    }
+    let current_expires: std.json.Value = provider_core.support.get(state.state.clone(), "expiresAt".clone()) ?? null()
+    publish_flow(
+        mut state,
+        "waiting".clone(),
+        interaction,
+        auth_url,
+        current_expires,
+        s("Complete sign-in to continue.".clone()),
+    )
+}
+
+pub fn verifying(mut state: AuthFlowState, flow_id: str) -> Option<std.json.Value> {
+    if !active_matches(state.clone(), flow_id.clone()) { return Option.None }
+    match state.active.clone() {
+        .Some(flow) => {
+            state.active = .Some(ActiveAuthFlow {
+                id: flow.id,
+                owner: flow.owner,
+                expires_at_ms: flow.expires_at_ms,
+                has_respond: false,
+                has_complete: false,
+                response_in_progress: flow.response_in_progress,
+            })
+        },
+        .None => (),
+    }
+    let current_expires: std.json.Value = provider_core.support.get(state.state.clone(), "expiresAt".clone()) ?? null()
+    publish_flow(
+        mut state,
+        "verifying".clone(),
+        null(),
+        null(),
+        current_expires,
+        s("Checking provider sign-in.".clone()),
+    )
+}
+
+pub fn flow_succeeded(mut state: AuthFlowState, flow_id: str) -> Option<std.json.Value> {
+    if !active_matches(state.clone(), flow_id.clone()) { return Option.None }
+    let published = publish_flow(
+        mut state,
+        "succeeded".clone(),
+        null(),
+        null(),
+        null(),
+        s("Sign-in complete.".clone()),
+    )
+    state.active = Option.None
+    if !state.closed { state.operation = "idle".clone() }
+    published
+}
+
+pub fn flow_failed(
+    mut state: AuthFlowState,
+    flow_id: str,
+    error: Option<provider_core.auth.ProviderSetupError>,
+    describe: Option<str>,
+) -> Option<std.json.Value> {
+    if !active_matches(state.clone(), flow_id.clone()) { return Option.None }
+    let message = failure_message(error, describe)
+    let published = publish_flow(
+        mut state,
+        "failed".clone(),
+        null(),
+        null(),
+        null(),
+        s(message),
+    )
+    state.active = Option.None
+    if !state.closed { state.operation = "idle".clone() }
+    published
+}
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+pub fn start(
+    mut state: AuthFlowState,
+    owner: str,
+    selected_method_id: Option<str>,
+    default_method_id: Option<str>,
+    methods_result: Result<Vec<std.json.Value>, str>,
+    flow_id: str,
+    now_ms: i64,
+) -> Result<std.json.Value, provider_core.auth.ProviderSetupError> {
+    if !state.closed && state.operation == "auth".clone() {
+        match state.active.clone() {
+            .Some(flow) => if flow.owner == owner { return .Ok(state.state.clone()) },
+            .None => (),
+        }
+    }
+    if state.closed || state.operation != "idle".clone() {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "start".clone(),
+            "Provider setup is already in progress.".clone(),
+        ))
+    }
+    let methods: Vec<std.json.Value> = match methods_result.clone() {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let expires_at_ms: i64 = now_ms + state.timeout_ms
+    let active = ActiveAuthFlow {
+        id: flow_id.clone(),
+        owner: owner.clone(),
+        expires_at_ms: expires_at_ms,
+        has_respond: false,
+        has_complete: false,
+        response_in_progress: false,
+    }
+    state.active = .Some(active)
+    state.operation = "auth".clone()
+    state.methods = .Some(methods.clone())
+    state.owner = .Some(owner.clone())
+    let mut_next = empty_state(state.clone(), true)
+    mut_next = provider_core.support.set_key(mut_next, "phase".clone(), s("starting".clone()))
+    mut_next = provider_core.support.set_key(mut_next, "flowId".clone(), s(flow_id.clone()))
+    mut_next = provider_core.support.set_key(mut_next, "expiresAt".clone(), s(provider_core.support.format_iso(expires_at_ms)))
+    mut_next = provider_core.support.set_key(mut_next, "message".clone(), s("Starting sign-in.".clone()))
+    state.state = mut_next.clone()
+    .Ok(mut_next)
+}
+
+/// Chooses the sign-in method and reports whether the provider advertised it.
+pub fn select_method(
+    state: AuthFlowState,
+    selected_method_id: Option<str>,
+    default_method_id: Option<str>,
+) -> Result<str, provider_core.auth.ProviderSetupError> {
+    let methods = current_methods(state.clone())
+    let mut_method_id: Option<str> = selected_method_id.clone()
+    if mut_method_id.is_none() { mut_method_id = default_method_id.clone() }
+    if mut_method_id.is_none() && methods.len() > 0u64 {
+        mut_method_id = opt_str(methods[0].clone(), "id".clone())
+    }
+    let method_id: str = match mut_method_id {
+        .Some(v) => v,
+        .None => return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "start".clone(),
+            "The provider did not advertise this sign-in method.".clone(),
+        )),
+    }
+    let mut_found: bool = false
+    for i in 0..methods.len() {
+        if (opt_str(methods[i].clone(), "id".clone()) ?? "".clone()) == method_id { mut_found = true }
+    }
+    if !mut_found {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "start".clone(),
+            "The provider did not advertise this sign-in method.".clone(),
+        ))
+    }
+    .Ok(method_id)
+}
+
+// ---------------------------------------------------------------------------
+// Owner interactions
+// ---------------------------------------------------------------------------
+
+pub fn require_flow(
+    state: AuthFlowState,
+    owner: str,
+    flow_id: str,
+    now_ms: i64,
+) -> Result<ActiveAuthFlow, provider_core.auth.ProviderSetupError> {
+    let active: ActiveAuthFlow = match state.active.clone() {
+        .Some(flow) => flow,
+        .None => return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "respond".clone(),
+            "This sign-in is no longer active in this client.".clone(),
+        )),
+    }
+    if state.operation != "auth".clone() || active.owner != owner || active.id != flow_id || now_ms >= active.expires_at_ms {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "respond".clone(),
+            "This sign-in is no longer active in this client.".clone(),
+        ))
+    }
+    .Ok(active)
+}
+
+pub fn respond(
+    mut state: AuthFlowState,
+    owner: str,
+    flow_id: str,
+    interaction_id: str,
+    response_type: str,
+    now_ms: i64,
+) -> Result<std.json.Value, provider_core.auth.ProviderSetupError> {
+    let flow = require_flow(state.clone(), owner, flow_id.clone(), now_ms)?
+    let interaction: Option<std.json.Value> = match provider_core.support.get(state.state.clone(), "interaction".clone()) {
+        .Some(v) => if provider_core.support.is_null(v.clone()) { Option.None } else { .Some(v) },
+        .None => Option.None,
+    }
+    let interaction_value: std.json.Value = match interaction {
+        .Some(v) => v,
+        .None => return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "respond".clone(),
+            "This sign-in interaction is no longer available.".clone(),
+        )),
+    }
+    let current_id: str = opt_str(interaction_value.clone(), "id".clone()) ?? "".clone()
+    let current_type: str = opt_str(interaction_value, "type".clone()) ?? "".clone()
+    if current_id != interaction_id || current_type != response_type || !flow.has_respond {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "respond".clone(),
+            "This sign-in interaction is no longer available.".clone(),
+        ))
+    }
+    if flow.response_in_progress {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "respond".clone(),
+            "A sign-in response is already in progress.".clone(),
+        ))
+    }
+    state.active = .Some(ActiveAuthFlow {
+        id: flow.id,
+        owner: flow.owner,
+        expires_at_ms: flow.expires_at_ms,
+        has_respond: flow.has_respond,
+        has_complete: flow.has_complete,
+        response_in_progress: true,
+    })
+    .Ok(state.state.clone())
+}
+
+pub fn respond_finished(mut state: AuthFlowState, flow_id: str) {
+    match state.active.clone() {
+        .Some(flow) => {
+            if flow.id == flow_id {
+                state.active = .Some(ActiveAuthFlow {
+                    id: flow.id,
+                    owner: flow.owner,
+                    expires_at_ms: flow.expires_at_ms,
+                    has_respond: flow.has_respond,
+                    has_complete: flow.has_complete,
+                    response_in_progress: false,
+                })
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn complete(
+    state: AuthFlowState,
+    owner: str,
+    flow_id: str,
+    callback_url: str,
+    now_ms: i64,
+) -> Result<std.json.Value, provider_core.auth.ProviderSetupError> {
+    let _ = callback_url
+    let flow = require_flow(state.clone(), owner, flow_id.clone(), now_ms)?
+    let phase: str = opt_str(state.state.clone(), "phase".clone()) ?? "".clone()
+    let interaction: std.json.Value = provider_core.support.get(state.state.clone(), "interaction".clone()) ?? null()
+    let interaction_type: str = opt_str(interaction.clone(), "type".clone()) ?? "".clone()
+    let accepts_callback: bool = provider_core.support.get_bool(interaction, "acceptsCallback".clone()) ?? false
+    if phase != "waiting".clone() || interaction_type != "browser".clone() || !accepts_callback || !flow.has_complete {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "complete".clone(),
+            "This sign-in does not accept a redirect URL.".clone(),
+        ))
+    }
+    .Ok(snapshot(state))
+}
+
+pub fn cancel(
+    mut state: AuthFlowState,
+    owner: str,
+    flow_id: str,
+    now_ms: i64,
+) -> Result<std.json.Value, provider_core.auth.ProviderSetupError> {
+    let _flow = require_flow(state.clone(), owner, flow_id.clone(), now_ms)?
+    let _published = publish_flow(
+        mut state,
+        "cancelled".clone(),
+        null(),
+        null(),
+        null(),
+        s("Sign-in cancelled.".clone()),
+    )
+    state.active = Option.None
+    if !state.closed { state.operation = "stopping".clone() }
+    if !state.closed && state.operation == "stopping".clone() { state.operation = "idle".clone() }
+    .Ok(state.state.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Logout, adopt, remove, invalidate
+// ---------------------------------------------------------------------------
+
+pub fn logout_start(mut state: AuthFlowState) -> Result<Option<ActiveAuthFlow>, provider_core.auth.ProviderSetupError> {
+    if state.closed || (state.operation != "idle".clone() && state.operation != "auth".clone()) {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "logout".clone(),
+            "Provider setup is already stopping.".clone(),
+        ))
+    }
+    state.operation = "stopping".clone()
+    let flow = state.active.clone()
+    state.active = Option.None
+    .Ok(flow)
+}
+
+pub fn logout_finish(mut state: AuthFlowState, message: Option<str>, success: bool) -> std.json.Value {
+    let built = empty_state(state.clone(), false)
+    let built = provider_core.support.set_key(built, "phase".clone(), s(if success { "idle".clone() } else { "failed".clone() }))
+    let shown: str = if success {
+        match message.clone() { .Some(v) => v, .None => "Signed out.".clone() }
+    } else {
+        "Could not sign out. Try again.".clone()
+    }
+    let built = provider_core.support.set_key(built, "message".clone(), s(shown))
+    if state.closed || state.operation != "stopping".clone() { return built }
+    state.state = built.clone()
+    state.owner = Option.None
+    state.operation = "idle".clone()
+    built
+}
+
+pub fn adopt_credentials_start(mut state: AuthFlowState) -> Result<(), provider_core.auth.ProviderSetupError> {
+    if state.closed || state.operation != "idle".clone() {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "import".clone(),
+            "Finish or cancel the existing sign-in first.".clone(),
+        ))
+    }
+    state.operation = "stopping".clone()
+    .Ok(())
+}
+
+pub fn adopt_credentials_finish(
+    mut state: AuthFlowState,
+    success: bool,
+    error: Option<provider_core.auth.ProviderSetupError>,
+    describe: Option<str>,
+) -> std.json.Value {
+    let built = empty_state(state.clone(), false)
+    let built = provider_core.support.set_key(built, "phase".clone(), s(if success { "succeeded".clone() } else { "failed".clone() }))
+    let message: std.json.Value = if success { null() } else { s(failure_message(error, describe)) }
+    let built = provider_core.support.set_key(built, "message".clone(), message)
+    if state.closed || state.operation != "stopping".clone() { return built }
+    state.state = built.clone()
+    state.owner = Option.None
+    state.operation = "idle".clone()
+    built
+}
+
+pub fn remove_method_start(state: AuthFlowState) -> Result<(), provider_core.auth.ProviderSetupError> {
+    if state.operation != "idle".clone() {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "removeMethod".clone(),
+            "Finish or cancel the existing sign-in first.".clone(),
+        ))
+    }
+    .Ok(())
+}
+
+pub fn remove_method_finish(mut state: AuthFlowState, methods: Vec<std.json.Value>) -> std.json.Value {
+    state.methods = .Some(methods.clone())
+    let built = empty_state(state.clone(), true)
+    state.state = built.clone()
+    state.owner = Option.None
+    built
+}
+
+pub fn invalidate(mut state: AuthFlowState) {
+    if state.operation != "idle".clone() { return }
+    let built = empty_state(state.clone(), false)
+    let built = provider_core.support.set_key(built, "message".clone(), s("This provider's shared sign-in changed.".clone()))
+    state.state = built
+    state.owner = Option.None
+}
+
+pub fn can_admit_session(state: AuthFlowState) -> Result<(), provider_core.auth.ProviderSetupError> {
+    if state.operation != "idle".clone() {
+        return .Err(provider_core.auth.setup_error(
+            state.instance_id.clone(),
+            "session".clone(),
+            "Provider sign-in is changing. Try again after it finishes.".clone(),
+        ))
+    }
+    .Ok(())
+}
+
+pub fn is_changing_credentials(state: AuthFlowState) -> bool {
+    state.operation != "idle".clone()
+}
+
+pub fn subscribe_view(state: AuthFlowState, owner: str) -> std.json.Value {
+    let matches_owner: bool = match state.owner.clone() {
+        .None => true,
+        .Some(current) => current == owner,
+    }
+    if matches_owner { return state.state.clone() }
+    let phase: str = opt_str(state.state.clone(), "phase".clone()) ?? "".clone()
+    let mut_view = state.state.clone()
+    mut_view = provider_core.support.set_key(mut_view, "flowId".clone(), null())
+    mut_view = provider_core.support.set_key(mut_view, "authorizationUrl".clone(), null())
+    mut_view = provider_core.support.set_key(mut_view, "interaction".clone(), null())
+    mut_view = provider_core.support.set_key(mut_view, "expiresAt".clone(), null())
+    if phase == "starting".clone() || phase == "waiting".clone() || phase == "verifying".clone() {
+        mut_view = provider_core.support.set_key(mut_view, "message".clone(), s("Sign-in is in progress in another client.".clone()))
+    }
+    mut_view
+}
+
+pub fn close(mut state: AuthFlowState) {
+    state.closed = true
+    state.operation = "closed".clone()
+    state.active = Option.None
+}

@@ -1,0 +1,673 @@
+namespace provider_testing.slice2_provider_testing_tests
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+fn null() -> std.json.Value { std.json.Value.Null }
+fn bool_val(b: bool) -> std.json.Value { provider_core.support.bool_val(b) }
+fn int_val(n: i64) -> std.json.Value { provider_core.support.int_val(n) }
+
+fn empty_values() -> Vec<std.json.Value> {
+    let v: Vec<std.json.Value> = []
+    v
+}
+
+fn string_list(items: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for i in 0..items.len() { values.push(s(items[i].clone())) }
+    provider_core.support.list_val(move values)
+}
+
+// ---------------------------------------------------------------------------
+// TestProviderHost
+// ---------------------------------------------------------------------------
+
+test "TestProviderHost memory config serves paths, settings, credentials and advisories" {
+    let advisories: Vec<provider_core.provider_host.CompatibilityAdvisoryEntry> = []
+    advisories.push(provider_core.provider_host.CompatibilityAdvisoryEntry {
+        driver: "codex".clone(),
+        version: "1.0.0".clone(),
+        advisory: obj([("kind", s("outdated".clone()))]),
+    })
+    let config = provider_testing.test_provider_host.memory_config(
+        provider_testing.test_provider_host.TestProviderHostOptions {
+            cwd: .Some("/work/project".clone()),
+            settings: .Some(obj([("theme", s("dark".clone()))])),
+            run_background_work: false,
+            advisories: advisories,
+        },
+        "/tmp/base".clone(),
+        "/default".clone(),
+    )
+    std.test.assert_eq_str("cwd", config.paths.cwd.clone(), "/work/project")
+    std.test.assert_eq_str("state dir", config.paths.state_dir.clone(), "/tmp/base/userdata")
+    std.test.assert_eq_str("attachments dir", config.paths.attachments_dir.clone(), "/tmp/base/userdata/attachments")
+    let state = provider_core.provider_host.new_memory_state(config.clone())
+    defer provider_core.provider_host.release_memory_state(state)
+    provide { provider_core.provider_host.ProviderHost.Memory(state, config.clone()) } {
+        std.test.assert_eq_str("settings", provider_core.support.get_str(provider_core.provider_host.ProviderHost.settings_snapshot(), "theme".clone()).unwrap_or("".clone()), "dark")
+        std.test.assert_msg(!provider_core.provider_host.ProviderHost.should_run_background_work(provider_core.provider_host.provider_status_scope(Option.None)), "background work disabled")
+        let binding = provider_core.provider_host.ProviderHost.credential_binding("codex".clone(), "instance-1".clone())
+        std.test.assert_eq_str("binding owner", binding.owner, "t3")
+        std.test.assert_eq_str("binding key", binding.key, "codex:instance-1")
+        provider_core.provider_host.ProviderHost.credential_set("codex".clone(), "instance-1".clone(), std.text.into_bytes("token-1".clone()).into_vec())
+        match provider_core.provider_host.ProviderHost.credential_get("codex".clone(), "instance-1".clone()) {
+            .Some(bytes) => std.test.assert_eq_str("stored credential", std.text.from_utf8(bytes)?.clone(), "token-1"),
+            .None => std.test.fail_msg("expected stored credential"),
+        }
+        provider_testing.test_provider_host.seed_credential(state, "claude".clone(), "inst-2".clone(), std.text.into_bytes("token-2".clone()).into_vec())
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.credential_get("claude".clone(), "inst-2".clone()).is_some(), "seeded credential visible")
+        provider_core.provider_host.ProviderHost.credential_remove("codex".clone(), "instance-1".clone())
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.credential_get("codex".clone(), "instance-1".clone()).is_none(), "credential removed")
+        provider_testing.test_provider_host.set_settings(state, obj([("theme", s("light".clone()))]))
+        std.test.assert_eq_str("settings updated", provider_core.support.get_str(provider_core.provider_host.ProviderHost.settings_snapshot(), "theme".clone()).unwrap_or("".clone()), "light")
+        match provider_core.provider_host.ProviderHost.compatibility_advisory("codex".clone(), "1.0.0".clone()) {
+            .Some(advisory) => std.test.assert_eq_str("advisory kind", provider_core.support.get_str(advisory, "kind".clone()).unwrap_or("".clone()), "outdated"),
+            .None => std.test.fail_msg("expected advisory"),
+        }
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.compatibility_advisory("codex".clone(), "2.0.0".clone()).is_none(), "other version has no advisory")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// replay_workspace checkpoint + decoy guard
+// ---------------------------------------------------------------------------
+
+test "fixture git env strips repository selectors and applies overrides" {
+    let env: Vec<(str, str)> = [
+        ("GIT_DIR".clone(), "/repo/.git".clone()),
+        ("GIT_INDEX_FILE".clone(), "/repo/.git/index".clone()),
+        ("PATH".clone(), "/usr/bin".clone()),
+        ("FOO".clone(), "old".clone()),
+    ]
+    let extra: Vec<(str, str)> = [
+        ("FOO".clone(), "new".clone()),
+        ("GIT_CONFIG_COUNT".clone(), "1".clone()),
+    ]
+    let built = provider_testing.replay_workspace.fixture_git_env(env, "darwin".clone(), extra)
+    std.test.assert_msg(provider_core.support.contains_str(built.clone(), "PATH=/usr/bin".clone()), "PATH preserved")
+    std.test.assert_msg(provider_core.support.contains_str(built.clone(), "FOO=new".clone()), "override replaces")
+    std.test.assert_msg(provider_core.support.contains_str(built.clone(), "GIT_CONFIG_COUNT=1".clone()), "extra appended")
+    std.test.assert_msg(!provider_core.support.contains_str(built.clone(), "GIT_DIR=/repo/.git".clone()), "GIT_DIR stripped")
+    std.test.assert_msg(!provider_core.support.contains_str(built.clone(), "GIT_INDEX_FILE=/repo/.git/index".clone()), "GIT_INDEX_FILE stripped")
+    std.test.assert_msg(!provider_core.support.contains_str(built, "FOO=old".clone()), "old value replaced")
+}
+
+fn run_git_capture(cwd: str, args: Vec<str>, env: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git".clone())
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i].clone()) }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    cmd.env = .Some(env.clone())
+    let out = std.sys.Process.run_status(cmd)?
+    out.stdout.clone()
+}
+
+fn run_git_ok(cwd: str, args: Vec<str>, env: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = run_git_capture(cwd, args, env)?
+    let _ = out
+}
+
+fn base_env_pairs() -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = [
+        ("PATH".clone(), "/usr/bin:/bin:/usr/local/bin".clone()),
+        ("HOME".clone(), "/tmp".clone()),
+        ("TMPDIR".clone(), "/tmp".clone()),
+        ("GIT_CONFIG_COUNT".clone(), "1".clone()),
+        ("GIT_CONFIG_KEY_0".clone(), "commit.gpgsign".clone()),
+        ("GIT_CONFIG_VALUE_0".clone(), "false".clone()),
+    ]
+    pairs
+}
+
+fn git_env(pairs: Vec<(str, str)>) -> Vec<str> {
+    provider_testing.replay_workspace.fixture_git_env(pairs, "posix".clone(), [])
+}
+
+test "make_checkpoint_workspace creates a committed fixture repository" {
+    let pairs = base_env_pairs()
+    let env_map = std.sys.EnvMap.from(pairs.clone())?
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(move env_map) } {
+        let files: Vec<(str, str)> = [
+            ("src/a.txt".clone(), "a\n".clone()),
+            ("nested/b.txt".clone(), "b\n".clone()),
+        ]
+        let cwd = provider_testing.replay_workspace.make_checkpoint_workspace("basic".clone(), files)?
+        defer provider_testing.replay_workspace.remove_checkpoint_workspace(cwd.clone()) ?? ()
+        std.test.assert_eq_str("readme", std.sys.Fs.read_text(std.path.join(cwd.clone(), "README.md".clone()))?, "# basic\n")
+        std.test.assert_eq_str("extra file", std.sys.Fs.read_text(std.path.join(cwd.clone(), "src/a.txt".clone()))?, "a\n")
+        std.test.assert_eq_str("nested file", std.sys.Fs.read_text(std.path.join(cwd.clone(), "nested/b.txt".clone()))?, "b\n")
+        let env = git_env(pairs.clone())
+        let subject = run_git_capture(cwd.clone(), ["log".clone(), "--format=%s".clone(), "-1".clone()], env.clone())?
+        std.test.assert_eq_str("commit subject", provider_core.support.js_trim(subject), "initial")
+        let author = run_git_capture(cwd.clone(), ["log".clone(), "--format=%an".clone(), "-1".clone()], env.clone())?
+        std.test.assert_eq_str("commit author", provider_core.support.js_trim(author), "T3 Code Test")
+        let listed = run_git_capture(cwd.clone(), ["ls-files".clone()], env)?
+        let trimmed = provider_core.support.js_trim(listed)
+        std.test.assert_msg(trimmed.starts_with("README.md\n"), "README tracked")
+        std.test.assert_msg(provider_core.support.find_sub(trimmed.clone(), "src/a.txt", 0u64).is_some(), "src/a.txt tracked")
+        std.test.assert_msg(provider_core.support.find_sub(trimmed, "nested/b.txt", 0u64).is_some(), "nested/b.txt tracked")
+    }
+}
+
+fn repository_state(repo: str, worktree: str, worktree_index: str, env: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let config = run_git_capture(repo.clone(), ["config".clone(), "--local".clone(), "--list".clone()], env.clone())?
+    let refs = run_git_capture(repo.clone(), ["for-each-ref".clone()], env.clone())?
+    let worktrees = run_git_capture(repo.clone(), ["worktree".clone(), "list".clone(), "--porcelain".clone()], env.clone())?
+    let head = run_git_capture(worktree.clone(), ["rev-parse".clone(), "HEAD".clone()], env.clone())?
+    let index = run_git_capture(repo.clone(), ["hash-object".clone(), "--no-filters".clone(), worktree_index.clone()], env)?
+    "config:${config}|refs:${refs}|worktrees:${worktrees}|head:${head}|index:${index}"
+}
+
+test "make_checkpoint_workspace keeps to its own repository under inherited GIT_DIR and GIT_INDEX_FILE" {
+    let pairs = base_env_pairs()
+    let plain_env = git_env(pairs.clone())
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Fixed(std.sys.EnvMap.from(pairs.clone())?) } {
+        let suffix = "${std.sys.Process.pid()}-${std.perf.now_ns()}"
+        let root = "/tmp/t3-replay-workspace-decoy-${suffix}"
+        std.sys.Fs.make_dir_all(root.clone())?
+        defer std.sys.Fs.remove_tree(root.clone()) ?? ()
+        let repo = std.path.join(root.clone(), "repo".clone())
+        let worktree = std.path.join(root.clone(), "worktree".clone())
+        std.sys.Fs.make_dir_all(repo.clone())?
+        run_git_ok(repo.clone(), ["init".clone()], plain_env.clone())?
+        run_git_ok(repo.clone(), ["-c".clone(), "user.name=Decoy".clone(), "-c".clone(), "user.email=decoy@example.com".clone(), "commit".clone(), "--allow-empty".clone(), "-m".clone(), "decoy".clone()], plain_env.clone())?
+        run_git_ok(repo.clone(), ["worktree".clone(), "add".clone(), "--detach".clone(), worktree.clone()], plain_env.clone())?
+        let git_dir = provider_core.support.js_trim(run_git_capture(worktree.clone(), ["rev-parse".clone(), "--absolute-git-dir".clone()], plain_env.clone())?)
+        let worktree_index = "${git_dir}/index"
+        let before = repository_state(repo.clone(), worktree.clone(), worktree_index.clone(), plain_env.clone())?
+
+        let decoy_pairs: Vec<(str, str)> = []
+        for i in 0..pairs.len() { decoy_pairs.push((pairs[i].0.clone(), pairs[i].1.clone())) }
+        decoy_pairs.push(("GIT_DIR".clone(), git_dir.clone()))
+        decoy_pairs.push(("GIT_INDEX_FILE".clone(), worktree_index.clone()))
+        let decoy_map = std.sys.EnvMap.from(decoy_pairs.clone())?
+        provide { std.sys.Env.Fixed(move decoy_map) } {
+            let files: Vec<(str, str)> = [("src/a.txt".clone(), "a\n".clone())]
+            let workspace = provider_testing.replay_workspace.make_checkpoint_workspace("decoy-guard".clone(), files)?
+            defer provider_testing.replay_workspace.remove_checkpoint_workspace(workspace.clone()) ?? ()
+            let after = repository_state(repo.clone(), worktree.clone(), worktree_index.clone(), plain_env.clone())?
+            std.test.assert_eq_str("decoy repository untouched", after, before)
+            let subject = provider_core.support.js_trim(run_git_capture(workspace.clone(), ["log".clone(), "--format=%s".clone(), "-1".clone()], plain_env.clone())?)
+            std.test.assert_eq_str("workspace subject", subject, "initial")
+            let author = provider_core.support.js_trim(run_git_capture(workspace.clone(), ["log".clone(), "--format=%an".clone(), "-1".clone()], plain_env.clone())?)
+            std.test.assert_eq_str("workspace author", author, "T3 Code Test")
+            let listed = provider_core.support.js_trim(run_git_capture(workspace.clone(), ["ls-files".clone()], plain_env.clone())?)
+            std.test.assert_eq_str("workspace tracked files", listed, "README.md\nsrc/a.txt")
+            std.test.assert_eq_str("workspace file", std.sys.Fs.read_text(std.path.join(workspace, "src/a.txt".clone()))?, "a\n")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// adapter_harness
+// ---------------------------------------------------------------------------
+
+fn terminal_event(driver: str, thread_id: str, turn_id: str, status: str, failure: Option<std.json.Value>, retained: Vec<str>) -> std.json.Value {
+    let event = obj([
+        ("type", s("turn.terminal".clone())),
+        ("driver", s(driver)),
+        ("providerThreadId", s(thread_id)),
+        ("providerTurnId", s(turn_id)),
+        ("status", s(status)),
+        ("threadDisposition", s("reusable".clone())),
+        ("runOrdinal", int_val(1i64)),
+        ("failure", match failure { .Some(v) => v.clone(), .None => null() }),
+    ])
+    let with_retained = provider_core.support.set_key(event, "retainedRuntimeRequestIds".clone(), string_list(retained))
+    with_retained
+}
+
+test "adapter harness builders apply defaults and overrides" {
+    let policy = provider_testing.adapter_harness.default_runtime_policy("/work".clone())
+    std.test.assert_eq_str("default runtime mode", provider_core.support.get_str(policy.clone(), "runtimeMode".clone()).unwrap_or("".clone()), "approval-required")
+    std.test.assert_eq_str("default interaction mode", provider_core.support.get_str(policy.clone(), "interactionMode".clone()).unwrap_or("".clone()), "default")
+    std.test.assert_eq_str("default cwd", provider_core.support.get_str(policy, "cwd".clone()).unwrap_or("".clone()), "/work")
+    let overridden = provider_testing.adapter_harness.runtime_policy(obj([("runtimeMode", s("full-access".clone())), ("cwd", s("/other".clone()))]), "/work".clone())
+    std.test.assert_eq_str("override runtime mode", provider_core.support.get_str(overridden.clone(), "runtimeMode".clone()).unwrap_or("".clone()), "full-access")
+    std.test.assert_eq_str("override cwd", provider_core.support.get_str(overridden.clone(), "cwd".clone()).unwrap_or("".clone()), "/other")
+    std.test.assert_eq_str("interaction default kept", provider_core.support.get_str(overridden, "interactionMode".clone()).unwrap_or("".clone()), "default")
+
+    let message = provider_testing.adapter_harness.turn_message("Hello".clone(), obj([]))
+    std.test.assert_eq_str("default message id", provider_core.support.get_str(message.clone(), "messageId".clone()).unwrap_or("".clone()), "message:adapter-harness:1")
+    std.test.assert_eq_str("message text", provider_core.support.get_str(message.clone(), "text".clone()).unwrap_or("".clone()), "Hello")
+    std.test.assert_eq_str("message createdBy", provider_core.support.get_str(message.clone(), "createdBy".clone()).unwrap_or("".clone()), "user")
+    std.test.assert_eq_str("message creationSource", provider_core.support.get_str(message.clone(), "creationSource".clone()).unwrap_or("".clone()), "web")
+    std.test.assert_eq("message attachments empty", provider_core.support.get_list(message.clone(), "attachments".clone()).len(), 0u64)
+    let custom = provider_testing.adapter_harness.turn_message("Steer".clone(), obj([
+        ("messageId", s("m-2".clone())),
+        ("createdBy", s("system".clone())),
+        ("scheduledTaskId", s("task-1".clone())),
+        ("senderThreadId", s("thread-9".clone())),
+    ]))
+    std.test.assert_eq_str("custom id", provider_core.support.get_str(custom.clone(), "messageId".clone()).unwrap_or("".clone()), "m-2")
+    std.test.assert_eq_str("custom createdBy", provider_core.support.get_str(custom.clone(), "createdBy".clone()).unwrap_or("".clone()), "system")
+    std.test.assert_eq_str("scheduled task kept", provider_core.support.get_str(custom.clone(), "scheduledTaskId".clone()).unwrap_or("".clone()), "task-1")
+    std.test.assert_eq_str("sender kept", provider_core.support.get_str(custom, "senderThreadId".clone()).unwrap_or("".clone()), "thread-9")
+
+    let model_selection = obj([("instanceId", s("codex".clone())), ("model", s("gpt-5".clone()))])
+    let thread = provider_testing.adapter_harness.app_thread(obj([
+        ("threadId", s("thread-1".clone())),
+        ("modelSelection", model_selection.clone()),
+        ("now", s("2027-01-01T00:00:00.000Z".clone())),
+    ]))
+    std.test.assert_eq_str("thread id", provider_core.support.get_str(thread.clone(), "id".clone()).unwrap_or("".clone()), "thread-1")
+    std.test.assert_eq_str("thread project default", provider_core.support.get_str(thread.clone(), "projectId".clone()).unwrap_or("".clone()), "project:adapter-harness")
+    std.test.assert_eq_str("thread title default", provider_core.support.get_str(thread.clone(), "title".clone()).unwrap_or("".clone()), "Adapter harness thread")
+    std.test.assert_eq_str("thread instance", provider_core.support.get_str(thread.clone(), "providerInstanceId".clone()).unwrap_or("".clone()), "codex")
+    std.test.assert_eq_str("thread runtime mode", provider_core.support.get_str(thread.clone(), "runtimeMode".clone()).unwrap_or("".clone()), "approval-required")
+    std.test.assert_eq_str("thread interaction mode", provider_core.support.get_str(thread.clone(), "interactionMode".clone()).unwrap_or("".clone()), "default")
+    let lineage = provider_core.support.get(thread.clone(), "lineage".clone()) ?? null()
+    std.test.assert_eq_str("root thread", provider_core.support.get_str(lineage, "rootThreadId".clone()).unwrap_or("".clone()), "thread-1")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(thread.clone(), "forkedFrom".clone()) ?? s("x".clone())), "forkedFrom null")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(thread.clone(), "worktreePath".clone()) ?? s("x".clone())), "worktreePath null")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(thread, "activeProviderThreadId".clone()) ?? s("x".clone())), "activeProviderThreadId null")
+}
+
+test "adapter harness summarizes every adapter event kind" {
+    let none: Vec<std.json.Value> = []
+    std.test.assert_eq_str("empty summary", provider_testing.adapter_harness.summarize_adapter_events(none), "  (none)")
+    let events: Vec<std.json.Value> = []
+    events.push(obj([
+        ("type", s("turn.terminal".clone())),
+        ("status", s("failed".clone())),
+        ("providerTurnId", s("turn-1".clone())),
+        ("threadDisposition", s("reusable".clone())),
+        ("failure", obj([("class", s("provider_error".clone())), ("message", s("boom".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("message.updated".clone())),
+        ("message", obj([("role", s("assistant".clone())), ("streaming", bool_val(true)), ("text", s("hello \"world\"".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("turn_item.updated".clone())),
+        ("turnItem", obj([("type", s("command_execution".clone())), ("status", s("completed".clone())), ("id", s("item-1".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("runtime_request.updated".clone())),
+        ("runtimeRequest", obj([("kind", s("approval".clone())), ("status", s("pending".clone())), ("id", s("req-1".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("provider_turn.updated".clone())),
+        ("providerTurn", obj([("status", s("running".clone())), ("id", s("turn-1".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("provider_session.updated".clone())),
+        ("providerSession", obj([("status", s("ready".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("provider_thread.updated".clone())),
+        ("providerThread", obj([("status", s("active".clone())), ("nativeThreadRef", obj([("nativeId", s("native-1".clone()))]))])),
+    ]))
+    events.push(obj([
+        ("type", s("subagent.updated".clone())),
+        ("subagent", obj([("status", s("running".clone())), ("id", s("sub-1".clone()))])),
+    ]))
+    events.push(obj([
+        ("type", s("steer.updated".clone())),
+        ("status", s("accepted".clone())),
+        ("messageId", s("m-1".clone())),
+    ]))
+    events.push(obj([("type", s("custom.event".clone()))]))
+    let summary = provider_testing.adapter_harness.summarize_adapter_events(events)
+    let lines: Vec<str> = [
+        "  [0] turn.terminal status=failed turn=turn-1 disp=reusable failure=provider_error:boom".clone(),
+        "  [1] message.updated role=assistant streaming=true text=\"hello \\\"world\\\"\"".clone(),
+        "  [2] turn_item.updated type=command_execution status=completed id=item-1".clone(),
+        "  [3] runtime_request.updated kind=approval status=pending id=req-1".clone(),
+        "  [4] provider_turn.updated status=running id=turn-1".clone(),
+        "  [5] provider_session.updated status=ready phase=none".clone(),
+        "  [6] provider_thread.updated status=active native=native-1".clone(),
+        "  [7] subagent.updated status=running id=sub-1".clone(),
+        "  [8] steer.updated status=accepted message=m-1".clone(),
+        "  [9] custom.event".clone(),
+    ]
+    let expected = shared.text.join_str(lines, "\n".clone())
+    std.test.assert_eq_str("event summary", summary, expected)
+}
+
+fn message_event(id: str, thread_id: str, run_id: Option<str>, text: str) -> std.json.Value {
+    let run_value: std.json.Value = match run_id { .Some(v) => s(v), .None => null() }
+    obj([
+        ("type", s("message.updated".clone())),
+        ("message", obj([
+            ("id", s(id)),
+            ("role", s("assistant".clone())),
+            ("threadId", s(thread_id)),
+            ("runId", run_value),
+            ("text", s(text)),
+        ])),
+    ])
+}
+
+test "assistant text takes the latest message per id and falls back to turn items" {
+    let events: Vec<std.json.Value> = []
+    events.push(message_event("m-1".clone(), "thread-1".clone(), .Some("run-1".clone()), "first".clone()))
+    events.push(message_event("m-2".clone(), "thread-1".clone(), .Some("run-1".clone()), "second".clone()))
+    events.push(message_event("m-1".clone(), "thread-1".clone(), .Some("run-1".clone()), "first updated".clone()))
+    let ref: provider_testing.adapter_harness.TurnRef = provider_testing.adapter_harness.TurnRef { thread_id: "thread-1".clone(), run_id: "run-1".clone() }
+    std.test.assert_eq_str("latest values", provider_testing.adapter_harness.assistant_text(events.clone(), Option.None), "first updated\nsecond")
+    std.test.assert_eq_str("turn filter", provider_testing.adapter_harness.assistant_text(events.clone(), .Some(ref)), "first updated\nsecond")
+    let other: provider_testing.adapter_harness.TurnRef = provider_testing.adapter_harness.TurnRef { thread_id: "thread-1".clone(), run_id: "run-2".clone() }
+    std.test.assert_eq_str("other run sees nothing", provider_testing.adapter_harness.assistant_text(events.clone(), .Some(other)), "")
+    let thread2: provider_testing.adapter_harness.TurnRef = provider_testing.adapter_harness.TurnRef { thread_id: "thread-2".clone(), run_id: "run-1".clone() }
+    std.test.assert_eq_str("other thread sees nothing", provider_testing.adapter_harness.assistant_text(events, .Some(thread2)), "")
+
+    let item_events: Vec<std.json.Value> = []
+    item_events.push(obj([
+        ("type", s("turn_item.updated".clone())),
+        ("turnItem", obj([("id", s("item-1".clone())), ("type", s("assistant_message".clone())), ("runId", s("run-1".clone())), ("text", s("from item".clone()))])),
+    ]))
+    std.test.assert_eq_str("item fallback", provider_testing.adapter_harness.assistant_text(item_events, Option.None), "from item")
+}
+
+test "canonical invariants catch driver mismatches, duplicate terminals and bad failures" {
+    let events: Vec<std.json.Value> = []
+    events.push(terminal_event("codex".clone(), "thread-1".clone(), "turn-1".clone(), "completed".clone(), Option.None, []))
+    let clean = provider_testing.adapter_harness.canonical_invariant_violations(events, "codex".clone(), false, [])
+    std.test.assert_eq("clean stream", clean.len(), 0u64)
+
+    let bad: Vec<std.json.Value> = []
+    bad.push(terminal_event("claude".clone(), "thread-1".clone(), "turn-1".clone(), "failed".clone(), Option.None, []))
+    bad.push(terminal_event("codex".clone(), "thread-1".clone(), "turn-1".clone(), "completed".clone(), .Some(obj([("class", s("x".clone())), ("message", s("m".clone()))])), []))
+    let violations = provider_testing.adapter_harness.canonical_invariant_violations(bad, "codex".clone(), false, [])
+    std.test.assert_eq("violation count", violations.len(), 4u64)
+    std.test.assert_eq_str("driver violation", violations[0].clone(), "event[0] (turn.terminal) has driver=\"claude\", expected \"codex\"")
+    std.test.assert_eq_str("failed null failure", violations[1].clone(), "turn.terminal for thread-1:turn-1 has status=\"failed\" with null failure")
+    std.test.assert_eq_str("duplicate terminal", violations[2].clone(), "duplicate turn.terminal emitted for thread-1:turn-1")
+    std.test.assert_eq_str("non-failed failure", violations[3].clone(), "turn.terminal for thread-1:turn-1 has non-failed status with non-null failure")
+
+    let pending: Vec<std.json.Value> = []
+    pending.push(terminal_event("codex".clone(), "thread-1".clone(), "turn-1".clone(), "completed".clone(), Option.None, []))
+    pending.push(obj([
+        ("type", s("runtime_request.updated".clone())),
+        ("driver", s("codex".clone())),
+        ("runtimeRequest", obj([
+            ("id", s("req-1".clone())),
+            ("kind", s("approval".clone())),
+            ("status", s("pending".clone())),
+            ("providerTurnId", s("turn-1".clone())),
+        ])),
+    ]))
+    let unsettled = provider_testing.adapter_harness.canonical_invariant_violations(pending.clone(), "codex".clone(), false, [])
+    std.test.assert_eq("unsettled count", unsettled.len(), 1u64)
+    std.test.assert_eq_str("unsettled message", unsettled[0].clone(), "runtime request req-1 (approval) remained pending and unanswered after turn.terminal without being in retainedRuntimeRequestIds")
+    let answered = provider_testing.adapter_harness.canonical_invariant_violations(pending.clone(), "codex".clone(), false, ["req-1".clone()])
+    std.test.assert_eq("answered request", answered.len(), 0u64)
+    let allowed = provider_testing.adapter_harness.canonical_invariant_violations(pending.clone(), "codex".clone(), true, [])
+    std.test.assert_eq("allow unsettled", allowed.len(), 0u64)
+
+    let retained: Vec<std.json.Value> = []
+    retained.push(terminal_event("codex".clone(), "thread-1".clone(), "turn-1".clone(), "completed".clone(), Option.None, ["req-1".clone()]))
+    retained.push(obj([
+        ("type", s("runtime_request.updated".clone())),
+        ("driver", s("codex".clone())),
+        ("runtimeRequest", obj([
+            ("id", s("req-1".clone())),
+            ("kind", s("approval".clone())),
+            ("status", s("pending".clone())),
+            ("providerTurnId", s("turn-1".clone())),
+        ])),
+    ]))
+    let retained_violations = provider_testing.adapter_harness.canonical_invariant_violations(retained, "codex".clone(), false, [])
+    std.test.assert_eq("retained request allowed", retained_violations.len(), 0u64)
+}
+
+test "harness error messages include context" {
+    let wait_error = provider_testing.adapter_harness.AdapterHarnessWaitError {
+        waiting_for: "pending runtime_request.updated".clone(),
+        reason: "timed out".clone(),
+        event_summary: "  (none)".clone(),
+    }
+    std.test.assert_eq_str(
+        "wait message",
+        provider_testing.adapter_harness.wait_error_message(wait_error),
+        "AdapterHarness timed out or stopped while waiting for pending runtime_request.updated: timed out\nEvents seen:\n  (none)",
+    )
+    let invariant_error = provider_testing.adapter_harness.AdapterHarnessInvariantError {
+        violations: ["a".clone(), "b".clone()],
+        event_summary: "  (none)".clone(),
+    }
+    std.test.assert_eq_str(
+        "invariant message",
+        provider_testing.adapter_harness.invariant_error_message(invariant_error),
+        "Adapter canonical contract violations:\n- a\n- b\nEvents seen:\n  (none)",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// adapter_contract
+// ---------------------------------------------------------------------------
+
+test "contract scenario descriptors and defaults" {
+    let supported = obj([("unsupported", null())])
+    std.test.assert_msg(!provider_testing.adapter_contract.is_unsupported(supported), "null unsupported is supported")
+    let unsupported = obj([("unsupported", s("provider lacks feature".clone()))])
+    std.test.assert_msg(provider_testing.adapter_contract.is_unsupported(unsupported.clone()), "string unsupported is unsupported")
+    match provider_testing.adapter_contract.unsupported_reason(unsupported) {
+        .Some(reason) => std.test.assert_eq_str("reason", reason, "provider lacks feature"),
+        .None => std.test.fail_msg("expected reason"),
+    }
+    std.test.assert_eq_str("default response", provider_core.support.get_str(provider_testing.adapter_contract.default_runtime_request_response(), "decision".clone()).unwrap_or("".clone()), "accept")
+    std.test.assert_eq_str("default prompt", provider_testing.adapter_contract.DEFAULT_PROMPT, "Hello")
+}
+
+fn capabilities_observed(threads_rollback: bool, threads_fork: bool, steering: bool) -> std.json.Value {
+    obj([
+        ("driver", s("codex".clone())),
+        ("adapter_driver", s("codex".clone())),
+        ("adapter_instance_id", s("codex".clone())),
+        ("session_driver", s("codex".clone())),
+        ("session_instance_id", s("codex".clone())),
+        ("provider_session_driver", s("codex".clone())),
+        ("provider_session_instance_id", s("codex".clone())),
+        ("thread_driver", s("codex".clone())),
+        ("thread_provider_instance_id", s("codex".clone())),
+        ("capabilities", obj([
+            ("threads", obj([("canRollbackThread", bool_val(threads_rollback)), ("canForkThread", bool_val(threads_fork))])),
+            ("turns", obj([("supportsActiveSteering", bool_val(steering))])),
+        ])),
+        ("rollback_rejected", bool_val(true)),
+        ("rollback_typed_error", bool_val(true)),
+        ("fork_rejected", bool_val(true)),
+        ("fork_typed_error", bool_val(true)),
+        ("steer_rejected", bool_val(true)),
+        ("steer_typed_error", bool_val(true)),
+        ("steer_error_tag", s("ProviderAdapterSteerRunUnsupportedError".clone())),
+    ])
+}
+
+test "capability contract checks consistency and honest unsupported operations" {
+    let clean = provider_testing.adapter_contract.check_capabilities(capabilities_observed(false, false, false))
+    std.test.assert_eq("honest adapter clean", clean.len(), 0u64)
+    let bad = capabilities_observed(false, false, false)
+    bad = provider_core.support.set_key(bad, "session_driver".clone(), s("claude".clone()))
+    bad = provider_core.support.set_key(bad, "rollback_rejected".clone(), bool_val(false))
+    bad = provider_core.support.set_key(bad, "steer_error_tag".clone(), s("OtherError".clone()))
+    let violations = provider_testing.adapter_contract.check_capabilities(bad)
+    std.test.assert_eq("violation count", violations.len(), 3u64)
+    std.test.assert_msg(provider_core.support.contains_str(violations.clone(), "session.driver must equal driver".clone()), "driver mismatch reported")
+    std.test.assert_msg(provider_core.support.contains_str(violations.clone(), "adapter with canRollbackThread=false must reject rollbackThread".clone()), "rollback rejection reported")
+    std.test.assert_msg(provider_core.support.contains_str(violations, "adapter with supportsActiveSteering=false must fail with ProviderAdapterSteerRunUnsupportedError".clone()), "steer tag reported")
+    let capable = provider_testing.adapter_contract.check_capabilities(capabilities_observed(true, true, true))
+    std.test.assert_eq("capable adapter clean", capable.len(), 0u64)
+}
+
+fn terminal(status: str, failure: Option<std.json.Value>) -> std.json.Value {
+    obj([
+        ("driver", s("codex".clone())),
+        ("status", s(status)),
+        ("failure", match failure { .Some(v) => v.clone(), .None => null() }),
+        ("runOrdinal", int_val(1i64)),
+        ("providerTurnId", s("turn-1".clone())),
+        ("threadDisposition", s("reusable".clone())),
+    ])
+}
+
+test "basic turn and multi turn contract checks" {
+    let good = obj([
+        ("expected_driver", s("codex".clone())),
+        ("offers", int_val(1i64)),
+        ("assistant_text", s("Hello from the model".clone())),
+        ("terminal", terminal("completed".clone(), Option.None)),
+    ])
+    std.test.assert_eq("basic clean", provider_testing.adapter_contract.check_basic_turn(good).len(), 0u64)
+    let bad = obj([
+        ("expected_driver", s("codex".clone())),
+        ("offers", int_val(0i64)),
+        ("assistant_text", s("   ".clone())),
+        ("terminal", terminal("failed".clone(), .Some(obj([("class", s("x".clone())), ("message", s("m".clone()))])))),
+    ])
+    let violations = provider_testing.adapter_contract.check_basic_turn(bad)
+    std.test.assert_eq("basic violations", violations.len(), 4u64)
+    std.test.assert_msg(provider_core.support.contains_str(violations.clone(), "startTurn runs onPromptOffer before it sends the prompt".clone()), "offers reported")
+    std.test.assert_msg(provider_core.support.contains_str(violations.clone(), "expected non-empty assistant output".clone()), "empty output reported")
+
+    let first = terminal("completed".clone(), Option.None)
+    let second = obj([
+        ("driver", s("codex".clone())),
+        ("status", s("completed".clone())),
+        ("failure", null()),
+        ("runOrdinal", int_val(2i64)),
+        ("providerTurnId", s("turn-2".clone())),
+    ])
+    std.test.assert_eq("multi clean", provider_testing.adapter_contract.check_multi_turn(first.clone(), second.clone()).len(), 0u64)
+    let same_turn = provider_core.support.set_key(second.clone(), "providerTurnId".clone(), s("turn-1".clone()))
+    let multi_bad = provider_testing.adapter_contract.check_multi_turn(first, same_turn)
+    std.test.assert_eq("multi distinct check", multi_bad.len(), 1u64)
+    std.test.assert_eq_str("multi message", multi_bad[0].clone(), "sequential turns must have distinct providerTurnId")
+}
+
+test "interrupt, runtime request and failure contract checks" {
+    std.test.assert_eq("interrupted clean", provider_testing.adapter_contract.check_interrupted(terminal("interrupted".clone(), Option.None)).len(), 0u64)
+    std.test.assert_eq("cancelled clean", provider_testing.adapter_contract.check_interrupted(terminal("cancelled".clone(), Option.None)).len(), 0u64)
+    std.test.assert_eq("completed not interrupted", provider_testing.adapter_contract.check_interrupted(terminal("completed".clone(), Option.None)).len(), 1u64)
+
+    let runtime_clean = obj([
+        ("pending", obj([("status", s("pending".clone()))])),
+        ("terminal", terminal("completed".clone(), Option.None)),
+        ("duplicate_rejected", bool_val(true)),
+        ("duplicate_typed_error", bool_val(true)),
+    ])
+    std.test.assert_eq("runtime clean", provider_testing.adapter_contract.check_runtime_request(runtime_clean).len(), 0u64)
+    let runtime_bad = obj([
+        ("pending", obj([("status", s("responded".clone()))])),
+        ("terminal", terminal("completed".clone(), Option.None)),
+        ("duplicate_rejected", bool_val(false)),
+        ("duplicate_typed_error", bool_val(false)),
+    ])
+    std.test.assert_eq("runtime violations", provider_testing.adapter_contract.check_runtime_request(runtime_bad).len(), 3u64)
+
+    let failure = terminal("failed".clone(), .Some(obj([("class", s("provider_error".clone())), ("message", s("boom".clone()))])))
+    std.test.assert_eq("failure clean", provider_testing.adapter_contract.check_turn_failure(failure.clone()).len(), 0u64)
+    std.test.assert_eq("completed is not failure", provider_testing.adapter_contract.check_turn_failure(terminal("completed".clone(), Option.None)).len(), 2u64)
+
+    let usage = terminal("failed".clone(), .Some(obj([("class", s("usage_limit".clone())), ("message", s("limit".clone()))])))
+    std.test.assert_eq("usage limit clean", provider_testing.adapter_contract.check_usage_limit_failure(usage).len(), 0u64)
+    let usage_bad = terminal("failed".clone(), .Some(obj([("class", s("provider_error".clone())), ("message", s("bad".clone()))])))
+    let usage_violations = provider_testing.adapter_contract.check_usage_limit_failure(usage_bad)
+    std.test.assert_eq_str("usage message", usage_violations[0].clone(), "expected usage_limit failure, got provider_error: bad")
+}
+
+test "transport crash, hung open, steer, fork and rollback contract checks" {
+    let crash_terminal = obj([
+        ("kind", s("terminal".clone())),
+        ("terminal", terminal("failed".clone(), .Some(obj([("class", s("provider_error".clone())), ("message", s("died".clone()))])))),
+    ])
+    std.test.assert_eq("crash terminal clean", provider_testing.adapter_contract.check_transport_crash(crash_terminal).len(), 0u64)
+    let crash_stream = obj([
+        ("kind", s("stream".clone())),
+        ("completed_terminal_found", bool_val(false)),
+        ("failed_terminal_found", bool_val(false)),
+        ("stream_exit_failure", bool_val(false)),
+    ])
+    let crash_violations = provider_testing.adapter_contract.check_transport_crash(crash_stream)
+    std.test.assert_eq("crash stream violation", crash_violations.len(), 1u64)
+    std.test.assert_eq_str("crash stream message", crash_violations[0].clone(), "transport crash ended stream cleanly with no failed terminal")
+    let crash_completed = obj([
+        ("kind", s("stream".clone())),
+        ("completed_terminal_found", bool_val(true)),
+        ("failed_terminal_found", bool_val(true)),
+        ("stream_exit_failure", bool_val(true)),
+    ])
+    std.test.assert_eq("completed terminal flagged", provider_testing.adapter_contract.check_transport_crash(crash_completed).len(), 1u64)
+
+    let hung_clean = obj([
+        ("phase", s("openSession".clone())),
+        ("failed", bool_val(true)),
+        ("typed_error", bool_val(true)),
+        ("error_tag", s("ProviderAdapterOpenSessionError".clone())),
+    ])
+    std.test.assert_eq("hung open clean", provider_testing.adapter_contract.check_hung_open(hung_clean).len(), 0u64)
+    let hung_bad = obj([
+        ("phase", s("ensureThread".clone())),
+        ("failed", bool_val(false)),
+        ("typed_error", bool_val(false)),
+        ("error_tag", s("Error".clone())),
+    ])
+    let hung_violations = provider_testing.adapter_contract.check_hung_open(hung_bad)
+    std.test.assert_eq("hung violations", hung_violations.len(), 2u64)
+    std.test.assert_eq_str("hung fail message", hung_violations[0].clone(), "expected hung ensureThread to fail")
+    std.test.assert_eq_str("hung typed message", hung_violations[1].clone(), "expected typed ProviderAdapterError for hung ensureThread, got Error")
+
+    std.test.assert_eq("steer clean", provider_testing.adapter_contract.check_steer(terminal("completed".clone(), Option.None)).len(), 0u64)
+
+    let fork_clean = obj([
+        ("capabilities", obj([("threads", obj([("canForkThread", bool_val(true))]))])),
+        ("expected_driver", s("codex".clone())),
+        ("first_terminal", terminal("completed".clone(), Option.None)),
+        ("forked_driver", s("codex".clone())),
+        ("source_provider_thread_id", s("pt-1".clone())),
+        ("forked_provider_thread_id", s("pt-2".clone())),
+        ("second_terminal", obj([("status", s("completed".clone())), ("failure", null()), ("providerThreadId", s("pt-2".clone()))])),
+    ])
+    std.test.assert_eq("fork clean", provider_testing.adapter_contract.check_fork(fork_clean).len(), 0u64)
+    let fork_bad = obj([
+        ("capabilities", obj([("threads", obj([("canForkThread", bool_val(false))]))])),
+        ("expected_driver", s("codex".clone())),
+        ("first_terminal", terminal("completed".clone(), Option.None)),
+        ("forked_driver", s("claude".clone())),
+        ("source_provider_thread_id", s("pt-1".clone())),
+        ("forked_provider_thread_id", s("pt-1".clone())),
+        ("second_terminal", obj([("status", s("failed".clone())), ("failure", obj([("class", s("x".clone())), ("message", s("m".clone()))])), ("providerThreadId", s("pt-3".clone()))])),
+    ])
+    std.test.assert_eq("fork violations", provider_testing.adapter_contract.check_fork(fork_bad).len(), 6u64)
+
+    let rollback_clean = obj([
+        ("capabilities", obj([("threads", obj([("canRollbackThread", bool_val(true))]))])),
+        ("first_terminal", terminal("completed".clone(), Option.None)),
+        ("snapshot", obj([("providerThread", obj([("id", s("pt-1".clone()))]))])),
+        ("current_provider_thread_id", s("pt-1".clone())),
+        ("snapshot_message_count", int_val(0i64)),
+        ("second_terminal", terminal("completed".clone(), Option.None)),
+    ])
+    std.test.assert_eq("rollback clean", provider_testing.adapter_contract.check_rollback(rollback_clean).len(), 0u64)
+    let rollback_bad = obj([
+        ("capabilities", obj([("threads", obj([("canRollbackThread", bool_val(false))]))])),
+        ("first_terminal", terminal("completed".clone(), Option.None)),
+        ("snapshot", obj([("providerThread", obj([("id", s("pt-2".clone()))]))])),
+        ("current_provider_thread_id", s("pt-1".clone())),
+        ("snapshot_message_count", int_val(2i64)),
+        ("second_terminal", terminal("completed".clone(), Option.None)),
+    ])
+    let rollback_violations = provider_testing.adapter_contract.check_rollback(rollback_bad)
+    std.test.assert_eq("rollback violations", rollback_violations.len(), 3u64)
+    std.test.assert_msg(provider_core.support.contains_str(rollback_violations.clone(), "rollback to thread_start should discard prior turn messages".clone()), "messages check")
+}
+
+test "scenario names include supported optional scenarios and skip unsupported ones" {
+    let driver = obj([
+        ("symlinked_workspace", bool_val(true)),
+        ("interruptTurn", obj([("unsupported", null())])),
+        ("runtimeRequest", obj([("unsupported", s("no approvals".clone()))])),
+        ("steerTurn", obj([("unsupported", null())])),
+        ("forkThread", obj([("unsupported", s("cannot fork".clone()))])),
+    ])
+    let names = provider_testing.adapter_contract.scenario_names(driver.clone())
+    std.test.assert_eq("scenario count", names.len(), 7u64)
+    std.test.assert_msg(provider_core.support.contains_str(names.clone(), "settles an active turn cleanly when interrupted".clone()), "interrupt included")
+    std.test.assert_msg(!provider_core.support.contains_str(names.clone(), "round-trips a runtime approval/input request and settles the turn".clone()), "runtime request skipped")
+    std.test.assert_msg(provider_core.support.contains_str(names.clone(), "delivers a live steer into an active turn".clone()), "steer included")
+    std.test.assert_msg(!provider_core.support.contains_str(names.clone(), "forks an existing thread into a distinct provider thread that runs turns cleanly".clone()), "fork skipped")
+    let no_symlink = obj([("symlinked_workspace", bool_val(false))])
+    let base_names = provider_testing.adapter_contract.scenario_names(no_symlink)
+    std.test.assert_eq("base scenarios", base_names.len(), 4u64)
+}

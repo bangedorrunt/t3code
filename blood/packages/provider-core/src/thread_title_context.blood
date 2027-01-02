@@ -1,0 +1,690 @@
+namespace provider_core.thread_title_context
+
+// Port of packages/provider-core/src/server/threadTitleContext.ts plus the pure helpers it reads
+// from packages/shared (assistantCitations.ts, composerContextReferences.ts, speech.ts).
+// All string lengths and slices use UTF-16 code units, matching JavaScript.
+
+pub const ATTACHMENT_ONLY_BOOTSTRAP_PROMPT: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+
+pub const VOICE_MESSAGE: str = "voice message (not transcribed)"
+
+pub const MAX_CONTEXT: i64 = 8_000
+pub const MAX_MESSAGE: i64 = 2_000
+pub const MIN_LATER_USER_MESSAGE: i64 = 160
+pub const OMITTED: str = "[Earlier content truncated]\n\n"
+pub const TRUNCATED: str = "\n[Content truncated]\n"
+
+pub const ASSISTANT_CITATION_MAX_TEXT_LENGTH: u64 = 8_000
+pub const ASSISTANT_CITATION_MAX_COMMENT_LENGTH: u64 = 8_000
+pub const ASSISTANT_CITATION_CONTEXT_LENGTH: u64 = 32
+pub const ASSISTANT_CITATION_MAX_ID_LENGTH: u64 = 4_096
+pub const MAX_CITATION_HREF_LENGTH: u64 = 9u64 * (ASSISTANT_CITATION_MAX_TEXT_LENGTH + ASSISTANT_CITATION_MAX_COMMENT_LENGTH + 3u64 * ASSISTANT_CITATION_MAX_ID_LENGTH + 2u64 * ASSISTANT_CITATION_CONTEXT_LENGTH) + 1_000u64
+pub const CITATION_HREF_PREFIX: str = "t3-citation://v1/"
+
+// ---------------------------------------------------------------------------
+// shared/composerContextReferences.ts
+// ---------------------------------------------------------------------------
+
+/// Strips Claude's `Ultrathink:\s*` effort prefix, then compares with the bootstrap prompt.
+pub fn is_attachment_only_bootstrap_prompt(text: str) -> bool {
+    let start: u64 = 0u64
+    let lower = provider_core.support.ascii_lower(provider_core.support.str_slice(text.clone(), 0u64, 10u64))
+    if lower == "ultrathink".clone() {
+        let i: u64 = 10u64
+        while i < text.len && text.byte(i) == 58u8 {
+            i = i + 1u64
+            while i < text.len {
+                let b: u8 = text.byte(i)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                    i = i + 1u64
+                } else {
+                    break
+                }
+            }
+            break
+        }
+        start = i
+    }
+    text[start..text.len].clone() == ATTACHMENT_ONLY_BOOTSTRAP_PROMPT
+}
+
+// ---------------------------------------------------------------------------
+// shared/speech.ts voiceMessageDuration
+// ---------------------------------------------------------------------------
+
+fn ends_with(s: str, suffix: str) -> bool {
+    if s.len < suffix.len { return false }
+    s[s.len - suffix.len..s.len].clone() == suffix
+}
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// `^recording-(\d{13})-([1-9]\d{0,8})ms\.m4a$` -> capture in ms.
+fn recording_m4a_ms(name: str) -> Option<i64> {
+    let prefix = "recording-".clone()
+    if !name.starts_with(prefix.clone()) { return .None }
+    if !ends_with(name.clone(), "ms.m4a".clone()) { return .None }
+    let rest = name[prefix.len..name.len - 6u64].clone()
+    // rest = <13 digits>-<ms digits>
+    if rest.len < 15u64 { return .None }
+    for i in 0..13u64 {
+        if !is_digit(rest.byte(i)) { return .None }
+    }
+    if rest.byte(13u64) != 45u8 { return .None }
+    let digits_len = rest.len - 14u64
+    if digits_len == 0u64 || digits_len > 9u64 { return .None }
+    if rest.byte(14u64) == 48u8 { return .None }
+    let value: i64 = 0i64
+    for i in 14u64..rest.len {
+        let b = rest.byte(i)
+        if !is_digit(b) { return .None }
+        value = value * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(value)
+}
+
+fn is_wav_name(name: str) -> bool {
+    if !ends_with(name.clone(), ".wav".clone()) { return false }
+    let stem = name[0u64..name.len - 4u64].clone()
+    if stem == "Voice".clone() { return true }
+    if stem.starts_with("Voice ".clone()) {
+        let digits = stem[6u64..stem.len].clone()
+        if digits.len == 0u64 || digits.len > 9u64 { return false }
+        if digits.byte(0u64) == 48u8 { return false }
+        for i in 0..digits.len {
+            if !is_digit(digits.byte(i)) { return false }
+        }
+        return true
+    }
+    if stem.starts_with("recording-".clone()) {
+        let digits = stem[10u64..stem.len].clone()
+        if digits.len != 13u64 { return false }
+        for i in 0..13u64 {
+            if !is_digit(digits.byte(i)) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Recorder WAVs have a 44-byte header and 32,000 bytes per second; M4A names carry their length.
+pub fn voice_message_duration(name: str, mime_type: Option<str>, size_bytes: i64) -> Option<f64> {
+    if ends_with(name.clone(), ".m4a".clone()) {
+        let mime_ok = match mime_type.clone() {
+            .Some(m) => m == "audio/mp4",
+            .None => true,
+        }
+        if size_bytes <= 0i64 || !mime_ok { return .None }
+        match recording_m4a_ms(name) {
+            .Some(ms) => .Some(ms.to_f64() / 1_000.0),
+            .None => .None,
+        }
+    } else {
+        let mime_ok = match mime_type.clone() {
+            .Some(m) => m == "audio/wav",
+            .None => true,
+        }
+        if !mime_ok || !is_wav_name(name.clone()) || size_bytes <= 44i64 || size_bytes % 2i64 != 0i64 {
+            return .None
+        }
+        .Some((size_bytes - 44i64).to_f64() / 32_000.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// shared/assistantCitations.ts: parseAssistantCitationHref / assistantCitationsToPlainText
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct AssistantCitation {
+    pub version: i64,
+    pub environment_id: str,
+    pub thread_id: str,
+    pub message_id: str,
+    pub text: str,
+    pub comment: Option<str> = Option.None,
+    pub start: i64,
+    pub end: i64,
+    pub prefix: str,
+    pub suffix: str,
+}
+
+fn is_digits_only(s: str) -> bool {
+    if s.len == 0u64 || s.len > 16u64 { return false }
+    for i in 0..s.len {
+        if !is_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+fn parse_u64_digits(s: str) -> u64 {
+    let out: u64 = 0u64
+    for i in 0..s.len {
+        out = out * 10u64 + (s.byte(i) - 48u8).to_u64()
+    }
+    out
+}
+
+fn decode_query_part(s: str) -> Option<str> {
+    shared.text.js_decode_uri_component(s)
+}
+
+/// Parses a `t3-citation://v1/<env>/<thread>/<message>?text=...&start=...&end=...&prefix=...&suffix=...[&comment=...]`
+/// href with the same validation as the Effect Schema decode; invalid citations stay as written.
+pub fn parse_assistant_citation_href(href: str) -> Option<AssistantCitation> {
+    if !href.starts_with(CITATION_HREF_PREFIX.clone()) { return .None }
+    if shared.text.utf16_len(href.clone()) > MAX_CITATION_HREF_LENGTH { return .None }
+    let url = try { std.url.parse(href.clone())? } catch { std.Malformed { .. } => return .None }
+    if url.scheme != "t3-citation".clone() || url.host != "v1".clone() { return .None }
+    if url.userinfo.len > 0u64 { return .None }
+    match url.port {
+        .Some(_) => return .None,
+        .None => (),
+    }
+    match url.fragment {
+        .Some(_) => return .None,
+        .None => (),
+    }
+    let rest = href[CITATION_HREF_PREFIX.len..href.len].clone()
+    let path_end: u64 = match provider_core.support.find_sub(rest.clone(), "?".clone(), 0u64) {
+        .Some(i) => i,
+        .None => rest.len,
+    }
+    let path_part = rest[0u64..path_end].clone()
+    let segments = shared.text.split_str(path_part.clone(), "/".clone())
+    if segments.len() != 3u64 { return .None }
+    let env_id = match decode_query_part(segments[0].clone()) { .Some(v) => v, .None => return .None }
+    let thread_id = match decode_query_part(segments[1].clone()) { .Some(v) => v, .None => return .None }
+    let message_id = match decode_query_part(segments[2].clone()) { .Some(v) => v, .None => return .None }
+    if env_id.len == 0u64 || thread_id.len == 0u64 || message_id.len == 0u64 { return .None }
+    if shared.text.utf16_len(env_id.clone()) > ASSISTANT_CITATION_MAX_ID_LENGTH { return .None }
+    if shared.text.utf16_len(thread_id.clone()) > ASSISTANT_CITATION_MAX_ID_LENGTH { return .None }
+    if shared.text.utf16_len(message_id.clone()) > ASSISTANT_CITATION_MAX_ID_LENGTH { return .None }
+    let query = if path_end < rest.len { rest[path_end + 1u64..rest.len].clone() } else { "".clone() }
+    let keys: Vec<str> = []
+    let values: Vec<str> = []
+    let at: u64 = 0u64
+    while at < query.len {
+        let p = try { std.url.next_param(query.clone(), mut at)? } catch { _ => return .None }
+        keys.push(p.key.clone())
+        values.push(p.value.clone())
+    }
+    let required: Vec<str> = ["text".clone(), "start".clone(), "end".clone(), "prefix".clone(), "suffix".clone()]
+    let comment: Option<str> = .None
+    let comment_count: u64 = 0u64
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if key == "comment".clone() {
+            comment_count = comment_count + 1u64
+            comment = .Some(values[i].clone())
+        } else if !provider_core.support.contains_str(required.clone(), key.clone()) {
+            return .None
+        }
+    }
+    if comment_count > 1u64 { return .None }
+    let total = if comment_count == 1u64 { 6u64 } else { 5u64 }
+    if keys.len() != total { return .None }
+    for r in 0..required.len() {
+        let count: u64 = 0u64
+        for i in 0..keys.len() {
+            if keys[i] == required[r] { count = count + 1u64 }
+        }
+        if count != 1u64 { return .None }
+    }
+    let text: str = ""
+    let start_s: str = ""
+    let end_s: str = ""
+    let prefix: str = ""
+    let suffix: str = ""
+    for i in 0..keys.len() {
+        if keys[i] == "text".clone() { text = values[i].clone() }
+        else if keys[i] == "start".clone() { start_s = values[i].clone() }
+        else if keys[i] == "end".clone() { end_s = values[i].clone() }
+        else if keys[i] == "prefix".clone() { prefix = values[i].clone() }
+        else if keys[i] == "suffix".clone() { suffix = values[i].clone() }
+    }
+    if !is_digits_only(start_s.clone()) || !is_digits_only(end_s.clone()) { return .None }
+    let start_u = parse_u64_digits(start_s.clone())
+    let end_u = parse_u64_digits(end_s.clone())
+    if start_u > 9_007_199_254_740_991u64 || end_u > 9_007_199_254_740_991u64 { return .None }
+    let start = start_u.to_i64()
+    let end = end_u.to_i64()
+    if end <= start { return .None }
+    if text.len == 0u64 || shared.text.utf16_len(text.clone()) > ASSISTANT_CITATION_MAX_TEXT_LENGTH { return .None }
+    if provider_core.support.js_trim(text.clone()).len == 0u64 { return .None }
+    if shared.text.utf16_len(prefix.clone()) > ASSISTANT_CITATION_CONTEXT_LENGTH { return .None }
+    if shared.text.utf16_len(suffix.clone()) > ASSISTANT_CITATION_CONTEXT_LENGTH { return .None }
+    match comment.clone() {
+        .Some(c) => {
+            if shared.text.utf16_len(c) > ASSISTANT_CITATION_MAX_COMMENT_LENGTH { return .None }
+        },
+        .None => (),
+    }
+    .Some(AssistantCitation {
+        version: 1i64,
+        environment_id: env_id,
+        thread_id: thread_id,
+        message_id: message_id,
+        text: text,
+        comment: comment.clone(),
+        start: start,
+        end: end,
+        prefix: prefix,
+        suffix: suffix,
+    })
+}
+
+/// Replaces each valid `[Assistant quote](t3-citation://…)` with its quoted text and comment.
+pub fn assistant_citations_to_plain_text(prompt: str) -> str {
+    let marker = "[Assistant quote](t3-citation://v1/".clone()
+    let max_href: u64 = MAX_CITATION_HREF_LENGTH - CITATION_HREF_PREFIX.len
+    let out: str = ""
+    let cursor: u64 = 0u64
+    let search_from: u64 = 0u64
+    while search_from < prompt.len {
+        let found: Option<u64> = provider_core.support.find_sub(prompt.clone(), marker.clone(), search_from)
+        match found {
+            .None => break,
+            .Some(start) => {
+                let href_start = start + 18u64
+                let scan: u64 = href_start
+                while scan < prompt.len {
+                    let ch = prompt.byte(scan)
+                    if ch == 41u8 || ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+                        break
+                    }
+                    scan = scan + 1u64
+                }
+                let href_len = scan - href_start
+                if scan < prompt.len && prompt.byte(scan) == 41u8 && href_len >= 1u64 && href_len <= max_href {
+                    let href = prompt[href_start..scan].clone()
+                    let source = prompt[start..scan + 1u64].clone()
+                    std.text.push(mut out, prompt[cursor..start].clone())
+                    match parse_assistant_citation_href(href.clone()) {
+                        .Some(citation) => {
+                            std.text.push(mut out, citation.text.clone())
+                            match citation.comment.clone() {
+                                .Some(comment) => {
+                                    std.text.push(mut out, "\nComment: ".clone())
+                                    std.text.push(mut out, comment.clone())
+                                },
+                                .None => (),
+                            }
+                        },
+                        .None => std.text.push(mut out, source.clone()),
+                    }
+                    cursor = scan + 1u64
+                    search_from = scan + 1u64
+                } else {
+                    search_from = start + 1u64
+                }
+            },
+        }
+    }
+    std.text.push(mut out, prompt[cursor..prompt.len].clone())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// threadTitleContext.ts
+// ---------------------------------------------------------------------------
+
+/// JS `String.prototype.charCodeAt(index)`; -1 when out of range.
+fn char_code_at_utf16(text: str, index: i64) -> i64 {
+    if index < 0i64 { return -1i64 }
+    let target: u64 = index.to_u64()
+    let unit: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        let cp: u32 = shared.text.scalar_at(text.clone(), i)
+        let len: u64 = shared.text.scalar_len_at(text.clone(), i)
+        if cp > 0xffffu32 {
+            if unit == target {
+                return (0xd800u32 + ((cp - 0x10000u32) >> 10u32)).to_i64()
+            }
+            if unit + 1u64 == target {
+                return (0xdc00u32 + ((cp - 0x10000u32) & 0x3ffu32)).to_i64()
+            }
+            unit = unit + 2u64
+        } else {
+            if unit == target { return cp.to_i64() }
+            unit = unit + 1u64
+        }
+        i = i + len
+    }
+    -1i64
+}
+
+fn is_high_surrogate(code: i64) -> bool { code >= 0xd800i64 && code <= 0xdbffi64 }
+fn is_low_surrogate(code: i64) -> bool { code >= 0xdc00i64 && code <= 0xdfffi64 }
+
+pub fn limit_title_message(text: str, budget: i64) -> str {
+    if text.len == 0u64 { return text.clone() }
+    let len_units: i64 = shared.text.utf16_len(text.clone()).to_i64()
+    if len_units <= budget { return text.clone() }
+    let truncated_len: i64 = shared.text.utf16_len(TRUNCATED.clone()).to_i64()
+    if budget <= truncated_len { return "".clone() }
+    let available: i64 = budget - truncated_len
+    let head: i64 = (available + 1i64) / 2i64
+    let tail: i64 = available - head
+    let head_v: i64 = head
+    let tail_v: i64 = tail
+    let last: i64 = char_code_at_utf16(text.clone(), head_v - 1i64)
+    if is_high_surrogate(last) { head_v = head_v - 1i64 }
+    let first: i64 = char_code_at_utf16(text.clone(), len_units - tail_v)
+    if tail_v > 0i64 && is_low_surrogate(first) { tail_v = tail_v - 1i64 }
+    let head_part = shared.text.js_slice_utf16(text.clone(), 0u64, head_v.to_u64())
+    let tail_part = if tail_v > 0i64 {
+        shared.text.js_slice_utf16(text.clone(), (len_units - tail_v).to_u64(), len_units.to_u64())
+    } else {
+        "".clone()
+    }
+    "${head_part}${TRUNCATED}${tail_part}"
+}
+
+fn is_automated_notice(message: std.json.Value) -> bool {
+    let role = provider_core.support.get_str(message.clone(), "role".clone()) ?? "".clone()
+    if contracts.orchestration_v2_pure.is_compaction_command_message(message.clone()) { return true }
+    role == "user".clone()
+        && (provider_core.support.get_str(message.clone(), "createdBy".clone()) ?? "".clone()) == "agent".clone()
+        && (provider_core.support.get_str(message.clone(), "creationSource".clone()) ?? "".clone()) == "server".clone()
+}
+
+@derive(std.Show)
+pub struct ThreadTitleSection {
+    pub index: u64,
+    pub role: str,
+    pub prefix: str,
+    pub text: str,
+    pub attachments: Vec<std.json.Value>,
+}
+
+@derive(std.Show)
+pub struct ThreadTitleContextResult {
+    pub message: str,
+    pub attachments: Vec<std.json.Value>,
+}
+
+fn contents_for(section: ThreadTitleSection) -> str {
+    let text = provider_core.support.js_trim(assistant_citations_to_plain_text(section.text.clone()))
+    let names: str = ""
+    let any_names = false
+    for i in 0..section.attachments.len() {
+        let attachment = section.attachments[i].clone()
+        let name = provider_core.support.get_str(attachment.clone(), "name".clone()) ?? "".clone()
+        let mime = provider_core.support.get_str(attachment.clone(), "mimeType".clone())
+        let size = provider_core.support.get_i64(attachment.clone(), "sizeBytes".clone()) ?? 0i64
+        let label = match voice_message_duration(name.clone(), mime.clone(), size) {
+            .Some(_) => VOICE_MESSAGE.clone(),
+            .None => name.clone(),
+        }
+        if i > 0u64 { std.text.push(mut names, ", ") }
+        std.text.push(mut names, label)
+        any_names = true
+    }
+    if any_names {
+        if text.len > 0u64 { "${text}\n[Attachments: ${names}]" } else { "[Attachments: ${names}]" }
+    } else {
+        text
+    }
+}
+
+fn same_attachment_id(a: std.json.Value, b: Option<std.json.Value>) -> bool {
+    match b {
+        .None => false,
+        .Some(other) => {
+            let id_a = provider_core.support.get_str(a.clone(), "id".clone()) ?? "".clone()
+            let id_b = provider_core.support.get_str(other, "id".clone()) ?? "".clone()
+            id_a == id_b
+        },
+    }
+}
+
+fn contents_cache(cache: Vec<(u64, str)>, section: ThreadTitleSection) -> (Vec<(u64, str)>, str) {
+    for i in 0..cache.len() {
+        if cache[i].0 == section.index {
+            return (cache.clone(), cache[i].1.clone())
+        }
+    }
+    let contents = contents_for(section.clone())
+    let next = cache.clone()
+    next.push((section.index, contents.clone()))
+    (next, contents)
+}
+
+fn add_section(
+    selected_in: Vec<(u64, str)>,
+    remaining_in: i64,
+    cache_in: Vec<(u64, str)>,
+    section: ThreadTitleSection,
+    budget: i64,
+) -> (Vec<(u64, str)>, i64, Vec<(u64, str)>) {
+    for i in 0..selected_in.len() {
+        if selected_in[i].0 == section.index {
+            return (selected_in.clone(), remaining_in, cache_in.clone())
+        }
+    }
+    let prefix_len = shared.text.utf16_len(section.prefix.clone()).to_i64()
+    let limit: i64 = (if budget < remaining_in { budget } else { remaining_in }) - prefix_len - 2i64
+    if limit <= shared.text.utf16_len(TRUNCATED.clone()).to_i64() {
+        return (selected_in.clone(), remaining_in, cache_in.clone())
+    }
+    let (cache_next, contents) = contents_cache(cache_in.clone(), section.clone())
+    let limited = limit_title_message(contents.clone(), limit)
+    if limited.len == 0u64 {
+        return (selected_in.clone(), remaining_in, cache_next)
+    }
+    let text = "${section.prefix.clone()}${limited}"
+    let next_selected = selected_in.clone()
+    next_selected.push((section.index, text.clone()))
+    let next_remaining = remaining_in - shared.text.utf16_len(text.clone()).to_i64() - 2i64
+    (next_selected, next_remaining, cache_next)
+}
+
+/// Formats thread title context within an 8k UTF-16 budget: first user message, every later user
+/// request share, recent assistant replies, then expands selected sections into leftover room.
+pub fn format_thread_title_context(messages: Vec<std.json.Value>) -> ThreadTitleContextResult {
+    let sections: Vec<ThreadTitleSection> = []
+    for index in 0..messages.len() {
+        let source = messages[index].clone()
+        let role = provider_core.support.get_str(source.clone(), "role".clone()) ?? "".clone()
+        let raw_text = provider_core.support.get_str(source.clone(), "text".clone()) ?? "".clone()
+        let attachments = provider_core.support.get_list(source.clone(), "attachments".clone())
+        let message = source.clone()
+        if is_attachment_only_bootstrap_prompt(raw_text.clone()) {
+            message = provider_core.support.set_key(message, "text".clone(), provider_core.support.str_val("".clone()))
+        }
+        let text = provider_core.support.get_str(message.clone(), "text".clone()) ?? "".clone()
+        if role == "system".clone() || role == "reasoning".clone() { continue }
+        if is_automated_notice(message.clone()) { continue }
+        if provider_core.support.js_trim(text.clone()).len == 0u64 && attachments.len() == 0u64 { continue }
+        sections.push(ThreadTitleSection {
+            index: index,
+            role: role.clone(),
+            prefix: "${provider_core.support.ascii_lower(role.clone()).clone()}".clone(),
+            text: text.clone(),
+            attachments: attachments.clone(),
+        })
+        // Prefix is `${role.toUpperCase()}:\n`.
+        let last = sections.len() - 1u64
+        let upper = ascii_upper_role(role.clone())
+        sections[last].prefix = "${upper}:\n".clone()
+    }
+    let remaining: i64 = MAX_CONTEXT - shared.text.utf16_len(OMITTED.clone()).to_i64()
+    let selected_v: Vec<(u64, str)> = []
+    let remaining_v: i64 = remaining
+    let cache_v: Vec<(u64, str)> = []
+    // First user message.
+    let first_user: Option<u64> = .None
+    for i in 0..sections.len() {
+        if sections[i].role == "user".clone() {
+            first_user = .Some(i)
+            break
+        }
+    }
+    match first_user.clone() {
+        .Some(i) => {
+            let (s2, r2, c2) = add_section(selected_v.clone(), remaining_v, cache_v.clone(), sections[i].clone(), MAX_MESSAGE)
+            selected_v = s2
+            remaining_v = r2
+            cache_v = c2
+        },
+        .None => (),
+    }
+    // Later user messages share the user budget evenly, oldest first when iterated in reverse.
+    let later_users: Vec<u64> = []
+    for i in 0..sections.len() {
+        if sections[i].role == "user".clone() && first_user != .Some(i) {
+            later_users.push(i)
+        }
+    }
+    let share_denom: i64 = if later_users.len() == 0u64 { 1i64 } else { later_users.len().to_i64() }
+    let share_raw: i64 = (remaining_v - 2_000i64) / share_denom
+    let share: i64 = if share_raw < MIN_LATER_USER_MESSAGE { MIN_LATER_USER_MESSAGE } else { share_raw }
+    let idx: i64 = later_users.len().to_i64() - 1i64
+    while idx >= 0i64 {
+        let section = sections[later_users[idx.to_u64()]].clone()
+        let budget: i64 = MAX_MESSAGE
+        if share < budget { budget = share }
+        let room: i64 = remaining_v - 2_000i64
+        if room < budget { budget = room }
+        let (s2, r2, c2) = add_section(selected_v.clone(), remaining_v, cache_v.clone(), section, budget)
+        selected_v = s2
+        remaining_v = r2
+        cache_v = c2
+        idx = idx - 1i64
+    }
+    // Recent assistant replies.
+    let idx: i64 = sections.len().to_i64() - 1i64
+    while idx >= 0i64 {
+        let section = sections[idx.to_u64()].clone()
+        if section.role == "assistant".clone() {
+            let (s2, r2, c2) = add_section(selected_v.clone(), remaining_v, cache_v.clone(), section, MAX_MESSAGE)
+            selected_v = s2
+            remaining_v = r2
+            cache_v = c2
+        }
+        idx = idx - 1i64
+    }
+    // Expand selected sections into leftover room, user then assistant.
+    for role in ["user".clone(), "assistant".clone()] {
+        let idx: i64 = sections.len().to_i64() - 1i64
+        while idx >= 0i64 {
+            let section = sections[idx.to_u64()].clone()
+            if section.role == role.clone() {
+                let previous: Option<str> = find_selected(selected_v.clone(), section.index)
+                match previous.clone() {
+                    .Some(prev_text) => {
+                        let (cache_next, contents) = contents_cache(cache_v.clone(), section.clone())
+                        cache_v = cache_next
+                        let budget = shared.text.utf16_len(prev_text.clone()).to_i64() + remaining_v - shared.text.utf16_len(section.prefix.clone()).to_i64()
+                        let expanded = "${section.prefix.clone()}${limit_title_message(contents.clone(), budget)}"
+                        remaining_v = remaining_v - (shared.text.utf16_len(expanded.clone()).to_i64() - shared.text.utf16_len(prev_text.clone()).to_i64())
+                        selected_v = set_selected(selected_v, section.index, expanded)
+                    },
+                    .None => (),
+                }
+            }
+            idx = idx - 1i64
+        }
+    }
+    // Retained sections in original order, and whether any was truncated.
+    let retained: Vec<ThreadTitleSection> = []
+    let truncated = false
+    for i in 0..sections.len() {
+        let section = sections[i].clone()
+        match find_selected(selected_v.clone(), section.index) {
+            .Some(selected_text) => {
+                let (cache_next, contents) = contents_cache(cache_v.clone(), section.clone())
+                cache_v = cache_next
+                if selected_text != "${section.prefix.clone()}${contents.clone()}" {
+                    truncated = true
+                }
+                retained.push(section.clone())
+            },
+            .None => (),
+        }
+    }
+    let attachments: Vec<std.json.Value> = []
+    for i in 0..retained.len() {
+        for j in 0..retained[i].attachments.len() {
+            attachments.push(retained[i].attachments[j].clone())
+        }
+    }
+    let first_attachment: Option<std.json.Value> = match first_user.clone() {
+        .Some(i) => {
+            let a = sections[i].attachments.clone()
+            if a.len() > 0u64 { .Some(a[0].clone()) } else { .None }
+        },
+        .None => .None,
+    }
+    let recent: Vec<std.json.Value> = []
+    for i in 0..attachments.len() {
+        if !same_attachment_id(attachments[i].clone(), first_attachment.clone()) {
+            recent.push(attachments[i].clone())
+        }
+    }
+    let keep_recent: u64 = match first_attachment.clone() {
+        .Some(_) => 3u64,
+        .None => 4u64,
+    }
+    let kept_attachments: Vec<std.json.Value> = []
+    match first_attachment.clone() {
+        .Some(a) => kept_attachments.push(a.clone()),
+        .None => (),
+    }
+    let start: u64 = if recent.len() > keep_recent { recent.len() - keep_recent } else { 0u64 }
+    for i in start..recent.len() {
+        kept_attachments.push(recent[i].clone())
+    }
+    let message_text: str = ""
+    if truncated || retained.len() < sections.len() {
+        std.text.push(mut message_text, OMITTED.clone())
+    }
+    let first_out = true
+    for i in 0..retained.len() {
+        match find_selected(selected_v.clone(), retained[i].index) {
+            .Some(text) => {
+                if !first_out { std.text.push(mut message_text, "\n\n") }
+                std.text.push(mut message_text, text.clone())
+                first_out = false
+            },
+            .None => (),
+        }
+    }
+    ThreadTitleContextResult { message: message_text, attachments: kept_attachments }
+}
+
+fn ascii_upper_role(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            std.text.push(mut out, shared.text.scalar_str((b - 32u8).to_u32()))
+        } else {
+            std.text.push(mut out, s[i..i + 1u64].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+fn find_selected(selected: Vec<(u64, str)>, index: u64) -> Option<str> {
+    for i in 0..selected.len() {
+        if selected[i].0 == index { return .Some(selected[i].1.clone()) }
+    }
+    .None
+}
+
+fn set_selected(selected: Vec<(u64, str)>, index: u64, value: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for i in 0..selected.len() {
+        if selected[i].0 == index {
+            out.push((index, value.clone()))
+        } else {
+            out.push((selected[i].0, selected[i].1.clone()))
+        }
+    }
+    out
+}

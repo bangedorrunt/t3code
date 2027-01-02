@@ -3,8 +3,8 @@
 Blood-language port of t3code. The workspace mirrors the TypeScript monorepo package by package
 and is validated against fixtures generated from the real TypeScript implementation.
 
-**Compiler pin: Blood 0.0.28** (`workspace.blood` sets `toolchain: "0.0.28"`; install with
-`blood toolchain install 0.0.28`, or put `~/.blood/toolchains/v0.0.28` on `PATH`).
+**Compiler pin: Blood 0.0.30** (`workspace.blood` sets `toolchain: "0.0.30"`; install with
+`blood toolchain install 0.0.30`, or put `~/.blood/toolchains/v0.0.30` on `PATH`).
 
 This is a pre-alpha compiler: keep the pin and run `blood check && blood test` from this directory.
 
@@ -12,7 +12,7 @@ This is a pre-alpha compiler: keep the pin and run `blood check && blood test` f
 
 ```
 blood/
-  workspace.blood              Workspace { members: ["packages/*", "apps/web/*", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.28" }
+  workspace.blood              Workspace { members: ["packages/*", "apps/web/client", "apps/web/contract", "apps/web/ui", "apps/web/wasm", "apps/web/server", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.30" }
   packages/
     contracts/                 @t3tools/contracts port (pure: caps: [])
       package.blood            Package { name: "contracts", caps: [], test_caps: [.Fs] }
@@ -25,17 +25,24 @@ blood/
     client-runtime/            Client runtime core (C0 slice 3): state, query cache, selectors, subscription multiplexer, outbox/command queue, RPC client bridge, connection supervisor
       package.blood            Package { name: "client_runtime", deps: contracts, http, tls; test_deps: ws }
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
-    provider-core/             @t3tools/provider-core (Phase 3 provider-core slice 1)
+    provider-core/             @t3tools/provider-core (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
-      src/                     provider adapter types, failure normalization, ID derivation, model catalog, maintenance resolver, latest-version cache, replay/prompt helpers + *_tests.blood
-    provider-testing/          @t3tools/provider-testing pure helpers (Phase 3 provider-core slice 1)
-      package.blood            Package { name: "provider_testing", caps: [], deps: contracts, shared, provider_core, regex }
-      src/                     replay gate/transcript/workspace, fake CLI plan, TestProviderHost helpers + *_tests.blood
+      src/                     slice 1 provider framework/pure surface + slice 2 Effect-service state machines, handoff/subagent/text-generation/usage logic, MCP sessions, snapshot/auth/maintenance + *_tests.blood
+    provider-testing/          @t3tools/provider-testing helpers (Phase 3 provider-core slices 1–2)
+      package.blood            Package { name: "provider_testing", caps: [], test_caps: [.Env, .Fs, .Process], deps: contracts, shared, provider_core, regex }
+      src/                     replay gate/transcript/workspace + git checkpoint fixtures, fake CLI plan, TestProviderHost config helpers, adapter harness/contract helpers + *_tests.blood
     shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
       package.blood            Package { name: "shared", deps: contracts, md, html, regex }
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
+    web/                       t3code web client (C1 slice 2; see apps/web/README.md)
+      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props
+      client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
+      ui/                      t3web.ui: shell, thread list/view + rich timeline (markdown/code/math/mermaid), Settings Appearance, diagnostics, /ui-kit demo
+      wasm/                    t3web.wasm: zero-import island cdylib
+      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend
+      public/                  app.css + fonts
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
@@ -581,17 +588,18 @@ SQLite persistence stay deferred. Telemetry is stripped. **37 new tests** (7 new
 ## Running checks
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd blood
 blood check
 blood test
 ```
 
-`blood test` runs **504** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **657** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
-5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 75 in
-`apps/server/persistence`, 158 in `apps/server/orchestration-v2`, 75 in
-`packages/provider-core`, and 11 in `packages/provider-testing`). The
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 21 in `apps/web/ui`, 6 in `apps/web/server`
+(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 158 in
+`apps/server/orchestration-v2`, 190 in `packages/provider-core`, and 26 in
+`packages/provider-testing`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
@@ -629,7 +637,7 @@ planning, thread-management run/provenance helpers, and thread tags.
 shared slice 1: path/string helpers, git env/branch helpers, terminal-output state, schema/JSON
 helpers, feature flags, semver, CLI-arg/pin-order/diff-cut helpers, and the pure markdown/HTML
 helpers. Package manifest: `name: "shared"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts`
-(local), `md`, `html`, `regex` (Blood 0.0.28 official packages).
+(local), `md`, `html`, `regex` (Blood 0.0.30 official packages).
 
 ### Shared source map
 
@@ -660,7 +668,7 @@ generator).
 ### Shared fixtures
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd t3code
 # effect must resolve from repo root (workspace install or node_modules/effect symlink)
 node blood/packages/shared/fixtures/generate.mts
@@ -725,7 +733,7 @@ are later slices.
 Run the demo server and Node interop harness:
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd blood
 blood check
 blood test packages/ws
@@ -827,7 +835,7 @@ Tests (94 in `packages/client-runtime`, all green in `blood test`):
 Run checks:
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd blood
 blood check
 blood test packages/client-runtime
@@ -997,6 +1005,113 @@ present in the oracle snapshot or the Blood port.
 - `std.text.from_utf8` raises `std.Malformed` in 0.0.28 rather than returning a `Result`; wrap it
   in `try { ...? } catch { std.Malformed { .. } => ... }`.
 
+## Provider-core slice 2 (`packages/provider-core`, `packages/provider-testing`)
+
+Phase 3 slice 2 ports the Effect-service orchestration layer of `packages/provider-core` as
+synchronous Blood state machines + service traits + JSON contract payloads (following the
+TCOD-20/TCOD-22 pattern), plus the remaining pure logic and the provider-testing harness pieces
+needed by unit tests. Both packages stay pure (`caps: []`; provider-testing tests get
+`.Env, .Fs, .Process` for real git fixtures). Telemetry was not ported (no event projection, OTLP
+export, relay tracing, crash reporting or install-identity hashing appears in this slice).
+
+### Source map (`packages/provider-core`, slice 2 additions: 24 modules + 11 test files)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `server/ProviderHost.ts` | `provider_host.blood` | `ProviderHost` service (paths, settings snapshot, background work, readiness, attachment resolution, credential binding/get/set/remove, compatibility advisory) + in-memory `ProviderHost.Memory` layer over `Shared<Mutex<ProviderHostState>>`. |
+| `server/driver.ts` | `driver.blood` | Provider driver descriptor/kind helpers and capability/settings shaping. |
+| `server/adapterDriver.ts` | `adapter_driver.blood` | `ProviderAdapterDriver` trait/descriptor and adapter factory error mapping. |
+| `server/randomUuid.ts` | `random_uuid.blood` | UUID v4 formatting/validation helpers; randomness is passed in explicitly (`random_uuid_v4` needs `std.sys.Random`). |
+| `server/ProviderEventLoggers.ts` | `provider_event_loggers.blood` | Event-logger state (capture/buffer/drain) over `Shared<Mutex<...>>`. |
+| `server/ProviderContinuationRequests.ts` | `provider_continuation_requests.blood` | Continuation request queue state (enqueue/take/cancel/clear) over `Shared<Mutex<...>>`. |
+| `server/maintenance.ts` | `maintenance.blood` | Maintenance service state (checks, advisories, caching) as synchronous transitions. |
+| `server/auth.ts` | `auth.blood` | Auth credential store/view helpers and provider-auth status shaping. |
+| `server/snapshot.ts` | `snapshot.blood` | Provider snapshot builder state and snapshot merging/selection helpers. |
+| `server/snapshotProbe.ts` | `snapshot_probe.blood` | Pure helpers: probe timeouts/constants, `compactSlashCommand`, command-not-found detection (Windows patterns), `CommandResult`, `ProviderCommandNotFoundError`/`ProviderProbeOutputLimitError`, `probeFailure` classification, `nonEmptyTrimmed`, `providerProbeEnvironment` (`MISE_OFFLINE=1`), `parseGenericCliVersion`, `parseCliVersionResult(_with)`, `normalizeCustomModelSlug`, `readCustomModelEntries`, `providerModelsFromSettings`, option descriptors, `buildServerProvider` (uses maintenance advisory). Process spawn/collect stays in TS. |
+| `server/managedProvider.ts` | `managed_provider.blood` | Usage-auth label, `ManagedProviderState`, usage-limit application/probes, snapshot publish/enrichment transitions, usage refresh claim/release, first-check deferral. Effect interval loops/subscriptions/semaphores/enrichment fibers stay in TS. |
+| `server/providerAuthFlow.ts` | `provider_auth_flow.blood` | `ActiveAuthFlow`/`AuthFlowState` state machine: start, method select, interaction, verification, respond/complete/cancel, logout, adopt credentials, remove method, invalidation, session admission, credential-change check, view subscription. Fibers/scopes/streams are explicit state; callbacks are not interrupted. |
+| `server/lazyAdapter.ts` | `lazy_adapter.blood` | `LazyAdapterState`/`LazyTextGenerationState` transitions: preload, module load, capabilities source, own-turn check, steers, open session, capability/text-generation resolution, `ProviderModuleLoadError`. |
+| `server/McpProviderSessions.ts` | `mcp_provider_sessions.blood` | Session config store, HTML render page matching (path/title/height, inline hash, bounded tail), tool-result exact/ambiguous/limit matching with epoch/session guards, approval requests (record/find/forget/answer-once/take-per-thread/session replacement clears), startup-failure rows (project/settings/agent scopes, moved-row pruning, shown-by selection, sign-in thread clearing, load identity via explicit `end_load`). `randomUuidV4` approval ids modeled deterministically as `approval-N`; `clearStartupFailures(matches)` modeled as `clear_startup_failures_for_sign_in`; `stillLoads(settings)` check skipped. |
+| `server/instanceEnvironment.ts` | `instance_environment.blood` | AppImage env strip and vendor CLI PATH merge helpers. |
+| `server/handoffBudget.ts` | `handoff_budget.blood` | Latest native context usage, compaction since usage, context usage for handoff, attachment token allowance, token estimate, byte cap, window/budget, command output limiting, historical message rendering, history response items/cost/selection, handoff coverage. Local `with_message_sender_note` (contracts orchestration_v2_pure lacks it); attached-context callback modeled as explicit list. |
+| `server/subagentProjection.ts` | `subagent_projection.blood` | Subagent title detail/thread title, child thread/conversation artifacts, executed-model note, stop notice/result/progress projection, completion hold, orphaned native subagent/root-turn ending with explicit event ids. |
+| `server/textGenerationPolicy.ts` | `text_generation_policy.blood` | Text-generation policy constants/selection helpers. |
+| `server/textGenerationUtils.ts` | `text_generation_utils.blood` | `TextGenerationError` + message, `limitSection` (surrogate-safe truncation), `sanitizeCommitSubject`, `sanitizePrTitle`, `sanitizeThreadTitle` (JSON title unwrap, quote pair, whitespace collapse, grapheme truncation), `normalizeCliError`. `toJsonSchemaObject` stays TS (Effect Schema). |
+| `server/textGenerationPrompts.ts` | `text_generation_prompts.blood` | Commit/PR/review-guide/branch/thread-title prompt builders + schema descriptor functions over JSON inputs. |
+| `server/textGenerationOperations.ts` | `text_generation_operations.blood` | `ProviderTextGeneration`/`TextGenerationRunner` traits, `WithoutInvestigation`/`RunnerTextGeneration`, reply/schema decoding for transcription/commit/PR/branch/thread-title/review-guide, generated thread title, investigation unsupported, timeout error, constants. The TS `textGeneration.ts` service interface is folded into `ProviderTextGeneration`. |
+| `server/threadTitleContext.ts` | `thread_title_context.blood` | Title message truncation marker (21 UTF-16 units), citation parsing (manual scan; PCRE quantifier limit), context assembly. |
+| `server/usage.ts` | `usage.blood` | Usage bucket/aggregate helpers. |
+| `server/usageLimits.ts` | `usage_limits.blood` | `UsageLimitsTracker` state: limit windows/percentages, usage-limit probes and reset handling. |
+
+Test coverage: 31 `*_tests.blood` files, **190 tests** in `packages/provider-core` (75 from
+slice 1 + 115 new in slice 2), covering `slice2_foundation_tests` (ProviderHost memory layer,
+event loggers, continuation queue, driver/adapterDriver/auth/snapshot/usage), `lazy_adapter_tests`,
+`managed_provider_tests`, `provider_auth_flow_tests`, `mcp_provider_sessions_tests` (ported
+`McpProviderSessions.test.ts`: tool-result exact/ambiguous/limit/stale-session/epoch, approval
+requests, HTML render match, startup-failure project/shared/sign-in/load rows),
+`snapshot_probe_tests`, `handoff_budget_tests`, `subagent_projection_tests`,
+`text_generation_tests` (ported `textGenerationUtils`/`Prompts`/`Operations` pure tests),
+`thread_title_context_tests`, `usage_limits_tests`.
+
+### Source map (`packages/provider-testing`, slice 2 additions: 3 modules + 1 test file)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `TestProviderHost.ts` | `test_provider_host.blood` | Adds `memory_config(options, base_dir, default_cwd)` (the `TestProviderHost.layer` configuration over `ProviderHost.Memory`), `set_settings` (`TestProviderHostSettings.set`) and `seed_credential`. |
+| `replayWorkspace.ts` | `replay_workspace.blood` | Adds `ReplayFixtureGitCommandError`, `fixture_git_env` (strips inherited `GIT_DIR`/`GIT_INDEX_FILE`/etc., applies overrides), `make_checkpoint_workspace` (temp dir, git init/config/add/commit with `-c maintenance.auto=false -c gc.auto=0`, README + extra files), `remove_checkpoint_workspace`. Uses `std.sys.Fs`/`Env`/`Process`; `Command.env` replaces the child env so the full env is rebuilt from `Env.vars()`. |
+| `adapterHarness.ts` | `adapter_harness.blood` | Pure helpers: `runtime_policy`/`default_runtime_policy`, `turn_message`, `app_thread`, `summarize_adapter_events` (all event kinds), `assistant_text` (latest message per id, turn filter, turn-item fallback), `canonical_invariant_violations` (driver mismatch, duplicate terminal, failed/null-failure mismatch, pending runtime request retained/responded checks), error structs + messages. Effect fiber/deferred `open`/turn handles stay in TS. |
+| `adapterContract.ts` | `adapter_contract.blood` | Pure contract assertions over observed JSON: `unsupported_reason`/`is_unsupported`, default prompts/response, `check_capabilities`, `check_basic_turn`, `check_multi_turn`, `check_interrupted`, `check_runtime_request`, `check_turn_failure`, `check_usage_limit_failure`, `check_transport_crash`, `check_hung_open`, `check_steer`, `check_fork`, `check_rollback`, `scenario_names`. Effect suite driver execution stays in TS. |
+
+Test coverage: 4 `*_tests.blood` files, **26 tests** in `packages/provider-testing` (11 from slice
+1 + 15 new in `slice2_provider_testing_tests.blood`), including real git fixture tests for
+`make_checkpoint_workspace` and the decoy-repository guard (inherited `GIT_DIR`/`GIT_INDEX_FILE`
+left untouched).
+
+### Provider-core slice 2 agnogad gate (telemetry stripped)
+
+A standalone `provider_core` agnogad unit was recorded against the TS oracle snapshot of
+`sanitizePrTitle` from `textGenerationUtils.ts` (scratch copy at
+`~/.capy/work/tcod26/agnogad_provider_core`, handoff at
+`~/.capy/artifacts/captain-t3code/handoffs/TCOD-26/agnogad_provider_core`, kept outside `parity/`).
+`blood-anything gate provider_core` on Blood 0.0.28 reports **PASS**: 28/28 replay cases matched
+(12 manual + 16 generated edge cases), 16/16 held-out differential inputs matched, recording
+verified, `blood check`, `blood build` and `blood test` passed; `drift` 28/28 unchanged and
+`canary` 28/28 accepted / 28/28 altered outputs and exits rejected.
+
+### Remaining provider-core work (not in slice 2)
+
+- Effect runtime/harness execution: `adapterHarness.open`/turn handles/waiters, `adapterContract.suite`
+  driver runner, `TestProviderHost.layer` as an Effect `Layer` (mapped to `ProviderHost.Memory` +
+  `memory_config`/`set_settings`), `writeFakeCli` filesystem writer, `snapshotProbe.spawnAndCollect`
+  process probing, `managedProvider` intervals/subscriptions/semaphores/enrichment fibers,
+  `providerAuthFlow` fiber interruption, `McpProviderSessions.clearStartupFailures(matches)`
+  arbitrary predicate and `stillLoads(settings)`.
+- Provider adapters (ACP/Claude/Codex/OpenCode) and their replay fixtures.
+- `ProviderHost` settings stream (`changes`/`subscribe`) and `withSnapshot(use)` callback are
+  flattened to `settings_snapshot()` because Blood closures are second-class.
+
+### Provider-core slice 2 gotchas found while porting
+
+- Blood `std.sys.Command.env = .Some(list)` replaces the child environment entirely; build the
+  list from `std.sys.Env.vars()` and strip inherited git repository selectors explicitly. Bare
+  `KEY` entries (without `=`) fail spawn; use `fixture_git_env` to rebuild `KEY=VALUE` pairs.
+- `std.sys.Process.run_status` needs `std.sys.Process`; tests provide `std.sys.SystemProcess`,
+  `std.sys.SystemFs` and `std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?)` with
+  `test_caps: [.Env, .Fs, .Process]`. `std.sys.Env.Fixed` takes `move map` inside `provide`.
+- `str` has no `+`; `let` is mutable (`let mut` is old syntax); `Vec.push` takes `move`, so push
+  owned values or `.clone()` read parameters; `mut` function parameters mutate caller locals in
+  place and call sites write `mut variable` (never expressions/clones).
+- Struct field defaults must be closed values (no `.clone()`); empty Vec defaults use `[]`.
+  Generic helpers over non-copyable types need `std.Clone` bounds; prefer concrete helpers.
+- `Shared<Mutex<T>>` state with `with_mutex { s => ... }` works for in-memory layers, but
+  functions returning rows should clone state slices before iterating to avoid live-view conflicts.
+- `std.Option.unwrap_or` takes its fallback by `move`; pass `.clone()` when reusing a parameter.
+- Match bindings over `Option`/cloned JSON values are views; `.clone()` before storing them in a
+  struct/JSON value.
+- `std.text.from_utf8` raises `std.Malformed`; tests use `?` inside test bodies.
+- `McpProviderSessions` startup-failure `load` object identity is modeled with explicit `load_id:
+  Option<u64>` plus `end_load(state, id)` rather than a shared mutable object.
+
 ## Telemetry stripped
 
 Per project policy (CREW.md, 2026-12-31), telemetry/analytics is not ported into Blood
@@ -1079,7 +1194,7 @@ original TS oracle. Each unit is a scoped directory (agnogad's recording provena
 cwd, so keep each isolated):
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 AG=~/.capy/work/tcod2/agnogad-blood-anything/target/release/blood-anything
 
 cd blood/parity/agent_tools
@@ -1256,6 +1371,63 @@ $AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
   `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`,
   `parity/rpc_definitions/blood/rpc_definitions/REPORT.md`, and
   `parity/scheduled_task/blood/scheduled_task/REPORT.md` for the latest scorecards.
+
+## Compiler 0.0.28 → 0.0.30
+
+The workspace moved from 0.0.28 to 0.0.30 (forward pin: zrowui needs 0.0.29+, blood-native needs
+0.0.30, blood-web `dev` pins 0.0.30). 0.0.30 is a point release with zero public `std`/`pkg` API
+changes versus 0.0.29; the 0.0.29 changes apply.
+
+- **Pin + lock**: `workspace.blood` sets `toolchain: "0.0.30"`; `blood pkg update` refreshed 18
+  lock entries — the `.Blood` deps (`ansi`, `brotli`, `bsqlite`, `cbor` new, `crypto`, `html`,
+  `http`, `md`, `motion`, `regex`, `schedule`, `tls`, `tls.io`) moved to `refs/tags/v0.0.30`
+  (`c28f09053cb2`), and the `.Git` blood-web deps (`sync`, `web`, `web.auth`, `web.http`,
+  `web.runtime`) moved from `9c1cdb0d2d75` to `902671ab369f` (the blood-web commit that bumps its
+  toolchain to 0.0.30; it includes the `web.auth.verify_password` `crypto.Error.InvalidKey` match
+  arm from #157 and the new `cbor` dep).
+- **Rewrites**: `blood rewrite --to 0.0.30 --from 0.0.28` previewed 0 file edits and 12 advisory
+  notes (the 103 `.Rename` / 262 `.Note` rules in `to-0.0.29.blood` target std/pkg symbols not used
+  by the port; `to-0.0.30.blood` has no rules).
+- **Code fixes**: `packages/ws/src/live.blood` `WsExchange.on_upgrade` now matches
+  `http.Duplex.from_detached`'s `Result<Duplex, DetachedConn>` and returns the detached connection
+  (`Option.Some(back)`) on `.Err` so the dispatcher closes it. `client-runtime`
+  `live_connection.blood`'s `http.FetchError` match already had a wildcard (the removed
+  `UnsupportedAddress` arm was not referenced). `std.sys.Poller` is move-only in 0.0.29 but the
+  `ws` event loop already borrows it through `mut` parameters. No `crypto.awslc` dependency exists
+  in this workspace, so the new `caps: [.Random]` requirement does not apply here. In
+  `apps/web/ui/thread_view.blood`, each home thread-card metadata segment is wrapped in its own
+  inline `span` because blood-web 0.0.30 coalesces adjacent `View.text` calls into one DOM text
+  node; this keeps the rendered DOM/a11y tree and `web/home` golden byte-identical without
+  touching `parity/`.
+- **blood-web dev patch**: `patches/blood-web-dev.patch` rebased onto `902671ab369f`
+  (`Config.contract_files: Vec<str> = []` with fullstack-todo fallback, generic `/__bw_dev/wasm`
+  route, `examples/t3web-dev` member) and `tools/apply-blood-web-patch.mjs` updated; the patch
+  applies cleanly and `t3web.dev.main` builds on 0.0.30.
+- **0.0.30 compiler requirements**: non-Windows AArch64 needs Clang 18+ / Apple Clang 17+; stricter
+  lent-local ownership rule; `OLDEST_CHECKOUT_PIN` raised to 0.0.30 (older manifests need
+  `BLOOD_TOOLCHAIN=local`).
+- **Verification**: `blood check --all-errors` ok; `blood lint` reports only pre-existing
+  warnings/advice across the workspace (0 errors; lint is not a gate); `blood test` **521/521**
+  on the bump branch before merging in-flight work
+  (0.0.28 baseline 521/521) and **657/657** after merging `origin/blood` (TCOD-26 provider-core
+  slice 2, TCOD-30 C1 web slice 2); web `build.sh` ok; `apps/web/scripts/smoke.mjs` 100/100;
+  `parity/ui/scripts/capture-goldens.mjs --check` (web/home, web/ui-kit),
+  `apps/web/scripts/capture-shell-goldens.mjs --check` (8 shell/timeline goldens),
+  `parity/ui/scripts/validate-ui-ledgers.mjs` (12,909 checks, 10 goldens),
+  `apps/web/scripts/check-client-sync.mjs`, and `parity/scripts/verify-goldens.mjs` (8,152 checks)
+  all pass with the new pin.
+- **blood-p2p on 0.0.30 (scratch check, not a workspace member)**: with `.Random` added to
+  `crypto.awslc` `Dep` caps and the package caps ceiling in 5 packages (`p2p_verify`, `p2p_probe`,
+  `p2p_io`, `p2p_relay_srv`, `p2p_ffi`), blood-p2p @ `86eaf735` checks on 0.0.30 and
+  `blood build p2p_ffi.main --staticlib --release` succeeds (`libblood_p2p.a` 7.16 MB, 42 `bp_*`
+  symbols). Upstream blood-p2p's pinned `package.blood` files still declare `caps: []` for
+  `crypto.awslc`, so TCOD-29's `blood/packages/p2p` will need that caps update when it moves to
+  0.0.30.
+- **Left as-is**: the ten standalone agnogad units under `blood/parity/*/blood/*/package.blood`
+  still pin `toolchain: "0.0.28"` (outside the workspace members; run on their own 0.0.28
+  toolchain), and `parity/ui/goldens/web/manifest.json` + `parity/ui/scripts/lib/web-golden.mjs`
+  still record the 0.0.28 / `9c1cdb0d` capture provenance (goldens were not recaptured; rendered
+  bytes unchanged).
 
 ## Compiler 0.0.27 → 0.0.28
 

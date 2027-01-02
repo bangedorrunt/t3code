@@ -1,0 +1,462 @@
+namespace provider_core.slice2_foundation_tests
+
+// Coverage for slice 2 foundation modules: provider_host, driver, adapter_driver, random_uuid,
+// provider_event_loggers, maintenance, auth, snapshot, provider_continuation_requests,
+// instance_environment (ported from packages/provider-core/src/server/instanceEnvironment.test.ts).
+
+fn host_config(run_background_work: bool) -> provider_core.provider_host.ProviderHostMemoryConfig {
+    provider_core.provider_host.ProviderHostMemoryConfig {
+        paths: provider_core.provider_host.ProviderHostPaths {
+            cwd: "/work".clone(),
+            base_dir: "/t3".clone(),
+            state_dir: "/t3/userdata".clone(),
+            provider_status_cache_dir: "/t3/caches".clone(),
+            attachments_dir: "/t3/userdata/attachments".clone(),
+        },
+        settings: .None,
+        run_background_work: run_background_work,
+        server_ready: true,
+        base_dir_shared: false,
+        can_read_attachments: true,
+        advisories: [],
+    }
+}
+
+test "ProviderHost.Memory layer serves paths, settings, credentials and compatibility" {
+    let config = host_config(true)
+    let state = provider_core.provider_host.new_memory_state(config.clone())
+    defer provider_core.provider_host.release_memory_state(state)
+    provide { provider_core.provider_host.ProviderHost.Memory(state, config) } {
+        std.test.assert_eq_str("cwd", provider_core.provider_host.ProviderHost.paths().cwd, "/work")
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.should_run_background_work(
+            provider_core.provider_host.provider_status_scope(.None),
+        ), "background work allowed")
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.is_base_dir_shared() == false, "not shared")
+        std.test.assert_eq_str(
+            "binding owner",
+            provider_core.provider_host.ProviderHost.credential_binding("codex".clone(), "default".clone()).owner,
+            "t3",
+        )
+        std.test.assert_eq_str(
+            "binding key",
+            provider_core.provider_host.ProviderHost.credential_binding("codex".clone(), "default".clone()).key,
+            "codex:default",
+        )
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.credential_get("codex".clone(), "default".clone()).is_none(), "no credential yet")
+        provider_core.provider_host.ProviderHost.credential_set("codex".clone(), "default".clone(), [1u8, 2u8, 3u8])
+        match provider_core.provider_host.ProviderHost.credential_get("codex".clone(), "default".clone()) {
+            .Some(v) => std.test.assert_eq("credential bytes", v.len(), 3u64),
+            .None => std.test.fail_msg("expected stored credential"),
+        }
+        provider_core.provider_host.ProviderHost.credential_remove("codex".clone(), "default".clone())
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.credential_get("codex".clone(), "default".clone()).is_none(), "credential removed")
+
+        // The test holds the shared state handle and can change settings between calls.
+        state.with_mutex { s =>
+            s.settings = provider_core.support.set_key(
+                provider_core.support.empty_obj(),
+                "providerHealthRefreshInterval".clone(),
+                provider_core.support.str_val("30 seconds".clone()),
+            )
+        }
+        std.test.assert_eq_str(
+            "updated settings",
+            provider_core.support.get_str(provider_core.provider_host.ProviderHost.settings_snapshot(), "providerHealthRefreshInterval".clone()) ?? "",
+            "30 seconds",
+        )
+
+        match provider_core.provider_host.ProviderHost.resolve_attachment_path("diagram.png".clone()) {
+            .Some(path) => std.test.assert_eq_str("attachment path", path, "/t3/userdata/attachments/diagram.png"),
+            .None => std.test.fail_msg("expected attachment path"),
+        }
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.resolve_attachment_path("../escape".clone()).is_none(), "traversal rejected")
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.resolve_attachment_path("".clone()).is_none(), "empty rejected")
+    }
+}
+
+test "ProviderHost.Memory layer surfaces advisories and can deny background work" {
+    let config = provider_core.provider_host.ProviderHostMemoryConfig {
+        paths: provider_core.provider_host.ProviderHostPaths {
+            cwd: "/work".clone(),
+            base_dir: "/t3".clone(),
+            state_dir: "/t3/userdata".clone(),
+            provider_status_cache_dir: "/t3/caches".clone(),
+            attachments_dir: "/t3/userdata/attachments".clone(),
+        },
+        settings: .None,
+        run_background_work: false,
+        server_ready: false,
+        base_dir_shared: true,
+        can_read_attachments: false,
+        advisories: [
+            provider_core.provider_host.CompatibilityAdvisoryEntry {
+                driver: "codex".clone(),
+                version: "0.1.0".clone(),
+                advisory: provider_core.support.obj_with([
+                    ("status", provider_core.support.str_val("broken".clone())),
+                    ("recommendedVersion", provider_core.support.str_val("1.0.0".clone())),
+                ]),
+            },
+        ],
+    }
+    let state = provider_core.provider_host.new_memory_state(config.clone())
+    defer provider_core.provider_host.release_memory_state(state)
+    provide { provider_core.provider_host.ProviderHost.Memory(state, config) } {
+        std.test.assert_msg(!provider_core.provider_host.ProviderHost.should_run_background_work(
+            provider_core.provider_host.provider_status_scope(.Some("codex-default".clone())),
+        ), "background work denied")
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.is_base_dir_shared(), "shared base dir")
+        std.test.assert_msg(!provider_core.provider_host.ProviderHost.can_read_thread_attachment("t".clone(), "/p".clone()), "attachment read denied")
+        match provider_core.provider_host.ProviderHost.compatibility_advisory("codex".clone(), "0.1.0".clone()) {
+            .Some(advisory) => std.test.assert_eq_str("advisory status", provider_core.support.get_str(advisory, "status".clone()) ?? "", "broken"),
+            .None => std.test.fail_msg("expected advisory"),
+        }
+        std.test.assert_msg(provider_core.provider_host.ProviderHost.compatibility_advisory("codex".clone(), "1.0.0".clone()).is_none(), "unknown version has no advisory")
+    }
+}
+
+test "uuid v4 formatting sets version and variant bits" {
+    let bytes: Vec<u8> = []
+    for i in 0..16u64 { bytes.push(i.to_u8()) }
+    let uuid = provider_core.random_uuid.uuid_v4_from_bytes(bytes)
+    std.test.assert_eq_str("uuid", uuid, "00010203-0405-4607-8809-0a0b0c0d0e0f")
+    let short: Vec<u8> = [255u8, 255u8]
+    std.test.assert_eq_str("zero padded", provider_core.random_uuid.uuid_v4_from_bytes(short), "ffff0000-0000-4000-8000-000000000000")
+}
+
+test "ProviderEventLoggers.NoOp drops events and Memory records per logger" {
+    provide { provider_core.provider_event_loggers.ProviderEventLoggers.NoOp } {
+        std.test.assert_msg(provider_core.provider_event_loggers.ProviderEventLoggers.native_path().is_none(), "no native logger")
+        std.test.assert_msg(provider_core.provider_event_loggers.ProviderEventLoggers.canonical_path().is_none(), "no canonical logger")
+        provider_core.provider_event_loggers.ProviderEventLoggers.write_native(provider_core.support.str_val("x".clone()), .Some("t".clone()))
+        provider_core.provider_event_loggers.ProviderEventLoggers.close()
+    }
+    let config = provider_core.provider_event_loggers.EventLoggersConfig {
+        native_path: .Some("/tmp/native.ndjson".clone()),
+        canonical_path: .Some("/tmp/canonical.ndjson".clone()),
+    }
+    let state = provider_core.provider_event_loggers.new_memory_state(config)
+    defer provider_core.provider_event_loggers.release_memory_state(state)
+    provide { provider_core.provider_event_loggers.ProviderEventLoggers.Memory(state) } {
+        std.test.assert_eq_str("native path", provider_core.provider_event_loggers.ProviderEventLoggers.native_path() ?? "", "/tmp/native.ndjson")
+        provider_core.provider_event_loggers.ProviderEventLoggers.write_native(provider_core.support.str_val("event".clone()), .Some("t".clone()))
+        provider_core.provider_event_loggers.ProviderEventLoggers.write_canonical(provider_core.support.str_val("canon".clone()), .None)
+        state.with_mutex { s =>
+            std.test.assert_eq("native count", s.native_events.len(), 1u64)
+            std.test.assert_eq("canonical count", s.canonical_events.len(), 1u64)
+            match s.native_events[0].1.clone() {
+                .Some(id) => std.test.assert_eq_str("thread id", id, "t"),
+                .None => std.test.fail_msg("expected thread id"),
+            }
+        }
+        provider_core.provider_event_loggers.ProviderEventLoggers.close()
+        provider_core.provider_event_loggers.ProviderEventLoggers.write_native(provider_core.support.str_val("late".clone()), .None)
+        state.with_mutex { s =>
+            std.test.assert_msg(s.closed, "closed flag set")
+            std.test.assert_eq("late write dropped", s.native_events.len(), 1u64)
+        }
+    }
+}
+
+test "continuation requests queue tracks settle epochs and quiescence" {
+    let state = provider_core.provider_continuation_requests.ProviderContinuationQueueState.new()
+    let request = provider_core.provider_continuation_requests.ProviderContinuationRequest {
+        thread_id: "thread-1".clone(),
+        provider_thread_id: "pt-1".clone(),
+        driver: "codex".clone(),
+    }
+    let token = match provider_core.provider_continuation_requests.settled_token(state.clone(), "thread-1".clone()) {
+        .Some(t) => t,
+        .None => 0u64,
+    }
+    std.test.assert_eq("no settle token before track", token, 0u64)
+    let id = provider_core.provider_continuation_requests.offer(mut state, request.clone())
+    std.test.assert_eq("request id", id, 1u64)
+    std.test.assert_eq("quiescence pending", provider_core.provider_continuation_requests.quiescence_pending(state.clone()), 1i64)
+    let token = match provider_core.provider_continuation_requests.settled_token(state.clone(), "thread-1".clone()) {
+        .Some(t) => t,
+        .None => 0u64,
+    }
+    std.test.assert_msg(token > 0u64, "settle token while open")
+    std.test.assert_msg(!provider_core.provider_continuation_requests.is_settled(state.clone(), "thread-1".clone(), token), "not settled yet")
+
+    match provider_core.provider_continuation_requests.take(mut state) {
+        .Some(tracked) => {
+            std.test.assert_eq_str("taken thread", tracked.request.thread_id, "thread-1")
+            std.test.assert_msg(provider_core.provider_continuation_requests.release_tracked(mut state, tracked.id), "release succeeds once")
+            std.test.assert_msg(!provider_core.provider_continuation_requests.release_tracked(mut state, tracked.id), "second release is a no-op")
+            std.test.assert_eq("quiescence after release", provider_core.provider_continuation_requests.quiescence_pending(state.clone()), 0i64)
+            // The first release resolves the captured token; a waiter taken after it awaits the settle release.
+            std.test.assert_msg(provider_core.provider_continuation_requests.is_settled(state.clone(), "thread-1".clone(), token), "first release settles the captured token")
+            let token_after = match provider_core.provider_continuation_requests.settled_token(state.clone(), "thread-1".clone()) {
+                .Some(t) => t,
+                .None => 0u64,
+            }
+            std.test.assert_msg(token_after > 0u64, "still one open run until settle_tracked")
+            std.test.assert_msg(!provider_core.provider_continuation_requests.is_settled(state.clone(), "thread-1".clone(), token_after), "next token still open")
+            std.test.assert_msg(provider_core.provider_continuation_requests.settle_tracked(mut state, tracked.id), "settle succeeds once")
+            std.test.assert_msg(provider_core.provider_continuation_requests.is_settled(state.clone(), "thread-1".clone(), token_after), "settled after settle_tracked")
+        },
+        .None => std.test.fail_msg("expected queued request"),
+    }
+    std.test.assert_msg(provider_core.provider_continuation_requests.take(mut state).is_none(), "queue drained")
+
+    // Interrupted offer releases quiescence and settles both tickets.
+    let id2 = provider_core.provider_continuation_requests.offer(mut state, request.clone())
+    let token2 = match provider_core.provider_continuation_requests.settled_token(state.clone(), "thread-1".clone()) {
+        .Some(t) => t,
+        .None => 0u64,
+    }
+    std.test.assert_msg(provider_core.provider_continuation_requests.cancel_offer(mut state, id2), "cancel_offer works")
+    std.test.assert_msg(provider_core.provider_continuation_requests.is_settled(state.clone(), "thread-1".clone(), token2), "cancelled offer settles")
+    std.test.assert_eq("quiescence after cancel", provider_core.provider_continuation_requests.quiescence_pending(state.clone()), 0i64)
+}
+
+test "ProviderContinuationRequests.Default drops and Memory drains through the service" {
+    provide { provider_core.provider_continuation_requests.ProviderContinuationRequests.Default } {
+        let id = provider_core.provider_continuation_requests.ProviderContinuationRequests.offer(
+            provider_core.provider_continuation_requests.ProviderContinuationRequest {
+                thread_id: "t".clone(),
+                provider_thread_id: "p".clone(),
+                driver: "codex".clone(),
+            },
+        )
+        std.test.assert_eq("dropped id", id, 0u64)
+        std.test.assert_msg(provider_core.provider_continuation_requests.ProviderContinuationRequests.take().is_none(), "nothing queued")
+    }
+    let state = provider_core.provider_continuation_requests.new_memory_state()
+    defer provider_core.provider_continuation_requests.release_memory_state(state)
+    provide { provider_core.provider_continuation_requests.ProviderContinuationRequests.Memory(state) } {
+        let id = provider_core.provider_continuation_requests.ProviderContinuationRequests.offer(
+            provider_core.provider_continuation_requests.ProviderContinuationRequest {
+                thread_id: "t".clone(),
+                provider_thread_id: "p".clone(),
+                driver: "codex".clone(),
+            },
+        )
+        std.test.assert_eq("queued id", id, 1u64)
+        std.test.assert_eq("pending", provider_core.provider_continuation_requests.ProviderContinuationRequests.quiescence_pending(), 1i64)
+        match provider_core.provider_continuation_requests.ProviderContinuationRequests.take() {
+            .Some(tracked) => {
+                std.test.assert_eq_str("thread", tracked.request.thread_id, "t")
+                std.test.assert_msg(provider_core.provider_continuation_requests.ProviderContinuationRequests.release_tracked(tracked.id), "released")
+                std.test.assert_msg(provider_core.provider_continuation_requests.ProviderContinuationRequests.settle_tracked(tracked.id), "settled")
+            },
+            .None => std.test.fail_msg("expected tracked request"),
+        }
+    }
+}
+
+fn merge_env(
+    environment: Vec<(str, str)>,
+    base: Vec<(str, str)>,
+    platform: str,
+    home: str,
+) -> Vec<(str, str)> {
+    let configured: Vec<(str, Option<str>)> = []
+    for i in 0..environment.len() {
+        configured.push((environment[i].0.clone(), .Some(environment[i].1.clone())))
+    }
+    let merged = provider_core.instance_environment.merge_provider_instance_environment(configured, base.clone(), platform, home)
+    provider_core.instance_environment.resolved_environment(merged, base)
+}
+
+fn merge_env_raw(
+    environment: Vec<(str, Option<str>)>,
+    base: Vec<(str, str)>,
+    platform: str,
+    home: str,
+) -> Vec<(str, str)> {
+    let merged = provider_core.instance_environment.merge_provider_instance_environment(environment, base.clone(), platform, home)
+    provider_core.instance_environment.resolved_environment(merged, base)
+}
+
+test "mergeProviderInstanceEnvironment expands configured provider homes" {
+    let base: Vec<(str, str)> = [
+        ("CODEX_HOME".clone(), "~/.inherited-codex".clone()),
+        ("CLAUDE_CONFIG_DIR".clone(), "~/.inherited-claude".clone()),
+        ("GROK_HOME".clone(), "~/.inherited-grok".clone()),
+    ]
+    let merged = merge_env(
+        [
+            ("CODEX_HOME".clone(), "~/.account".clone()),
+            ("CLAUDE_CONFIG_DIR".clone(), "~/.account".clone()),
+            ("GROK_HOME".clone(), "~/.account".clone()),
+            ("CUSTOM_VALUE".clone(), "~/.account".clone()),
+        ],
+        base.clone(),
+        "linux",
+        "/home/ada",
+    )
+    std.test.assert_eq_str("CODEX_HOME", provider_core.support.env_get(merged.clone(), "CODEX_HOME".clone()) ?? "", "/home/ada/.account")
+    std.test.assert_eq_str("CLAUDE_CONFIG_DIR", provider_core.support.env_get(merged.clone(), "CLAUDE_CONFIG_DIR".clone()) ?? "", "/home/ada/.account")
+    std.test.assert_eq_str("GROK_HOME", provider_core.support.env_get(merged.clone(), "GROK_HOME".clone()) ?? "", "/home/ada/.account")
+    std.test.assert_eq_str("CUSTOM_VALUE untouched", provider_core.support.env_get(merged.clone(), "CUSTOM_VALUE".clone()) ?? "", "~/.account")
+    std.test.assert_eq_str("base untouched", provider_core.support.env_get(base.clone(), "CODEX_HOME".clone()) ?? "", "~/.inherited-codex")
+}
+
+test "mergeProviderInstanceEnvironment overrides inherited values, keeps empty strings and drops unresolved secrets" {
+    let merged = merge_env_raw(
+        [
+            ("OPENROUTER_API_KEY".clone(), .Some("sk-or-test".clone())),
+            ("ANTHROPIC_API_KEY".clone(), .Some("".clone())),
+            ("OPENAI_API_KEY".clone(), .None),
+        ],
+        [
+            ("ANTHROPIC_API_KEY".clone(), "inherited".clone()),
+            ("OPENAI_API_KEY".clone(), "inherited".clone()),
+            ("PATH".clone(), "/bin".clone()),
+        ],
+        "linux",
+        "/home/ada",
+    )
+    std.test.assert_eq_str("OPENROUTER_API_KEY", provider_core.support.env_get(merged.clone(), "OPENROUTER_API_KEY".clone()) ?? "", "sk-or-test")
+    std.test.assert_eq_str("empty string preserved", provider_core.support.env_get(merged.clone(), "ANTHROPIC_API_KEY".clone()) ?? "MISSING", "")
+    std.test.assert_eq_str("PATH preserved", provider_core.support.env_get(merged.clone(), "PATH".clone()) ?? "", "/bin")
+    std.test.assert_msg(!provider_core.support.env_has(merged.clone(), "OPENAI_API_KEY".clone()), "unresolved secret dropped")
+    std.test.assert_eq("entry count", merged.len(), 3u64)
+}
+
+test "mergeProviderInstanceEnvironment drops the AppImage runtime from the inherited environment" {
+    let app_dir = "/tmp/.mount_T3-CodXXXX".clone()
+    let system_library_path = "/home/ada/lib:/home/ada/.local/lib".clone()
+    let base: Vec<(str, str)> = [
+        ("APPIMAGE".clone(), "/home/ada/T3-Code.AppImage".clone()),
+        ("APPDIR".clone(), app_dir.clone()),
+        ("ARGV0".clone(), "/home/ada/T3-Code.AppImage".clone()),
+        ("OWD".clone(), "/home/ada".clone()),
+        ("PATH".clone(), "${app_dir}:${app_dir}/usr/sbin::/usr/bin".clone()),
+        ("LD_LIBRARY_PATH".clone(), "${app_dir}/usr/lib;${system_library_path}".clone()),
+        ("XDG_DATA_DIRS".clone(), "${app_dir}/usr/share/:/usr/share".clone()),
+        ("GSETTINGS_SCHEMA_DIR".clone(), "${app_dir}/usr/share/glib-2.0/schemas".clone()),
+    ]
+    let without = merge_env([], base.clone(), "linux", "/home/ada")
+    std.test.assert_eq_str("PATH", provider_core.support.env_get(without.clone(), "PATH".clone()) ?? "", ":/usr/bin")
+    std.test.assert_eq_str("LD_LIBRARY_PATH", provider_core.support.env_get(without.clone(), "LD_LIBRARY_PATH".clone()) ?? "", system_library_path)
+    std.test.assert_eq_str("XDG_DATA_DIRS", provider_core.support.env_get(without.clone(), "XDG_DATA_DIRS".clone()) ?? "", "/usr/share")
+    std.test.assert_msg(!provider_core.support.env_has(without.clone(), "APPIMAGE".clone()), "APPIMAGE dropped")
+    std.test.assert_msg(!provider_core.support.env_has(without.clone(), "APPDIR".clone()), "APPDIR dropped")
+    std.test.assert_msg(!provider_core.support.env_has(without.clone(), "ARGV0".clone()), "ARGV0 dropped")
+    std.test.assert_msg(!provider_core.support.env_has(without.clone(), "OWD".clone()), "OWD dropped")
+    std.test.assert_msg(!provider_core.support.env_has(without.clone(), "GSETTINGS_SCHEMA_DIR".clone()), "GSETTINGS_SCHEMA_DIR dropped")
+    std.test.assert_eq("entry count without configured", without.len(), 3u64)
+
+    let with_custom = merge_env([("CUSTOM_VALUE".clone(), "set".clone())], base.clone(), "linux", "/home/ada")
+    std.test.assert_eq_str("CUSTOM_VALUE", provider_core.support.env_get(with_custom.clone(), "CUSTOM_VALUE".clone()) ?? "", "set")
+    std.test.assert_eq_str("PATH with custom", provider_core.support.env_get(with_custom.clone(), "PATH".clone()) ?? "", ":/usr/bin")
+    std.test.assert_eq("entry count with configured", with_custom.len(), 4u64)
+}
+
+test "mergeProviderInstanceEnvironment replaces every inherited spelling on Windows only" {
+    let win = merge_env(
+        [("Https_Proxy".clone(), "http://gateway".clone())],
+        [("HTTPS_PROXY".clone(), "http://mine".clone()), ("PATH".clone(), "/bin".clone())],
+        "win32",
+        "/home/ada",
+    )
+    std.test.assert_eq_str("windows proxy", provider_core.support.env_get(win.clone(), "HTTPS_PROXY".clone()) ?? "", "http://gateway")
+    std.test.assert_eq_str("windows path", provider_core.support.env_get(win.clone(), "PATH".clone()) ?? "", "/bin")
+    std.test.assert_eq("windows entry count", win.len(), 2u64)
+
+    let linux = merge_env(
+        [("Https_Proxy".clone(), "http://gateway".clone())],
+        [("HTTPS_PROXY".clone(), "http://mine".clone()), ("PATH".clone(), "/bin".clone())],
+        "linux",
+        "/home/ada",
+    )
+    std.test.assert_eq_str("linux inherited proxy", provider_core.support.env_get(linux.clone(), "HTTPS_PROXY".clone()) ?? "", "http://mine")
+    std.test.assert_eq_str("linux added proxy", provider_core.support.env_get(linux.clone(), "Https_Proxy".clone()) ?? "", "http://gateway")
+
+    let home_expanded = merge_env(
+        [("Codex_Home".clone(), "~/corp".clone())],
+        [],
+        "win32",
+        "/home/ada",
+    )
+    std.test.assert_eq_str("windows home expansion", provider_core.support.env_get(home_expanded.clone(), "CODEX_HOME".clone()) ?? "", "/home/ada/corp")
+    std.test.assert_eq("windows home entry count", home_expanded.len(), 1u64)
+}
+
+test "mergeProviderInstanceEnvironment follows the host's live Windows PATH unless PATH is configured" {
+    let host: Vec<(str, str)> = [("Path".clone(), "C:\\Windows".clone())]
+    let merged_follow = provider_core.instance_environment.merge_provider_instance_environment(
+        [("GITLAB_HOST".clone(), .Some("configured".clone()))],
+        host.clone(),
+        "win32",
+        "C:\\Users\\ada",
+    )
+    let updated_host: Vec<(str, str)> = [("Path".clone(), "C:\\Windows;C:\\glab".clone())]
+    let followed = provider_core.instance_environment.resolved_environment(merged_follow, updated_host.clone())
+    std.test.assert_eq_str("follows host PATH", provider_core.support.env_get(followed.clone(), "Path".clone()) ?? "", "C:\\Windows;C:\\glab")
+
+    let merged_own = provider_core.instance_environment.merge_provider_instance_environment(
+        [("Path".clone(), .Some("configured".clone()))],
+        host.clone(),
+        "win32",
+        "C:\\Users\\ada",
+    )
+    let own = provider_core.instance_environment.resolved_environment(merged_own, updated_host)
+    let own_path: str = ""
+    for i in 0..own.len() {
+        if provider_core.support.ascii_lower(own[i].0.clone()) == "path".clone() {
+            own_path = own[i].1.clone()
+        }
+    }
+    std.test.assert_eq_str("keeps instance PATH", own_path, "configured")
+}
+
+fn vendor_path(env: Vec<(str, str)>, platform: str, home: str) -> Vec<(str, str)> {
+    let with_path = provider_core.instance_environment.with_vendor_cli_install_path(
+        provider_core.instance_environment.env_from_pairs(env.clone()),
+        env,
+        platform,
+        home,
+    )
+    provider_core.instance_environment.defined_env(with_path)
+}
+
+test "withVendorCliInstallPath appends vendor folders after user entries" {
+    let appended = vendor_path([("PATH".clone(), "/usr/bin".clone())], "linux", "/home/ada")
+    std.test.assert_eq_str("appended", provider_core.support.env_get(appended.clone(), "PATH".clone()) ?? "", "/usr/bin:/home/ada/.local/bin")
+
+    let already = vendor_path([("PATH".clone(), "/home/ada/.local/bin/:/usr/bin".clone())], "linux", "/home/ada")
+    std.test.assert_eq_str("already present", provider_core.support.env_get(already.clone(), "PATH".clone()) ?? "", "/home/ada/.local/bin/:/usr/bin")
+
+    let empty_entry = vendor_path([("PATH".clone(), "".clone())], "linux", "/home/ada")
+    std.test.assert_eq_str("empty PATH entry kept", provider_core.support.env_get(empty_entry.clone(), "PATH".clone()) ?? "", ":/home/ada/.local/bin")
+
+    let home_from_env = vendor_path([("PATH".clone(), "/usr/bin".clone()), ("HOME".clone(), "/srv/work".clone())], "linux", "/home/ada")
+    std.test.assert_eq_str("instance HOME", provider_core.support.env_get(home_from_env.clone(), "PATH".clone()) ?? "", "/usr/bin:/srv/work/.local/bin")
+
+    let no_path = vendor_path([], "linux", "/home/ada")
+    std.test.assert_eq("no PATH stays empty", no_path.len(), 0u64)
+}
+
+test "withVendorCliInstallPath puts each Windows vendor folder on the PATH spelling it finds" {
+    let merged = vendor_path(
+        [
+            ("Path".clone(), "C:\\Windows;c:\\users\\ada\\.local\\bin".clone()),
+            ("USERPROFILE".clone(), "C:\\Users\\ada".clone()),
+            ("LOCALAPPDATA".clone(), "D:\\Local".clone()),
+        ],
+        "win32",
+        "C:\\Users\\ada",
+    )
+    std.test.assert_eq_str(
+        "windows PATH",
+        provider_core.support.env_get(merged.clone(), "Path".clone()) ?? "",
+        "C:\\Windows;c:\\users\\ada\\.local\\bin;D:\\Local\\Programs\\OpenAI\\Codex\\bin;D:\\Local\\agy\\bin",
+    )
+    std.test.assert_eq_str("USERPROFILE untouched", provider_core.support.env_get(merged.clone(), "USERPROFILE".clone()) ?? "", "C:\\Users\\ada")
+    std.test.assert_eq_str("LOCALAPPDATA untouched", provider_core.support.env_get(merged.clone(), "LOCALAPPDATA".clone()) ?? "", "D:\\Local")
+}
+
+test "driver continuation identity and adapter-driver error message" {
+    let identity = provider_core.driver.default_provider_continuation_identity("codex".clone(), "codex-default".clone())
+    std.test.assert_eq_str("driver kind", identity.driver_kind, "codex")
+    std.test.assert_eq_str("continuation key", identity.continuation_key, "codex:instance:codex-default")
+
+    let error = provider_core.adapter_driver.error_adapter_driver_create("codex".clone(), "codex-default".clone(), "boom".clone(), .None)
+    std.test.assert_eq_str("error message", provider_core.errors.ProviderAdapterDriverCreateError.message(error), "Failed to create orchestration-v2 provider adapter codex-default (codex): boom")
+    std.test.assert_eq_str("setup error message", provider_core.auth.ProviderSetupError.message(provider_core.auth.setup_error("codex".clone(), "start".clone(), "Sign-in failed.".clone())), "Sign-in failed.")
+}
