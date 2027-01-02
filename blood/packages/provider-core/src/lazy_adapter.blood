@@ -1,0 +1,233 @@
+namespace provider_core.lazy_adapter
+
+// Port of packages/provider-core/src/server/lazyAdapter.ts as synchronous state transitions.
+// The Effect cache, fibers and scopes become explicit state: the module loads at most once on
+// success (retrying after failure), the adapter is constructed only by a session or a capability
+// read without a static answer, and a successful adapter is cached forever.
+
+@derive(std.Show)
+pub struct ProviderModuleLoadError {
+    pub cause: str,
+}
+
+pub fn provider_module_load_error(cause: str) -> ProviderModuleLoadError {
+    ProviderModuleLoadError { cause: cause.clone() }
+}
+
+@derive(std.Show)
+pub struct LazyAdapterState {
+    pub module_loaded: bool = false,
+    pub module_loads: u64 = 0u64,
+    pub module_failures: u64 = 0u64,
+    pub adapter_loaded: bool = false,
+    pub adapter_loads: u64 = 0u64,
+    pub adapter_failures: u64 = 0u64,
+}
+
+pub fn new_state() -> LazyAdapterState {
+    LazyAdapterState {
+        module_loaded: false,
+        module_loads: 0u64,
+        module_failures: 0u64,
+        adapter_loaded: false,
+        adapter_loads: 0u64,
+        adapter_failures: 0u64,
+    }
+}
+
+/// A viewer can start the import; a second preload shares the pending or finished import.
+pub fn preload_needed(state: LazyAdapterState) -> bool {
+    !state.module_loaded
+}
+
+pub fn record_module_load(move state: LazyAdapterState, result: Result<(), str>) -> LazyAdapterState {
+    state.module_loads = state.module_loads + 1u64
+    match result {
+        .Ok(_) => state.module_loaded = true,
+        .Err(_) => state.module_failures = state.module_failures + 1u64,
+    }
+    state
+}
+
+/// Preloads the module when none has loaded yet. Failed imports stay unloaded so a later send retries.
+/// `load_result` is only consumed when a load is needed (a second preload shares the first import).
+pub fn preload(move state: LazyAdapterState, load_result: Result<(), str>) -> LazyAdapterState {
+    if !preload_needed(state.clone()) { return state }
+    record_module_load(state, load_result)
+}
+
+pub fn capabilities_source(state: LazyAdapterState, has_static_capabilities: bool) -> str {
+    if state.adapter_loaded { return "adapter".clone() }
+    if has_static_capabilities { return "static".clone() }
+    "adapter".clone()
+}
+
+pub fn needs_own_turn(state: LazyAdapterState, loaded_answer: bool) -> bool {
+    if state.adapter_loaded { loaded_answer } else { false }
+}
+
+/// `readSteers` asks the cache; a failed load or a missing hook yields no steers.
+pub fn read_steers(state: LazyAdapterState, load_ok: bool, adapter_steers: Vec<str>) -> Vec<str> {
+    if !load_ok { return [] }
+    let _ = state
+    adapter_steers.clone()
+}
+
+@derive(std.Show)
+pub struct LazyLoadOutcome {
+    pub state: LazyAdapterState,
+    pub error: Option<provider_core.provider_adapter.ProviderAdapterError>,
+    pub loaded_adapter: bool,
+    pub loaded_module: bool,
+}
+
+/// Opening a session (or reading capabilities without a static answer) loads the module if needed
+/// and constructs the adapter. Failed loads leave the cache empty so the next call retries.
+pub fn open_session(
+    move state: LazyAdapterState,
+    driver: str,
+    provider_session_id: str,
+    module_result: Result<(), str>,
+    create_result: Result<(), str>,
+) -> LazyLoadOutcome {
+    if state.adapter_loaded {
+        return LazyLoadOutcome {
+            state: state.clone(),
+            error: Option.None,
+            loaded_adapter: true,
+            loaded_module: true,
+        }
+    }
+    let loaded_module: bool = state.module_loaded
+    if !state.module_loaded {
+        state.module_loads = state.module_loads + 1u64
+        match module_result {
+            .Ok(_) => state.module_loaded = true,
+            .Err(cause) => {
+                state.module_failures = state.module_failures + 1u64
+                let error = provider_core.provider_adapter.error_open_session(
+                    driver.clone(),
+                    provider_session_id.clone(),
+                    false,
+                    .Some(provider_core.support.str_val(cause.clone())),
+                )
+                return LazyLoadOutcome {
+                    state: state,
+                    error: .Some(error),
+                    loaded_adapter: false,
+                    loaded_module: false,
+                }
+            },
+        }
+    }
+    state.adapter_loads = state.adapter_loads + 1u64
+    match create_result {
+        .Ok(_) => {
+            state.adapter_loaded = true
+            LazyLoadOutcome {
+                state: state,
+                error: Option.None,
+                loaded_adapter: true,
+                loaded_module: loaded_module,
+            }
+        },
+        .Err(cause) => {
+            state.adapter_failures = state.adapter_failures + 1u64
+            let error = provider_core.provider_adapter.error_open_session(
+                driver.clone(),
+                provider_session_id.clone(),
+                false,
+                .Some(provider_core.support.str_val(cause.clone())),
+            )
+            LazyLoadOutcome {
+                state: state,
+                error: .Some(error),
+                loaded_adapter: false,
+                loaded_module: loaded_module,
+            }
+        },
+    }
+}
+
+/// Capabilities resolution: loaded adapter first, then a static answer, else load the adapter.
+/// Returns the source ("loaded" | "static" | "loaded_now" | "error") and any error.
+pub fn resolve_capabilities(
+    move state: LazyAdapterState,
+    driver: str,
+    static_capabilities: Option<std.json.Value>,
+    module_result: Result<(), str>,
+    create_result: Result<(), str>,
+    adapter_capabilities: std.json.Value,
+) -> (LazyAdapterState, Option<std.json.Value>, Option<provider_core.provider_adapter.ProviderAdapterError>) {
+    if state.adapter_loaded {
+        return (state, .Some(adapter_capabilities.clone()), Option.None)
+    }
+    match static_capabilities.clone() {
+        .Some(caps) => return (state, .Some(caps), Option.None),
+        .None => (),
+    }
+    let outcome = open_session(
+        state,
+        driver.clone(),
+        "".clone(),
+        module_result,
+        create_result,
+    )
+    match outcome.error {
+        .Some(err) => {
+            let mapped = provider_core.provider_adapter.error_capabilities(
+                driver.clone(),
+                .Some(provider_core.support.str_val(err.message.clone())),
+            )
+            (outcome.state, Option.None, .Some(mapped))
+        },
+        .None => (outcome.state, .Some(adapter_capabilities.clone()), Option.None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lazy text generation
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct LazyTextGenerationState {
+    pub loaded: bool = false,
+    pub loads: u64 = 0u64,
+    pub failures: u64 = 0u64,
+}
+
+pub fn new_text_generation_state() -> LazyTextGenerationState {
+    LazyTextGenerationState { loaded: false, loads: 0u64, failures: 0u64 }
+}
+
+/// Resolves the text-generation service on first use. A load failure is retried on the next call;
+/// a non-text-generation cause becomes a `TextGenerationError` for the requested operation.
+pub fn resolve_text_generation(
+    move state: LazyTextGenerationState,
+    driver: str,
+    operation: str,
+    move result: Result<(), Option<provider_core.text_generation_utils.TextGenerationError>>,
+) -> (LazyTextGenerationState, Result<(), provider_core.text_generation_utils.TextGenerationError>) {
+    if state.loaded { return (state, .Ok(())) }
+    state.loads = state.loads + 1u64
+    match result {
+        .Ok(_) => {
+            state.loaded = true
+            (state, .Ok(()))
+        },
+        .Err(existing) => {
+            state.failures = state.failures + 1u64
+            match existing {
+                .Some(error) => (state, .Err(error.clone())),
+                .None => (
+                    state,
+                    .Err(provider_core.text_generation_utils.text_generation_error_with_cause(
+                        operation.clone(),
+                        "Failed to load ${driver} text generation.".clone(),
+                        "module load failed".clone(),
+                    )),
+                ),
+            }
+        },
+    }
+}

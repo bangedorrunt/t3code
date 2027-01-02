@@ -1,0 +1,629 @@
+namespace provider_core.usage_limits
+
+// Port of packages/provider-core/src/server/usageLimits.ts.
+//
+// TS keeps probe identity, per-window update times and retained workspace times in WeakMaps keyed
+// by object identity. Blood JSON values have no identity, so `UsageLimitsTracker` stores the same
+// metadata keyed by the window-list content digest (`windows_key`) and window id; the provider
+// instance holds one tracker across its snapshot, usage updates and probes.
+
+@derive(std.Show)
+pub struct UsageLimitsTracker {
+    /// windows key -> original probe (None = TS `null`, i.e. an update with no previous probe).
+    pub probes: Vec<(str, Option<std.json.Value>)>,
+    /// window id -> checkedAt of the tick that last changed it.
+    pub update_times: Vec<(str, str)>,
+    /// windows key -> probe time retained for a workspace id.
+    pub retained_workspace_times: Vec<(str, str)>,
+    /// limits key -> fallback limits for a workspace that confirmed no budgets.
+    pub workspace_usage: Vec<(str, std.json.Value)>,
+}
+
+pub fn UsageLimitsTracker.new() -> UsageLimitsTracker {
+    UsageLimitsTracker { probes: [], update_times: [], retained_workspace_times: [], workspace_usage: [] }
+}
+
+pub const WINDOW_KIND_ORDER_SESSION: i64 = 0i64
+pub const WINDOW_KIND_ORDER_WEEKLY: i64 = 1i64
+pub const WINDOW_KIND_ORDER_MONTHLY: i64 = 2i64
+pub const WINDOW_KIND_ORDER_OTHER: i64 = 3i64
+
+fn window_kind_order(kind: str) -> i64 {
+    if kind == "session" { WINDOW_KIND_ORDER_SESSION }
+    else if kind == "weekly" { WINDOW_KIND_ORDER_WEEKLY }
+    else if kind == "monthly" { WINDOW_KIND_ORDER_MONTHLY }
+    else { WINDOW_KIND_ORDER_OTHER }
+}
+
+pub fn clamp_percent(value: f64) -> f64 {
+    if !std.f64.is_finite(value) {
+        0.0
+    } else if value < 0.0 {
+        0.0
+    } else if value > 100.0 {
+        100.0
+    } else {
+        value
+    }
+}
+
+/// Codex seat plans spend credits only after plan windows; `individual` is filtered when present.
+pub fn plan_usage_windows(driver: Option<str>, windows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let is_codex = match driver.clone() {
+        .Some(d) => d == "codex",
+        .None => false,
+    }
+    if !is_codex { return windows.clone() }
+    let has_plan = false
+    for i in 0..windows.len() {
+        let id = provider_core.support.get_str(windows[i].clone(), "id".clone()) ?? "".clone()
+        if id == "primary" || id == "secondary" { has_plan = true }
+    }
+    if !has_plan { return windows.clone() }
+    let out: Vec<std.json.Value> = []
+    for i in 0..windows.len() {
+        let id = provider_core.support.get_str(windows[i].clone(), "id".clone()) ?? "".clone()
+        if id != "individual" { out.push(windows[i].clone()) }
+    }
+    out
+}
+
+pub fn sort_windows(windows: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = windows.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let current = out[i].clone()
+        let current_kind = provider_core.support.get_str(current.clone(), "kind".clone()) ?? "".clone()
+        let current_id = provider_core.support.get_str(current.clone(), "id".clone()) ?? "".clone()
+        let current_rank = window_kind_order(current_kind.clone())
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let prev = out[j.to_u64()].clone()
+            let prev_kind = provider_core.support.get_str(prev.clone(), "kind".clone()) ?? "".clone()
+            let prev_id = provider_core.support.get_str(prev.clone(), "id".clone()) ?? "".clone()
+            let prev_rank = window_kind_order(prev_kind.clone())
+            let before = prev_rank > current_rank || (prev_rank == current_rank && prev_id > current_id)
+            if !before { break }
+            out[j.to_u64() + 1u64] = prev.clone()
+            j = j - 1i64
+        }
+        out[(j + 1i64).to_u64()] = current.clone()
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn make_usage_limits(checked_at: str, windows: Vec<std.json.Value>) -> std.json.Value {
+    provider_core.support.obj_with([
+        ("checkedAt", provider_core.support.str_val(checked_at.clone())),
+        ("windows", provider_core.support.list_val(sort_windows(windows))),
+    ])
+}
+
+pub fn make_unavailable_usage_limits(checked_at: str, reason: str, message: Option<str>) -> std.json.Value {
+    let unavailable = provider_core.support.obj_with([
+        ("reason", provider_core.support.str_val(reason.clone())),
+    ])
+    let unavailable = match message.clone() {
+        .Some(m) => {
+            if m.len > 0u64 {
+                provider_core.support.set_key(unavailable, "message".clone(), provider_core.support.str_val(m))
+            } else {
+                unavailable
+            }
+        },
+        .None => unavailable,
+    }
+    provider_core.support.set_key(
+        provider_core.support.obj_with([
+            ("checkedAt", provider_core.support.str_val(checked_at.clone())),
+            ("windows", provider_core.support.list_val([])),
+        ]),
+        "unavailable".clone(),
+        unavailable,
+    )
+}
+
+fn windows_of(limits: std.json.Value) -> Vec<std.json.Value> {
+    provider_core.support.get_list(limits, "windows".clone())
+}
+
+/// Stable key for a limits object's window list (stand-in for the TS windows-array identity).
+pub fn windows_key(limits: std.json.Value) -> str {
+    provider_core.support.stable_stringify(provider_core.support.list_val(windows_of(limits)))
+}
+
+fn window_id(window: std.json.Value) -> str {
+    provider_core.support.get_str(window, "id".clone()) ?? "".clone()
+}
+
+fn opt_field_equal(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    match (provider_core.support.get(a.clone(), key.clone()), provider_core.support.get(b.clone(), key.clone())) {
+        (.Some(x), .Some(y)) => provider_core.support.json_equal(x, y),
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn optional_list_equal(a: std.json.Value, b: std.json.Value, key: str) -> bool {
+    let a_has = provider_core.support.has_key(a.clone(), key.clone())
+    let b_has = provider_core.support.has_key(b.clone(), key.clone())
+    if a_has != b_has { return false }
+    if !a_has { return true }
+    let x = match provider_core.support.get(a, key.clone()) { .Some(v) => provider_core.support.as_list(v), .None => [] }
+    let y = match provider_core.support.get(b, key.clone()) { .Some(v) => provider_core.support.as_list(v), .None => [] }
+    provider_core.support.json_equal(provider_core.support.list_val(x), provider_core.support.list_val(y))
+}
+
+pub fn usage_window_equals(a: std.json.Value, b: std.json.Value) -> bool {
+    if !optional_list_equal(a.clone(), b.clone(), "modelIds".clone()) { return false }
+    if !optional_list_equal(a.clone(), b.clone(), "providerIds".clone()) { return false }
+    window_id(a.clone()) == window_id(b.clone())
+        && opt_field_equal(a.clone(), b.clone(), "kind".clone())
+        && opt_field_equal(a.clone(), b.clone(), "label".clone())
+        && opt_field_equal(a.clone(), b.clone(), "usedPercent".clone())
+        && opt_field_equal(a.clone(), b.clone(), "overageAllowed".clone())
+        && opt_field_equal(a.clone(), b.clone(), "resetsAt".clone())
+        && opt_field_equal(a.clone(), b.clone(), "windowDurationMins".clone())
+}
+
+fn probe_lookup(tracker: UsageLimitsTracker, limits: std.json.Value) -> Option<Option<std.json.Value>> {
+    let key = windows_key(limits)
+    for i in 0..tracker.probes.len() {
+        if tracker.probes[i].0 == key {
+            return .Some(tracker.probes[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn set_probe(mut tracker: UsageLimitsTracker, key: str, probe: Option<std.json.Value>) {
+    for i in 0..tracker.probes.len() {
+        if tracker.probes[i].0 == key {
+            tracker.probes[i].1 = probe.clone()
+            return
+        }
+    }
+    tracker.probes.push((key.clone(), probe.clone()))
+}
+
+fn set_update_time(mut tracker: UsageLimitsTracker, window_id: str, checked_at: str) {
+    for i in 0..tracker.update_times.len() {
+        if tracker.update_times[i].0 == window_id {
+            tracker.update_times[i].1 = checked_at.clone()
+            return
+        }
+    }
+    tracker.update_times.push((window_id.clone(), checked_at.clone()))
+}
+
+fn update_time(tracker: UsageLimitsTracker, window_id: str) -> Option<str> {
+    for i in 0..tracker.update_times.len() {
+        if tracker.update_times[i].0 == window_id {
+            return .Some(tracker.update_times[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn retained_workspace_time(tracker: UsageLimitsTracker, limits: std.json.Value) -> Option<str> {
+    let key = windows_key(limits)
+    for i in 0..tracker.retained_workspace_times.len() {
+        if tracker.retained_workspace_times[i].0 == key {
+            return .Some(tracker.retained_workspace_times[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn set_retained_workspace_time(mut tracker: UsageLimitsTracker, limits: std.json.Value, checked_at: str) {
+    let key = windows_key(limits)
+    for i in 0..tracker.retained_workspace_times.len() {
+        if tracker.retained_workspace_times[i].0 == key {
+            tracker.retained_workspace_times[i].1 = checked_at.clone()
+            return
+        }
+    }
+    tracker.retained_workspace_times.push((key.clone(), checked_at.clone()))
+}
+
+/// A probe can confirm a streamed refill without changing any displayed field.
+pub fn usage_probe_time(tracker: UsageLimitsTracker, provider: std.json.Value, field: str) -> Option<str> {
+    let limits = match provider_core.support.get(provider, "usageLimits".clone()) {
+        .Some(v) => {
+            if provider_core.support.is_null(v.clone()) { return .None }
+            v
+        },
+        .None => return .None,
+    }
+    let probe: std.json.Value = match probe_lookup(tracker.clone(), limits.clone()) {
+        .Some(.Some(original)) => original.clone(),
+        .Some(.None) => return .None,
+        .None => limits.clone(),
+    }
+    if field == "workspace" {
+        match retained_workspace_time(tracker, probe.clone()) {
+            .Some(t) => .Some(t),
+            .None => provider_core.support.get_str(probe.clone(), "checkedAt".clone()),
+        }
+    } else {
+        provider_core.support.get_str(probe, "checkedAt".clone())
+    }
+}
+
+/// Splits a provider snapshot into its original probe report plus partial streamed updates.
+pub fn usage_reports(tracker: UsageLimitsTracker, provider: std.json.Value) -> Vec<std.json.Value> {
+    let limits = match provider_core.support.get(provider.clone(), "usageLimits".clone()) {
+        .Some(v) => {
+            if provider_core.support.is_null(v.clone()) { return [provider.clone()] }
+            v
+        },
+        .None => return [provider.clone()],
+    }
+    let probe: Option<std.json.Value> = match probe_lookup(tracker.clone(), limits.clone()) {
+        .Some(v) => v,
+        .None => return [provider.clone()],
+    }
+    let reports: Vec<std.json.Value> = []
+    match probe.clone() {
+        .Some(original) => {
+            reports.push(provider_core.support.set_key(provider.clone(), "usageLimits".clone(), original.clone()))
+        },
+        .None => (),
+    }
+    let driver = provider_core.support.get_str(provider.clone(), "driver".clone())
+    let windows = plan_usage_windows(driver.clone(), windows_of(limits.clone()))
+    // Map.groupBy insertion order: first occurrence of each checkedAt key.
+    let keys: Vec<Option<str>> = []
+    let groups: Vec<Vec<std.json.Value>> = []
+    for i in 0..windows.len() {
+        let key = update_time(tracker.clone(), window_id(windows[i].clone()))
+        let found: Option<u64> = .None
+        for g in 0..keys.len() {
+            match (keys[g].clone(), key.clone()) {
+                (.Some(a), .Some(b)) => if a == b { found = .Some(g) },
+                (.None, .None) => found = .Some(g),
+                _ => (),
+            }
+        }
+        match found {
+            .Some(g) => groups[g].push(windows[i].clone()),
+            .None => {
+                keys.push(key.clone())
+                groups.push([windows[i].clone()])
+            },
+        }
+    }
+    for g in 0..keys.len() {
+        match keys[g].clone() {
+            .Some(checked_at) => {
+                let newer = match probe.clone() {
+                    .None => true,
+                    .Some(original) => {
+                        let probe_checked = provider_core.support.get_str(original.clone(), "checkedAt".clone()) ?? "".clone()
+                        checked_at > probe_checked
+                    },
+                }
+                if checked_at.len > 0u64 && newer {
+                    let partial_limits = provider_core.support.obj_with([
+                        ("checkedAt", provider_core.support.str_val(checked_at.clone())),
+                        ("windows", provider_core.support.list_val(groups[g].clone())),
+                    ])
+                    let report = provider_core.support.set_key(provider.clone(), "usageLimits".clone(), partial_limits)
+                    reports.push(provider_core.support.set_key(report, "partial".clone(), provider_core.support.bool_val(true)))
+                }
+            },
+            .None => (),
+        }
+    }
+    reports
+}
+
+pub struct UsageLimitsUpdateResult {
+    pub limits: Option<std.json.Value>,
+    pub changed: bool,
+}
+
+fn unavailable_of(limits: std.json.Value) -> Option<std.json.Value> {
+    match provider_core.support.get(limits, "unavailable".clone()) {
+        .Some(v) => if provider_core.support.is_null(v.clone()) { .None } else { .Some(v) },
+        .None => .None,
+    }
+}
+
+fn unavailable_reason(limits: std.json.Value) -> Option<str> {
+    match unavailable_of(limits) {
+        .Some(u) => provider_core.support.get_str(u, "reason".clone()),
+        .None => .None,
+    }
+}
+
+fn unavailable_message(limits: std.json.Value) -> Option<str> {
+    match unavailable_of(limits) {
+        .Some(u) => provider_core.support.get_str(u, "message".clone()),
+        .None => .None,
+    }
+}
+
+/// Applies a runtime usage update onto the published limits, keeping unchanged objects intact.
+pub fn apply_usage_limits_update(
+    mut tracker: UsageLimitsTracker,
+    previous: Option<std.json.Value>,
+    update: std.json.Value,
+    checked_at: str,
+) -> UsageLimitsUpdateResult {
+    let update_windows = provider_core.support.get_list(update.clone(), "windows".clone())
+    let previous_unsupported = match previous.clone() {
+        .Some(prev) => match unavailable_reason(prev.clone()) {
+            .Some(r) => r == "unsupported",
+            .None => false,
+        },
+        .None => false,
+    }
+    if update_windows.len() == 0u64 || previous_unsupported {
+        return UsageLimitsUpdateResult { limits: previous.clone(), changed: false }
+    }
+    // Merge windows by id, preserving previous order.
+    let ids: Vec<str> = []
+    let windows: Vec<std.json.Value> = []
+    match previous.clone() {
+        .Some(prev) => {
+            let prev_windows = windows_of(prev.clone())
+            for i in 0..prev_windows.len() {
+                ids.push(window_id(prev_windows[i].clone()))
+                windows.push(prev_windows[i].clone())
+            }
+        },
+        .None => (),
+    }
+    let changed = false
+    for i in 0..update_windows.len() {
+        let window = update_windows[i].clone()
+        let id = window_id(window.clone())
+        let existing: Option<std.json.Value> = {
+            let found: Option<std.json.Value> = .None
+            for j in 0..ids.len() {
+                if ids[j] == id { found = .Some(windows[j].clone()) }
+            }
+            found
+        }
+        let used = provider_core.support.get_f64(window.clone(), "usedPercent".clone()) ?? 0.0
+        let next = provider_core.support.set_key(
+            window.clone(),
+            "usedPercent".clone(),
+            std.json.Value.from_f64(clamp_percent(used)),
+        )
+        match existing.clone() {
+            .Some(prev_window) => {
+                if provider_core.support.get(next.clone(), "resetsAt".clone()).is_none() {
+                    match provider_core.support.get(prev_window.clone(), "resetsAt".clone()) {
+                        .Some(v) => { next = provider_core.support.set_key(next.clone(), "resetsAt".clone(), v.clone()) },
+                        .None => (),
+                    }
+                }
+                if provider_core.support.get(next.clone(), "windowDurationMins".clone()).is_none() {
+                    match provider_core.support.get(prev_window.clone(), "windowDurationMins".clone()) {
+                        .Some(v) => { next = provider_core.support.set_key(next.clone(), "windowDurationMins".clone(), v.clone()) },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        let differs = match existing.clone() {
+            .None => true,
+            .Some(prev_window) => !usage_window_equals(prev_window.clone(), next.clone()),
+        }
+        if differs {
+            set_update_time(mut tracker, id.clone(), checked_at.clone())
+            let replaced = false
+            for j in 0..ids.len() {
+                if ids[j] == id {
+                    windows[j] = next.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                ids.push(id.clone())
+                windows.push(next.clone())
+            }
+            changed = true
+        }
+    }
+    match previous.clone() {
+        .Some(prev) => {
+            if !changed {
+                return UsageLimitsUpdateResult { limits: previous.clone(), changed: false }
+            }
+            let limits = make_usage_limits(checked_at.clone(), windows.clone())
+            let probe: Option<std.json.Value> = match probe_lookup(tracker.clone(), prev.clone()) {
+                .Some(entry) => entry,
+                .None => .Some(prev.clone()),
+            }
+            set_probe(mut tracker, windows_key(limits.clone()), probe)
+            let result = limits.clone()
+            match provider_core.support.get(prev.clone(), "resetCredits".clone()) {
+                .Some(v) => { result = provider_core.support.set_key(result, "resetCredits".clone(), v) },
+                .None => (),
+            }
+            match provider_core.support.get_bool(prev.clone(), "zeroSpendCap".clone()) {
+                .Some(true) => { result = provider_core.support.set_key(result, "zeroSpendCap".clone(), provider_core.support.bool_val(true)) },
+                _ => (),
+            }
+            match unavailable_of(prev.clone()) {
+                .Some(u) => { result = provider_core.support.set_key(result, "unavailable".clone(), u) },
+                .None => (),
+            }
+            UsageLimitsUpdateResult { limits: .Some(result), changed: true }
+        },
+        .None => {
+            if !changed {
+                return UsageLimitsUpdateResult { limits: .None, changed: false }
+            }
+            let limits = make_usage_limits(checked_at.clone(), windows.clone())
+            set_probe(mut tracker, windows_key(limits.clone()), .None)
+            let unavailable = provider_core.support.obj_with([
+                ("reason", provider_core.support.str_val("probeFailed".clone())),
+            ])
+            let result = provider_core.support.set_key(limits.clone(), "unavailable".clone(), unavailable)
+            UsageLimitsUpdateResult { limits: .Some(result), changed: true }
+        },
+    }
+}
+
+/// Resolves published vs probed limits, keeping last good windows through a failed probe.
+pub fn resolve_usage_limits_after_probe(
+    mut tracker: UsageLimitsTracker,
+    published: Option<std.json.Value>,
+    probed: Option<std.json.Value>,
+    retained_workspace: Option<std.json.Value>,
+    retained_workspace_checked_at: str,
+) -> Option<std.json.Value> {
+    match (probed.clone(), retained_workspace.clone()) {
+        (.Some(probed_limits), .Some(workspace)) => {
+            let workspace_id: Option<str> = match provider_core.support.get(workspace.clone(), "auth".clone()) {
+                .Some(auth) => provider_core.support.get_str(auth, "workspaceId".clone()),
+                .None => Option.None,
+            }
+            match workspace_id {
+                .Some(id) => {
+                    if id.len > 0u64 {
+                        let probe_time = match usage_probe_time(tracker.clone(), workspace.clone(), "workspace".clone()) {
+                            .Some(t) => t,
+                            .None => retained_workspace_checked_at.clone(),
+                        }
+                        set_retained_workspace_time(mut tracker, probed_limits.clone(), probe_time)
+                    }
+                },
+                .None => (),
+            }
+        },
+        _ => (),
+    }
+    let published_limits = match published.clone() {
+        .Some(p) => p,
+        .None => return probed.clone(),
+    };
+    let previous_entry = probe_lookup(tracker.clone(), published_limits.clone())
+    let published_unsupported = match unavailable_reason(published_limits.clone()) {
+        .Some(r) => r == "unsupported",
+        .None => false,
+    };
+    let published_message = unavailable_message(published_limits.clone())
+    let probed_probe_failed = match probed.clone() {
+        .Some(p) => match unavailable_reason(p) {
+            .Some(r) => r == "probeFailed",
+            .None => false,
+        },
+        .None => false,
+    }
+    if published_unsupported && published_message.is_none() && probed_probe_failed {
+        return .Some(published_limits.clone())
+    }
+    if unavailable_of(published_limits.clone()).is_some() {
+        let reason_probe_failed = match unavailable_reason(published_limits.clone()) {
+            .Some(r) => r == "probeFailed",
+            .None => false,
+        }
+        if !reason_probe_failed || previous_entry.is_none() {
+            return probed.clone()
+        }
+    }
+    if probed_probe_failed {
+        return .Some(published_limits.clone())
+    }
+    let outcome: Option<std.json.Value> = match probed.clone() {
+        .None => Option.None,
+        .Some(probed_limits) => {
+            let probed_unavailable = unavailable_of(probed_limits.clone()).is_some()
+            let probed_needs_access = provider_core.support.get_bool(probed_limits.clone(), "needsUsageAccess".clone()) ?? false
+            let published_at = provider_core.support.parse_iso(provider_core.support.get_str(published_limits.clone(), "checkedAt".clone()) ?? "".clone())
+            let probed_at = provider_core.support.parse_iso(provider_core.support.get_str(probed_limits.clone(), "checkedAt".clone()) ?? "".clone())
+            let published_newer = match (published_at, probed_at) {
+                (.Some(a), .Some(b)) => a > b,
+                _ => false,
+            }
+            if !probed_unavailable && !probed_needs_access && published_newer {
+                let previous_probe: Option<Option<std.json.Value>> = previous_entry
+                let can_merge = match previous_probe.clone() {
+                    .None => false,
+                    .Some(prev) => {
+                        match prev.clone() {
+                            .None => true,
+                            .Some(original) => {
+                                let original_unavailable = unavailable_of(original.clone()).is_some()
+                                let original_checked = provider_core.support.get_str(original.clone(), "checkedAt".clone()) ?? "".clone()
+                                let probed_checked = provider_core.support.get_str(probed_limits.clone(), "checkedAt".clone()) ?? "".clone()
+                                original_unavailable || original_checked < probed_checked
+                            },
+                        }
+                    },
+                }
+                if can_merge {
+                    // A tick during a probe only supersedes the windows it updated.
+                    let probed_windows = windows_of(probed_limits.clone())
+                    let published_windows = windows_of(published_limits.clone())
+                    let probed_checked = provider_core.support.get_str(probed_limits.clone(), "checkedAt".clone()) ?? "".clone()
+                    let ids: Vec<str> = []
+                    let merged: Vec<std.json.Value> = []
+                    for i in 0..probed_windows.len() {
+                        ids.push(window_id(probed_windows[i].clone()))
+                        merged.push(probed_windows[i].clone())
+                    }
+                    for i in 0..published_windows.len() {
+                        let id = window_id(published_windows[i].clone())
+                        let tick_time = update_time(tracker.clone(), id.clone()) ?? "".clone()
+                        if tick_time > probed_checked {
+                            let replaced = false
+                            for j in 0..ids.len() {
+                                if ids[j] == id {
+                                    merged[j] = published_windows[i].clone()
+                                    replaced = true
+                                }
+                            }
+                            if !replaced {
+                                ids.push(id.clone())
+                                merged.push(published_windows[i].clone())
+                            }
+                        }
+                    }
+                    let sorted = sort_windows(merged)
+                    let result = provider_core.support.set_key(
+                        probed_limits.clone(),
+                        "checkedAt".clone(),
+                        provider_core.support.str_val(provider_core.support.get_str(published_limits.clone(), "checkedAt".clone()) ?? "".clone()),
+                    )
+                    result = provider_core.support.set_key(result, "windows".clone(), provider_core.support.list_val(sorted.clone()))
+                    set_probe(mut tracker, windows_key(result.clone()), .Some(probed_limits.clone()))
+                    return .Some(result)
+                }
+                let result = provider_core.support.set_key(
+                    probed_limits.clone(),
+                    "checkedAt".clone(),
+                    provider_core.support.str_val(provider_core.support.get_str(published_limits.clone(), "checkedAt".clone()) ?? "".clone()),
+                )
+                result = provider_core.support.set_key(result, "windows".clone(), provider_core.support.list_val(windows_of(published_limits.clone())))
+                return .Some(result)
+            }
+            Option.Some(probed_limits.clone())
+        },
+    }
+    outcome
+}
+
+/// What a provider reports when its limits need the user's usage access first.
+pub fn needs_usage_access_limits(checked_at: str) -> std.json.Value {
+    provider_core.support.set_key(
+        provider_core.support.obj_with([
+            ("checkedAt", provider_core.support.str_val(checked_at.clone())),
+            ("windows", provider_core.support.list_val([])),
+        ]),
+        "needsUsageAccess".clone(),
+        provider_core.support.bool_val(true),
+    )
+}
+
+/// Runs a limits read only once the user allows usage access.
+pub fn with_usage_access(allowed: bool, read_result: Option<std.json.Value>, checked_at: str) -> Option<std.json.Value> {
+    if allowed { read_result } else { .Some(needs_usage_access_limits(checked_at)) }
+}

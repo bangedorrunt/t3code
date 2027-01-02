@@ -1,0 +1,303 @@
+namespace provider_core.provider_continuation_requests
+
+// Port of packages/provider-core/src/server/ProviderContinuationRequests.ts.
+//
+// The Effect layer is an unbounded queue of tracked requests plus per-thread settle tracking
+// (Quiescence.enqueue on offer; release/settle callbacks; `settled(threadId)` awaits the next
+// settle). In Blood the queue and settle epochs are an explicit state machine over a
+// `Shared<Mutex<...>>`, exposed as a service with a `Memory` layer and the `Default` drop layer.
+
+@derive(std.Show)
+pub struct DelegatedCompletion {
+    pub parent_run_id: str,
+    pub generation: i64,
+    pub message_id: str,
+}
+
+@derive(std.Show)
+pub struct ProviderContinuationRequest {
+    pub thread_id: str,
+    pub provider_thread_id: str,
+    pub driver: str,
+    pub detail: Option<str> = Option.None,
+    pub notification: Option<std.json.Value> = Option.None,
+    pub delegated_completion: Option<DelegatedCompletion> = Option.None,
+    /// Optional backoff before dispatching a retried delegated completion wake.
+    pub delay_ms: Option<i64> = Option.None,
+    /// adapter_buffered (default) ingests existing CLI output; message_text delivers wake text.
+    pub delivery: str = "adapter_buffered",
+    pub message_id: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct TrackedProviderContinuationRequest {
+    pub id: u64,
+    pub request: ProviderContinuationRequest,
+    pub release_ticket: u64,
+    pub settle_ticket: u64,
+    pub released: bool = false,
+    pub settled: bool = false,
+}
+
+pub struct OpenThreadEntry {
+    pub thread_id: str,
+    pub count: i64,
+    pub next_seq: u64,
+}
+
+pub struct ProviderContinuationQueueState {
+    pub queue: Vec<u64>,
+    pub tracked: Vec<TrackedProviderContinuationRequest>,
+    pub open: Vec<OpenThreadEntry>,
+    pub last_settled_seq: Vec<(str, u64)>,
+    pub next_seq: u64 = 1u64,
+    pub next_request_id: u64 = 1u64,
+    pub quiescence_pending: i64 = 0i64,
+}
+
+pub fn ProviderContinuationQueueState.new() -> ProviderContinuationQueueState {
+    ProviderContinuationQueueState {
+        queue: [],
+        tracked: [],
+        open: [],
+        last_settled_seq: [],
+        next_seq: 1u64,
+        next_request_id: 1u64,
+        quiescence_pending: 0i64,
+    }
+}
+
+fn open_index(state: ProviderContinuationQueueState, thread_id: str) -> Option<u64> {
+    for i in 0..state.open.len() {
+        if state.open[i].thread_id == thread_id { return .Some(i) }
+    }
+    .None
+}
+
+fn settled_index(state: ProviderContinuationQueueState, thread_id: str) -> Option<u64> {
+    for i in 0..state.last_settled_seq.len() {
+        if state.last_settled_seq[i].0 == thread_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Counts a run that is on its way for the thread; returns the release ticket.
+pub fn track(mut state: ProviderContinuationQueueState, thread_id: str) -> u64 {
+    match open_index(state.clone(), thread_id.clone()) {
+        .Some(i) => {
+            let ticket = state.open[i].next_seq
+            state.open[i].count = state.open[i].count + 1i64
+            ticket
+        },
+        .None => {
+            let ticket = state.next_seq
+            state.next_seq = state.next_seq + 1u64
+            let fresh = state.next_seq
+            state.next_seq = state.next_seq + 1u64
+            state.open.push(OpenThreadEntry { thread_id: thread_id.clone(), count: 1i64, next_seq: fresh })
+            ticket
+        },
+    }
+}
+
+/// Releases a ticket; when the thread's count reaches zero the pending settle resolves.
+pub fn release(mut state: ProviderContinuationQueueState, thread_id: str, ticket: u64) -> bool {
+    match open_index(state.clone(), thread_id.clone()) {
+        .None => false,
+        .Some(i) => {
+            let settled_seq = state.open[i].next_seq
+            state.open[i].count = state.open[i].count - 1i64
+            state.open[i].next_seq = state.next_seq
+            state.next_seq = state.next_seq + 1u64
+            match settled_index(state.clone(), thread_id.clone()) {
+                .Some(si) => state.last_settled_seq[si].1 = settled_seq,
+                .None => state.last_settled_seq.push((thread_id.clone(), settled_seq)),
+            }
+            if state.open[i].count <= 0i64 {
+                let kept: Vec<OpenThreadEntry> = []
+                for j in 0..state.open.len() {
+                    if j != i {
+                        kept.push(OpenThreadEntry {
+                            thread_id: state.open[j].thread_id.clone(),
+                            count: state.open[j].count,
+                            next_seq: state.open[j].next_seq,
+                        })
+                    }
+                }
+                state.open = kept
+            }
+            true
+        },
+    }
+}
+
+/// Ends when the next run on its way for the thread settles; undefined when there is none.
+pub fn settled_token(state: ProviderContinuationQueueState, thread_id: str) -> Option<u64> {
+    match open_index(state, thread_id) {
+        .Some(i) => .Some(state.open[i].next_seq),
+        .None => .None,
+    }
+}
+
+pub fn is_settled(state: ProviderContinuationQueueState, thread_id: str, token: u64) -> bool {
+    match settled_index(state, thread_id) {
+        .Some(i) => state.last_settled_seq[i].1 >= token,
+        .None => false,
+    }
+}
+
+/// Offers a request: enqueues quiescence and tracks the run, returning its tracked id.
+pub fn offer(mut state: ProviderContinuationQueueState, request: ProviderContinuationRequest) -> u64 {
+    state.quiescence_pending = state.quiescence_pending + 1i64
+    let release_ticket = track(mut state, request.thread_id.clone())
+    let settle_ticket = track(mut state, request.thread_id.clone())
+    let id = state.next_request_id
+    state.next_request_id = state.next_request_id + 1u64
+    state.tracked.push(TrackedProviderContinuationRequest {
+        id: id,
+        request: request.clone(),
+        release_ticket: release_ticket,
+        settle_ticket: settle_ticket,
+        released: false,
+        settled: false,
+    })
+    state.queue.push(id)
+    id
+}
+
+fn tracked_index(state: ProviderContinuationQueueState, id: u64) -> Option<u64> {
+    for i in 0..state.tracked.len() {
+        if state.tracked[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes the oldest queued request (FIFO); the tracked entry stays until released and settled.
+pub fn take(mut state: ProviderContinuationQueueState) -> Option<TrackedProviderContinuationRequest> {
+    if state.queue.len() == 0u64 { return .None }
+    let id = state.queue[0]
+    let rest: Vec<u64> = []
+    for i in 1u64..state.queue.len() {
+        rest.push(state.queue[i])
+    }
+    state.queue = rest
+    match tracked_index(state.clone(), id) {
+        .Some(i) => .Some(state.tracked[i].clone()),
+        .None => .None,
+    }
+}
+
+fn mark_tracked(mut state: ProviderContinuationQueueState, id: u64, release_side: bool) -> bool {
+    match tracked_index(state.clone(), id) {
+        .None => false,
+        .Some(i) => {
+            if release_side {
+                if state.tracked[i].released { return false }
+                state.tracked[i].released = true
+                let thread_id = state.tracked[i].request.thread_id.clone()
+                let ticket = state.tracked[i].release_ticket
+                let _ = release(mut state, thread_id, ticket)
+                state.quiescence_pending = state.quiescence_pending - 1i64
+                true
+            } else {
+                if state.tracked[i].settled { return false }
+                state.tracked[i].settled = true
+                let thread_id = state.tracked[i].request.thread_id.clone()
+                let ticket = state.tracked[i].settle_ticket
+                let _ = release(mut state, thread_id, ticket)
+                true
+            }
+        },
+    }
+}
+
+/// Call once the work the request starts is tracked elsewhere.
+pub fn release_tracked(mut state: ProviderContinuationQueueState, id: u64) -> bool {
+    mark_tracked(mut state, id, true)
+}
+
+/// The request's dispatch committed or failed.
+pub fn settle_tracked(mut state: ProviderContinuationQueueState, id: u64) -> bool {
+    mark_tracked(mut state, id, false)
+}
+
+/// Offer interrupted before the queue accepted it: releases quiescence and settles.
+pub fn cancel_offer(mut state: ProviderContinuationQueueState, id: u64) -> bool {
+    let a = release_tracked(mut state, id)
+    let b = settle_tracked(mut state, id)
+    a || b
+}
+
+pub fn quiescence_pending(state: ProviderContinuationQueueState) -> i64 {
+    state.quiescence_pending
+}
+
+pub fn new_memory_state() -> Shared<Mutex<ProviderContinuationQueueState>> {
+    Shared.new_mutex<ProviderContinuationQueueState>(ProviderContinuationQueueState.new())
+}
+
+pub fn release_memory_state(move state: Shared<Mutex<ProviderContinuationQueueState>>) {
+    state.release_mutex()
+}
+
+/// `ProviderContinuationRequests` service: live queue in tests, drop layer by default.
+pub service ProviderContinuationRequests {
+    fn offer(request: ProviderContinuationRequest) -> u64
+    fn take() -> Option<TrackedProviderContinuationRequest>
+    fn track(thread_id: str) -> u64
+    fn release(thread_id: str, ticket: u64) -> bool
+    fn settled(thread_id: str) -> Option<u64>
+    fn is_settled(thread_id: str, token: u64) -> bool
+    fn release_tracked(id: u64) -> bool
+    fn settle_tracked(id: u64) -> bool
+    fn cancel_offer(id: u64) -> bool
+    fn quiescence_pending() -> i64
+}
+
+/// Default drop layer: requests are discarded and `take` returns none.
+pub layer ProviderContinuationRequests.Default: ProviderContinuationRequests {
+    fn offer(request: ProviderContinuationRequest) -> u64 { 0u64 }
+    fn take() -> Option<TrackedProviderContinuationRequest> { .None }
+    fn track(thread_id: str) -> u64 { 0u64 }
+    fn release(thread_id: str, ticket: u64) -> bool { false }
+    fn settled(thread_id: str) -> Option<u64> { .None }
+    fn is_settled(thread_id: str, token: u64) -> bool { true }
+    fn release_tracked(id: u64) -> bool { false }
+    fn settle_tracked(id: u64) -> bool { false }
+    fn cancel_offer(id: u64) -> bool { false }
+    fn quiescence_pending() -> i64 { 0i64 }
+}
+
+/// Live in-memory layer sharing queue state with the worker that drains it.
+pub layer ProviderContinuationRequests.Memory(state: Shared<Mutex<ProviderContinuationQueueState>>): ProviderContinuationRequests {
+    fn offer(request: ProviderContinuationRequest) -> u64 {
+        state.with_mutex { s => offer(mut s, request.clone()) }
+    }
+    fn take() -> Option<TrackedProviderContinuationRequest> {
+        state.with_mutex { s => take(mut s) }
+    }
+    fn track(thread_id: str) -> u64 {
+        state.with_mutex { s => track(mut s, thread_id) }
+    }
+    fn release(thread_id: str, ticket: u64) -> bool {
+        state.with_mutex { s => release(mut s, thread_id, ticket) }
+    }
+    fn settled(thread_id: str) -> Option<u64> {
+        state.with_mutex { s => settled_token(s, thread_id) }
+    }
+    fn is_settled(thread_id: str, token: u64) -> bool {
+        state.with_mutex { s => is_settled(s, thread_id, token) }
+    }
+    fn release_tracked(id: u64) -> bool {
+        state.with_mutex { s => release_tracked(mut s, id) }
+    }
+    fn settle_tracked(id: u64) -> bool {
+        state.with_mutex { s => settle_tracked(mut s, id) }
+    }
+    fn cancel_offer(id: u64) -> bool {
+        state.with_mutex { s => cancel_offer(mut s, id) }
+    }
+    fn quiescence_pending() -> i64 {
+        state.with_mutex { s => quiescence_pending(s) }
+    }
+}

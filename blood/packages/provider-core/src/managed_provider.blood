@@ -1,0 +1,700 @@
+namespace provider_core.managed_provider
+
+// Port of packages/provider-core/src/server/managedProvider.ts as synchronous state transitions.
+// The Effect refs, semaphores, pub-sub, interval loop and enrichment fibers become explicit state
+// and return values; publication is modeled by returning the snapshot to publish (None = no
+// change to publish).
+
+@derive(std.Show)
+pub enum UsageAuthLabel {
+    Unset,
+    Cleared,
+    Label(str),
+}
+
+fn label_equal(a: UsageAuthLabel, b: UsageAuthLabel) -> bool {
+    match (a, b) {
+        (.Unset, .Unset) => true,
+        (.Cleared, .Cleared) => true,
+        (.Label(x), .Label(y)) => x == y,
+        _ => false,
+    }
+}
+
+@derive(std.Show)
+pub struct ManagedProviderState {
+    pub snapshot: std.json.Value,
+    pub enrichment_generation: i64 = 0i64,
+    pub usage_auth_label: UsageAuthLabel = UsageAuthLabel.Unset,
+    pub checked: bool = false,
+    pub published: bool = true,
+    pub recheck_pending: bool = false,
+    pub usage_refresh_queued: bool = false,
+    pub tracker: provider_core.usage_limits.UsageLimitsTracker,
+}
+
+pub fn new_state(initial_snapshot: std.json.Value) -> ManagedProviderState {
+    ManagedProviderState {
+        snapshot: initial_snapshot.clone(),
+        enrichment_generation: 0i64,
+        usage_auth_label: UsageAuthLabel.Unset,
+        checked: false,
+        published: true,
+        recheck_pending: false,
+        usage_refresh_queued: false,
+        tracker: provider_core.usage_limits.UsageLimitsTracker.new(),
+    }
+}
+
+/// `DeferringFailedCheck` default.
+pub fn deferring_failed_check_default() -> bool {
+    false
+}
+
+pub const FAILED_CHECK_RECHECK_DELAY: str = "30 seconds"
+
+// ---------------------------------------------------------------------------
+// Snapshot helpers
+// ---------------------------------------------------------------------------
+
+fn opt_json(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => {
+            if provider_core.support.is_null(x.clone()) { Option.None } else { .Some(x) }
+        },
+        .None => Option.None,
+    }
+}
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => Option.None,
+    }
+}
+
+fn opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => contracts.json_value.as_bool(x),
+        .None => Option.None,
+    }
+}
+
+fn opt_json_equal(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => provider_core.support.json_equal(x, y),
+        _ => false,
+    }
+}
+
+fn opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn differs(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x != y,
+        _ => false,
+    }
+}
+
+fn set_auth_label(auth: std.json.Value, label: Option<str>) -> std.json.Value {
+    match label {
+        .Some(v) => provider_core.support.set_key(auth.clone(), "label".clone(), provider_core.support.str_val(v)),
+        .None => provider_core.support.remove_key(auth.clone(), "label".clone()),
+    }
+}
+
+pub fn with_usage_limits(
+    snapshot: std.json.Value,
+    usage_limits: Option<std.json.Value>,
+    auth: std.json.Value,
+) -> std.json.Value {
+    let snapshot_auth: std.json.Value = provider_core.support.get(snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let snapshot_limits: Option<std.json.Value> = opt_json(snapshot.clone(), "usageLimits".clone())
+    if provider_core.support.json_equal(auth.clone(), snapshot_auth) && opt_json_equal(usage_limits.clone(), snapshot_limits) {
+        return snapshot.clone()
+    }
+    match usage_limits {
+        .Some(limits) => {
+            let out = provider_core.support.set_key(snapshot.clone(), "auth".clone(), auth.clone())
+            provider_core.support.set_key(out, "usageLimits".clone(), limits.clone())
+        },
+        .None => {
+            let out = provider_core.support.remove_key(snapshot.clone(), "usageLimits".clone())
+            provider_core.support.set_key(out, "auth".clone(), auth.clone())
+        },
+    }
+}
+
+/// A probe cannot know the latest version, so keep the last answer for the same installed version.
+pub fn keep_known_latest_version(previous: std.json.Value, probed: std.json.Value) -> std.json.Value {
+    let known: Option<std.json.Value> = opt_json(previous.clone(), "versionAdvisory".clone())
+    let current_version: Option<str> = match opt_str(probed.clone(), "installedVersion".clone()) {
+        .Some(v) => .Some(v),
+        .None => opt_str(probed.clone(), "version".clone()),
+    }
+    let enabled: bool = opt_bool(probed.clone(), "enabled".clone()) ?? false
+    let installed: bool = opt_bool(probed.clone(), "installed".clone()) ?? false
+    let probed_advisory: Option<std.json.Value> = opt_json(probed.clone(), "versionAdvisory".clone())
+    let probed_latest: bool = match probed_advisory {
+        .Some(advisory) => match opt_str(advisory, "latestVersion".clone()) {
+            .Some(v) => v.len > 0u64,
+            .None => false,
+        },
+        .None => false,
+    }
+    let known_has_latest: bool = match known.clone() {
+        .Some(advisory) => match opt_str(advisory.clone(), "latestVersion".clone()) {
+            .Some(v) => v.len > 0u64,
+            .None => false,
+        },
+        .None => false,
+    }
+    let same_current: bool = match known.clone() {
+        .Some(advisory) => opt_str_equal(opt_str(advisory, "currentVersion".clone()), current_version.clone()),
+        .None => false,
+    }
+    if enabled && installed && known_has_latest && !probed_latest && same_current {
+        return provider_core.support.set_key(probed.clone(), "versionAdvisory".clone(), known.clone() ?? std.json.Value.Null)
+    }
+    probed.clone()
+}
+
+fn signed_out_status(value: std.json.Value) -> bool {
+    (opt_str(value, "status".clone()) ?? "".clone()) == "unauthenticated".clone()
+}
+
+/// Drops an unsupported reading that `auth` may have outgrown (e.g. an API key replaced by a subscription).
+pub fn limits_for_sign_in(previous_snapshot: std.json.Value, auth: std.json.Value) -> Option<std.json.Value> {
+    let previous_auth: std.json.Value = provider_core.support.get(previous_snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let usage_limits: Option<std.json.Value> = opt_json(previous_snapshot.clone(), "usageLimits".clone())
+    let limits: std.json.Value = match usage_limits.clone() {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let unavailable: std.json.Value = opt_json(limits.clone(), "unavailable".clone()) ?? std.json.Value.Null
+    let reason: str = opt_str(unavailable, "reason".clone()) ?? "".clone()
+    if reason != "unsupported".clone() { return usage_limits }
+    let previous_endpoint_unknown: bool = opt_bool(previous_auth.clone(), "endpointUnknown".clone()) ?? false
+    let previous_type: Option<str> = opt_str(previous_auth.clone(), "type".clone())
+    let auth_type: Option<str> = opt_str(auth.clone(), "type".clone())
+    let auth_status: str = opt_str(auth.clone(), "status".clone()) ?? "".clone()
+    let auth_endpoint_unknown: bool = opt_bool(auth.clone(), "endpointUnknown".clone()) ?? false
+    let changed: bool = previous_endpoint_unknown
+        || (signed_out_status(previous_auth.clone()) != signed_out_status(auth.clone()))
+        || (previous_type.is_some() && auth_type.is_some() && previous_type.clone().unwrap_or("".clone()) != auth_type.clone().unwrap_or("".clone()))
+        || (auth_status == "authenticated".clone()
+            && !auth_endpoint_unknown
+            && !opt_str_equal(opt_str(previous_auth, "endpoint".clone()), opt_str(auth, "endpoint".clone())))
+    if changed { Option.None } else { usage_limits }
+}
+
+/// Unpacks a usage probe result: either the limits themselves or `{usageLimits, auth?}`.
+pub fn unpack_usage_limits_probe(move result: Option<std.json.Value>) -> (Option<std.json.Value>, Option<std.json.Value>) {
+    let value: std.json.Value = match result {
+        .Some(v) => v,
+        .None => return (Option.None, Option.None),
+    }
+    if provider_core.support.is_null(value.clone()) { return (Option.None, Option.None) }
+    if provider_core.support.is_object(value.clone()) && provider_core.support.has_key(value.clone(), "usageLimits".clone()) {
+        let limits: Option<std.json.Value> = opt_json(value.clone(), "usageLimits".clone())
+        let auth: Option<std.json.Value> = opt_json(value, "auth".clone())
+        return (limits, auth)
+    }
+    (.Some(value), Option.None)
+}
+
+// ---------------------------------------------------------------------------
+// Refresh eligibility
+// ---------------------------------------------------------------------------
+
+pub fn can_refresh_usage(snapshot: std.json.Value, has_check_usage_limits: bool) -> bool {
+    if !(opt_bool(snapshot.clone(), "enabled".clone()) ?? false) { return false }
+    let installed: bool = opt_bool(snapshot.clone(), "installed".clone()) ?? false
+    let auth: std.json.Value = provider_core.support.get(snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let auth_status: str = opt_str(auth, "status".clone()) ?? "".clone()
+    if has_check_usage_limits {
+        return installed && auth_status != "unauthenticated".clone()
+    }
+    let limits: Option<std.json.Value> = opt_json(snapshot, "usageLimits".clone())
+    match limits {
+        .None => false,
+        .Some(v) => {
+            let unavailable: std.json.Value = opt_json(v, "unavailable".clone()) ?? std.json.Value.Null
+            (opt_str(unavailable, "reason".clone()) ?? "".clone()) != "unsupported".clone()
+        },
+    }
+}
+
+/// "none" | "check" | "refresh".
+pub fn interval_usage_read(
+    snapshot: std.json.Value,
+    recover_usage_on_interval: bool,
+    has_check_usage_limits: bool,
+    has_refresh_usage_on_interval: bool,
+) -> str {
+    let installed: bool = opt_bool(snapshot.clone(), "installed".clone()) ?? false
+    let status: str = opt_str(snapshot.clone(), "status".clone()) ?? "".clone()
+    if !installed || status != "ready".clone() { return "none".clone() }
+    let auth: std.json.Value = provider_core.support.get(snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    if (opt_str(auth, "status".clone()) ?? "".clone()) != "authenticated".clone() { return "none".clone() }
+    let limits: Option<std.json.Value> = opt_json(snapshot, "usageLimits".clone())
+    match limits {
+        .Some(v) => {
+            let unavailable: std.json.Value = opt_json(v.clone(), "unavailable".clone()) ?? std.json.Value.Null
+            let reason: str = opt_str(unavailable, "reason".clone()) ?? "".clone()
+            if recover_usage_on_interval && reason == "probeFailed".clone() {
+                return if has_check_usage_limits { "check".clone() } else { "none".clone() }
+            }
+            let windows = provider_core.support.get_list(v, "windows".clone())
+            if windows.len() > 0u64 && has_refresh_usage_on_interval { return "refresh".clone() }
+            "none".clone()
+        },
+        .None => "none".clone(),
+    }
+}
+
+/// `refreshOnInterval` may be disabled, always on, or gated by a snapshot predicate.
+pub fn needs_provider_refresh(mode: str, predicate_answer: bool) -> bool {
+    if mode == "off".clone() { return false }
+    if mode == "custom".clone() { return predicate_answer }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Runtime usage updates
+// ---------------------------------------------------------------------------
+
+/// Applies a runtime usage update onto the published snapshot; returns the snapshot to publish.
+pub fn apply_usage_limits(mut state: ManagedProviderState, update: std.json.Value) -> Option<std.json.Value> {
+    let windows = provider_core.support.get_list(update.clone(), "windows".clone())
+    let complete: bool = (opt_bool(update.clone(), "complete".clone()) ?? false) && windows.len() > 0u64
+    let previous: Option<std.json.Value> = opt_json(state.snapshot.clone(), "usageLimits".clone())
+    let checked_at: str = opt_str(update.clone(), "checkedAt".clone()) ?? "".clone()
+    let needs_usage_access: bool = opt_bool(update.clone(), "needsUsageAccess".clone()) ?? false
+    let usage_limits: Option<std.json.Value> = if needs_usage_access {
+        let previous_needs: bool = match previous.clone() {
+            .Some(prev) => opt_bool(prev, "needsUsageAccess".clone()) ?? false,
+            .None => false,
+        }
+        if previous_needs {
+            previous.clone()
+        } else {
+            .Some(provider_core.support.obj_with([
+                ("checkedAt", provider_core.support.str_val(checked_at.clone())),
+                ("windows", provider_core.support.list_val([])),
+                ("needsUsageAccess", provider_core.support.bool_val(true)),
+            ]))
+        }
+    } else if complete {
+        .Some(provider_core.usage_limits.make_usage_limits(checked_at.clone(), windows.clone()))
+    } else {
+        let result = provider_core.usage_limits.apply_usage_limits_update(mut state.tracker, previous.clone(), update.clone(), checked_at.clone())
+        result.limits
+    }
+    let auth: std.json.Value = provider_core.support.get(state.snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let label: Option<str> = if windows.len() > 0u64 {
+        opt_str(update.clone(), "authLabel".clone())
+    } else {
+        Option.None
+    }
+    let complete_and_labeled: bool = complete && !label_equal(state.usage_auth_label.clone(), UsageAuthLabel.Unset)
+    let relabel: bool = (label.is_some() || complete_and_labeled)
+        && !opt_str_equal(label.clone(), opt_str(auth.clone(), "label".clone()))
+    let previous_limits: Option<std.json.Value> = opt_json(state.snapshot.clone(), "usageLimits".clone())
+    if opt_json_equal(usage_limits.clone(), previous_limits.clone()) && !relabel {
+        return Option.None
+    }
+    let next_auth: std.json.Value = if relabel { set_auth_label(auth.clone(), label.clone()) } else { auth.clone() }
+    let snapshot = with_usage_limits(state.snapshot.clone(), usage_limits.clone(), next_auth)
+    let to_publish: Option<std.json.Value> = if state.published { .Some(snapshot.clone()) } else { Option.None }
+    state.snapshot = snapshot.clone()
+    state.usage_auth_label = match label {
+        .Some(v) => UsageAuthLabel.Label(v),
+        .None => if complete { UsageAuthLabel.Cleared } else { state.usage_auth_label.clone() },
+    }
+    to_publish
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot checks
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct ApplySnapshotResult {
+    pub snapshot: std.json.Value,
+    pub published: Option<std.json.Value>,
+    pub deferred_failure: bool,
+    pub recheck_changed: bool,
+}
+
+@derive(std.Show)
+pub struct ApplySnapshotOptions {
+    pub force_refresh: bool = false,
+    pub defer_failure: bool = false,
+    pub defer_publish: bool = false,
+    pub has_enrich_snapshot: bool = false,
+    pub usage_before_probe: Option<std.json.Value> = Option.None,
+    pub retry_check_soon: Option<bool> = Option.None,
+}
+
+pub fn apply_snapshot(
+    mut state: ManagedProviderState,
+    probed_snapshot: std.json.Value,
+    options: ApplySnapshotOptions,
+) -> ApplySnapshotResult {
+    // One failed periodic check over a ready provider is often transient; recheck before showing it.
+    if options.defer_failure {
+        let status: str = opt_str(probed_snapshot.clone(), "status".clone()) ?? "".clone()
+        let auth: std.json.Value = provider_core.support.get(probed_snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+        let auth_status: str = opt_str(auth, "status".clone()) ?? "".clone()
+        if status == "error".clone() && auth_status != "unauthenticated".clone() {
+            let current_enabled: bool = opt_bool(state.snapshot.clone(), "enabled".clone()) ?? false
+            let current_status: str = opt_str(state.snapshot.clone(), "status".clone()) ?? "".clone()
+            if current_enabled && current_status == "ready".clone() {
+                state.recheck_pending = true
+                return ApplySnapshotResult {
+                    snapshot: state.snapshot.clone(),
+                    published: Option.None,
+                    deferred_failure: true,
+                    recheck_changed: false,
+                }
+            }
+        }
+    }
+    let probed_enabled: bool = opt_bool(probed_snapshot.clone(), "enabled".clone()) ?? false
+    let defer_publish: bool = options.defer_publish && options.has_enrich_snapshot && probed_enabled
+    let next_generation: i64 = if options.has_enrich_snapshot {
+        state.enrichment_generation + 1i64
+    } else {
+        state.enrichment_generation
+    }
+    let previous_auth: std.json.Value = provider_core.support.get(state.snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let probed_auth: std.json.Value = provider_core.support.get(probed_snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let probed_email: Option<str> = match opt_str(probed_auth.clone(), "email".clone()) {
+        .Some(v) => .Some(provider_core.support.js_lowercase(v)),
+        .None => Option.None,
+    }
+    let previous_email: Option<str> = match opt_str(previous_auth.clone(), "email".clone()) {
+        .Some(v) => .Some(provider_core.support.js_lowercase(v)),
+        .None => Option.None,
+    }
+    let switched_account: bool = differs(probed_email.clone(), previous_email.clone())
+        || differs(opt_str(probed_auth.clone(), "workspaceId".clone()), opt_str(previous_auth.clone(), "workspaceId".clone()))
+    let probed_limits: Option<std.json.Value> = opt_json(probed_snapshot.clone(), "usageLimits".clone())
+    let current_limits: Option<std.json.Value> = opt_json(state.snapshot.clone(), "usageLimits".clone())
+    let usage_limits: Option<std.json.Value> = if switched_account {
+        probed_limits.clone()
+    } else if probed_limits.is_none() && !opt_json_equal(current_limits.clone(), options.usage_before_probe.clone()) {
+        current_limits.clone()
+    } else {
+        let retained_workspace: Option<std.json.Value> = match opt_str(probed_auth.clone(), "workspaceId".clone()) {
+            .Some(v) => if v.len > 0u64 { Option.None } else { .Some(state.snapshot.clone()) },
+            .None => .Some(state.snapshot.clone()),
+        }
+        let retained_checked_at: str = match current_limits.clone() {
+            .Some(v) => opt_str(v, "checkedAt".clone()) ?? "".clone(),
+            .None => "".clone(),
+        }
+        let published_limits = limits_for_sign_in(state.snapshot.clone(), probed_auth.clone())
+        provider_core.usage_limits.resolve_usage_limits_after_probe(
+            mut state.tracker,
+            published_limits,
+            probed_limits.clone(),
+            retained_workspace,
+            retained_checked_at,
+        )
+    }
+    let probed_auth_status: str = opt_str(probed_auth.clone(), "status".clone()) ?? "".clone()
+    let probed_auth_type: Option<str> = opt_str(probed_auth.clone(), "type".clone())
+    let previous_auth_type: Option<str> = opt_str(previous_auth.clone(), "type".clone())
+    let workspace_id: Option<str> = if switched_account
+        || usage_limits.is_none()
+        || probed_auth_status != "authenticated".clone()
+        || !opt_str_equal(probed_auth_type, previous_auth_type) {
+        Option.None
+    } else {
+        opt_str(previous_auth.clone(), "workspaceId".clone())
+    }
+    let probed_checked_at: Option<str> = match usage_limits.clone() {
+        .Some(v) => opt_str(v, "checkedAt".clone()),
+        .None => Option.None,
+    }
+    let current_checked_at: Option<str> = match current_limits.clone() {
+        .Some(v) => opt_str(v, "checkedAt".clone()),
+        .None => Option.None,
+    }
+    let usage_auth_label: UsageAuthLabel = if !switched_account && opt_str_equal(probed_checked_at, current_checked_at) {
+        state.usage_auth_label.clone()
+    } else {
+        UsageAuthLabel.Unset
+    }
+    let mut_auth: std.json.Value = probed_auth.clone()
+    match usage_auth_label.clone() {
+        .Label(v) => mut_auth = set_auth_label(mut_auth, .Some(v)),
+        .Cleared => mut_auth = set_auth_label(mut_auth, Option.None),
+        .Unset => (),
+    }
+    match workspace_id.clone() {
+        .Some(id) => {
+            if id.len > 0u64 && opt_str(mut_auth.clone(), "workspaceId".clone()).is_none() {
+                mut_auth = provider_core.support.set_key(mut_auth, "workspaceId".clone(), provider_core.support.str_val(id))
+            }
+        },
+        .None => (),
+    }
+    let usage_snapshot = with_usage_limits(probed_snapshot.clone(), usage_limits.clone(), mut_auth)
+    let next: std.json.Value = if options.has_enrich_snapshot {
+        keep_known_latest_version(state.snapshot.clone(), usage_snapshot)
+    } else {
+        usage_snapshot
+    }
+    state.snapshot = next.clone()
+    state.enrichment_generation = next_generation
+    state.usage_auth_label = usage_auth_label.clone()
+    state.checked = true
+    state.published = !defer_publish
+    let mut_recheck_changed: bool = false
+    match options.retry_check_soon {
+        .Some(retry) => {
+            if state.recheck_pending != retry {
+                mut_recheck_changed = true
+                state.recheck_pending = retry
+            }
+        },
+        .None => (),
+    }
+    ApplySnapshotResult {
+        snapshot: next.clone(),
+        published: if defer_publish { Option.None } else { .Some(next) },
+        deferred_failure: false,
+        recheck_changed: mut_recheck_changed,
+    }
+}
+
+pub fn publish_pending_snapshot(mut state: ManagedProviderState, generation: i64) -> Option<std.json.Value> {
+    if state.enrichment_generation == generation && !state.published {
+        state.published = true
+        return .Some(state.snapshot.clone())
+    }
+    Option.None
+}
+
+pub fn publish_enriched_snapshot(
+    mut state: ManagedProviderState,
+    generation: i64,
+    next_snapshot: std.json.Value,
+) -> Option<std.json.Value> {
+    if state.enrichment_generation != generation { return Option.None }
+    let next_auth: std.json.Value = provider_core.support.get(next_snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    let auth: std.json.Value = match state.usage_auth_label.clone() {
+        .Unset => next_auth.clone(),
+        .Cleared => set_auth_label(next_auth, Option.None),
+        .Label(v) => set_auth_label(next_auth, .Some(v)),
+    }
+    let merged = with_usage_limits(
+        next_snapshot.clone(),
+        opt_json(state.snapshot.clone(), "usageLimits".clone()),
+        auth,
+    )
+    if state.published && provider_core.support.json_equal(state.snapshot.clone(), merged.clone()) {
+        return Option.None
+    }
+    state.snapshot = merged.clone()
+    state.published = true
+    .Some(merged)
+}
+
+// ---------------------------------------------------------------------------
+// Usage probes and refresh claims
+// ---------------------------------------------------------------------------
+
+/// Applies a usage-limits probe result. `before` is the snapshot captured before the probe ran.
+pub fn apply_usage_limits_probe(
+    mut state: ManagedProviderState,
+    before: std.json.Value,
+    move probe_result: Option<std.json.Value>,
+) -> Option<std.json.Value> {
+    if !can_refresh_usage(before.clone(), true) { return Option.None }
+    let (probed, probed_auth) = unpack_usage_limits_probe(probe_result)
+    let probed_limits: std.json.Value = match probed {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let current_auth: std.json.Value = provider_core.support.get(state.snapshot.clone(), "auth".clone()) ?? std.json.Value.Null
+    if !(opt_bool(state.snapshot.clone(), "enabled".clone()) ?? false)
+        || (opt_str(current_auth.clone(), "status".clone()) ?? "".clone()) == "unauthenticated".clone() {
+        return Option.None
+    }
+    let before_auth: std.json.Value = provider_core.support.get(before.clone(), "auth".clone()) ?? std.json.Value.Null
+    let current_email: Option<str> = match opt_str(current_auth.clone(), "email".clone()) {
+        .Some(v) => .Some(provider_core.support.js_lowercase(v)),
+        .None => Option.None,
+    }
+    let before_email: Option<str> = match opt_str(before_auth.clone(), "email".clone()) {
+        .Some(v) => .Some(provider_core.support.js_lowercase(v)),
+        .None => Option.None,
+    }
+    let concurrent_switch: bool = differs(current_email.clone(), before_email.clone())
+        || differs(opt_str(current_auth.clone(), "workspaceId".clone()), opt_str(before_auth.clone(), "workspaceId".clone()))
+    if concurrent_switch { return Option.None }
+    let probed_auth_email: Option<str> = match probed_auth.clone() {
+        .Some(a) => match opt_str(a.clone(), "email".clone()) {
+            .Some(v) => .Some(provider_core.support.js_lowercase(v)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let probed_auth_workspace: Option<str> = match probed_auth.clone() {
+        .Some(a) => opt_str(a, "workspaceId".clone()),
+        .None => Option.None,
+    }
+    let probed_switched: bool = probed_auth.is_some()
+        && (differs(probed_auth_email.clone(), current_email.clone())
+            || differs(probed_auth_workspace.clone(), opt_str(current_auth.clone(), "workspaceId".clone())))
+    let usage_limits: Option<std.json.Value> = if probed_switched {
+        .Some(probed_limits.clone())
+    } else {
+        let retained_workspace: Option<std.json.Value> = match probed_auth_workspace.clone() {
+            .Some(v) => if v.len > 0u64 { Option.None } else { .Some(state.snapshot.clone()) },
+            .None => .Some(state.snapshot.clone()),
+        }
+        let current_limits: Option<std.json.Value> = opt_json(state.snapshot.clone(), "usageLimits".clone())
+        let retained_checked_at: str = match current_limits.clone() {
+            .Some(v) => opt_str(v, "checkedAt".clone()) ?? "".clone(),
+            .None => "".clone(),
+        }
+        let published_limits = limits_for_sign_in(state.snapshot.clone(), current_auth.clone())
+        provider_core.usage_limits.resolve_usage_limits_after_probe(
+            mut state.tracker,
+            published_limits,
+            .Some(probed_limits.clone()),
+            retained_workspace,
+            retained_checked_at,
+        )
+    }
+    let base_auth: std.json.Value = current_auth.clone()
+    let mut_next_auth: std.json.Value = base_auth.clone()
+    if probed_switched {
+        match probed_auth.clone() {
+            .Some(probed_auth_value) => {
+                let rest = provider_core.support.remove_key(base_auth.clone(), "email".clone())
+                let rest = provider_core.support.remove_key(rest, "workspaceId".clone())
+                let rest = provider_core.support.remove_key(rest, "label".clone())
+                let mut_rest = rest.clone()
+                match opt_str(probed_auth_value.clone(), "email".clone()) {
+                    .Some(v) => if v.len > 0u64 { mut_rest = provider_core.support.set_key(mut_rest, "email".clone(), provider_core.support.str_val(v)) },
+                    .None => (),
+                }
+                match opt_str(probed_auth_value.clone(), "workspaceId".clone()) {
+                    .Some(v) => if v.len > 0u64 { mut_rest = provider_core.support.set_key(mut_rest, "workspaceId".clone(), provider_core.support.str_val(v)) },
+                    .None => (),
+                }
+                match opt_str(probed_auth_value, "label".clone()) {
+                    .Some(v) => if v.len > 0u64 { mut_rest = provider_core.support.set_key(mut_rest, "label".clone(), provider_core.support.str_val(v)) },
+                    .None => (),
+                }
+                mut_next_auth = mut_rest
+            },
+            .None => (),
+        }
+    } else {
+        match probed_auth.clone() {
+            .Some(probed_auth_value) => {
+                let base_email: Option<str> = opt_str(base_auth.clone(), "email".clone())
+                let base_workspace: Option<str> = opt_str(base_auth.clone(), "workspaceId".clone())
+                let base_label: Option<str> = opt_str(base_auth.clone(), "label".clone())
+                let email: Option<str> = match base_email.clone() {
+                    .Some(v) => .Some(v),
+                    .None => opt_str(probed_auth_value.clone(), "email".clone()),
+                }
+                let workspace: Option<str> = match base_workspace.clone() {
+                    .Some(v) => .Some(v),
+                    .None => opt_str(probed_auth_value.clone(), "workspaceId".clone()),
+                }
+                let label: Option<str> = match opt_str(probed_auth_value.clone(), "label".clone()) {
+                    .Some(v) => .Some(v),
+                    .None => base_label.clone(),
+                }
+                if !opt_str_equal(email.clone(), base_email.clone())
+                    || !opt_str_equal(workspace.clone(), base_workspace.clone())
+                    || !opt_str_equal(label.clone(), base_label.clone()) {
+                    let mut_auth = base_auth.clone()
+                    match email {
+                        .Some(v) => if v.len > 0u64 { mut_auth = provider_core.support.set_key(mut_auth, "email".clone(), provider_core.support.str_val(v)) },
+                        .None => (),
+                    }
+                    match workspace {
+                        .Some(v) => if v.len > 0u64 { mut_auth = provider_core.support.set_key(mut_auth, "workspaceId".clone(), provider_core.support.str_val(v)) },
+                        .None => (),
+                    }
+                    match label {
+                        .Some(v) => if v.len > 0u64 { mut_auth = provider_core.support.set_key(mut_auth, "label".clone(), provider_core.support.str_val(v)) },
+                        .None => (),
+                    }
+                    mut_next_auth = mut_auth
+                }
+            },
+            .None => (),
+        }
+    }
+    let usage_limits_value: std.json.Value = match usage_limits.clone() {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let snapshot: std.json.Value = if usage_limits.is_some() {
+        with_usage_limits(state.snapshot.clone(), usage_limits.clone(), mut_next_auth.clone())
+    } else {
+        state.snapshot.clone()
+    }
+    let usage_auth_label: UsageAuthLabel = if probed_switched {
+        UsageAuthLabel.Unset
+    } else {
+        match probed_auth.clone() {
+            .Some(a) => match opt_str(a, "label".clone()) {
+                .Some(v) => UsageAuthLabel.Label(v),
+                .None => state.usage_auth_label.clone(),
+            },
+            .None => state.usage_auth_label.clone(),
+        }
+    }
+    let same_probe_time: bool = opt_str_equal(
+        provider_core.usage_limits.usage_probe_time(state.tracker.clone(), state.snapshot.clone(), "usage".clone()),
+        provider_core.usage_limits.usage_probe_time(state.tracker.clone(), snapshot.clone(), "usage".clone()),
+    )
+    if provider_core.support.json_equal(state.snapshot.clone(), snapshot.clone())
+        && label_equal(usage_auth_label.clone(), state.usage_auth_label.clone())
+        && same_probe_time {
+        return Option.None
+    }
+    let enrichment_generation: i64 = state.enrichment_generation + (if probed_switched { 1i64 } else { 0i64 })
+    let published: bool = state.published || probed_switched
+    state.snapshot = snapshot.clone()
+    state.usage_auth_label = usage_auth_label
+    state.enrichment_generation = enrichment_generation
+    state.published = published
+    if published { .Some(snapshot) } else { Option.None }
+}
+
+/// Claims the single queued usage refresh. Returns "skipped" when the provider cannot refresh,
+/// "queued" when a refresh is already pending, or "claimed" when the caller owns the refresh.
+pub fn claim_usage_refresh(mut state: ManagedProviderState, can_refresh: bool) -> str {
+    if !can_refresh { return "skipped".clone() }
+    if state.usage_refresh_queued { return "queued".clone() }
+    state.usage_refresh_queued = true
+    "claimed".clone()
+}
+
+pub fn release_usage_refresh(mut state: ManagedProviderState) {
+    state.usage_refresh_queued = false
+}
+
+pub fn is_awaiting_first_check(state: ManagedProviderState) -> bool {
+    !state.checked
+}

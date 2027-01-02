@@ -25,12 +25,12 @@ blood/
     client-runtime/            Client runtime core (C0 slice 3): state, query cache, selectors, subscription multiplexer, outbox/command queue, RPC client bridge, connection supervisor
       package.blood            Package { name: "client_runtime", deps: contracts, http, tls; test_deps: ws }
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
-    provider-core/             @t3tools/provider-core (Phase 3 provider-core slice 1)
+    provider-core/             @t3tools/provider-core (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
-      src/                     provider adapter types, failure normalization, ID derivation, model catalog, maintenance resolver, latest-version cache, replay/prompt helpers + *_tests.blood
-    provider-testing/          @t3tools/provider-testing pure helpers (Phase 3 provider-core slice 1)
-      package.blood            Package { name: "provider_testing", caps: [], deps: contracts, shared, provider_core, regex }
-      src/                     replay gate/transcript/workspace, fake CLI plan, TestProviderHost helpers + *_tests.blood
+      src/                     slice 1 provider framework/pure surface + slice 2 Effect-service state machines, handoff/subagent/text-generation/usage logic, MCP sessions, snapshot/auth/maintenance + *_tests.blood
+    provider-testing/          @t3tools/provider-testing helpers (Phase 3 provider-core slices 1–2)
+      package.blood            Package { name: "provider_testing", caps: [], test_caps: [.Env, .Fs, .Process], deps: contracts, shared, provider_core, regex }
+      src/                     replay gate/transcript/workspace + git checkpoint fixtures, fake CLI plan, TestProviderHost config helpers, adapter harness/contract helpers + *_tests.blood
     shared/                    @t3tools/shared pure subset (Phase 1 shared slice 1)
       package.blood            Package { name: "shared", deps: contracts, md, html, regex }
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
@@ -1003,6 +1003,113 @@ present in the oracle snapshot or the Blood port.
   unavailable, so redaction loops over `captures_at` spans and rebuilds text manually.
 - `std.text.from_utf8` raises `std.Malformed` in 0.0.28 rather than returning a `Result`; wrap it
   in `try { ...? } catch { std.Malformed { .. } => ... }`.
+
+## Provider-core slice 2 (`packages/provider-core`, `packages/provider-testing`)
+
+Phase 3 slice 2 ports the Effect-service orchestration layer of `packages/provider-core` as
+synchronous Blood state machines + service traits + JSON contract payloads (following the
+TCOD-20/TCOD-22 pattern), plus the remaining pure logic and the provider-testing harness pieces
+needed by unit tests. Both packages stay pure (`caps: []`; provider-testing tests get
+`.Env, .Fs, .Process` for real git fixtures). Telemetry was not ported (no event projection, OTLP
+export, relay tracing, crash reporting or install-identity hashing appears in this slice).
+
+### Source map (`packages/provider-core`, slice 2 additions: 24 modules + 11 test files)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `server/ProviderHost.ts` | `provider_host.blood` | `ProviderHost` service (paths, settings snapshot, background work, readiness, attachment resolution, credential binding/get/set/remove, compatibility advisory) + in-memory `ProviderHost.Memory` layer over `Shared<Mutex<ProviderHostState>>`. |
+| `server/driver.ts` | `driver.blood` | Provider driver descriptor/kind helpers and capability/settings shaping. |
+| `server/adapterDriver.ts` | `adapter_driver.blood` | `ProviderAdapterDriver` trait/descriptor and adapter factory error mapping. |
+| `server/randomUuid.ts` | `random_uuid.blood` | UUID v4 formatting/validation helpers; randomness is passed in explicitly (`random_uuid_v4` needs `std.sys.Random`). |
+| `server/ProviderEventLoggers.ts` | `provider_event_loggers.blood` | Event-logger state (capture/buffer/drain) over `Shared<Mutex<...>>`. |
+| `server/ProviderContinuationRequests.ts` | `provider_continuation_requests.blood` | Continuation request queue state (enqueue/take/cancel/clear) over `Shared<Mutex<...>>`. |
+| `server/maintenance.ts` | `maintenance.blood` | Maintenance service state (checks, advisories, caching) as synchronous transitions. |
+| `server/auth.ts` | `auth.blood` | Auth credential store/view helpers and provider-auth status shaping. |
+| `server/snapshot.ts` | `snapshot.blood` | Provider snapshot builder state and snapshot merging/selection helpers. |
+| `server/snapshotProbe.ts` | `snapshot_probe.blood` | Pure helpers: probe timeouts/constants, `compactSlashCommand`, command-not-found detection (Windows patterns), `CommandResult`, `ProviderCommandNotFoundError`/`ProviderProbeOutputLimitError`, `probeFailure` classification, `nonEmptyTrimmed`, `providerProbeEnvironment` (`MISE_OFFLINE=1`), `parseGenericCliVersion`, `parseCliVersionResult(_with)`, `normalizeCustomModelSlug`, `readCustomModelEntries`, `providerModelsFromSettings`, option descriptors, `buildServerProvider` (uses maintenance advisory). Process spawn/collect stays in TS. |
+| `server/managedProvider.ts` | `managed_provider.blood` | Usage-auth label, `ManagedProviderState`, usage-limit application/probes, snapshot publish/enrichment transitions, usage refresh claim/release, first-check deferral. Effect interval loops/subscriptions/semaphores/enrichment fibers stay in TS. |
+| `server/providerAuthFlow.ts` | `provider_auth_flow.blood` | `ActiveAuthFlow`/`AuthFlowState` state machine: start, method select, interaction, verification, respond/complete/cancel, logout, adopt credentials, remove method, invalidation, session admission, credential-change check, view subscription. Fibers/scopes/streams are explicit state; callbacks are not interrupted. |
+| `server/lazyAdapter.ts` | `lazy_adapter.blood` | `LazyAdapterState`/`LazyTextGenerationState` transitions: preload, module load, capabilities source, own-turn check, steers, open session, capability/text-generation resolution, `ProviderModuleLoadError`. |
+| `server/McpProviderSessions.ts` | `mcp_provider_sessions.blood` | Session config store, HTML render page matching (path/title/height, inline hash, bounded tail), tool-result exact/ambiguous/limit matching with epoch/session guards, approval requests (record/find/forget/answer-once/take-per-thread/session replacement clears), startup-failure rows (project/settings/agent scopes, moved-row pruning, shown-by selection, sign-in thread clearing, load identity via explicit `end_load`). `randomUuidV4` approval ids modeled deterministically as `approval-N`; `clearStartupFailures(matches)` modeled as `clear_startup_failures_for_sign_in`; `stillLoads(settings)` check skipped. |
+| `server/instanceEnvironment.ts` | `instance_environment.blood` | AppImage env strip and vendor CLI PATH merge helpers. |
+| `server/handoffBudget.ts` | `handoff_budget.blood` | Latest native context usage, compaction since usage, context usage for handoff, attachment token allowance, token estimate, byte cap, window/budget, command output limiting, historical message rendering, history response items/cost/selection, handoff coverage. Local `with_message_sender_note` (contracts orchestration_v2_pure lacks it); attached-context callback modeled as explicit list. |
+| `server/subagentProjection.ts` | `subagent_projection.blood` | Subagent title detail/thread title, child thread/conversation artifacts, executed-model note, stop notice/result/progress projection, completion hold, orphaned native subagent/root-turn ending with explicit event ids. |
+| `server/textGenerationPolicy.ts` | `text_generation_policy.blood` | Text-generation policy constants/selection helpers. |
+| `server/textGenerationUtils.ts` | `text_generation_utils.blood` | `TextGenerationError` + message, `limitSection` (surrogate-safe truncation), `sanitizeCommitSubject`, `sanitizePrTitle`, `sanitizeThreadTitle` (JSON title unwrap, quote pair, whitespace collapse, grapheme truncation), `normalizeCliError`. `toJsonSchemaObject` stays TS (Effect Schema). |
+| `server/textGenerationPrompts.ts` | `text_generation_prompts.blood` | Commit/PR/review-guide/branch/thread-title prompt builders + schema descriptor functions over JSON inputs. |
+| `server/textGenerationOperations.ts` | `text_generation_operations.blood` | `ProviderTextGeneration`/`TextGenerationRunner` traits, `WithoutInvestigation`/`RunnerTextGeneration`, reply/schema decoding for transcription/commit/PR/branch/thread-title/review-guide, generated thread title, investigation unsupported, timeout error, constants. The TS `textGeneration.ts` service interface is folded into `ProviderTextGeneration`. |
+| `server/threadTitleContext.ts` | `thread_title_context.blood` | Title message truncation marker (21 UTF-16 units), citation parsing (manual scan; PCRE quantifier limit), context assembly. |
+| `server/usage.ts` | `usage.blood` | Usage bucket/aggregate helpers. |
+| `server/usageLimits.ts` | `usage_limits.blood` | `UsageLimitsTracker` state: limit windows/percentages, usage-limit probes and reset handling. |
+
+Test coverage: 31 `*_tests.blood` files, **190 tests** in `packages/provider-core` (75 from
+slice 1 + 115 new in slice 2), covering `slice2_foundation_tests` (ProviderHost memory layer,
+event loggers, continuation queue, driver/adapterDriver/auth/snapshot/usage), `lazy_adapter_tests`,
+`managed_provider_tests`, `provider_auth_flow_tests`, `mcp_provider_sessions_tests` (ported
+`McpProviderSessions.test.ts`: tool-result exact/ambiguous/limit/stale-session/epoch, approval
+requests, HTML render match, startup-failure project/shared/sign-in/load rows),
+`snapshot_probe_tests`, `handoff_budget_tests`, `subagent_projection_tests`,
+`text_generation_tests` (ported `textGenerationUtils`/`Prompts`/`Operations` pure tests),
+`thread_title_context_tests`, `usage_limits_tests`.
+
+### Source map (`packages/provider-testing`, slice 2 additions: 3 modules + 1 test file)
+
+| TS module | Blood module | Notes |
+| --- | --- | --- |
+| `TestProviderHost.ts` | `test_provider_host.blood` | Adds `memory_config(options, base_dir, default_cwd)` (the `TestProviderHost.layer` configuration over `ProviderHost.Memory`), `set_settings` (`TestProviderHostSettings.set`) and `seed_credential`. |
+| `replayWorkspace.ts` | `replay_workspace.blood` | Adds `ReplayFixtureGitCommandError`, `fixture_git_env` (strips inherited `GIT_DIR`/`GIT_INDEX_FILE`/etc., applies overrides), `make_checkpoint_workspace` (temp dir, git init/config/add/commit with `-c maintenance.auto=false -c gc.auto=0`, README + extra files), `remove_checkpoint_workspace`. Uses `std.sys.Fs`/`Env`/`Process`; `Command.env` replaces the child env so the full env is rebuilt from `Env.vars()`. |
+| `adapterHarness.ts` | `adapter_harness.blood` | Pure helpers: `runtime_policy`/`default_runtime_policy`, `turn_message`, `app_thread`, `summarize_adapter_events` (all event kinds), `assistant_text` (latest message per id, turn filter, turn-item fallback), `canonical_invariant_violations` (driver mismatch, duplicate terminal, failed/null-failure mismatch, pending runtime request retained/responded checks), error structs + messages. Effect fiber/deferred `open`/turn handles stay in TS. |
+| `adapterContract.ts` | `adapter_contract.blood` | Pure contract assertions over observed JSON: `unsupported_reason`/`is_unsupported`, default prompts/response, `check_capabilities`, `check_basic_turn`, `check_multi_turn`, `check_interrupted`, `check_runtime_request`, `check_turn_failure`, `check_usage_limit_failure`, `check_transport_crash`, `check_hung_open`, `check_steer`, `check_fork`, `check_rollback`, `scenario_names`. Effect suite driver execution stays in TS. |
+
+Test coverage: 4 `*_tests.blood` files, **26 tests** in `packages/provider-testing` (11 from slice
+1 + 15 new in `slice2_provider_testing_tests.blood`), including real git fixture tests for
+`make_checkpoint_workspace` and the decoy-repository guard (inherited `GIT_DIR`/`GIT_INDEX_FILE`
+left untouched).
+
+### Provider-core slice 2 agnogad gate (telemetry stripped)
+
+A standalone `provider_core` agnogad unit was recorded against the TS oracle snapshot of
+`sanitizePrTitle` from `textGenerationUtils.ts` (scratch copy at
+`~/.capy/work/tcod26/agnogad_provider_core`, handoff at
+`~/.capy/artifacts/captain-t3code/handoffs/TCOD-26/agnogad_provider_core`, kept outside `parity/`).
+`blood-anything gate provider_core` on Blood 0.0.28 reports **PASS**: 28/28 replay cases matched
+(12 manual + 16 generated edge cases), 16/16 held-out differential inputs matched, recording
+verified, `blood check`, `blood build` and `blood test` passed; `drift` 28/28 unchanged and
+`canary` 28/28 accepted / 28/28 altered outputs and exits rejected.
+
+### Remaining provider-core work (not in slice 2)
+
+- Effect runtime/harness execution: `adapterHarness.open`/turn handles/waiters, `adapterContract.suite`
+  driver runner, `TestProviderHost.layer` as an Effect `Layer` (mapped to `ProviderHost.Memory` +
+  `memory_config`/`set_settings`), `writeFakeCli` filesystem writer, `snapshotProbe.spawnAndCollect`
+  process probing, `managedProvider` intervals/subscriptions/semaphores/enrichment fibers,
+  `providerAuthFlow` fiber interruption, `McpProviderSessions.clearStartupFailures(matches)`
+  arbitrary predicate and `stillLoads(settings)`.
+- Provider adapters (ACP/Claude/Codex/OpenCode) and their replay fixtures.
+- `ProviderHost` settings stream (`changes`/`subscribe`) and `withSnapshot(use)` callback are
+  flattened to `settings_snapshot()` because Blood closures are second-class.
+
+### Provider-core slice 2 gotchas found while porting
+
+- Blood `std.sys.Command.env = .Some(list)` replaces the child environment entirely; build the
+  list from `std.sys.Env.vars()` and strip inherited git repository selectors explicitly. Bare
+  `KEY` entries (without `=`) fail spawn; use `fixture_git_env` to rebuild `KEY=VALUE` pairs.
+- `std.sys.Process.run_status` needs `std.sys.Process`; tests provide `std.sys.SystemProcess`,
+  `std.sys.SystemFs` and `std.sys.Env.Fixed(std.sys.EnvMap.from(pairs)?)` with
+  `test_caps: [.Env, .Fs, .Process]`. `std.sys.Env.Fixed` takes `move map` inside `provide`.
+- `str` has no `+`; `let` is mutable (`let mut` is old syntax); `Vec.push` takes `move`, so push
+  owned values or `.clone()` read parameters; `mut` function parameters mutate caller locals in
+  place and call sites write `mut variable` (never expressions/clones).
+- Struct field defaults must be closed values (no `.clone()`); empty Vec defaults use `[]`.
+  Generic helpers over non-copyable types need `std.Clone` bounds; prefer concrete helpers.
+- `Shared<Mutex<T>>` state with `with_mutex { s => ... }` works for in-memory layers, but
+  functions returning rows should clone state slices before iterating to avoid live-view conflicts.
+- `std.Option.unwrap_or` takes its fallback by `move`; pass `.clone()` when reusing a parameter.
+- Match bindings over `Option`/cloned JSON values are views; `.clone()` before storing them in a
+  struct/JSON value.
+- `std.text.from_utf8` raises `std.Malformed`; tests use `?` inside test bodies.
+- `McpProviderSessions` startup-failure `load` object identity is modeled with explicit `load_id:
+  Option<u64>` plus `end_load(state, id)` rather than a shared mutable object.
 
 ## Telemetry stripped
 

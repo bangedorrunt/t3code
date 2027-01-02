@@ -1,0 +1,469 @@
+namespace provider_core.text_generation_operations
+
+// Port of packages/provider-core/src/server/textGenerationOperations.ts and the
+// `ProviderTextGeneration` seam from textGeneration.ts. The Effect runner is modeled as a
+// synchronous `TextGenerationRunner` trait returning `Result`; timeout wrapping is represented
+// by `timeout_error` because a synchronous runner cannot be preempted.
+
+pub const INVESTIGATION_TIMEOUT_MS: i64 = 15i64 * 60_000i64
+
+pub const TRANSCRIPTION_JSON_REPLY_INSTRUCTION: str = "Return only a JSON object with a single \"transcription\" string containing the cleaned transcript. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary."
+
+@derive(std.Show)
+pub struct InvestigateRequest {
+    pub timeout_ms: i64,
+    pub project_cwd: str,
+}
+
+@derive(std.Show)
+pub struct TextGenerationRequest {
+    pub operation: str,
+    pub cwd: str,
+    pub prompt: str,
+    pub output_schema: str,
+    pub model_selection: std.json.Value,
+    pub attachments: Vec<std.json.Value> = [],
+    pub response_timeout: Option<str> = Option.None,
+    pub investigate: Option<InvestigateRequest> = Option.None,
+}
+
+pub fn investigation_unsupported(operation: str, provider: str) -> provider_core.text_generation_utils.TextGenerationError {
+    provider_core.text_generation_utils.text_generation_error(
+        operation.clone(),
+        "${provider} cannot investigate a checkout read-only. Choose another review guide model, or source control writer model when none is set.".clone(),
+    )
+}
+
+pub fn timeout_error(operation: str, duration: str) -> provider_core.text_generation_utils.TextGenerationError {
+    provider_core.text_generation_utils.text_generation_error(operation.clone(), "Timed out after ${duration}.".clone())
+}
+
+/// A runner that cannot guarantee read-only investigation fails when asked to investigate.
+pub trait TextGenerationRunner {
+    fn run(this: Self, request: TextGenerationRequest) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+}
+
+@derive(std.Show)
+pub struct WithoutInvestigation<R> {
+    pub provider: str,
+    pub inner: R,
+}
+
+impl<R: TextGenerationRunner> TextGenerationRunner for WithoutInvestigation<R> {
+    fn run(this: Self, request: TextGenerationRequest) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        match request.investigate.clone() {
+            .Some(_) => .Err(investigation_unsupported(request.operation.clone(), this.provider.clone())),
+            .None => this.inner.run(request),
+        }
+    }
+}
+
+pub fn without_investigation<R: TextGenerationRunner>(provider: str, move inner: R) -> WithoutInvestigation<R> {
+    WithoutInvestigation { provider: provider.clone(), inner: move inner }
+}
+
+/// The Effect-service seam: each method takes the TS input object as JSON and returns the result
+/// object as JSON.
+pub trait ProviderTextGeneration {
+    fn generate_transcription_post_processing(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+
+    fn generate_commit_message(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+
+    fn generate_pr_content(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+
+    fn generate_branch_name(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+
+    fn generate_thread_title(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+
+    fn generate_review_guide(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError>
+}
+
+fn decode_json(text: str) -> Result<std.json.Value, str> {
+    let parsed: std.json.Value = try { std.json.decode<std.json.Value>(text.clone())? } catch { _ => return .Err("invalid JSON".clone()) }
+    .Ok(parsed)
+}
+
+fn require_str(obj: std.json.Value, key: str) -> Result<str, str> {
+    match provider_core.support.get_str(obj, key.clone()) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing or invalid \"${key}\"".clone()),
+    }
+}
+
+fn require_int(obj: std.json.Value, key: str) -> Result<i64, str> {
+    match provider_core.support.get_i64(obj, key.clone()) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing or invalid \"${key}\"".clone()),
+    }
+}
+
+fn require_bool(obj: std.json.Value, key: str) -> Result<bool, str> {
+    match provider_core.support.get_bool(obj, key.clone()) {
+        .Some(v) => .Ok(v),
+        .None => .Err("missing or invalid \"${key}\"".clone()),
+    }
+}
+
+fn decode_transcription(value: std.json.Value) -> Result<std.json.Value, str> {
+    match require_str(value, "transcription".clone()) {
+        .Ok(transcription) => .Ok(provider_core.support.obj_with([
+            ("transcription", provider_core.support.str_val(transcription)),
+        ])),
+        .Err(e) => .Err(e),
+    }
+}
+
+fn decode_commit_message(value: std.json.Value, with_branch: bool) -> Result<std.json.Value, str> {
+    let subject = require_str(value.clone(), "subject".clone())?
+    let body = require_str(value.clone(), "body".clone())?
+    if with_branch {
+        let branch = require_str(value, "branch".clone())?
+        return .Ok(provider_core.support.obj_with([
+            ("subject", provider_core.support.str_val(subject)),
+            ("body", provider_core.support.str_val(body)),
+            ("branch", provider_core.support.str_val(branch)),
+        ]))
+    }
+    .Ok(provider_core.support.obj_with([
+        ("subject", provider_core.support.str_val(subject)),
+        ("body", provider_core.support.str_val(body)),
+    ]))
+}
+
+fn decode_pr_content(value: std.json.Value) -> Result<std.json.Value, str> {
+    let title = require_str(value.clone(), "title".clone())?
+    let body = require_str(value, "body".clone())?
+    .Ok(provider_core.support.obj_with([
+        ("title", provider_core.support.str_val(title)),
+        ("body", provider_core.support.str_val(body)),
+    ]))
+}
+
+fn decode_branch_name(value: std.json.Value) -> Result<std.json.Value, str> {
+    let branch = require_str(value, "branch".clone())?
+    .Ok(provider_core.support.obj_with([("branch", provider_core.support.str_val(branch))]))
+}
+
+fn decode_optional_bool(value: std.json.Value, key: str, default_value: bool) -> Result<bool, str> {
+    match provider_core.support.get(value, key.clone()) {
+        .None => .Ok(default_value),
+        .Some(field) => {
+            if provider_core.support.is_null(field.clone()) { return .Ok(default_value) }
+            match contracts.json_value.as_bool(field) {
+                .Some(v) => .Ok(v),
+                .None => .Err("missing or invalid \"${key}\"".clone()),
+            }
+        },
+    }
+}
+
+fn decode_thread_title(value: std.json.Value, regenerate: bool) -> Result<std.json.Value, str> {
+    let title = require_str(value.clone(), "title".clone())?
+    let needs_refinement = decode_optional_bool(value.clone(), "needsRefinement".clone(), false)?
+    let out = provider_core.support.obj_with([
+        ("title", provider_core.support.str_val(title)),
+        ("needsRefinement", provider_core.support.bool_val(needs_refinement)),
+    ])
+    if !regenerate { return .Ok(out) }
+    let declined = decode_optional_bool(value, "declined".clone(), false)?
+    .Ok(provider_core.support.set_key(out, "declined".clone(), provider_core.support.bool_val(declined)))
+}
+
+fn decode_review_guide(value: std.json.Value) -> Result<std.json.Value, str> {
+    let stops: std.json.Value = match provider_core.support.get(value.clone(), "stops".clone()) {
+        .Some(v) => v,
+        .None => return .Err("missing \"stops\"".clone()),
+    }
+    let stop_list = provider_core.support.as_list(stops)
+    for s in 0..stop_list.len() {
+        let stop = stop_list[s].clone()
+        if !provider_core.support.is_object(stop.clone()) { return .Err("invalid stop".clone()) }
+        require_str(stop.clone(), "title".clone())?;
+        require_str(stop.clone(), "summary".clone())?;
+        match provider_core.support.get(stop.clone(), "attention".clone()) {
+            .None => return .Err("missing \"attention\"".clone()),
+            .Some(attention) => {
+                if !provider_core.support.is_null(attention.clone()) {
+                    let kind = require_str(attention.clone(), "kind".clone())?
+                    if !provider_core.support.contains_str([
+                        "tradeoff".clone(), "contract".clone(), "product".clone(), "risk".clone(), "accessibility".clone(),
+                    ], kind) { return .Err("invalid attention kind".clone()) }
+                    require_str(attention, "note".clone())?;
+                }
+            },
+        }
+        let excerpts = provider_core.support.get_list(stop.clone(), "excerpts".clone())
+        for e in 0..excerpts.len() {
+            let excerpt = excerpts[e].clone()
+            require_str(excerpt.clone(), "path".clone())?;
+            let side = require_str(excerpt.clone(), "side".clone())?
+            if side != "new".clone() && side != "old".clone() { return .Err("invalid excerpt side".clone()) }
+            require_int(excerpt.clone(), "start".clone())?;
+            require_int(excerpt.clone(), "end".clone())?;
+            require_str(excerpt, "caption".clone())?;
+        }
+        let files = provider_core.support.get_list(stop.clone(), "files".clone())
+        for f in 0..files.len() {
+            require_str(files[f].clone(), "path".clone())?;
+            require_str(files[f].clone(), "note".clone())?;
+        }
+        let notes = provider_core.support.get_list(stop.clone(), "notes".clone())
+        for n in 0..notes.len() {
+            require_str(notes[n].clone(), "path".clone())?;
+            require_int(notes[n].clone(), "line".clone())?;
+            require_str(notes[n].clone(), "title".clone())?;
+            require_str(notes[n].clone(), "body".clone())?;
+        }
+        let questions = provider_core.support.get_list(stop.clone(), "questions".clone())
+        for q in 0..questions.len() {
+            match provider_core.support.as_str(questions[q].clone()) {
+                .Some(_) => (),
+                .None => return .Err("invalid question".clone()),
+            }
+        }
+    }
+    .Ok(value.clone())
+}
+
+/// Decodes a runner's reply for the given output schema descriptor. Extra keys are ignored and
+/// `needsRefinement`/`declined` default to false, matching the Effect schemas' decoding defaults.
+pub fn decode_output_schema(output_schema: str, text: str) -> Result<std.json.Value, str> {
+    let extracted = shared.schema_json.extract_json_object(text.clone())
+    let value = decode_json(extracted)?
+    if !provider_core.support.is_object(value.clone()) { return .Err("expected a JSON object".clone()) }
+    if output_schema == "transcription".clone() { return decode_transcription(value) }
+    if output_schema == "commit_message".clone() { return decode_commit_message(value, false) }
+    if output_schema == "commit_message_with_branch".clone() { return decode_commit_message(value, true) }
+    if output_schema == "pr_content".clone() { return decode_pr_content(value) }
+    if output_schema == "branch_name".clone() { return decode_branch_name(value) }
+    if output_schema == "thread_title".clone() { return decode_thread_title(value, false) }
+    if output_schema == "thread_title_regenerate".clone() { return decode_thread_title(value, true) }
+    if output_schema == "review_guide".clone() { return decode_review_guide(value) }
+    .Err("unknown output schema ${output_schema}".clone())
+}
+
+pub fn decode_json_reply(
+    operation: str,
+    output_schema: str,
+    provider: str,
+    text: str,
+) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+    match decode_output_schema(output_schema, text.clone()) {
+        .Ok(value) => .Ok(value),
+        .Err(cause) => .Err(provider_core.text_generation_utils.text_generation_error_with_cause(
+            operation.clone(),
+            "${provider} returned invalid structured output.".clone(),
+            cause,
+        )),
+    }
+}
+
+pub fn generated_thread_title(raw: str) -> Result<str, provider_core.text_generation_utils.TextGenerationError> {
+    let title = provider_core.text_generation_utils.sanitize_thread_title(raw.clone())
+    // Some models echo the output schema's key instead of a title.
+    if provider_core.support.js_lowercase(title.clone()) == "title".clone() {
+        return .Err(provider_core.text_generation_utils.text_generation_error(
+            "generateThreadTitle".clone(),
+            "The model returned the placeholder title \"title\".".clone(),
+        ))
+    }
+    .Ok(title)
+}
+
+fn input_str(input: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(input, key) {
+        .Some(v) => provider_core.support.as_str(v),
+        .None => .None,
+    }
+}
+
+fn input_obj(input: std.json.Value, key: str) -> Option<std.json.Value> {
+    match provider_core.support.get(input, key) {
+        .Some(v) => {
+            if provider_core.support.is_object(v.clone()) { .Some(v) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+@derive(std.Show)
+pub struct RunnerTextGeneration<R> {
+    pub name: str,
+    pub runner: R,
+    pub times_response: bool = false,
+    pub enforces_output_schema: bool = false,
+}
+
+pub fn from_runner<R: TextGenerationRunner>(
+    name: str,
+    move runner: R,
+    times_response: bool,
+    enforces_output_schema: bool,
+) -> RunnerTextGeneration<R> {
+    RunnerTextGeneration {
+        name: name.clone(),
+        runner: move runner,
+        times_response: times_response,
+        enforces_output_schema: enforces_output_schema,
+    }
+}
+
+fn run_request<R: TextGenerationRunner>(
+    generation: RunnerTextGeneration<R>,
+    request: TextGenerationRequest,
+) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+    // `times_response == false` wraps the runner with a timeout in TS; a synchronous runner cannot
+    // be preempted, so callers that need the timeout message use `timeout_error`.
+    generation.runner.run(request)
+}
+
+fn request_base(operation: str, input: std.json.Value, prompt: str, output_schema: str) -> TextGenerationRequest {
+    let cwd: str = input_str(input.clone(), "cwd".clone()) ?? "".clone()
+    let model_selection: std.json.Value = match provider_core.support.get(input.clone(), "modelSelection".clone()) {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    TextGenerationRequest {
+        operation: operation.clone(),
+        cwd: cwd,
+        prompt: prompt.clone(),
+        output_schema: output_schema.clone(),
+        model_selection: model_selection,
+    }
+}
+
+fn opt_attachments(input: std.json.Value) -> Vec<std.json.Value> {
+    provider_core.support.get_list(input, "attachments".clone())
+}
+
+impl<R: TextGenerationRunner> ProviderTextGeneration for RunnerTextGeneration<R> {
+    fn generate_transcription_post_processing(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        let base_prompt: str = input_str(input.clone(), "prompt".clone()) ?? "".clone()
+        let prompt: str = if this.enforces_output_schema {
+            base_prompt.clone()
+        } else {
+            "${base_prompt}\n\n${TRANSCRIPTION_JSON_REPLY_INSTRUCTION}"
+        }
+        let request = request_base(
+            "generateTranscriptionPostProcessing".clone(),
+            input.clone(),
+            prompt,
+            "transcription".clone(),
+        )
+        run_request(this, request)
+    }
+
+    fn generate_commit_message(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        let prompt = provider_core.text_generation_prompts.build_commit_message_prompt(input.clone())
+        let schema = provider_core.text_generation_prompts.commit_message_output_schema(input.clone())
+        let request = request_base("generateCommitMessage".clone(), input.clone(), prompt, schema.clone())
+        let generated = run_request(this, request)?
+        let raw_subject: str = provider_core.support.get_str(generated.clone(), "subject".clone()) ?? "".clone()
+        let raw_body: str = provider_core.support.get_str(generated.clone(), "body".clone()) ?? "".clone()
+        let out = provider_core.support.obj_with([
+            ("subject", provider_core.support.str_val(provider_core.text_generation_utils.sanitize_commit_subject(raw_subject))),
+            ("body", provider_core.support.str_val(provider_core.support.js_trim(raw_body))),
+        ])
+        match provider_core.support.get_str(generated, "branch".clone()) {
+            .Some(branch) => .Ok(provider_core.support.set_key(
+                out,
+                "branch".clone(),
+                provider_core.support.str_val(shared.git.sanitize_feature_branch_name(branch.clone())),
+            )),
+            .None => .Ok(out),
+        }
+    }
+
+    fn generate_pr_content(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        let prompt = provider_core.text_generation_prompts.build_pr_content_prompt(input.clone())
+        let request = request_base("generatePrContent".clone(), input.clone(), prompt, "pr_content".clone())
+        let generated = run_request(this, request)?
+        let raw_title: str = provider_core.support.get_str(generated.clone(), "title".clone()) ?? "".clone()
+        let raw_body: str = provider_core.support.get_str(generated, "body".clone()) ?? "".clone()
+        .Ok(provider_core.support.obj_with([
+            ("title", provider_core.support.str_val(provider_core.text_generation_utils.sanitize_pr_title(raw_title))),
+            ("body", provider_core.support.str_val(provider_core.support.js_trim(raw_body))),
+        ]))
+    }
+
+    fn generate_branch_name(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        let prompt = provider_core.text_generation_prompts.build_branch_name_prompt(input.clone())
+        let mut_request = request_base("generateBranchName".clone(), input.clone(), prompt, "branch_name".clone())
+        mut_request.attachments = opt_attachments(input.clone())
+        mut_request.response_timeout = input_str(input.clone(), "responseTimeout".clone())
+        let generated = run_request(this, mut_request)?
+        let raw_branch: str = provider_core.support.get_str(generated, "branch".clone()) ?? "".clone()
+        let naming: Option<std.json.Value> = input_obj(input, "naming".clone())
+        let branch = shared.git.format_generated_branch_name(raw_branch.clone(), naming)
+        .Ok(provider_core.support.obj_with([("branch", provider_core.support.str_val(branch))]))
+    }
+
+    fn generate_thread_title(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        let prompt = provider_core.text_generation_prompts.build_thread_title_prompt(input.clone())
+        let schema = provider_core.text_generation_prompts.thread_title_output_schema(input.clone())
+        let mut_request = request_base("generateThreadTitle".clone(), input.clone(), prompt, schema.clone())
+        mut_request.attachments = opt_attachments(input.clone())
+        let generated = run_request(this, mut_request)?
+        let raw_title: str = provider_core.support.get_str(generated.clone(), "title".clone()) ?? "".clone()
+        let title = generated_thread_title(raw_title.clone())?
+        let needs_refinement: bool = provider_core.support.get_bool(generated.clone(), "needsRefinement".clone()) ?? false
+        let declined: bool = provider_core.support.get_bool(generated, "declined".clone()) ?? false
+        let out = provider_core.support.obj_with([
+            ("title", provider_core.support.str_val(title.clone())),
+        ])
+        let out2 = if needs_refinement {
+            provider_core.support.set_key(out, "needsRefinement".clone(), provider_core.support.bool_val(true))
+        } else {
+            out
+        }
+        if declined {
+            .Ok(provider_core.support.set_key(out2, "declined".clone(), provider_core.support.bool_val(true)))
+        } else {
+            .Ok(out2)
+        }
+    }
+
+    fn generate_review_guide(
+        this: Self,
+        input: std.json.Value,
+    ) -> Result<std.json.Value, provider_core.text_generation_utils.TextGenerationError> {
+        let prompt = provider_core.text_generation_prompts.build_review_guide_prompt(input.clone())
+        let mut_request = request_base("generateReviewGuide".clone(), input.clone(), prompt, "review_guide".clone())
+        let project_cwd: str = input_str(input.clone(), "projectCwd".clone()) ?? "".clone()
+        mut_request.investigate = .Some(InvestigateRequest { timeout_ms: INVESTIGATION_TIMEOUT_MS, project_cwd: project_cwd })
+        run_request(this, mut_request)
+    }
+}
