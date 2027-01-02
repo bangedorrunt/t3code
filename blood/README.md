@@ -56,12 +56,12 @@ blood/
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
-    web/                       t3code web client (C1 slice 3; see apps/web/README.md)
-      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props, orchestration command builders
+    web/                       t3code web client (C1 slice 4; see apps/web/README.md)
+      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props, orchestration command builders (incl. runtime-request.respond, forceStopThread)
       client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
-      ui/                      t3web.ui: shell, thread list/view + rich timeline (markdown/code/math/mermaid), real composer (markdown toolbar/preview, mentions, slash commands/skills, attachments, model/permission pickers, queue/steer, drafts), Settings Appearance, diagnostics, /ui-kit demo
+      ui/                      t3web.ui: shell, thread list/view + rich interactive/live timeline (markdown/code/math/mermaid, SSE turn-item deltas, approvals, stop/force stop, plan/todo actions, subagent links), real composer (markdown toolbar/preview, mentions, slash commands/skills, attachments, model/permission pickers, queue/steer, drafts), Settings Appearance, diagnostics, /ui-kit demo
       wasm/                    t3web.wasm: zero-import island cdylib
-      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend + composer catalog
+      server/                  t3web.server: SSR host, RPC, SSE + 50 ms ticker, local orchestration mock backend + composer catalog
       public/                  app.css, composer.js (composer DOM bridge) + fonts
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
@@ -950,11 +950,12 @@ blood check
 blood test
 ```
 
-`blood test` runs **964** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **977** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 17 in `packages/connect`, 8 in `packages/i18n`,
-5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
-`apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
-(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 237 in
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 31 in `apps/web/ui`, 3 in
+`apps/web/ui` live stream-item reducer tests (`t3web.live_tests`), 10 in `apps/web/ui` composer
+store tests (`t3web.composer_tests`), 16 in `apps/web/server` (mock backend), 5 in
+`apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 237 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, 26 in
 `packages/provider-testing`, 25 in `packages/effect-acp`, 121 in `packages/provider-acp`, and 22
 in `packages/provider-acp-registry`). The
@@ -1985,6 +1986,22 @@ changes versus 0.0.29; the 0.0.29 changes apply.
   web/ui-kit) and `capture-shell-goldens.mjs --check` (15 shell/timeline/composer goldens);
   `validate-ui-ledgers.mjs` (12,991 checks, 17 web feature cells partial). See
   `apps/web/README.md`.
+- **C1 web slice 4 (interactive + live timeline)**: SSE turn-item deltas (`event` + `text-delta`
+  stream items) fold into the cached projection and patch rows incrementally with offset-mismatch
+  resync; pending approval rows render approve/session-allow/decline actions that dispatch
+  `runtime-request.respond` optimistically and roll back on error; Stop drives Stopping ->
+  Unresponsive -> Force stop (`orchestration.forceStopThread`); plan rows offer copy/download, todo
+  rows show progress + active step, and subagent rows link to a hidden child thread with a Parent
+  thread link back. The mock backend adds `/rpc/orchestration.forceStopThread`, a 50 ms
+  `http.Ticker` publishing live thread stream items to `/live`, a seeded showcase approval request
+  (`req-item-showcase-10`), a hidden child thread (`thread-showcase-child`), and a stop/force-stop
+  state machine (with the mock-only `stuck` message trigger for the unresponsive path). Verification
+  after merging `origin/blood`: `blood check --all-errors` ok; `blood test` **740/740**; web
+  `build.sh` ok; `apps/web/scripts/smoke.mjs` 174/174; `capture-goldens.mjs --check` (web/home,
+  web/ui-kit) and `capture-shell-goldens.mjs --check` (18 shell/timeline/composer/live goldens, incl.
+  new `web/approval-pending`, `web/streaming-deltas`, `web/stop-state`); `validate-ui-ledgers.mjs`
+  (13,025 checks, 20 web goldens, 18 web feature cells partial); `parity/scripts/verify-goldens.mjs`.
+  See `apps/web/README.md`.
 - **Left as-is**: the ten standalone agnogad units under `blood/parity/*/blood/*/package.blood`
   still pin `toolchain: "0.0.28"` (outside the workspace members; run on their own 0.0.28
   toolchain), and `parity/ui/goldens/web/manifest.json` + `parity/ui/scripts/lib/web-golden.mjs`

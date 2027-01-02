@@ -562,6 +562,173 @@ try {
   const idleReq = await waitRpc((r) => r.type === "message.dispatch" && r.text === "after stop");
   ok("sending after stop starts immediately and streams a reply", !!idleReq && idleReq.dispatchMode?.type === "start_immediately" && (await composer.locator('button[aria-label="Stop"]').count()) === 1);
 
+  // ── C1 slice 4: live turn-item deltas stream into the active timeline ──
+  await page.locator('.thread-row[data-thread-id="thread-appearance"]').click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Theme and locale settings" && document.querySelectorAll(".msg").length === 2, null, { timeout: 10000 });
+  const appearanceTa = page.locator('textarea[name="message"]');
+  await appearanceTa.fill("stream the live deltas");
+  await page.locator('button[aria-label="Send message"]').click();
+  await page.waitForFunction(
+    () => {
+      const r = document.querySelector(".activity--reasoning .activity-text")?.textContent || "";
+      const c = document.querySelector(".activity--command .activity-code")?.textContent || "";
+      return r.includes("Inspecting the request") && r.includes("Drafting the changes.") && c.includes("running 8 tests");
+    },
+    null,
+    { timeout: 10000 },
+  );
+  ok(
+    "live turn-item text deltas and command updates patch the timeline over SSE",
+    (await page.locator(".msg--streaming").count()) === 1 &&
+      (await page.locator(".activity--reasoning").count()) === 1 &&
+      (await page.locator(".activity--command").count()) === 1,
+  );
+
+  // ── C1 slice 4: interactive approval, plan actions, todo progress, subagent child thread ──
+  await page.locator('.thread-row[data-thread-id="thread-showcase"]').click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Timeline rendering showcase" && document.querySelectorAll("details.activity").length === 15, null, { timeout: 10000 });
+  const approvalRow = page.locator(".activity--approval");
+  ok(
+    "showcase approval row offers approve, session allow, and decline actions",
+    (await approvalRow.locator(".approval-actions").count()) === 1 &&
+      (await approvalRow.locator('.approval-actions button[data-decision="accept"]').textContent()) === "Run tests" &&
+      (await approvalRow.locator('.approval-actions button[data-decision="acceptForSession"]').textContent()) === "Always run in this session" &&
+      (await approvalRow.locator('.approval-actions button[data-decision="decline"]').textContent()) === "Skip",
+  );
+  const planRow = page.locator(".activity--plan");
+  ok(
+    "plan row exposes copy, download, and disabled save actions",
+    (await planRow.locator(".plan-actions").count()) === 1 &&
+      (await planRow.locator('button[aria-label="Copy to clipboard"]').count()) === 1 &&
+      (await planRow.locator('button[aria-label="Download as markdown"]').count()) === 1 &&
+      (await planRow.locator('button[aria-label="Save to workspace"]').isDisabled()) &&
+      (await planRow.locator('button[aria-label="Save to workspace"]').getAttribute("title")).includes("not available"),
+  );
+  ok(
+    "todo row shows completed progress and marks the running step",
+    (await page.locator(".activity--todo_list .todo-progress").textContent()) === "2/3 completed" &&
+      (await page.locator(".activity--todo_list .activity-todo--running").getAttribute("aria-current")) === "step" &&
+      (await page.locator(".activity--todo_list .activity-todo").count()) === 3,
+  );
+  ok(
+    "subagent row links to the child thread",
+    (await page.locator(".activity--subagent .activity-sub-link").textContent()) === "Open subagent thread" &&
+      (await page.locator(".activity--subagent .activity-sub-link").getAttribute("href")) === "/threads/local/thread-showcase-child",
+  );
+  await page.locator(".activity--subagent summary").click();
+  await page.waitForFunction(() => document.querySelector(".activity--subagent")?.hasAttribute("open"), null, { timeout: 5000 });
+  await page.locator(".activity--subagent .activity-sub-link").click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Subagent: Audit the timeline renderer", null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".msg").length === 2, null, { timeout: 10000 });
+  ok(
+    "child thread renders with a parent thread link",
+    page.url().endsWith("/threads/local/thread-showcase-child") &&
+      (await page.locator(".thread-parent-link").textContent()) === "Parent thread" &&
+      (await page.locator(".thread-parent-link").getAttribute("href")) === "/threads/local/thread-showcase",
+  );
+  await page.locator(".thread-parent-link").click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Timeline rendering showcase", null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll("details.activity").length === 15, null, { timeout: 10000 });
+  ok("parent thread link navigates back to the parent thread", page.url().endsWith("/threads/local/thread-showcase"));
+
+  await page.locator('.activity--plan button[aria-label="Copy to clipboard"]').click();
+  await page.waitForFunction(() => !!document.querySelector('.activity--plan button[aria-label="Copied!"]'), null, { timeout: 5000 });
+  ok("copying the plan flips the toolbar label to Copied!", true);
+  let planDownload = null;
+  try {
+    const [download] = await Promise.all([
+      page.waitForEvent("download", { timeout: 5000 }),
+      page.locator('.activity--plan button[aria-label="Download as markdown"]').click(),
+    ]);
+    planDownload = download.suggestedFilename();
+  } catch {
+    planDownload = null;
+  }
+  ok("downloading the plan saves it as markdown", planDownload === "plan-showcase.md", String(planDownload));
+
+  await page.locator('.activity--approval .approval-actions button[data-decision="accept"]').click();
+  const approveReq = await waitRpc((r) => r.type === "runtime-request.respond" && r.requestId === "req-item-showcase-10", 5000);
+  ok(
+    "approve dispatches runtime-request.respond for the pending request",
+    !!approveReq && approveReq.threadId === "thread-showcase" && approveReq.decision === "accept",
+    JSON.stringify(approveReq),
+  );
+  await page.waitForFunction(() => document.querySelector('.activity--approval .approval-decision')?.getAttribute("data-approval-decision") === "accept", null, { timeout: 10000 });
+  ok(
+    "approval row switches to the decided state and hides the action buttons",
+    (await page.locator(".activity--approval .approval-actions").count()) === 0 &&
+      (await page.locator(".activity--approval .approval-decision-label").last().textContent()) === "Approved",
+  );
+
+  // ── C1 slice 4: approval accept stream, stop → unresponsive → force stop, and decline on thread-routes ──
+  await page.locator('.thread-row[data-thread-id="thread-routes"]').click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Porting the 49-route table" && document.querySelectorAll(".msg").length === 2, null, { timeout: 10000 });
+  const routesTa = page.locator('textarea[name="message"]');
+  await routesTa.fill("run the checks");
+  await page.locator('button[aria-label="Send message"]').click();
+  await page.waitForFunction(() => !!document.querySelector('.activity--approval .approval-actions button[data-decision="accept"]'), null, { timeout: 10000 });
+  ok(
+    "approval-mode run streams reasoning and opens an interactive approval request",
+    (await page.locator(".activity--reasoning .activity-text").textContent()).includes("Inspecting the request") &&
+      (await page.locator(".activity--approval .approval-actions button").count()) === 3,
+  );
+  await page.locator('.activity--approval .approval-actions button[data-decision="accept"]').click();
+  await page.waitForFunction(() => {
+    const msgs = [...document.querySelectorAll(".msg--assistant .msg-text")];
+    return msgs.some((m) => (m.textContent || "").includes("All checks passed."));
+  }, null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".msg--streaming").length === 0 && document.querySelector(".thread-status")?.textContent === "Idle", null, { timeout: 10000 });
+  ok(
+    "accepting streams message deltas, completes the command, and returns the thread to idle",
+    (await page.locator(".activity--approval .approval-decision-label").last().textContent()) === "Approved" &&
+      (await page.locator(".activity--command .activity-exit").last().textContent()) === "exit 0" &&
+      (await page.locator(".activity--command .activity-code").last().textContent()).includes("ok 4 passed"),
+  );
+
+  await routesTa.fill("please get stuck");
+  await page.locator('button[aria-label="Send message"]').click();
+  await page.waitForFunction(() => !!document.querySelector('.activity--approval .approval-actions button[data-decision="accept"]'), null, { timeout: 10000 });
+  await page.locator('button[aria-label="Stop"]').click();
+  await page.waitForFunction(() => document.querySelector('.run-stop[data-run-stop="unresponsive"]') !== null, null, { timeout: 10000 });
+  ok(
+    "Stop on an unresponsive run shows the Force stop banner instead of the Stop button",
+    (await page.locator('button[aria-label="Stop"]').count()) === 0 &&
+      (await page.locator(".run-stop-title").textContent()) === "Agent not responding to Stop" &&
+      (await page.locator(".run-stop-hint").textContent()) === "It may be short on memory. Force stop kills its processes." &&
+      (await page.locator('.run-stop button[aria-label="Force stop"]').count()) === 1,
+  );
+  const [forceResp] = await Promise.all([
+    page.waitForResponse((r) => r.url().endsWith("/rpc/orchestration.forceStopThread") && r.request().method() === "POST", { timeout: 10000 }),
+    page.locator('.run-stop button[aria-label="Force stop"]').click(),
+  ]);
+  const forceReqBody = JSON.parse(forceResp.request().postData() || "{}");
+  const forceResBody = await forceResp.json();
+  ok(
+    "Force stop posts orchestration.forceStopThread and reports the killed outcome",
+    forceResp.status() === 200 && forceReqBody.threadId === "thread-routes" && typeof forceReqBody.runId === "string" && forceReqBody.runId.startsWith("run-thread-routes-") &&
+      forceResBody.outcome === "killed" && Array.isArray(forceResBody.sharedWithThreadIds) && forceResBody.sharedWithThreadIds.length === 0,
+    JSON.stringify({ forceReqBody, forceResBody }),
+  );
+  await page.waitForFunction(() => document.querySelectorAll(".msg--streaming").length === 0 && document.querySelector(".thread-status")?.textContent === "Idle" && !document.querySelector(".run-stop"), null, { timeout: 10000 });
+  ok(
+    "force stop finalizes the run with a Force stopped result row",
+    (await page.locator(".activity--other").allTextContents()).some((t) => t.includes("Force stopped the run.")),
+  );
+
+  await routesTa.fill("another approval please");
+  await page.locator('button[aria-label="Send message"]').click();
+  await page.waitForFunction(() => !!document.querySelector('.activity--approval .approval-actions button[data-decision="decline"]'), null, { timeout: 10000 });
+  await page.locator('.activity--approval .approval-actions button[data-decision="decline"]').click();
+  await page.waitForFunction(() => document.querySelectorAll(".msg--streaming").length === 0 && document.querySelector(".thread-status")?.textContent === "Idle", null, { timeout: 10000 });
+  ok(
+    "declining an approval cancels the row and settles the thread",
+    (await page.locator(".activity--approval .approval-decision-label").last().textContent()) === "Declined" &&
+      (await page.locator(".activity--approval .approval-actions").count()) === 0,
+  );
+
+  await page.locator('.thread-row[data-thread-id="thread-welcome"]').click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Welcome to t3code", null, { timeout: 10000 });
+
   // Sidebar search filters rows through the selector layer.
   await page.locator('input[name="search"]').fill("route");
   await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 1, null, { timeout: 5000 });
