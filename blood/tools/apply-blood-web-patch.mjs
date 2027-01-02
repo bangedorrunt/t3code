@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const bloodDir = resolve(scriptDir, "..");
-const PIN = "9c1cdb0d2d75698029ccb1a8493283bfba56f726";
+const PIN = "902671ab369fa9dabde4d755c5154a99b82f4a38";
 const REPO = "https://github.com/anomalyco/blood-web.git";
 
 function arg(name, fallback) {

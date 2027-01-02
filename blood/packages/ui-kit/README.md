@@ -2,7 +2,7 @@
 
 Design system package for Blood clients. Token/icon data is generated from the upstream t3code
 sources; component CSS is scoped to `.ui-*` and `[data-theme-id]` so it never restyles existing app
-chrome. Depends on `web` (`anomalyco/blood-web` pinned at `9c1cdb0d`).
+chrome. Depends on `web` (`anomalyco/blood-web` pinned at `902671ab`).
 
 ## Tokens & generation
 
@@ -63,7 +63,7 @@ View closure must be bound to a local first.
 ## Tests
 
 ```sh
-cd blood && export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+cd blood && export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 blood test --engine native   # includes the 5 ui-kit tests
 node ../tools/ui-kit-codegen.mjs --check
 ```

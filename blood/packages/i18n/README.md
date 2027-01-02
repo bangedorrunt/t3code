@@ -46,7 +46,7 @@ keys render as the key itself; unknown locales fall back to `en`.
 ## Tests
 
 ```sh
-cd blood && export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+cd blood && export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 blood test --engine native   # includes the 8 i18n tests
 ```
 

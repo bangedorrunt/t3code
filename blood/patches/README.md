@@ -4,12 +4,12 @@
 file applied to a pinned checkout instead of opening an upstream PR (no upstream PR without user
 approval).
 
-## What it changes (against `9c1cdb0d2d75698029ccb1a8493283bfba56f726`)
+## What it changes (against `902671ab369fa9dabde4d755c5154a99b82f4a38`)
 
-- `pkg/web/dev`: `Config.contract_files: Vec<str>` (workspace-relative source files folded into the
-  HMR contract hash) replaces the hardcoded `examples/fullstack-todo/contract/{todos,api}.blood`
-  paths; the dev WASM route becomes generic `/__bw_dev/wasm` (was `/__bw_dev/todo.wasm`).
-- `examples/fullstack-todo/dev/main.blood`: passes its two contract files.
+- `pkg/web/dev`: `Config.contract_files: Vec<str> = []` (workspace-relative source files folded
+  into the HMR contract hash; empty keeps the fullstack-todo pair) replaces the hardcoded
+  `examples/fullstack-todo/contract/{todos,api}.blood` paths; the dev WASM route becomes generic
+  `/__bw_dev/wasm` (was `/__bw_dev/todo.wasm`).
 - `examples/t3web-dev/{main.blood,package.blood}` + workspace member: HMR supervisor entrypoint for
   the external `blood/` workspace (`t3web.wasm.bw_call` / `t3web.server.main`, watching
   `apps/web/{contract,ui,server,public}`, `contract_files` = the five web source files).
