@@ -25,6 +25,7 @@ pub struct MockMessage {
     pub creation_source: str
     pub attachments: Vec<MockAttachment>
     pub streaming: bool
+    pub run_id: str
 }
 
 @derive(Eq, Show)
@@ -47,6 +48,7 @@ pub struct MockRuntimeRequest {
     pub decision: str
     pub created_at: str
     pub resolved_at: str
+    pub run_id: str
 }
 
 @derive(Eq, Show)
@@ -71,6 +73,36 @@ pub struct MockStream {
 }
 
 @derive(Eq, Show)
+pub struct MockCheckpointFile {
+    pub path: str
+    pub kind: str
+    pub additions: u64
+    pub deletions: u64
+}
+
+@derive(Eq, Show)
+pub struct MockCheckpoint {
+    pub id: str
+    pub scope_id: str
+    pub run_id: str
+    pub turn: u64
+    pub ordinal: u64
+    pub status: str
+    pub conversation_only: bool
+    pub files: Vec<MockCheckpointFile>
+    pub captured_at: str
+}
+
+@derive(Eq, Show)
+pub struct MockTurn {
+    pub turn: u64
+    pub run_id: str
+    pub user_message_id: str
+    pub patch: str
+    pub files: Vec<MockCheckpointFile>
+}
+
+@derive(Eq, Show)
 pub struct MockThread {
     pub id: str
     pub title: str
@@ -92,6 +124,8 @@ pub struct MockThread {
     pub runs: Vec<MockRun>
     pub runtime_requests: Vec<MockRuntimeRequest>
     pub parent_thread_id: str
+    pub turns: Vec<MockTurn>
+    pub checkpoints: Vec<MockCheckpoint>
 }
 
 @derive(Eq, Show)
@@ -137,6 +171,9 @@ pub enum MockError {
     RuntimeRequestResolved
     ForceStopFailed
     ForceStopSuperseded
+    CheckpointNotFound
+    CheckpointUnavailable
+    ThreadRunning
 }
 
 pub fn MockError.code(e: MockError) -> str {
@@ -150,6 +187,9 @@ pub fn MockError.code(e: MockError) -> str {
         .RuntimeRequestResolved => "runtime_request_resolved",
         .ForceStopFailed => "not_running",
         .ForceStopSuperseded => "superseded",
+        .CheckpointNotFound => "checkpoint_not_found",
+        .CheckpointUnavailable => "checkpoint_unavailable",
+        .ThreadRunning => "thread_running",
     }
 }
 
@@ -157,7 +197,8 @@ pub fn MockError.status(e: MockError) -> u16 {
     match e {
         .InvalidCommand | .UnsupportedCommand => 422u16,
         .ThreadNotFound | .ProjectNotFound | .RuntimeRequestNotFound => 404u16,
-        .ThreadExists | .RuntimeRequestResolved | .ForceStopFailed | .ForceStopSuperseded => 409u16,
+        .ThreadExists | .RuntimeRequestResolved | .ForceStopFailed | .ForceStopSuperseded | .CheckpointUnavailable | .ThreadRunning => 409u16,
+        .CheckpointNotFound => 404u16,
     }
 }
 
@@ -172,6 +213,9 @@ pub fn MockError.message(e: MockError) -> str {
         .RuntimeRequestResolved => "runtime request was already resolved",
         .ForceStopFailed => "Nothing is running to force stop.",
         .ForceStopSuperseded => "A new turn started, so nothing was force stopped.",
+        .CheckpointNotFound => "checkpoint not found",
+        .CheckpointUnavailable => "checkpoint cannot be restored",
+        .ThreadRunning => "Interrupt the current turn before reverting checkpoints.",
     }
 }
 
@@ -196,7 +240,7 @@ priv fn msg_ex(move id: str, move thread_id: str, move role: str, move text: str
     MockMessage {
         id: id, thread_id: thread_id, role: role, text: text,
         created_at: at.clone(), updated_at: at, created_by: by, creation_source: src,
-        attachments: attachments, streaming: streaming,
+        attachments: attachments, streaming: streaming, run_id: "",
     }
 }
 
@@ -440,6 +484,92 @@ priv fn with_run_id(v: std.json.Value, run_id: str) -> std.json.Value {
 
 // ── seed data ───────────────────────────────────────────────────────────────────────────────
 
+
+// ── diff / checkpoint seed data ──────────────────────────────────────────────────────────────
+
+priv fn set_item_run_id(item: std.json.Value, run_id: str) -> std.json.Value {
+    contracts.json_value.set_key(item, "runId", jstr(run_id))
+}
+
+priv fn patch_safe_line(text: str) -> str {
+    let trimmed = text.trim()
+    let out: str = ""
+    let i = 0u64
+    let n = trimmed.len()
+    let count = 0u64
+    while i < n && count < 56u64 {
+        let len = contracts.utf8.scalar_len(trimmed, i)
+        let ch = trimmed[i..i + len].clone()
+        if ch == "\n" || ch == "\r" { std.text.push(mut out, " ".clone()) } else { std.text.push(mut out, ch) }
+        i = i + len
+        count += 1u64
+    }
+    out
+}
+
+priv fn generated_turn_patch(turn: u64, preview: str) -> str {
+    let line = patch_safe_line(preview)
+    "diff --git a/blood/apps/web/ui/thread_view.blood b/blood/apps/web/ui/thread_view.blood\n--- a/blood/apps/web/ui/thread_view.blood\n+++ b/blood/apps/web/ui/thread_view.blood\n@@ -1,2 +1,3 @@\n pub fn draw_thread() {\n+    // turn ${turn}: ${line}\n }\n"
+}
+
+priv fn cp_file(move path: str, move kind: str, additions: u64, deletions: u64) -> MockCheckpointFile {
+    MockCheckpointFile { path: path, kind: kind, additions: additions, deletions: deletions }
+}
+
+priv fn msg_with_run_id(move m: MockMessage, move run_id: str) -> MockMessage {
+    let out = m
+    out.run_id = run_id
+    out
+}
+
+priv fn baseline_checkpoint(thread_id: str, at: str) -> MockCheckpoint {
+    MockCheckpoint {
+        id: "checkpoint-${thread_id}-start".clone(),
+        scope_id: "scope-${thread_id}".clone(),
+        run_id: "".clone(),
+        turn: 0u64,
+        ordinal: 0u64,
+        status: "ready".clone(),
+        conversation_only: false,
+        files: [],
+        captured_at: at.clone(),
+    }
+}
+
+priv fn cp_turn(thread_id: str, run_id: str, turn: u64, files: Vec<MockCheckpointFile>, at: str) -> MockCheckpoint {
+    MockCheckpoint {
+        id: "checkpoint-${run_id}".clone(),
+        scope_id: "scope-${thread_id}".clone(),
+        run_id: run_id.clone(),
+        turn: turn,
+        ordinal: turn,
+        status: "ready".clone(),
+        conversation_only: false,
+        files: files.clone(),
+        captured_at: at.clone(),
+    }
+}
+
+priv fn turn_record(turn: u64, run_id: str, user_message_id: str, patch: str, files: Vec<MockCheckpointFile>) -> MockTurn {
+    MockTurn { turn: turn, run_id: run_id.clone(), user_message_id: user_message_id.clone(), patch: patch.clone(), files: files.clone() }
+}
+
+priv fn seed_patch_welcome() -> str {
+    "diff --git a/blood/apps/web/ui/thread_view.blood b/blood/apps/web/ui/thread_view.blood\n--- a/blood/apps/web/ui/thread_view.blood\n+++ b/blood/apps/web/ui/thread_view.blood\n@@ -12,5 +12,6 @@ pub fn view(state: State) -> web.Node {\n     let v = web.View.new()\n     v.div(class: \"thread-panel\") { v =>\n-        v.text(row.text.clone())\n+        v.html(web.Html.trusted(html))\n+        v.span(class: \"row-meta\", text: stamp)\n     }\n }\ndiff --git a/blood/apps/web/README.md b/blood/apps/web/README.md\n--- a/blood/apps/web/README.md\n+++ b/blood/apps/web/README.md\n@@ -4,3 +4,4 @@\n ## Threads\n-Old thread notes.\n+Threads hydrate from the shell snapshot and stream updates over SSE.\n+Turn diffs are served by orchestration.getTurnDiff.\n ## Layout\n"
+}
+
+priv fn seed_patch_appearance() -> str {
+    "diff --git a/blood/apps/web/ui/appearance.blood b/blood/apps/web/ui/appearance.blood\n--- a/blood/apps/web/ui/appearance.blood\n+++ b/blood/apps/web/ui/appearance.blood\n@@ -3,4 +3,6 @@ pub fn apply(mode: str) {\n     let root = web.dom.document_root()\n     root.set_attr(\"data-theme\", mode)\n-    storage_set(\"theme\", mode)\n+    storage_set(\"theme\", mode.clone())\n+    storage_set(\"theme-updated\", now())\n+    root.set_attr(\"data-theme-source\", \"user\")\n }\ndiff --git a/blood/apps/web/ui/appearance_view.blood b/blood/apps/web/ui/appearance_view.blood\n--- a/blood/apps/web/ui/appearance_view.blood\n+++ b/blood/apps/web/ui/appearance_view.blood\n@@ -18,2 +18,4 @@\n     v.section(class: \"appearance\")\n     v.h2(text: \"Appearance\")\n+    v.p(class: \"appearance-hint\", text: \"Theme changes apply immediately.\")\n+    v.p(class: \"appearance-hint\", text: \"Locale switches re-render strings.\")\n"
+}
+
+priv fn seed_patch_routes() -> str {
+    "diff --git a/blood/apps/web/contract/api.blood b/blood/apps/web/contract/api.blood\n--- a/blood/apps/web/contract/api.blood\n+++ b/blood/apps/web/contract/api.blood\n@@ -41,2 +41,6 @@\n pub const ROUTE_THREAD = \"/thread/$$threadId\"\n+pub const ROUTE_REVIEW = \"/thread/$$threadId/review\"\n+pub const ROUTE_DIFF = \"/thread/$$threadId/diff\"\n+pub const ROUTE_CHECKPOINT = \"/thread/$$threadId/checkpoints\"\n+pub const ROUTE_FILES = \"/thread/$$threadId/files\"\n pub const ROUTE_SETTINGS = \"/settings\"\ndiff --git a/blood/apps/web/ui/thread_view.blood b/blood/apps/web/ui/thread_view.blood\n--- a/blood/apps/web/ui/thread_view.blood\n+++ b/blood/apps/web/ui/thread_view.blood\n@@ -80,4 +80,5 @@\n     let thread = find_thread(state, id)\n     match thread {\n-        .Some(t) => render_thread(t)\n+        .Some(t) => render_thread(t, state.review_open)\n+        .None => render_missing()\n     }\n"
+}
+
+priv fn seed_patch_showcase() -> str {
+    "diff --git a/blood/apps/web/ui/diff.blood b/blood/apps/web/ui/diff.blood\nnew file mode 100644\n--- /dev/null\n+++ b/blood/apps/web/ui/diff.blood\n@@ -0,0 +1,6 @@\n+namespace t3web.diffview\n+\n+pub fn parse_patch(patch: str) -> Vec<FileDiff> {\n+    let files = parse_unified(patch)\n+    files\n+}\ndiff --git a/blood/apps/web/ui/thread_view.blood b/blood/apps/web/ui/thread_view.blood\n--- a/blood/apps/web/ui/thread_view.blood\n+++ b/blood/apps/web/ui/thread_view.blood\n@@ -272,7 +272,9 @@ pub fn message_row(rows: Vec<Row>, i: u64, dark: bool) -> Row {\n     let row = rows[i].clone()\n     let html = t3web.mdview.render_markdown(row.text.clone(), dark)\n-    v.div(class: \"msg-text\") { v => v.text(row.text.clone()) }\n+    v.div(class: \"msg-text msg-markdown\") { v => v.html(web.Html.trusted(html)) }\n+    v.div(class: \"msg-markdown-body\", data_markdown_source: row.text.clone(), data_render_pipeline: \"t3web.mdview.render_markdown\") { v => v.html(web.Html.trusted(html)) }\n+    v.div(class: \"msg-actions\") { v =>\n+        v.button(class: \"msg-action\", aria_label: \"Copy message\", text: \"Copy\")\n+    }\n     v.span(class: \"msg-meta\", text: stamp)\n     row\n }\n@@ -318,4 +320,4 @@\n     let stamp = format_time(row.created_at.clone())\n-    let label = if row.role == \"user\" { \"You\" } else { \"t3code\" }\n+    let label = if row.role == \"user\" { \"You\" } else { \"t3code agent\" }\n     v.span(class: \"msg-role\", text: label)\n }\ndiff --git a/blood/apps/web/ui/legacy_diff.blood b/blood/apps/web/ui/legacy_diff.blood\ndeleted file mode 100644\n--- a/blood/apps/web/ui/legacy_diff.blood\n+++ /dev/null\n@@ -1,4 +0,0 @@\n-namespace t3web.legacy_diff\n-\n-pub fn render_diff() {}\n-// replaced by t3web.diffview\ndiff --git a/blood/apps/web/ui/timeline_old.blood b/blood/apps/web/ui/timeline.blood\nsimilarity index 86%\nrename from blood/apps/web/ui/timeline_old.blood\nrename to blood/apps/web/ui/timeline.blood\n--- a/blood/apps/web/ui/timeline_old.blood\n+++ b/blood/apps/web/ui/timeline.blood\n@@ -12,5 +12,5 @@\n     let rows = project_items(items)\n     let filtered = visible_rows(rows)\n-    render_rows(filtered, false)\n+    render_rows(filtered, state.timeline_dense)\n     rows\n }\ndiff --git a/blood/apps/web/public/app.css b/blood/apps/web/public/app.css\n--- a/blood/apps/web/public/app.css\n+++ b/blood/apps/web/public/app.css\n@@ -104,3 +104,10 @@\n .thread-panel {\n   display: flex;\n   flex-direction: column;\n+}\n+\n+.review-panel {\n+  display: grid;\n+  grid-template-columns: 280px minmax(0, 1fr);\n+  gap: 12px;\n }\n"
+}
+
 pub fn seed() -> MockState {
     let t1 = MockThread {
         id: "thread-welcome", title: "Welcome to t3code", project_id: "project-1", status: "idle",
@@ -447,11 +577,24 @@ pub fn seed() -> MockState {
         archived_at: "", branch: "blood", worktree_path: "",
         provider_instance_id: "codex", model: "gpt-5-codex", runtime_mode: "full-access", interaction_mode: "default", active_run_id: "",
         messages: [
-            msg("msg-welcome-1", "thread-welcome", "user", "How does the Blood web client work?", mock_ts(3u64)),
-            msg("msg-welcome-2", "thread-welcome", "assistant", "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.", mock_ts(4u64)),
+            msg_with_run_id(msg("msg-welcome-1", "thread-welcome", "user", "How does the Blood web client work?", mock_ts(3u64)), "run-welcome-1"),
+            msg_with_run_id(msg("msg-welcome-2", "thread-welcome", "assistant", "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.", mock_ts(4u64)), "run-welcome-1"),
         ],
         turn_items: [],
         runs: [], runtime_requests: [], parent_thread_id: "",
+        turns: [
+            turn_record(1u64, "run-welcome-1", "msg-welcome-1", seed_patch_welcome(), [
+                cp_file("blood/apps/web/ui/thread_view.blood", "edit", 2u64, 1u64),
+                cp_file("blood/apps/web/README.md", "edit", 2u64, 1u64),
+            ]),
+        ],
+        checkpoints: [
+            baseline_checkpoint("thread-welcome", mock_ts(2u64)),
+            cp_turn("thread-welcome", "run-welcome-1", 1u64, [
+                cp_file("blood/apps/web/ui/thread_view.blood", "edit", 2u64, 1u64),
+                cp_file("blood/apps/web/README.md", "edit", 2u64, 1u64),
+            ], mock_ts(4u64)),
+        ],
     }
     let t2 = MockThread {
         id: "thread-appearance", title: "Theme and locale settings", project_id: "project-1", status: "idle",
@@ -459,11 +602,24 @@ pub fn seed() -> MockState {
         archived_at: "", branch: "", worktree_path: "",
         provider_instance_id: "claude", model: "claude-sonnet-4-5", runtime_mode: "auto-accept-edits", interaction_mode: "default", active_run_id: "",
         messages: [
-            msg("msg-appearance-1", "thread-appearance", "user", "Can I switch themes without reloading?", mock_ts(6u64)),
-            msg("msg-appearance-2", "thread-appearance", "assistant", "Yes. The Appearance page applies ui-kit tokens and persists your choice in localStorage.", mock_ts(7u64)),
+            msg_with_run_id(msg("msg-appearance-1", "thread-appearance", "user", "Can I switch themes without reloading?", mock_ts(6u64)), "run-appearance-1"),
+            msg_with_run_id(msg("msg-appearance-2", "thread-appearance", "assistant", "Yes. The Appearance page applies ui-kit tokens and persists your choice in localStorage.", mock_ts(7u64)), "run-appearance-1"),
         ],
         turn_items: [],
         runs: [], runtime_requests: [], parent_thread_id: "",
+        turns: [
+            turn_record(1u64, "run-appearance-1", "msg-appearance-1", seed_patch_appearance(), [
+                cp_file("blood/apps/web/ui/appearance.blood", "edit", 3u64, 1u64),
+                cp_file("blood/apps/web/ui/appearance_view.blood", "edit", 2u64, 0u64),
+            ]),
+        ],
+        checkpoints: [
+            baseline_checkpoint("thread-appearance", mock_ts(5u64)),
+            cp_turn("thread-appearance", "run-appearance-1", 1u64, [
+                cp_file("blood/apps/web/ui/appearance.blood", "edit", 3u64, 1u64),
+                cp_file("blood/apps/web/ui/appearance_view.blood", "edit", 2u64, 0u64),
+            ], mock_ts(7u64)),
+        ],
     }
     let t3 = MockThread {
         id: "thread-routes", title: "Porting the 49-route table", project_id: "project-1", status: "idle",
@@ -471,11 +627,24 @@ pub fn seed() -> MockState {
         archived_at: "", branch: "blood-c1-web-shell-1", worktree_path: "",
         provider_instance_id: "codex", model: "gpt-5-codex", runtime_mode: "approval-required", interaction_mode: "plan", active_run_id: "",
         messages: [
-            msg("msg-routes-1", "thread-routes", "user", "Which upstream routes are addressable?", mock_ts(9u64)),
-            msg("msg-routes-2", "thread-routes", "assistant", "47 URL routes across 49 route files; __root and _chat are pathless layouts.", mock_ts(10u64)),
+            msg_with_run_id(msg("msg-routes-1", "thread-routes", "user", "Which upstream routes are addressable?", mock_ts(9u64)), "run-routes-1"),
+            msg_with_run_id(msg("msg-routes-2", "thread-routes", "assistant", "47 URL routes across 49 route files; __root and _chat are pathless layouts.", mock_ts(10u64)), "run-routes-1"),
         ],
         turn_items: [],
         runs: [], runtime_requests: [], parent_thread_id: "",
+        turns: [
+            turn_record(1u64, "run-routes-1", "msg-routes-1", seed_patch_routes(), [
+                cp_file("blood/apps/web/contract/api.blood", "edit", 4u64, 0u64),
+                cp_file("blood/apps/web/ui/thread_view.blood", "edit", 2u64, 1u64),
+            ]),
+        ],
+        checkpoints: [
+            baseline_checkpoint("thread-routes", mock_ts(8u64)),
+            cp_turn("thread-routes", "run-routes-1", 1u64, [
+                cp_file("blood/apps/web/contract/api.blood", "edit", 4u64, 0u64),
+                cp_file("blood/apps/web/ui/thread_view.blood", "edit", 2u64, 1u64),
+            ], mock_ts(10u64)),
+        ],
     }
     let showcase_user = msg_ex(
         "msg-showcase-1", "thread-showcase", "user",
@@ -494,7 +663,7 @@ pub fn seed() -> MockState {
         [],
         true,
     )
-    let showcase_items: Vec<std.json.Value> = [
+    let showcase_items_raw: Vec<std.json.Value> = [
         turn_reasoning("item-showcase-1", "thread-showcase", 1u64, "completed", "Inspect the web shell", mock_ts(9u64), mock_ts(9u64), false, "I'll inspect the current web shell, then draft the timeline renderer and seed every row kind."),
         turn_command("item-showcase-2", "thread-showcase", 2u64, "running", mock_ts(9u64), "", "blood test 't3web.ui' --engine native", "Run web UI tests", "running 16 tests...\nok 16 passed", .None),
         turn_file_change("item-showcase-3", "thread-showcase", 3u64, "completed", mock_ts(9u64), mock_ts(9u64), "blood/apps/web/ui/thread_view.blood", 142u64, 18u64, "edit",
@@ -535,19 +704,43 @@ pub fn seed() -> MockState {
         turn_compaction("item-showcase-14", "thread-showcase", 14u64, "completed", mock_ts(9u64), mock_ts(9u64), "codex", "Folded earlier exploration into a compact context.", 18_400u64, 6_200u64),
         turn_interrupt_result("item-showcase-15", "thread-showcase", 15u64, "completed", mock_ts(9u64), mock_ts(9u64), "No active run was interrupted."),
     ]
+    let showcase_items: Vec<std.json.Value> = []
+    for k in 0..showcase_items_raw.len() {
+        showcase_items.push(set_item_run_id(showcase_items_raw[k].clone(), "run-showcase-1"))
+    }
     let showcase = MockThread {
         id: "thread-showcase", title: "Timeline rendering showcase", project_id: "project-1", status: "running",
         created_at: mock_ts(8u64), updated_at: mock_ts(10u64), latest_user_message_at: mock_ts(8u64),
         archived_at: "", branch: "blood-c1-web-timeline-1", worktree_path: "",
         provider_instance_id: "codex", model: "gpt-5-codex", runtime_mode: "full-access", interaction_mode: "default", active_run_id: "run-showcase-1",
-        messages: [showcase_user, showcase_assistant],
+        messages: [msg_with_run_id(showcase_user, "run-showcase-1"), msg_with_run_id(showcase_assistant, "run-showcase-1")],
         turn_items: showcase_items,
         runs: [],
         runtime_requests: [MockRuntimeRequest {
             id: "req-item-showcase-10", node_id: "node-showcase-1", kind: "command".clone(),
             status: "pending".clone(), decision: "".clone(), created_at: mock_ts(9u64), resolved_at: "".clone(),
+            run_id: "run-showcase-1".clone(),
         }],
         parent_thread_id: "",
+        turns: [
+            turn_record(1u64, "run-showcase-1", "msg-showcase-1", seed_patch_showcase(), [
+                cp_file("blood/apps/web/ui/diff.blood", "create", 6u64, 0u64),
+                cp_file("blood/apps/web/ui/thread_view.blood", "edit", 5u64, 2u64),
+                cp_file("blood/apps/web/ui/legacy_diff.blood", "delete", 0u64, 4u64),
+                cp_file("blood/apps/web/ui/timeline.blood", "rename", 1u64, 1u64),
+                cp_file("blood/apps/web/public/app.css", "edit", 7u64, 0u64),
+            ]),
+        ],
+        checkpoints: [
+            baseline_checkpoint("thread-showcase", mock_ts(8u64)),
+            cp_turn("thread-showcase", "run-showcase-1", 1u64, [
+                cp_file("blood/apps/web/ui/diff.blood", "create", 6u64, 0u64),
+                cp_file("blood/apps/web/ui/thread_view.blood", "edit", 5u64, 2u64),
+                cp_file("blood/apps/web/ui/legacy_diff.blood", "delete", 0u64, 4u64),
+                cp_file("blood/apps/web/ui/timeline.blood", "rename", 1u64, 1u64),
+                cp_file("blood/apps/web/public/app.css", "edit", 7u64, 0u64),
+            ], mock_ts(10u64)),
+        ],
     }
     let showcase_child = MockThread {
         id: "thread-showcase-child", title: "Subagent: Audit the timeline renderer", project_id: "project-1", status: "idle",
@@ -560,6 +753,7 @@ pub fn seed() -> MockState {
         ],
         turn_items: [],
         runs: [], runtime_requests: [], parent_thread_id: "thread-showcase",
+        turns: [], checkpoints: [],
     }
     let archived = MockThread {
         id: "thread-archived", title: "Archived research notes", project_id: "project-1", status: "idle",
@@ -571,6 +765,7 @@ pub fn seed() -> MockState {
         ],
         turn_items: [],
         runs: [], runtime_requests: [], parent_thread_id: "",
+        turns: [], checkpoints: [],
     }
     let project = MockProject {
         id: "project-1", title: "t3code", workspace_root: "/workspace/t3code",
@@ -773,6 +968,34 @@ pub fn shell_snapshot_item(s: MockState) -> std.json.Value {
     o.to_value()
 }
 
+pub fn checkpoint_json(t: MockThread, cp: MockCheckpoint) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr(cp.id.clone()))
+    o.set("threadId", jstr(t.id.clone()))
+    o.set("scopeId", jstr(cp.scope_id.clone()))
+    o.set("runId", if cp.run_id.is_empty() { jnull() } else { jstr(cp.run_id.clone()) })
+    o.set("nodeId", jstr("node-${t.id}"))
+    o.set("parentCheckpointId", jnull())
+    o.set("ordinalWithinScope", jint(cp.ordinal))
+    o.set("appRunOrdinal", if cp.turn == 0u64 { jnull() } else { jint(cp.turn) })
+    o.set("ref", jstr("ref-${cp.id}"))
+    if cp.conversation_only { o.set("conversationOnly", jbool(true)) }
+    o.set("status", jstr(cp.status.clone()))
+    let files: Vec<std.json.Value> = []
+    for i in 0..cp.files.len() {
+        let f = cp.files[i].clone()
+        let fo: contracts.json_value.Obj = contracts.json_value.Obj.new()
+        fo.set("path", jstr(f.path.clone()))
+        fo.set("kind", jstr(f.kind.clone()))
+        fo.set("additions", jint(f.additions))
+        fo.set("deletions", jint(f.deletions))
+        files.push(fo.to_value())
+    }
+    o.set("files", jlist(move files))
+    o.set("capturedAt", jstr(cp.captured_at.clone()))
+    o.to_value()
+}
+
 pub fn thread_projection_json(s: MockState, t: MockThread) -> std.json.Value {
     let messages: Vec<std.json.Value> = []
     for i in 0..t.messages.len() { messages.push(message_json(t.messages[i].clone())) }
@@ -805,8 +1028,22 @@ pub fn thread_projection_json(s: MockState, t: MockThread) -> std.json.Value {
         visible.push(w.to_value())
     }
     o.set("turnItems", jlist(t.turn_items.clone()))
-    o.set("checkpointScopes", jlist([]))
-    o.set("checkpoints", jlist([]))
+    let scope_o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    scope_o.set("id", jstr("scope-${t.id}"))
+    scope_o.set("threadId", jstr(t.id.clone()))
+    scope_o.set("runId", jnull())
+    scope_o.set("nodeId", jstr("node-${t.id}"))
+    scope_o.set("parentScopeId", jnull())
+    scope_o.set("providerThreadId", jnull())
+    scope_o.set("kind", jstr("root_run"))
+    scope_o.set("ordinalWithinParent", jint(0u64))
+    scope_o.set("advancesAppRunCount", jbool(true))
+    scope_o.set("cwd", jstr("/workspace/t3code"))
+    scope_o.set("createdAt", jstr(t.created_at.clone()))
+    o.set("checkpointScopes", jlist([scope_o.to_value()]))
+    let checkpoints: Vec<std.json.Value> = []
+    for i in 0..t.checkpoints.len() { checkpoints.push(checkpoint_json(t.clone(), t.checkpoints[i].clone())) }
+    o.set("checkpoints", jlist(move checkpoints))
     o.set("contextHandoffs", jlist([]))
     o.set("contextTransfers", jlist([]))
     o.set("visibleTurnItems", jlist(move visible))
@@ -890,6 +1127,177 @@ priv fn has_project(s: MockState, id: str) -> bool {
     false
 }
 
+// ── diff / checkpoint queries and rollback ──────────────────────────────────────────────────
+
+priv fn vec_has_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn find_thread_any(s: MockState, id: str) -> Option<MockThread> {
+    match find_thread(s.clone(), id.clone()) {
+        .Some((archived, idx)) => {
+            if archived { .Some(s.archived[idx].clone()) } else { .Some(s.threads[idx].clone()) }
+        },
+        .None => {
+            for i in 0..s.children.len() {
+                if s.children[i].id == id { return .Some(s.children[i].clone()) }
+            }
+            .None
+        },
+    }
+}
+
+priv fn find_checkpoint(t: MockThread, scope_id: str, checkpoint_id: str) -> Option<MockCheckpoint> {
+    for i in 0..t.checkpoints.len() {
+        if t.checkpoints[i].id == checkpoint_id && t.checkpoints[i].scope_id == scope_id {
+            return .Some(t.checkpoints[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn get_i64(v: std.json.Value, key: str) -> i64 {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.as_i64(x) ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+priv fn range_diff(t: MockThread, from_turn: i64, to_turn: i64) -> str {
+    let diff: str = ""
+    for i in 0..t.turns.len() {
+        let tr = t.turns[i].clone()
+        let turn = tr.turn.to_i64()
+        if turn > from_turn && turn <= to_turn { std.text.push(mut diff, tr.patch.clone()) }
+    }
+    diff
+}
+
+priv fn thread_diff_json(t: MockThread, from_turn: i64, to_turn: i64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("threadId", jstr(t.id.clone()))
+    o.set("fromTurnCount", std.json.Value.from_i64(from_turn))
+    o.set("toTurnCount", std.json.Value.from_i64(to_turn))
+    o.set("diff", jstr(range_diff(t.clone(), from_turn, to_turn)))
+    o.to_value()
+}
+
+pub fn turn_diff(s: MockState, input_text: str) -> Result<std.json.Value, MockError> {
+    let input = match try { std.json.decode<std.json.Value>(input_text)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let normalized = match try { contracts.schema_runtime.decode_named("checkpointDiff.OrchestrationGetTurnDiffInput", input)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let thread_id = contracts.json_value.get_str(normalized.clone(), "threadId") ?? ""
+    let from_turn = get_i64(normalized.clone(), "fromTurnCount")
+    let to_turn = get_i64(normalized.clone(), "toTurnCount")
+    match find_thread_any(s, thread_id) {
+        .Some(t) => .Ok(thread_diff_json(t, from_turn, to_turn)),
+        .None => .Err(.ThreadNotFound),
+    }
+}
+
+pub fn full_thread_diff(s: MockState, input_text: str) -> Result<std.json.Value, MockError> {
+    let input = match try { std.json.decode<std.json.Value>(input_text)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let normalized = match try { contracts.schema_runtime.decode_named("checkpointDiff.OrchestrationGetFullThreadDiffInput", input)? } {
+        .Ok(v) => v,
+        .Err(_) => return .Err(.InvalidCommand),
+    }
+    let thread_id = contracts.json_value.get_str(normalized.clone(), "threadId") ?? ""
+    let to_turn = get_i64(normalized.clone(), "toTurnCount")
+    match find_thread_any(s, thread_id) {
+        .Some(t) => .Ok(thread_diff_json(t, 0i64, to_turn)),
+        .None => .Err(.ThreadNotFound),
+    }
+}
+
+priv fn dispatch_checkpoint_rollback(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
+    let thread_id = contracts.json_value.get_str(cmd.clone(), "threadId") ?? ""
+    let scope_id = contracts.json_value.get_str(cmd.clone(), "scopeId") ?? ""
+    let checkpoint_id = contracts.json_value.get_str(cmd.clone(), "checkpointId") ?? ""
+    let restore_files = contracts.json_value.get_bool(cmd.clone(), "restoreFiles") ?? true
+    match find_thread(s.clone(), thread_id.clone()) {
+        .Some((archived, idx)) => {
+            if archived { return .Err(.ThreadNotFound) }
+            let mut_t = s.threads[idx].clone()
+            if mut_t.status == "running" { return .Err(.ThreadRunning) }
+            let cp = match find_checkpoint(mut_t.clone(), scope_id.clone(), checkpoint_id.clone()) {
+                .Some(c) => c,
+                .None => return .Err(.CheckpointNotFound),
+            }
+            if restore_files && (cp.status != "ready" || cp.conversation_only) {
+                return .Err(.CheckpointUnavailable)
+            }
+            let target_turn = cp.turn
+            let kept_turns: Vec<MockTurn> = []
+            let discarded_runs: Vec<str> = []
+            for i in 0..mut_t.turns.len() {
+                let tr = mut_t.turns[i].clone()
+                if tr.turn <= target_turn { kept_turns.push(tr) } else { discarded_runs.push(tr.run_id.clone()) }
+            }
+            let kept_messages: Vec<MockMessage> = []
+            for i in 0..mut_t.messages.len() {
+                let m = mut_t.messages[i].clone()
+                if !m.run_id.is_empty() && vec_has_str(discarded_runs.clone(), m.run_id.clone()) { continue }
+                kept_messages.push(m)
+            }
+            let kept_items: Vec<std.json.Value> = []
+            for i in 0..mut_t.turn_items.len() {
+                let it = mut_t.turn_items[i].clone()
+                let rid = contracts.json_value.get_str(it.clone(), "runId") ?? ""
+                if !rid.is_empty() && vec_has_str(discarded_runs.clone(), rid) { continue }
+                kept_items.push(it)
+            }
+            let kept_runs: Vec<MockRun> = []
+            for i in 0..mut_t.runs.len() {
+                let r = mut_t.runs[i].clone()
+                if vec_has_str(discarded_runs.clone(), r.id.clone()) { continue }
+                kept_runs.push(r)
+            }
+            let kept_requests: Vec<MockRuntimeRequest> = []
+            for i in 0..mut_t.runtime_requests.len() {
+                let r = mut_t.runtime_requests[i].clone()
+                if !r.run_id.is_empty() && vec_has_str(discarded_runs.clone(), r.run_id.clone()) { continue }
+                kept_requests.push(r)
+            }
+            let new_checkpoints: Vec<MockCheckpoint> = []
+            for i in 0..mut_t.checkpoints.len() {
+                let c = mut_t.checkpoints[i].clone()
+                if c.turn > target_turn && c.status == "ready" { c.status = "stale".clone() }
+                new_checkpoints.push(c)
+            }
+            s.seq += 1u64
+            let seq = s.seq
+            let ts = mock_ts(seq)
+            mut_t.turns = kept_turns
+            mut_t.messages = kept_messages
+            mut_t.turn_items = kept_items
+            mut_t.runs = kept_runs
+            mut_t.runtime_requests = kept_requests
+            mut_t.checkpoints = new_checkpoints
+            mut_t.status = "idle".clone()
+            mut_t.active_run_id = "".clone()
+            mut_t.updated_at = ts.clone()
+            s.threads[idx] = mut_t.clone()
+            finish_streams(mut s, thread_id.clone())
+            prune_streams(mut s)
+            let shell_event = MockEvent { event: "shell", data: thread_updated_item(seq, "active", mut_t.clone()) }
+            let thread_event = MockEvent { event: "thread", data: thread_snapshot_item(s, mut_t) }
+            .Ok(DispatchOutcome { result: dispatch_result(seq), events: [shell_event, thread_event] })
+        },
+        .None => .Err(.ThreadNotFound),
+    }
+}
+
 // ── command dispatch ────────────────────────────────────────────────────────────────────────
 
 pub fn dispatch(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome, MockError> {
@@ -909,6 +1317,7 @@ pub fn dispatch(mut s: MockState, cmd: std.json.Value) -> Result<DispatchOutcome
         "thread.runtime-mode.set" => dispatch_runtime_mode(mut s, normalized),
         "thread.interaction-mode.set" => dispatch_interaction_mode(mut s, normalized),
         "thread.model-selection.set" => dispatch_model_selection(mut s, normalized),
+        "checkpoint.rollback" => dispatch_checkpoint_rollback(mut s, normalized),
         _ => .Err(.UnsupportedCommand),
     }
 }
@@ -1236,34 +1645,45 @@ priv fn dispatch_message(mut s: MockState, cmd: std.json.Value) -> Result<Dispat
                 if mut_t.messages[i].id == message_id { break true }
             } else { false }
             if !exists {
+                let trimmed = text.trim()
+                let lower = std.text.lower(trimmed.clone())
+                let is_clear = fresh_context || lower == "/clear"
+                let is_compact = !is_clear && lower.starts_with("/compact")
+                let is_goal = !is_clear && !is_compact && lower.starts_with("/goal")
+                let is_command = is_clear || is_compact || is_goal
+                let was_idle = mut_t.status != "running"
+                if !is_command && was_idle {
+                    mut_t.status = "running".clone()
+                    mut_t.active_run_id = "run-${thread_id.clone()}-${seq}"
+                }
+                let user_run_id = if is_command { "".clone() } else { mut_t.active_run_id.clone() }
                 mut_t.messages.push(MockMessage {
                     id: message_id.clone(), thread_id: thread_id.clone(), role: "user", text: text.clone(),
                     created_at: ts.clone(), updated_at: ts.clone(),
                     created_by: created_by, creation_source: creation_source,
-                    attachments: attachments, streaming: false,
+                    attachments: attachments, streaming: false, run_id: user_run_id,
                 })
                 mut_t.updated_at = ts.clone()
                 mut_t.latest_user_message_at = ts.clone()
-                let trimmed = text.trim()
-                let lower = std.text.lower(trimmed.clone())
-                if fresh_context || lower == "/clear" {
+                if is_clear {
                     let settled = settle_thread_state(mut_t.clone(), ts.clone(), "cancelled")
                     settled.status = "idle".clone()
                     settled.active_run_id = ""
                     mut_t = settled
                     finish_streams(mut s, thread_id.clone())
-                } else if lower.starts_with("/compact") {
+                } else if is_compact {
                     mut_t.messages.push(MockMessage {
                         id: "msg-reply-${seq}", thread_id: thread_id.clone(), role: "assistant",
                         text: "Context compacted.".clone(), created_at: ts.clone(), updated_at: ts.clone(),
                         created_by: "agent", creation_source: "provider", attachments: [], streaming: false,
+                        run_id: "".clone(),
                     })
                     let settled = settle_thread_state(mut_t.clone(), ts.clone(), "cancelled")
                     settled.status = "idle".clone()
                     settled.active_run_id = ""
                     mut_t = settled
                     finish_streams(mut s, thread_id.clone())
-                } else if lower.starts_with("/goal") {
+                } else if is_goal {
                     let goal_text = if trimmed.len() > 5u64 { trimmed[5u64..trimmed.len()].trim().clone() } else { "".clone() }
                     let goal_lower = std.text.lower(goal_text.clone())
                     let reply = if goal_text.is_empty() || goal_lower == "clear" {
@@ -1279,6 +1699,7 @@ priv fn dispatch_message(mut s: MockState, cmd: std.json.Value) -> Result<Dispat
                         id: "msg-reply-${seq}", thread_id: thread_id.clone(), role: "assistant",
                         text: reply, created_at: ts.clone(), updated_at: ts.clone(),
                         created_by: "agent", creation_source: "provider", attachments: [], streaming: false,
+                        run_id: "".clone(),
                     })
                     let settled = settle_thread_state(mut_t.clone(), ts.clone(), "cancelled")
                     settled.status = "idle".clone()
@@ -1286,30 +1707,30 @@ priv fn dispatch_message(mut s: MockState, cmd: std.json.Value) -> Result<Dispat
                     mut_t = settled
                     finish_streams(mut s, thread_id.clone())
                 } else {
-                    let was_idle = mut_t.status != "running"
-                    if was_idle {
-                        mut_t.status = "running".clone()
-                        mut_t.active_run_id = "run-${thread_id.clone()}-${seq}"
-                    }
                     let mut_streaming = false
                     for i in 0..mut_t.messages.len() {
                         if mut_t.messages[i].streaming { mut_streaming = true }
                     }
                     if !mut_streaming {
                         let line = preview_text(trimmed.clone(), 80u64)
+                        let run_id = mut_t.active_run_id.clone()
                         mut_t.messages.push(MockMessage {
                             id: "msg-reply-${seq}", thread_id: thread_id.clone(), role: "assistant",
                             text: "Working on: ${line}".clone(), created_at: ts.clone(), updated_at: ts.clone(),
                             created_by: "agent", creation_source: "provider", attachments: [], streaming: true,
+                            run_id: run_id.clone(),
                         })
                         if was_idle {
-                            let run_id = mut_t.active_run_id.clone()
                             let run_ordinal = next_run_ordinal(mut_t.clone())
                             mut_t.runs.push(MockRun {
                                 id: run_id.clone(), ordinal: run_ordinal, status: "running".clone(),
                                 requested_at: ts.clone(), started_at: "".clone(), completed_at: "".clone(),
                                 user_message_id: message_id.clone(),
                             })
+                            let turn_number = mut_t.turns.len() + 1u64
+                            let turn_files: Vec<MockCheckpointFile> = [cp_file("blood/apps/web/ui/thread_view.blood", "edit", 1u64, 0u64)]
+                            mut_t.turns.push(turn_record(turn_number, run_id.clone(), message_id.clone(), generated_turn_patch(turn_number, line.clone()), turn_files.clone()))
+                            mut_t.checkpoints.push(cp_turn(thread_id.clone(), run_id.clone(), turn_number, turn_files, ts.clone()))
                             let ord0 = next_turn_ordinal(mut_t.clone())
                             let reasoning_id = "item-${run_id}-reasoning"
                             let command_id = "item-${run_id}-command"
@@ -1375,6 +1796,8 @@ priv fn dispatch_thread_create(mut s: MockState, cmd: std.json.Value) -> Result<
         runtime_mode: runtime_mode, interaction_mode: interaction_mode, active_run_id: "",
         messages: [], turn_items: [],
         runs: [], runtime_requests: [], parent_thread_id: "",
+        turns: [],
+        checkpoints: [baseline_checkpoint(thread_id.clone(), ts.clone())],
     }
     s.threads.push(t.clone())
     let shell_event = MockEvent { event: "shell", data: thread_updated_item(seq, "active", t.clone()) }
@@ -1908,6 +2331,7 @@ priv fn tick_one(mut s: MockState, i: u64) -> Vec<MockEvent> {
                 mut_t.runtime_requests.push(MockRuntimeRequest {
                     id: request_id.clone(), node_id: "node-${st.run_id}".clone(), kind: "command".clone(),
                     status: "pending".clone(), decision: "".clone(), created_at: ts_a.clone(), resolved_at: "".clone(),
+                    run_id: st.run_id.clone(),
                 })
                 let req_payload = runtime_request_json(mut_t.runtime_requests[mut_t.runtime_requests.len() - 1u64].clone())
                 mut_t.updated_at = ts_a.clone()
