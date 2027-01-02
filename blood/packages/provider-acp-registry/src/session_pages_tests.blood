@@ -1,0 +1,150 @@
+namespace provider_acp_registry.session_pages_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+
+fn session_entry(session_id: str) -> std.json.Value {
+    obj([
+        ("sessionId", s(session_id)),
+        ("cwd", s("/workspace/demo".clone())),
+        ("additionalDirectories", provider_acp.support.list_from([])),
+        ("title", std.json.Value.Null),
+        ("updatedAt", std.json.Value.Null),
+        ("importedThreadId", std.json.Value.Null),
+    ])
+}
+
+fn page_json(ids: Vec<str>, next_cursor: Option<str>, long_cursor: Option<str>) -> std.json.Value {
+    let sessions: Vec<std.json.Value> = []
+    for i in 0..ids.len() { sessions.push(session_entry(ids[i].clone())) }
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("sessions", provider_acp.support.list_from(sessions))
+    match next_cursor {
+        .Some(value) => o.append("nextCursor", s(value)),
+        .None => o.append("nextCursor", std.json.Value.Null),
+    }
+    match long_cursor {
+        .Some(value) => o.append("longNextCursor", s(value)),
+        .None => (),
+    }
+    o.append("canLoad", provider_acp.support.bool_val(true))
+    o.append("canResume", provider_acp.support.bool_val(false))
+    o.append("canDelete", provider_acp.support.bool_val(true))
+    o.to_value()
+}
+
+fn range_ids(first: u64, last: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = first
+    while i <= last {
+        out.push("native-${i}".clone())
+        i = i + 1u64
+    }
+    out
+}
+
+fn session_ids(page: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let sessions = provider_acp.support.get_list(page, "sessions".clone())
+    for i in 0..sessions.len() {
+        out.push(provider_acp.support.get_str(sessions[i].clone(), "sessionId".clone()) ?? "".clone())
+    }
+    out
+}
+
+pub struct StaticFetcher {
+    pub pages: Vec<(str, std.json.Value)>,
+}
+
+impl provider_acp_registry.session_pages.SessionPageFetcher for StaticFetcher {
+    fn fetch(this: Self, cursor: Option<str>) -> Result<std.json.Value, provider_acp_registry.session_pages.AcpRegistryOperationError> {
+        let key: str = match cursor { .Some(v) => v, .None => "".clone() }
+        for i in 0..this.pages.len() {
+            if this.pages[i].0 == key { return .Ok(this.pages[i].1.clone()) }
+        }
+        .Err(provider_acp_registry.session_pages.AcpRegistryOperationError {
+            reason: "probe_failed".clone(),
+            message: "unexpected cursor ${key}".clone(),
+        })
+    }
+}
+
+fn page_result_ok(result: Result<std.json.Value, provider_acp_registry.session_pages.AcpRegistryOperationError>) -> std.json.Value needs { std.test.Asserts } {
+    match result {
+        .Ok(value) => value.clone(),
+        .Err(error) => {
+            std.test.assert_msg(false, "list failed: ${error.message}")
+            obj([])
+        },
+    }
+}
+
+test "passes agent pages and their cursors through exactly, even ones shaped like ours" {
+    let pages = provider_acp_registry.session_pages.AcpSessionPages.new()
+    let fetcher = StaticFetcher { pages: [
+        ("".clone(), page_json(range_ids(1u64, 257u64), .Some("t3-sessions-native-page-2".clone()), Option.None)),
+        ("t3-sessions-native-page-2".clone(), page_json(["native-258".clone()], Option.None, Option.None)),
+    ] }
+    let first = page_result_ok(pages.list("/workspace/demo".clone(), Option.None, 0i64, "token-1".clone(), fetcher))
+    let first_ids = session_ids(first.clone())
+    std.test.assert_eq("head length", first_ids.len(), 256u64)
+    std.test.assert_eq_str("head first", first_ids[0].clone(), "native-1")
+    std.test.assert_eq_str("head last", first_ids[255].clone(), "native-256")
+    std.test.assert_eq_str("head cursor", provider_acp.support.get_str(first.clone(), "nextCursor".clone()) ?? "", "t3-sessions-token-1")
+    let second = page_result_ok(pages.list("/workspace/demo".clone(), .Some("t3-sessions-token-1".clone()), 1i64, "unused".clone(), fetcher))
+    let second_ids = session_ids(second.clone())
+    std.test.assert_eq("tail length", second_ids.len(), 1u64)
+    std.test.assert_eq_str("tail session", second_ids[0].clone(), "native-257")
+    std.test.assert_eq_str("agent cursor retained", provider_acp.support.get_str(second, "nextCursor".clone()) ?? "", "t3-sessions-native-page-2")
+    let third = page_result_ok(pages.list("/workspace/demo".clone(), .Some("t3-sessions-native-page-2".clone()), 2i64, "unused".clone(), fetcher))
+    std.test.assert_eq_str("agent page passed through", session_ids(third)[0].clone(), "native-258")
+}
+
+test "expires stale or wrong-cwd continuations and forgets sessions" {
+    let pages = provider_acp_registry.session_pages.AcpSessionPages.new()
+    let fetcher = StaticFetcher { pages: [
+        ("".clone(), page_json(range_ids(1u64, 257u64), Option.None, Option.None)),
+    ] }
+    let first = page_result_ok(pages.list("/workspace/demo".clone(), Option.None, 0i64, "token-1".clone(), fetcher))
+    std.test.assert_eq_str("token cursor", provider_acp.support.get_str(first, "nextCursor".clone()) ?? "", "t3-sessions-token-1")
+    match pages.list("/workspace/demo".clone(), .Some("t3-sessions-token-1".clone()), provider_acp_registry.session_pages.CONTINUATION_TTL_MS, "unused".clone(), fetcher) {
+        .Err(error) => {
+            std.test.assert_eq_str("expired reason", error.reason.clone(), "probe_failed")
+            std.test.assert_eq_str("expired message", error.message.clone(), "The ACP session list expired. List sessions again.")
+        },
+        .Ok(_) => std.test.assert_msg(false, "expected expired error"),
+    }
+    match pages.list("/workspace/other".clone(), .Some("t3-sessions-token-1".clone()), 1i64, "unused".clone(), fetcher) {
+        .Err(error) => std.test.assert_eq_str("wrong cwd reason", error.reason.clone(), "probe_failed"),
+        .Ok(_) => std.test.assert_msg(false, "expected wrong cwd error"),
+    }
+    pages.forget_session("native-257".clone())
+    let remaining = page_result_ok(pages.list("/workspace/demo".clone(), .Some("t3-sessions-token-1".clone()), 1i64, "unused".clone(), fetcher))
+    std.test.assert_eq("forgotten session removed", session_ids(remaining).len(), 0u64)
+}
+
+test "drops longNextCursor from the head page and bounds live continuations" {
+    let pages = provider_acp_registry.session_pages.AcpSessionPages.new()
+    let fetcher = StaticFetcher { pages: [
+        ("".clone(), page_json(range_ids(1u64, 257u64), Option.None, .Some("agent-long-cursor".clone()))),
+        ("agent-long-cursor".clone(), page_json(["native-258".clone()], Option.None, Option.None)),
+    ] }
+    let head = page_result_ok(pages.list("/workspace/demo".clone(), Option.None, 0i64, "token-1".clone(), fetcher))
+    std.test.assert_msg(!provider_acp.support.has_key(head.clone(), "longNextCursor".clone()), "long cursor removed from head")
+    let tail = page_result_ok(pages.list("/workspace/demo".clone(), .Some("t3-sessions-token-1".clone()), 1i64, "unused".clone(), fetcher))
+    std.test.assert_eq_str("continuation keeps agent long cursor", provider_acp.support.get_str(tail.clone(), "longNextCursor".clone()) ?? "", "agent-long-cursor")
+
+    let bounded = provider_acp_registry.session_pages.AcpSessionPages.new()
+    let i: u64 = 0u64
+    while i < 17u64 {
+        let _ = page_result_ok(bounded.list("/workspace/demo".clone(), Option.None, 10i64, "token-${i}".clone(), fetcher))
+        i = i + 1u64
+    }
+    // token-0 is the oldest and was evicted; token-1 is still live.
+    match bounded.list("/workspace/demo".clone(), .Some("t3-sessions-token-0".clone()), 11i64, "unused".clone(), fetcher) {
+        .Err(error) => std.test.assert_msg(provider_acp.support.contains_text(error.message.clone(), "unexpected cursor t3-sessions-token-0".clone()), "oldest continuation evicted"),
+        .Ok(_) => std.test.assert_msg(false, "expected evicted cursor to pass through to the agent"),
+    }
+    let live = page_result_ok(bounded.list("/workspace/demo".clone(), .Some("t3-sessions-token-1".clone()), 11i64, "unused".clone(), fetcher))
+    std.test.assert_eq_str("newest continuation kept", session_ids(live)[0].clone(), "native-257")
+}

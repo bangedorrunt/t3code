@@ -1,0 +1,2670 @@
+namespace provider_acp.runtime_model
+
+// Port of packages/provider-acp/src/server/runtimeModel.ts: agent-owned terminal state,
+// ACP content/config projections, tool call state + bounded content/raw output, changed-path
+// tracking, MCP identity recovery, permission request parsing, unread tool calls and
+// session update event parsing.
+
+pub const MAX_AGENT_TERMINAL_OUTPUT_CHARS: u64 = 320u64 * 1024u64
+pub const MAX_ACP_TERMINAL_OUTPUT_BYTES: u64 = 4u64 * MAX_AGENT_TERMINAL_OUTPUT_CHARS
+pub const ACP_TERMINAL_OUTPUT_TRIM_BYTES: u64 = 256u64 * 1024u64
+pub const MAX_ACP_TERMINAL_FRAME_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+pub const MAX_ACP_CONTENT_TEXT_LENGTH: u64 = 65_536u64
+pub const TOOL_CALL_CONTENT_MAX_CHARS: u64 = 8_000u64
+pub const TOOL_CALL_CONTENT_TRUNCATION_MARKER: str = "[Earlier output truncated]\n\n"
+pub const TOOL_FALLBACK_SUMMARY: str = "Tool"
+pub const MAX_UNREAD_TOOL_CALLS: u64 = 4_096u64
+
+pub const PERMISSION_RAW_INPUT_PATH_KEYS: Vec<str> = [
+    "path".clone(), "filePath".clone(), "file_path".clone(), "relativePath".clone(),
+    "filename".clone(), "fileName".clone(), "newPath".clone(), "oldPath".clone(),
+]
+pub const GENERIC_TOOL_SUMMARIES: Vec<str> = [
+    "Ran command".clone(), "Changed files".clone(), "Read file".clone(),
+    "Searched files".clone(), "Tool".clone(),
+]
+const RAW_OUTPUT_TEXT_FIELDS: Vec<str> = ["content".clone(), "stdout".clone(), "stderr".clone(), "output".clone()]
+const TOOL_CALL_SESSION_UPDATES: Vec<str> = ["tool_call".clone(), "tool_call_update".clone(), "tool_call_content_chunk".clone()]
+
+pub struct AcpAgentTerminalState {
+    pub command: Option<str>,
+    pub cwd: Option<str>,
+    pub output: str,
+    pub output_bytes: u64,
+    pub exit_status: Option<std.json.Value>,
+    pub pending_output_bytes: Option<Vec<u8>>,
+}
+
+pub struct AcpToolCallState {
+    pub tool_call_id: str,
+    pub kind: Option<str>,
+    pub title: Option<str>,
+    pub status: Option<str>,
+    pub command: Option<str>,
+    pub detail: Option<str>,
+    pub data: std.json.Value,
+    pub changed_paths: Option<provider_acp.client_policy.AcpChangedPaths>,
+    pub approval_command: Option<str>,
+}
+
+pub struct AcpMcpToolCallIdentity {
+    pub server: str,
+    pub tool: str,
+    pub input: Option<std.json.Value>,
+}
+
+pub struct AcpPermissionRequest {
+    pub kind: str,
+    pub detail: Option<str>,
+    pub tool_call: Option<AcpToolCallState>,
+}
+
+pub struct UnreadToolCallUpdate {
+    pub session_id: Option<str>,
+    pub tool_call_id: Option<str>,
+}
+
+pub struct UnreadBucket {
+    pub session_id: str,
+    pub ids: Vec<str>,
+}
+
+pub struct AcpUnreadToolCalls {
+    pub any_ids: Vec<str>,
+    pub by_session: Vec<UnreadBucket>,
+    pub size: u64,
+}
+
+pub enum AcpParsedSessionEvent {
+    PlanUpdated { payload: std.json.Value },
+    ToolCallUpdated { tool_call: AcpToolCallState, raw_payload: std.json.Value },
+    UsageUpdated { usage: std.json.Value },
+    SessionInfoUpdated { metadata: std.json.Value },
+    NoticeReceived { severity: str, title: str, description: Option<str> },
+    UnknownUpdate { update_type: str },
+}
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+fn bool_val(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+
+fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value { return true }
+    }
+    false
+}
+
+fn is_record(value: std.json.Value) -> bool { provider_acp.support.is_object(value) }
+
+fn get_key(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    provider_acp.support.get(value, key)
+}
+
+fn has_key(value: std.json.Value, key: str) -> bool {
+    provider_acp.support.has_key(value, key)
+}
+
+fn get_str_key(value: std.json.Value, key: str) -> Option<str> {
+    provider_acp.support.get_str(value, key)
+}
+
+fn has_null_key(value: std.json.Value, key: str) -> bool {
+    has_key(value.clone(), key.clone()) && provider_acp.support.is_null(get_key(value, key).unwrap_or(std.json.Value.Null))
+}
+
+fn is_empty_record(value: std.json.Value) -> bool {
+    if !is_record(value.clone()) { return false }
+    match contracts.json_value.Obj.from_value(value) {
+        .Some(o) => o.keys.len() == 0u64,
+        .None => false,
+    }
+}
+
+fn changed_paths_field(paths: provider_acp.client_policy.AcpChangedPaths) -> Option<provider_acp.client_policy.AcpChangedPaths> {
+    match paths {
+        .Unknown => .Some(provider_acp.client_policy.AcpChangedPaths.Unknown),
+        .Paths { paths } => if paths.len() > 0u64 {
+            .Some(provider_acp.client_policy.AcpChangedPaths.Paths { paths: paths.clone() })
+        } else {
+            Option.None
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent-owned terminal state
+// ---------------------------------------------------------------------------
+
+fn decode_base64_terminal_frame(encoded: str) -> Option<Vec<u8>> {
+    let max_encoded: u64 = ((MAX_ACP_TERMINAL_FRAME_BYTES + 2u64) / 3u64) * 4u64
+    if encoded.len > max_encoded { return Option.None }
+    let n: u64 = encoded.len
+    let padding: u64 = if std.text.ends_with(encoded.clone(), "==".clone()) {
+        2u64
+    } else if std.text.ends_with(encoded.clone(), "=".clone()) {
+        1u64
+    } else {
+        0u64
+    }
+    let data_len: u64 = n - padding
+    if n % 4u64 == 1u64
+        || (padding > 0u64 && n % 4u64 != 0u64)
+        || (padding == 1u64 && data_len % 4u64 != 3u64)
+        || (padding == 2u64 && data_len % 4u64 != 2u64)
+    {
+        return Option.None
+    }
+    for i in 0..data_len {
+        let b: u8 = encoded.byte(i)
+        let upper: bool = b >= 0x41u8 && b <= 0x5au8
+        let lower: bool = b >= 0x61u8 && b <= 0x7au8
+        let digit: bool = b >= 0x30u8 && b <= 0x39u8
+        if !(upper || lower || digit || b == 0x2bu8 || b == 0x2fu8) { return Option.None }
+    }
+    let padded: str = encoded[0u64..data_len].clone()
+    let rem: u64 = data_len % 4u64
+    if rem == 2u64 {
+        std.text.push(mut padded, "==".clone())
+    } else if rem == 3u64 {
+        std.text.push(mut padded, "=".clone())
+    }
+    let padded_bytes = std.text.into_bytes(padded)
+    let view = std.bytes.Bytes.view_of(padded_bytes)
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(view, std.enc.Base64.Standard)?) } catch { _ => Option.None }
+    match decoded {
+        .Some(bytes) => if bytes.len() <= MAX_ACP_TERMINAL_FRAME_BYTES { .Some(bytes) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn trailing_incomplete_utf8_start(bytes: Vec<u8>) -> u64 {
+    let n: u64 = bytes.len()
+    if n == 0u64 { return 0u64 }
+    let lead_index: i64 = (n - 1u64).to_i64()
+    let mut_i: i64 = lead_index
+    while mut_i >= 0i64 {
+        let b: u8 = std.Vec.byte(bytes.clone(), mut_i.to_u64())
+        if (b & 0xc0u8) != 0x80u8 { break }
+        mut_i = mut_i - 1i64
+    }
+    if mut_i < 0i64 { return n }
+    let lead_index = mut_i.to_u64()
+    let lead: u8 = std.Vec.byte(bytes, lead_index)
+    let expected_length: u64 = if lead >= 0xc2u8 && lead <= 0xdfu8 {
+        2u64
+    } else if lead >= 0xe0u8 && lead <= 0xefu8 {
+        3u64
+    } else if lead >= 0xf0u8 && lead <= 0xf4u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if n - lead_index < expected_length { lead_index } else { n }
+}
+
+struct TerminalChunk {
+    text: str,
+    pending: Option<Vec<u8>>,
+}
+
+fn decode_terminal_output_chunk(pending: Option<Vec<u8>>, encoded: str) -> Option<TerminalChunk> {
+    let frame: Vec<u8> = match decode_base64_terminal_frame(encoded) {
+        .Some(f) => f,
+        .None => return Option.None,
+    }
+    let bytes: Vec<u8> = []
+    match pending {
+        .Some(p) => bytes.push_bytes(std.Vec.view_of(p)),
+        .None => (),
+    }
+    bytes.push_bytes(std.Vec.view_of(frame))
+    let complete_end: u64 = trailing_incomplete_utf8_start(bytes.clone())
+    let complete_slice: [u8] = std.Vec.view_range(bytes.clone(), 0u64, complete_end)
+    let text: str = std.text.from_utf8_lossy(complete_slice)
+    if complete_end == bytes.len() {
+        .Some(TerminalChunk { text: text, pending: Option.None })
+    } else {
+        let rest: Vec<u8> = []
+        rest.push_bytes(std.Vec.view_range(bytes, complete_end, bytes.len()))
+        .Some(TerminalChunk { text: text, pending: .Some(rest) })
+    }
+}
+
+pub fn decode_acp_agent_terminal_chunk(previous: Option<AcpAgentTerminalState>, update: std.json.Value) -> str {
+    let pending: Option<Vec<u8>> = match previous {
+        .Some(p) => p.pending_output_bytes.clone(),
+        .None => Option.None,
+    }
+    let data: str = get_str_key(update, "data".clone()) ?? "".clone()
+    match decode_terminal_output_chunk(pending, data) {
+        .Some(chunk) => chunk.text,
+        .None => "".clone(),
+    }
+}
+
+struct AppendResult {
+    output: str,
+    output_bytes: u64,
+}
+
+fn append_terminal_output(output: str, output_bytes: u64, text: str) -> AppendResult {
+    let combined: str = ""
+    std.text.push(mut combined, output.clone())
+    std.text.push(mut combined, text.clone())
+    let combined_bytes: u64 = output_bytes + text.len
+    if combined_bytes <= MAX_ACP_TERMINAL_OUTPUT_BYTES {
+        return AppendResult { output: combined, output_bytes: combined_bytes }
+    }
+    let excess: u64 = combined_bytes - MAX_ACP_TERMINAL_OUTPUT_BYTES
+    if combined_bytes == combined.len {
+        let start: u64 = excess + ACP_TERMINAL_OUTPUT_TRIM_BYTES
+        return AppendResult { output: combined[start..combined.len].clone(), output_bytes: combined_bytes - start }
+    }
+    let start: u64 = 0u64
+    let dropped: u64 = 0u64
+    while dropped < excess + ACP_TERMINAL_OUTPUT_TRIM_BYTES {
+        let len: u64 = shared.text.scalar_len_at(combined.clone(), start)
+        dropped = dropped + len
+        start = start + len
+    }
+    AppendResult { output: combined[start..combined.len].clone(), output_bytes: combined_bytes - dropped }
+}
+
+pub fn apply_acp_agent_terminal_update(previous: Option<AcpAgentTerminalState>, update: std.json.Value) -> AcpAgentTerminalState {
+    let current: AcpAgentTerminalState = match previous {
+        .Some(p) => p.clone(),
+        .None => AcpAgentTerminalState {
+            command: Option.None,
+            cwd: Option.None,
+            output: "".clone(),
+            output_bytes: 0u64,
+            exit_status: Option.None,
+            pending_output_bytes: Option.None,
+        },
+    }
+    let session_update: str = get_str_key(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if session_update == "terminal_output_chunk" {
+        let data: str = get_str_key(update, "data".clone()) ?? "".clone()
+        let decoded: Option<TerminalChunk> = decode_terminal_output_chunk(current.pending_output_bytes.clone(), data)
+        match decoded {
+            .None => return current,
+            .Some(chunk) => {
+                let appended: AppendResult = append_terminal_output(current.output.clone(), current.output_bytes, chunk.text)
+                return AcpAgentTerminalState {
+                    command: current.command,
+                    cwd: current.cwd,
+                    output: appended.output,
+                    output_bytes: appended.output_bytes,
+                    exit_status: current.exit_status,
+                    pending_output_bytes: chunk.pending,
+                }
+            },
+        }
+    }
+    let next: AcpAgentTerminalState = current
+    match get_key(update.clone(), "command".clone()) {
+        .Some(v) => {
+            if provider_acp.support.is_null(v.clone()) {
+                next.command = Option.None
+            } else {
+                match provider_acp.support.as_str(v) {
+                    .Some(cmd) => next.command = .Some(cmd),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    match get_key(update.clone(), "cwd".clone()) {
+        .Some(v) => {
+            if provider_acp.support.is_null(v.clone()) {
+                next.cwd = Option.None
+            } else {
+                match provider_acp.support.as_str(v) {
+                    .Some(cwd) => next.cwd = .Some(cwd),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    match get_key(update.clone(), "output".clone()) {
+        .Some(v) => {
+            let decoded: Option<TerminalChunk> = if provider_acp.support.is_null(v.clone()) {
+                .Some(TerminalChunk { text: "".clone(), pending: Option.None })
+            } else {
+                let data: str = get_str_key(v, "data".clone()) ?? "".clone()
+                decode_terminal_output_chunk(Option.None, data)
+            }
+            match decoded {
+                .Some(chunk) => {
+                    let appended: AppendResult = append_terminal_output("".clone(), 0u64, chunk.text)
+                    next.output = appended.output
+                    next.output_bytes = appended.output_bytes
+                    next.pending_output_bytes = chunk.pending
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match get_key(update.clone(), "exitStatus".clone()) {
+        .Some(v) => {
+            if provider_acp.support.is_null(v.clone()) {
+                next.exit_status = Option.None
+            } else {
+                let pending_text: str = match next.pending_output_bytes.clone() {
+                    .Some(p) => std.text.from_utf8_lossy(std.Vec.view_of(p)),
+                    .None => "".clone(),
+                }
+                let appended: AppendResult = append_terminal_output(next.output.clone(), next.output_bytes, pending_text)
+                next.output = appended.output
+                next.output_bytes = appended.output_bytes
+                next.pending_output_bytes = Option.None
+                next.exit_status = .Some(v)
+            }
+        },
+        .None => (),
+    }
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Content blocks and config options
+// ---------------------------------------------------------------------------
+
+fn bounded_content_metadata(value: Option<str>, maximum_length: u64) -> str {
+    match value {
+        .Some(raw) => provider_acp.support.slice_utf16_start(provider_acp.support.trim(raw), maximum_length),
+        .None => "".clone(),
+    }
+}
+
+pub fn bounded_content_text(value: str) -> str {
+    provider_acp.support.slice_utf16_start(value, MAX_ACP_CONTENT_TEXT_LENGTH)
+}
+
+fn bounded_content_uri(value: Option<str>) -> str {
+    let uri: str = bounded_content_metadata(value, 4_096u64)
+    if shared.text.js_lowercase(provider_acp.support.slice_utf16_start(uri.clone(), 5u64)) == "data:" {
+        "".clone()
+    } else {
+        uri
+    }
+}
+
+pub fn acp_content_block_full_text(content: std.json.Value) -> Option<str> {
+    let content_type: str = get_str_key(content.clone(), "type".clone()) ?? "".clone()
+    if content_type == "text" {
+        return get_str_key(content, "text".clone())
+    }
+    if content_type == "resource_link" {
+        let title: str = bounded_content_metadata(get_str_key(content.clone(), "title".clone()), 512u64)
+        let name: str = bounded_content_metadata(get_str_key(content.clone(), "name".clone()), 512u64)
+        let label: str = if title.len > 0u64 {
+            title
+        } else if name.len > 0u64 {
+            name
+        } else {
+            "resource".clone()
+        }
+        let description: str = bounded_content_metadata(get_str_key(content.clone(), "description".clone()), 2_048u64)
+        let uri: str = bounded_content_uri(get_str_key(content, "uri".clone()))
+        let head: str = if description.len > 0u64 { "${label}: ${description}" } else { label }
+        return .Some(if uri.len > 0u64 { "${head}\n${uri}" } else { head })
+    }
+    if content_type == "resource" {
+        let resource: std.json.Value = get_key(content, "resource".clone()).unwrap_or(std.json.Value.Null)
+        if has_key(resource.clone(), "text".clone()) {
+            match get_str_key(resource, "text".clone()) {
+                .Some(text) => return .Some(text),
+                .None => (),
+            }
+        }
+        let mime_type: str = bounded_content_metadata(get_str_key(resource.clone(), "mimeType".clone()), 256u64)
+        let uri: str = bounded_content_uri(get_str_key(resource, "uri".clone()))
+        let mime_part: str = if mime_type.len > 0u64 { " (${mime_type})" } else { "".clone() }
+        let uri_part: str = if uri.len > 0u64 { ": ${uri}" } else { "".clone() }
+        return .Some("[ACP binary resource${mime_part}${uri_part}]")
+    }
+    if content_type == "image" {
+        let mime_raw: str = bounded_content_metadata(get_str_key(content.clone(), "mimeType".clone()), 256u64)
+        let mime_type: str = if mime_raw.len > 0u64 { mime_raw } else { "unknown type".clone() }
+        let uri: str = bounded_content_uri(get_str_key(content, "uri".clone()))
+        let uri_part: str = if uri.len > 0u64 { ": ${uri}" } else { "".clone() }
+        return .Some("[ACP image (${mime_type})${uri_part}]")
+    }
+    if content_type == "audio" {
+        let mime_raw: str = bounded_content_metadata(get_str_key(content, "mimeType".clone()), 256u64)
+        let mime_type: str = if mime_raw.len > 0u64 { mime_raw } else { "unknown type".clone() }
+        return .Some("[ACP audio (${mime_type})]")
+    }
+    if content_type == "_t3_unknown" {
+        let original: str = bounded_content_metadata(get_str_key(content, "originalType".clone()), 128u64)
+        let shown: str = if original.len > 0u64 { original } else { "unknown".clone() }
+        return .Some("[Unsupported ACP content: ${shown}]")
+    }
+    Option.None
+}
+
+pub fn acp_content_block_display_text(content: std.json.Value) -> Option<str> {
+    match acp_content_block_full_text(content) {
+        .Some(text) => .Some(bounded_content_text(text)),
+        .None => Option.None,
+    }
+}
+
+fn sanitize_acp_tool_call_content(content: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let entry: std.json.Value = content[i].clone()
+        let entry_type: str = get_str_key(entry.clone(), "type".clone()) ?? "".clone()
+        if entry_type == "content" {
+            let inner: std.json.Value = get_key(entry, "content".clone()).unwrap_or(std.json.Value.Null)
+            let text: str = acp_content_block_display_text(inner) ?? "".clone()
+            out.push(obj([
+                ("type", s("content".clone())),
+                ("content", obj([("type", s("text".clone())), ("text", s(text))])),
+            ]))
+        } else if entry_type == "diff" {
+            if has_key(entry.clone(), "changes".clone()) {
+                let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+                o.append("type", s("diff".clone()))
+                o.append("changes", get_key(entry.clone(), "changes".clone()).unwrap_or(std.json.Value.Null))
+                match get_key(entry, "patch".clone()) {
+                    .Some(patch) => o.append("patch", patch),
+                    .None => (),
+                }
+                out.push(o.to_value())
+            } else {
+                let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+                o.append("type", s("diff".clone()))
+                o.append("path", get_key(entry.clone(), "path".clone()).unwrap_or(std.json.Value.Null))
+                match get_key(entry.clone(), "oldText".clone()) {
+                    .Some(old_text) => o.append("oldText", old_text),
+                    .None => (),
+                }
+                o.append("newText", get_key(entry, "newText".clone()).unwrap_or(std.json.Value.Null))
+                out.push(o.to_value())
+            }
+        } else if entry_type == "terminal" {
+            out.push(obj([
+                ("type", s("terminal".clone())),
+                ("terminalId", get_key(entry, "terminalId".clone()).unwrap_or(std.json.Value.Null)),
+            ]))
+        } else if entry_type == "_t3_unknown" {
+            let original: str = bounded_content_metadata(get_str_key(entry, "originalType".clone()), 128u64)
+            let shown: str = if original.len > 0u64 { original } else { "unknown".clone() }
+            out.push(obj([
+                ("type", s("_t3_unknown".clone())),
+                ("originalType", s(shown)),
+                ("raw", std.json.Value.Null),
+            ]))
+        } else {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+pub fn find_model_config_option(config_options: Option<Vec<std.json.Value>>) -> Option<std.json.Value> {
+    let options: Vec<std.json.Value> = match config_options {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    for i in 0..options.len() {
+        let option: std.json.Value = options[i].clone()
+        if get_str_key(option.clone(), "category".clone()) == Option.Some("model".clone())
+            && get_str_key(option.clone(), "type".clone()) == Option.Some("select".clone())
+        {
+            let id: str = get_str_key(option.clone(), "id".clone()) ?? "".clone()
+            if provider_acp.support.trim(id).len > 0u64 { return .Some(option) }
+        }
+    }
+    Option.None
+}
+
+pub fn extract_model_config_id(session_response: std.json.Value) -> Option<str> {
+    let options: Vec<std.json.Value> = match get_key(session_response, "configOptions".clone()) {
+        .Some(v) => provider_acp.support.list_items(v),
+        .None => [],
+    }
+    match find_model_config_option(.Some(options)) {
+        .Some(option) => match get_str_key(option, "id".clone()) {
+            .Some(id) => .Some(provider_acp.support.trim(id)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn find_session_config_option(config_options: Option<Vec<std.json.Value>>, config_id: str) -> Option<std.json.Value> {
+    let options: Vec<std.json.Value> = match config_options {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let normalized: str = provider_acp.support.trim(config_id)
+    if normalized.len == 0u64 { return Option.None }
+    for i in 0..options.len() {
+        let option: std.json.Value = options[i].clone()
+        let id: str = get_str_key(option.clone(), "id".clone()) ?? "".clone()
+        if provider_acp.support.trim(id) == normalized { return .Some(option) }
+    }
+    Option.None
+}
+
+pub fn collect_session_config_option_values(config_option: std.json.Value) -> Vec<str> {
+    if get_str_key(config_option.clone(), "type".clone()) != Option.Some("select".clone()) { return [] }
+    let options: Vec<std.json.Value> = provider_acp.support.get_list(config_option, "options".clone())
+    let out: Vec<str> = []
+    for i in 0..options.len() {
+        let entry: std.json.Value = options[i].clone()
+        if has_key(entry.clone(), "value".clone()) {
+            out.push(get_str_key(entry, "value".clone()) ?? "".clone())
+        } else {
+            let nested: Vec<std.json.Value> = provider_acp.support.get_list(entry, "options".clone())
+            for j in 0..nested.len() {
+                out.push(get_str_key(nested[j].clone(), "value".clone()) ?? "".clone())
+            }
+        }
+    }
+    out
+}
+
+fn normalize_plan_step_status(raw: std.json.Value) -> str {
+    match provider_acp.support.as_str(raw) {
+        .Some(v) => {
+            if v == "completed" { "completed".clone() }
+            else if v == "cancelled" { "cancelled".clone() }
+            else if v == "in_progress" || v == "inProgress" { "inProgress".clone() }
+            else { "pending".clone() }
+        },
+        .None => "pending".clone(),
+    }
+}
+
+fn normalize_tool_call_status(raw: std.json.Value, fallback: Option<str>) -> Option<str> {
+    match provider_acp.support.as_str(raw) {
+        .Some(v) => {
+            if v == "pending" { .Some("pending".clone()) }
+            else if v == "in_progress" || v == "inProgress" { .Some("inProgress".clone()) }
+            else if v == "completed" { .Some("completed".clone()) }
+            else if v == "failed" || v == "cancelled" { .Some("failed".clone()) }
+            else { fallback }
+        },
+        .None => fallback,
+    }
+}
+
+fn normalize_command_value(value: std.json.Value, verbatim: bool) -> Option<str> {
+    match provider_acp.support.as_str(value.clone()) {
+        .Some(raw) => {
+            let trimmed: str = provider_acp.support.trim(raw.clone())
+            if trimmed.len > 0u64 {
+                return .Some(if verbatim { raw } else { trimmed })
+            }
+        },
+        .None => (),
+    }
+    let items: Vec<std.json.Value> = match contracts.json_value.list_items(value) {
+        .Some(list) => list,
+        .None => return Option.None,
+    }
+    let parts: Vec<str> = []
+    for i in 0..items.len() {
+        match provider_acp.support.as_str(items[i].clone()) {
+            .Some(entry) => {
+                let part: str = provider_acp.support.trim(entry.clone())
+                if part.len > 0u64 { parts.push(if verbatim { entry } else { part }) }
+            },
+            .None => (),
+        }
+    }
+    if parts.len() == 0u64 { return Option.None }
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 { std.text.push(mut out, " ".clone()) }
+        std.text.push(mut out, parts[i].clone())
+    }
+    .Some(out)
+}
+
+fn extract_command_from_title(title: Option<str>, verbatim: bool) -> Option<str> {
+    let raw: str = match title {
+        .Some(t) => t,
+        .None => return Option.None,
+    }
+    if raw.len == 0u64 { return Option.None }
+    let i: u64 = 0u64
+    let n: u64 = raw.len
+    while i < n {
+        if raw.byte(i) == 0x60u8 {
+            let j: u64 = i + 1u64
+            while j < n {
+                if raw.byte(j) == 0x60u8 {
+                    if j > i + 1u64 {
+                        let command: str = raw[i + 1u64..j].clone()
+                        let trimmed: str = provider_acp.support.trim(command.clone())
+                        if trimmed.len == 0u64 { return Option.None }
+                        return .Some(if verbatim { command } else { trimmed })
+                    }
+                    i = j
+                    break
+                }
+                j = j + 1u64
+            }
+            if j >= n { return Option.None }
+        }
+        i = i + 1u64
+    }
+    Option.None
+}
+
+fn extract_tool_call_command(raw_input: std.json.Value, title: Option<str>, kind: Option<str>, verbatim: bool) -> Option<str> {
+    if is_record(raw_input.clone()) {
+        let direct: Option<str> = normalize_command_value(get_key(raw_input.clone(), "command".clone()).unwrap_or(std.json.Value.Null), verbatim)
+        match direct {
+            .Some(cmd) => return .Some(cmd),
+            .None => (),
+        }
+        let executable: str = match get_str_key(raw_input.clone(), "executable".clone()) {
+            .Some(exe) => provider_acp.support.trim(exe),
+            .None => "".clone(),
+        }
+        let args: Option<str> = normalize_command_value(get_key(raw_input.clone(), "args".clone()).unwrap_or(std.json.Value.Null), verbatim)
+        if executable.len > 0u64 && args.is_some() {
+            return .Some("${executable} ${args.unwrap_or("".clone())}")
+        }
+        if executable.len > 0u64 { return .Some(executable) }
+    }
+    if !opt_str_eq(kind, .Some("execute".clone())) { return Option.None }
+    extract_command_from_title(title, verbatim)
+}
+
+fn file_path_from_tool_value(value: std.json.Value) -> Option<str> {
+    match provider_acp.support.as_str(value) {
+        .Some(raw) => if provider_acp.support.trim(raw.clone()).len > 0u64 { .Some(raw) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn push_unique_location(mut locations: Vec<std.json.Value>, mut seen: Vec<str>, location: std.json.Value) {
+    let path: Option<str> = file_path_from_tool_value(get_key(location.clone(), "path".clone()).unwrap_or(std.json.Value.Null))
+    match path {
+        .Some(p) => {
+            if !contains_str(seen.clone(), p.clone()) {
+                seen.push(p.clone())
+                locations.push(provider_acp.support.set_key(location, "path".clone(), s(p)))
+            }
+        },
+        .None => (),
+    }
+}
+
+fn push_unique_path(mut locations: Vec<std.json.Value>, mut seen: Vec<str>, value: std.json.Value) {
+    match file_path_from_tool_value(value) {
+        .Some(p) => {
+            if !contains_str(seen.clone(), p.clone()) {
+                seen.push(p.clone())
+                locations.push(obj([("path", s(p))]))
+            }
+        },
+        .None => (),
+    }
+}
+
+fn locations_from_tool_call_input(input: std.json.Value) -> Option<Vec<std.json.Value>> {
+    match get_key(input.clone(), "locations".clone()) {
+        .Some(v) => {
+            if provider_acp.support.is_null(v.clone()) { return .Some([]) }
+            match contracts.json_value.list_items(v) {
+                .Some(items) => if items.len() == 0u64 { return .Some([]) },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let locations: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    match get_key(input.clone(), "locations".clone()) {
+        .Some(v) => match contracts.json_value.list_items(v) {
+            .Some(items) => {
+                for i in 0..items.len() {
+                    push_unique_location(mut locations, mut seen, items[i].clone())
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match get_key(input.clone(), "content".clone()) {
+        .Some(v) => match contracts.json_value.list_items(v) {
+            .Some(items) => {
+                for i in 0..items.len() {
+                    let entry: std.json.Value = items[i].clone()
+                    if get_str_key(entry.clone(), "type".clone()) == Option.Some("diff".clone()) && has_key(entry.clone(), "path".clone()) {
+                        push_unique_path(mut locations, mut seen, get_key(entry, "path".clone()).unwrap_or(std.json.Value.Null))
+                    }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    match get_key(input.clone(), "rawInput".clone()) {
+        .Some(raw_input) => if is_record(raw_input.clone()) {
+            push_unique_path(mut locations, mut seen, get_key(raw_input.clone(), "path".clone()).unwrap_or(std.json.Value.Null))
+            push_unique_path(mut locations, mut seen, get_key(raw_input.clone(), "filePath".clone()).unwrap_or(std.json.Value.Null))
+            push_unique_path(mut locations, mut seen, get_key(raw_input, "file_path".clone()).unwrap_or(std.json.Value.Null))
+        },
+        .None => (),
+    }
+    match get_key(input.clone(), "rawOutput".clone()) {
+        .Some(raw_output) => if is_record(raw_output.clone()) {
+            push_unique_path(mut locations, mut seen, get_key(raw_output.clone(), "path".clone()).unwrap_or(std.json.Value.Null))
+            push_unique_path(mut locations, mut seen, get_key(raw_output.clone(), "filePath".clone()).unwrap_or(std.json.Value.Null))
+            push_unique_path(mut locations, mut seen, get_key(raw_output, "file_path".clone()).unwrap_or(std.json.Value.Null))
+        },
+        .None => (),
+    }
+    if locations.len() > 0u64 { .Some(locations) } else { Option.None }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded tool call content / raw output
+// ---------------------------------------------------------------------------
+
+fn retained_tool_call_output_tail(text: str) -> Option<str> {
+    let len: u64 = provider_acp.support.utf16_len(text.clone())
+    if len <= TOOL_CALL_CONTENT_MAX_CHARS { return Option.None }
+    let marker_len: u64 = provider_acp.support.utf16_len(TOOL_CALL_CONTENT_TRUNCATION_MARKER.clone())
+    if std.text.starts_with(text.clone(), TOOL_CALL_CONTENT_TRUNCATION_MARKER.clone()) && len <= TOOL_CALL_CONTENT_MAX_CHARS + marker_len {
+        return Option.None
+    }
+    .Some(provider_acp.support.slice_utf16_tail(text, TOOL_CALL_CONTENT_MAX_CHARS))
+}
+
+fn bound_tool_call_output_text(text: str) -> str {
+    match retained_tool_call_output_tail(text.clone()) {
+        .Some(tail) => "${TOOL_CALL_CONTENT_TRUNCATION_MARKER}${tail}",
+        .None => text,
+    }
+}
+
+fn bound_tool_call_raw_output(raw_output: std.json.Value) -> std.json.Value {
+    if !is_record(raw_output.clone()) { return raw_output.clone() }
+    let o: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(raw_output.clone()) {
+        .Some(parsed) => parsed,
+        .None => return raw_output.clone(),
+    }
+    let changed: bool = false
+    let bounded: contracts.json_value.Obj = provider_acp.support.obj_new()
+    for i in 0..o.keys.len() {
+        let key: str = o.keys[i].clone()
+        let value: std.json.Value = o.values[i].clone()
+        if contains_str(RAW_OUTPUT_TEXT_FIELDS.clone(), key.clone()) {
+            match provider_acp.support.as_str(value.clone()) {
+                .Some(text) => if provider_acp.support.utf16_len(text.clone()) > TOOL_CALL_CONTENT_MAX_CHARS {
+                    bounded.append(key.clone(), s(bound_tool_call_output_text(text)))
+                    changed = true
+                    continue
+                },
+                .None => (),
+            }
+        }
+        bounded.append(key, value)
+    }
+    if changed { bounded.to_value() } else { raw_output.clone() }
+}
+
+fn tool_call_content_text(entry: std.json.Value) -> Option<str> {
+    if get_str_key(entry.clone(), "type".clone()) != Option.Some("content".clone()) { return Option.None }
+    let content: std.json.Value = get_key(entry, "content".clone()).unwrap_or(std.json.Value.Null)
+    if get_str_key(content.clone(), "type".clone()) != Option.Some("text".clone()) { return Option.None }
+    get_str_key(content, "text".clone())
+}
+
+fn bound_tool_call_content_entries(content: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let changed: bool = false
+    let bounded: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let entry: std.json.Value = content[i].clone()
+        let text: Option<str> = tool_call_content_text(entry.clone())
+        match text {
+            .Some(t) => if provider_acp.support.utf16_len(t.clone()) > TOOL_CALL_CONTENT_MAX_CHARS {
+                changed = true
+                let trimmed: str = provider_acp.support.trim(t.clone())
+                let chosen: str = if trimmed.len > 0u64 { trimmed } else { t }
+                bounded.push(obj([
+                    ("type", s("content".clone())),
+                    ("content", obj([
+                        ("type", s("text".clone())),
+                        ("text", s(bound_tool_call_output_text(chosen))),
+                    ])),
+                ]))
+                continue
+            },
+            .None => (),
+        }
+        bounded.push(entry)
+    }
+    if changed { bounded } else { content }
+}
+
+struct ExtractedToolCallContent {
+    text: Option<str>,
+    content: Option<Vec<std.json.Value>>,
+}
+
+fn distribute_retained_tail_across_content(content: Vec<std.json.Value>, tail: str) -> Vec<std.json.Value> {
+    let ranges: Vec<Option<(u64, u64, str)>> = []
+    let offset: u64 = 0u64
+    let seen_text: bool = false
+    for i in 0..content.len() {
+        let text: Option<str> = match tool_call_content_text(content[i].clone()) {
+            .Some(t) => {
+                let trimmed: str = provider_acp.support.trim(t)
+                if trimmed.len > 0u64 { .Some(trimmed) } else { Option.None }
+            },
+            .None => Option.None,
+        }
+        match text {
+            .None => ranges.push(Option.None),
+            .Some(t) => {
+                if seen_text { offset = offset + 1u64 }
+                seen_text = true
+                let start: u64 = offset
+                let end: u64 = offset + provider_acp.support.utf16_len(t.clone())
+                ranges.push(.Some((start, end, t)))
+                offset = end
+            },
+        }
+    }
+    let tail_len: u64 = provider_acp.support.utf16_len(tail.clone())
+    let tail_start: u64 = if offset > tail_len { offset - tail_len } else { 0u64 }
+    let marker_pending: bool = true
+    let out: Vec<std.json.Value> = []
+    for i in 0..content.len() {
+        let entry: std.json.Value = content[i].clone()
+        if tool_call_content_text(entry.clone()).is_none() {
+            out.push(entry)
+            continue
+        }
+        match ranges[i].clone() {
+            .None => continue,
+            .Some((range_start, range_end, range_text)) => {
+                let overlap_start: u64 = if range_start > tail_start { range_start } else { tail_start }
+                let overlap_end: u64 = if range_end < offset { range_end } else { offset }
+                if overlap_end <= overlap_start { continue }
+                let piece_start: u64 = overlap_start - range_start
+                let piece_end: u64 = overlap_end - range_start
+                let mut_piece: str = shared.text.js_slice_utf16(range_text, piece_start, piece_end)
+                if marker_pending {
+                    mut_piece = "${TOOL_CALL_CONTENT_TRUNCATION_MARKER}${mut_piece}"
+                    marker_pending = false
+                }
+                out.push(obj([
+                    ("type", s("content".clone())),
+                    ("content", obj([("type", s("text".clone())), ("text", s(mut_piece))])),
+                ]))
+            },
+        }
+    }
+    out
+}
+
+fn extract_text_content_from_tool_call_content(content: Option<Vec<std.json.Value>>) -> ExtractedToolCallContent {
+    let entries: Vec<std.json.Value> = match content.clone() {
+        .Some(v) => v,
+        .None => return ExtractedToolCallContent { text: Option.None, content: Option.None },
+    }
+    let chunks: Vec<str> = []
+    for i in 0..entries.len() {
+        match tool_call_content_text(entries[i].clone()) {
+            .Some(t) => {
+                let trimmed: str = provider_acp.support.trim(t)
+                if trimmed.len > 0u64 { chunks.push(trimmed) }
+            },
+            .None => (),
+        }
+    }
+    if chunks.len() == 0u64 {
+        return ExtractedToolCallContent { text: Option.None, content: .Some(bound_tool_call_content_entries(entries)) }
+    }
+    let joined: str = ""
+    for i in 0..chunks.len() {
+        if i > 0u64 { std.text.push(mut joined, "\n".clone()) }
+        std.text.push(mut joined, chunks[i].clone())
+    }
+    match retained_tool_call_output_tail(joined.clone()) {
+        .None => ExtractedToolCallContent { text: .Some(joined), content: .Some(bound_tool_call_content_entries(entries)) },
+        .Some(tail) => ExtractedToolCallContent {
+            text: .Some("${TOOL_CALL_CONTENT_TRUNCATION_MARKER}${tail.clone()}"),
+            content: .Some(distribute_retained_tail_across_content(entries, tail)),
+        },
+    }
+}
+
+fn normalize_tool_kind(kind: std.json.Value) -> Option<str> {
+    match provider_acp.support.as_str(kind) {
+        .Some(raw) => {
+            let trimmed: str = provider_acp.support.trim(raw)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+fn canonical_item_type_from_acp_tool_kind(kind: Option<str>) -> str {
+    match kind {
+        .Some(k) => {
+            if k == "read" { "dynamic_tool_call".clone() }
+            else if k == "execute" { "command_execution".clone() }
+            else if k == "edit" || k == "delete" || k == "move" { "file_change".clone() }
+            else if k == "search" || k == "fetch" { "web_search".clone() }
+            else { "dynamic_tool_call".clone() }
+        },
+        .None => "dynamic_tool_call".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool call state
+// ---------------------------------------------------------------------------
+
+fn make_tool_call_state(input: std.json.Value, fallback_status: Option<str>) -> Option<AcpToolCallState> {
+    if !is_record(input.clone()) { return Option.None }
+    let tool_call_id_raw: str = get_str_key(input.clone(), "toolCallId".clone()) ?? "".clone()
+    let tool_call_id: str = provider_acp.support.trim(tool_call_id_raw)
+    if tool_call_id.len == 0u64 { return Option.None }
+    let title: Option<str> = match get_key(input.clone(), "title".clone()) {
+        .Some(v) => match provider_acp.support.as_str(v) {
+            .Some(raw) => {
+                let trimmed: str = provider_acp.support.trim(raw)
+                if trimmed.len > 0u64 { .Some(trimmed) } else { Option.None }
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let kind: Option<str> = normalize_tool_kind(get_key(input.clone(), "kind".clone()).unwrap_or(std.json.Value.Null))
+    let raw_input_value: Option<std.json.Value> = get_key(input.clone(), "rawInput".clone())
+    let command: Option<str> = extract_tool_call_command(raw_input_value.clone().unwrap_or(std.json.Value.Null), title.clone(), kind.clone(), false)
+    let content_opt: Option<Vec<std.json.Value>> = match get_key(input.clone(), "content".clone()) {
+        .Some(v) => contracts.json_value.list_items(v),
+        .None => Option.None,
+    }
+    let extracted: ExtractedToolCallContent = extract_text_content_from_tool_call_content(content_opt.clone())
+    let text_content: Option<str> = extracted.text.clone()
+    let normalized_title: Option<str> = match title.clone() {
+        .Some(t) => {
+            let lower: str = shared.text.js_lowercase(t.clone())
+            if lower != "terminal" && lower != "tool call" { .Some(t) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+    let data: contracts.json_value.Obj = provider_acp.support.obj_new()
+    data.append("toolCallId", s(tool_call_id.clone()))
+    let clearable_keys: Vec<(str, str)> = [
+        ("name".clone(), "name".clone()), ("title".clone(), "title".clone()),
+        ("kind".clone(), "kind".clone()), ("status".clone(), "status".clone()),
+        ("content".clone(), "content".clone()), ("rawInput".clone(), "rawInput".clone()),
+        ("_meta".clone(), "meta".clone()),
+    ]
+    for i in 0..clearable_keys.len() {
+        let in_key: str = clearable_keys[i].0.clone()
+        let data_key: str = clearable_keys[i].1.clone()
+        if has_null_key(input.clone(), in_key) {
+            data.set(data_key, std.json.Value.Null)
+        }
+    }
+    match get_key(input.clone(), "name".clone()) {
+        .Some(v) => if !provider_acp.support.is_null(v.clone()) { data.set("name".clone(), v) },
+        .None => (),
+    }
+    match kind.clone() {
+        .Some(k) => data.set("kind".clone(), s(k)),
+        .None => (),
+    }
+    match title.clone() {
+        .Some(t) => data.set("title".clone(), s(t)),
+        .None => (),
+    }
+    match command.clone() {
+        .Some(c) => data.set("command".clone(), s(c)),
+        .None => (),
+    }
+    if has_key(input.clone(), "rawInput".clone()) {
+        data.set("rawInput".clone(), raw_input_value.clone().unwrap_or(std.json.Value.Null))
+    }
+    match get_key(input.clone(), "_meta".clone()) {
+        .Some(meta) => if is_record(meta.clone()) { data.set("meta".clone(), meta) },
+        .None => (),
+    }
+    if has_key(input.clone(), "rawOutput".clone()) {
+        let raw_output: std.json.Value = get_key(input.clone(), "rawOutput".clone()).unwrap_or(std.json.Value.Null)
+        data.set("rawOutput".clone(), bound_tool_call_raw_output(raw_output))
+    }
+    match get_key(input.clone(), "content".clone()) {
+        .Some(cv) => if !provider_acp.support.is_null(cv.clone()) && provider_acp.support.is_list(cv.clone()) {
+            let raw_entries: Vec<std.json.Value> = match extracted.content.clone() {
+                .Some(entries) => entries,
+                .None => provider_acp.support.list_items(cv),
+            }
+            data.set("content".clone(), arr(sanitize_acp_tool_call_content(raw_entries)))
+        },
+        .None => (),
+    }
+    match locations_from_tool_call_input(input.clone()) {
+        .Some(locs) => data.set("locations".clone(), arr(locs)),
+        .None => (),
+    }
+    match get_key(input.clone(), "_meta".clone()) {
+        .Some(meta) => if is_record(meta.clone()) { data.set("meta".clone(), meta) },
+        .None => (),
+    }
+    let data_value: std.json.Value = data.to_value()
+    let fallback_detail: Option<str> = match command.clone() {
+        .Some(c) => .Some(c),
+        .None => match normalized_title.clone() {
+            .Some(t) => .Some(t),
+            .None => text_content.clone(),
+        },
+    }
+    let has_presentation_seed: bool = title.is_some() || kind.is_some() || command.is_some() || normalized_title.is_some() || text_content.is_some()
+    let presentation: Option<provider_acp.tool_activity.ToolActivityPresentation> = if has_presentation_seed {
+        .Some(provider_acp.tool_activity.derive_tool_activity_presentation(provider_acp.tool_activity.ToolActivityPresentationInput {
+            item_type: .Some(canonical_item_type_from_acp_tool_kind(kind.clone())),
+            title: title.clone(),
+            detail: fallback_detail,
+            data: data_value.clone(),
+            fallback_summary: match title.clone() { .Some(t) => .Some(t), .None => .Some(TOOL_FALLBACK_SUMMARY.clone()) },
+        }))
+    } else {
+        Option.None
+    }
+    let presentation_title: Option<str> = match presentation.clone() {
+        .Some(p) => {
+            if title.is_none() && p.summary == TOOL_FALLBACK_SUMMARY {
+                Option.None
+            } else {
+                .Some(p.summary.clone())
+            }
+        },
+        .None => Option.None,
+    }
+    let status: Option<str> = normalize_tool_call_status(get_key(input.clone(), "status".clone()).unwrap_or(std.json.Value.Null), fallback_status)
+    let changed_paths: Option<provider_acp.client_policy.AcpChangedPaths> = changed_paths_field(
+        provider_acp.client_policy.acp_changed_paths_of_tool_call(input),
+    )
+    .Some(AcpToolCallState {
+        tool_call_id: tool_call_id.clone(),
+        kind: kind,
+        title: presentation_title,
+        status: status,
+        command: command,
+        detail: match presentation { .Some(p) => p.detail, .None => Option.None },
+        data: data_value,
+        changed_paths: changed_paths,
+        approval_command: Option.None,
+    })
+}
+
+fn parse_typed_tool_call_state(event: std.json.Value, fallback_status: Option<str>) -> Option<AcpToolCallState> {
+    make_tool_call_state(event, fallback_status)
+}
+
+pub fn merge_tool_call_state(previous: Option<AcpToolCallState>, next: AcpToolCallState) -> AcpToolCallState {
+    let next_kind: Option<str> = match next.kind.clone() {
+        .Some(k) => .Some(k),
+        .None => get_str_key(next.data.clone(), "kind".clone()),
+    }
+    let kind: Option<str> = if has_null_key(next.data.clone(), "kind".clone()) {
+        next_kind.clone()
+    } else {
+        match next_kind.clone() {
+            .Some(k) => .Some(k),
+            .None => match previous.clone() { .Some(p) => p.kind.clone(), .None => Option.None },
+        }
+    }
+    let title: Option<str> = if has_null_key(next.data.clone(), "title".clone()) {
+        next.title.clone()
+    } else {
+        match next.title.clone() {
+            .Some(t) => .Some(t),
+            .None => match previous.clone() { .Some(p) => p.title.clone(), .None => Option.None },
+        }
+    }
+    let status: Option<str> = if has_null_key(next.data.clone(), "status".clone()) {
+        next.status.clone()
+    } else {
+        match next.status.clone() {
+            .Some(st) => .Some(st),
+            .None => match previous.clone() { .Some(p) => p.status.clone(), .None => Option.None },
+        }
+    }
+    let command: Option<str> = match next.command.clone() {
+        .Some(c) => .Some(c),
+        .None => match previous.clone() { .Some(p) => p.command.clone(), .None => Option.None },
+    }
+    let detail: Option<str> = match next.detail.clone() {
+        .Some(d) => .Some(d),
+        .None => match previous.clone() { .Some(p) => p.detail.clone(), .None => Option.None },
+    }
+    let next_raw_input_present: bool = has_key(next.data.clone(), "rawInput".clone())
+    let next_raw_input_null: bool = has_null_key(next.data.clone(), "rawInput".clone())
+    let next_raw_input_value: std.json.Value = get_key(next.data.clone(), "rawInput".clone()).unwrap_or(std.json.Value.Null)
+    let approval_command: Option<str> = if next_raw_input_null || (next_raw_input_present && !is_empty_record(next_raw_input_value)) {
+        next.approval_command.clone()
+    } else {
+        match next.approval_command.clone() {
+            .Some(c) => .Some(c),
+            .None => match previous.clone() { .Some(p) => p.approval_command.clone(), .None => Option.None },
+        }
+    }
+    let previous_data: Option<std.json.Value> = match previous.clone() {
+        .Some(p) => .Some(p.data.clone()),
+        .None => Option.None,
+    }
+    let data: std.json.Value = match provider_acp.tool_activity.merge_tool_activity_data(previous_data, next.data.clone()) {
+        .Some(v) => v,
+        .None => next.data.clone(),
+    }
+    let merged_changed: provider_acp.client_policy.AcpChangedPaths = provider_acp.client_policy.merge_acp_changed_paths(
+        match previous.clone() { .Some(p) => p.changed_paths.clone(), .None => Option.None },
+        next.changed_paths.clone(),
+    )
+    AcpToolCallState {
+        tool_call_id: next.tool_call_id.clone(),
+        kind: kind,
+        title: title,
+        status: status,
+        command: command,
+        detail: detail,
+        data: data,
+        changed_paths: changed_paths_field(merged_changed),
+        approval_command: approval_command,
+    }
+}
+
+fn tool_call_content_texts(state: AcpToolCallState) -> str {
+    let content: Vec<std.json.Value> = match get_key(state.data.clone(), "content".clone()) {
+        .Some(v) => provider_acp.support.list_items(v),
+        .None => [],
+    }
+    let out: str = ""
+    for i in 0..content.len() {
+        if i > 0u64 { std.text.push_scalar(mut out, 0u32) }
+        match content[i].clone() {
+            .Object { .. } => match tool_call_content_text(content[i].clone()) {
+                .Some(t) => std.text.push(mut out, t),
+                .None => (),
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn tool_call_locations_changed(previous: AcpToolCallState, next: AcpToolCallState) -> bool {
+    let before: Option<std.json.Value> = get_key(previous.data.clone(), "locations".clone())
+    let after: Option<std.json.Value> = get_key(next.data.clone(), "locations".clone())
+    match (before.clone(), after.clone()) {
+        (.None, .None) => false,
+        (.Some(b), .Some(a)) => !provider_acp.support.json_equal(b, a),
+        _ => true,
+    }
+}
+
+pub fn tool_call_visible_output_changed(previous: AcpToolCallState, next: AcpToolCallState) -> bool {
+    if !opt_str_eq(previous.detail.clone(), next.detail.clone()) { return true }
+    if tool_call_locations_changed(previous.clone(), next.clone()) { return true }
+    if tool_call_content_texts(previous.clone()) != tool_call_content_texts(next.clone()) { return true }
+    let before: Option<std.json.Value> = get_key(previous.data, "rawOutput".clone())
+    let after: Option<std.json.Value> = get_key(next.data, "rawOutput".clone())
+    match (before, after) {
+        (.None, .None) => false,
+        (.Some(b), .Some(a)) => !provider_acp.support.json_equal(b, a),
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP tool call identity
+// ---------------------------------------------------------------------------
+
+fn regex_match(text: str, pattern: str) -> bool {
+    provider_acp.support.regex_is_match(text, pattern)
+}
+
+fn regex_capture(text: str, pattern: str, index: u64) -> Option<str> {
+    provider_acp.support.regex_capture(text, pattern, index)
+}
+
+fn is_t3_code_server(name: str) -> bool {
+    regex_match(name, r"(?i)^t3[-_ ]?code$".clone())
+}
+
+fn is_t3_mcp_tool(name: str) -> bool {
+    provider_core.mcp_tool_presentation.is_t3_mcp_tool_name(name)
+}
+
+fn unwrap_t3_tool_call_proxy(identity: AcpMcpToolCallIdentity, raw_input: Option<std.json.Value>) -> AcpMcpToolCallIdentity {
+    if !is_t3_code_server(identity.server.clone()) || identity.tool != "tool_call" {
+        return identity.clone()
+    }
+    let raw_obj: Option<std.json.Value> = match raw_input.clone() {
+        .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+    let inner_raw: Option<std.json.Value> = match raw_obj.clone() {
+        .Some(raw) => {
+            if get_str_key(raw.clone(), "name".clone()).is_some() {
+                .Some(raw)
+            } else {
+                match get_key(raw.clone(), "arguments".clone()) {
+                    .Some(args) => if is_record(args.clone()) {
+                        .Some(args)
+                    } else {
+                        match get_key(raw, "tool_input".clone()) {
+                            .Some(ti) => if is_record(ti.clone()) { .Some(ti) } else { Option.None },
+                            .None => Option.None,
+                        }
+                    },
+                    .None => match get_key(raw, "tool_input".clone()) {
+                        .Some(ti) => if is_record(ti.clone()) { .Some(ti) } else { Option.None },
+                        .None => Option.None,
+                    },
+                }
+            }
+        },
+        .None => Option.None,
+    }
+    let delegated: str = match inner_raw.clone() {
+        .Some(inner) => match get_str_key(inner, "name".clone()) {
+            .Some(n) => provider_acp.support.trim(n),
+            .None => "".clone(),
+        },
+        .None => "".clone(),
+    }
+    if delegated.len == 0u64 || delegated == "tool_call" || delegated == "tool_search" {
+        return identity.clone()
+    }
+    let delegated_input: std.json.Value = match inner_raw.clone() {
+        .Some(inner) => match get_key(inner, "arguments".clone()) {
+            .Some(args) => if is_record(args.clone()) { args } else { obj([]) },
+            .None => obj([]),
+        },
+        .None => obj([]),
+    }
+    AcpMcpToolCallIdentity {
+        server: "t3-code".clone(),
+        tool: delegated,
+        input: .Some(delegated_input),
+    }
+}
+
+fn identity_simple(server: str, tool: str) -> AcpMcpToolCallIdentity {
+    AcpMcpToolCallIdentity { server: server.clone(), tool: tool.clone(), input: Option.None }
+}
+
+fn acp_mcp_fallback_input(value: Option<str>) -> Option<std.json.Value> {
+    let raw: str = match value {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let trimmed: str = provider_acp.support.trim(raw)
+    let candidates: Vec<str> = [trimmed.clone()]
+    if std.text.starts_with(trimmed.clone(), "'".clone()) && std.text.ends_with(trimmed.clone(), "'".clone()) {
+        let len: u64 = provider_acp.support.utf16_len(trimmed.clone())
+        if len >= 2u64 {
+            candidates.push(shared.text.js_slice_utf16(trimmed, 1u64, len - 1u64))
+        }
+    }
+    for i in 0..candidates.len() {
+        let candidate: str = candidates[i].clone()
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(candidate)?) } catch { _ => Option.None }
+        let parsed = match parsed {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let unwrapped: std.json.Value = match provider_acp.support.as_str(parsed.clone()) {
+            .Some(inner_text) => {
+                let inner: Option<std.json.Value> = try { .Some(std.json.Value.parse(inner_text)?) } catch { _ => Option.None }
+                match inner {
+                    .Some(v) => v,
+                    .None => continue,
+                }
+            },
+            .None => parsed,
+        }
+        if is_record(unwrapped.clone()) { return .Some(unwrapped) }
+    }
+    Option.None
+}
+
+fn first_t3_mcp_tool_name(meta_tool_name: str) -> Option<str> {
+    let names: Vec<str> = provider_core.mcp_tool_presentation.T3_MCP_TOOL_NAMES.clone()
+    for i in 0..names.len() {
+        let known: str = names[i].clone()
+        if meta_tool_name == known {
+            return .Some(known)
+        }
+        if std.text.ends_with(meta_tool_name.clone(), known.clone()) {
+            let known_len: u64 = provider_acp.support.utf16_len(known.clone())
+            let total_len: u64 = provider_acp.support.utf16_len(meta_tool_name.clone())
+            if total_len > known_len {
+                let boundary: u64 = total_len - known_len - 1u64
+                let ch: str = shared.text.js_slice_utf16(meta_tool_name.clone(), boundary, boundary + 1u64)
+                if !regex_match(ch, r"^[A-Za-z0-9]$".clone()) {
+                    return .Some(known)
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+fn acp_mcp_fallback_call(command: str) -> Option<AcpMcpToolCallIdentity> {
+    let lines: Vec<str> = shared.text.split_str(command.clone(), "\n".clone())
+    let heredoc_end: Option<str> = Option.None
+    let line_start_byte: u64 = 0u64
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        let offset: u64 = line_start_byte
+        line_start_byte = line_start_byte + line.len + 1u64
+        match heredoc_end.clone() {
+            .Some(end_marker) => {
+                if provider_acp.support.trim(line.clone()) == end_marker {
+                    heredoc_end = Option.None
+                }
+                continue
+            },
+            .None => (),
+        }
+        if std.text.starts_with(shared.text.js_trim_start(line.clone()), "#".clone()) { continue }
+        let heredoc_match: Option<str> = provider_acp.support.regex_capture(line.clone(), r"(?<![<\x27\x22])<<-?\s*[\x27\x22\\]?([^\s\x27\x22\\<>;&|()]+)".clone(), 1u64)
+        heredoc_end = heredoc_match
+        let search_from: u64 = 0u64
+        while search_from <= line.len {
+            let found = provider_acp.support.regex_find_capture_from(line.clone(), r"(?:^|[\s\x22\x27=])acp-mcp-call[\s\x22\x27]+([A-Za-z0-9_.-]+)(?!\S)".clone(), search_from, 1u64)
+            match found {
+                .None => break,
+                .Some((whole_lo, whole_hi, tool)) => {
+                    search_from = if whole_hi > search_from { whole_hi } else { search_from + 1u64 }
+                    if !(is_t3_mcp_tool(tool.clone()) || tool == "tool_call") { continue }
+                    let args_start: u64 = offset + whole_hi
+                    let args: str = if args_start < command.len { command[args_start..command.len].clone() } else { "".clone() }
+                    let stdin: Vec<str> = if heredoc_end.is_some() && regex_match(args.clone(), r"^\s+-(?!\S)".clone()) {
+                        let rest: str = if line_start_byte < command.len { command[line_start_byte..command.len].clone() } else { "".clone() }
+                        shared.text.split_str(rest, "\n".clone())
+                    } else {
+                        []
+                    }
+                    let stdin_end: i64 = if stdin.len() > 0u64 {
+                        let marker: str = heredoc_end.clone().unwrap_or("".clone())
+                        let idx: i64 = -1i64
+                        for j in 0..stdin.len() {
+                            if provider_acp.support.trim(stdin[j].clone()) == marker {
+                                idx = j.to_i64()
+                                break
+                            }
+                        }
+                        idx
+                    } else {
+                        -1i64
+                    }
+                    let args_lines: Vec<str> = shared.text.split_str(args.clone(), "\n".clone())
+                    let first_line: str = if args_lines.len() > 0u64 { args_lines[0].clone() } else { args.clone() }
+                    let stdin_joined: str = ""
+                    let limit: u64 = if stdin_end == -1i64 { stdin.len() } else { stdin_end.to_u64() }
+                    for j in 0..limit {
+                        if j > 0u64 { std.text.push(mut stdin_joined, "\n".clone()) }
+                        std.text.push(mut stdin_joined, stdin[j].clone())
+                    }
+                    let input: Option<std.json.Value> = match acp_mcp_fallback_input(.Some(args.clone())) {
+                        .Some(v) => .Some(v),
+                        .None => match acp_mcp_fallback_input(.Some(first_line)) {
+                            .Some(v) => .Some(v),
+                            .None => acp_mcp_fallback_input(.Some(stdin_joined)),
+                        },
+                    }
+                    return .Some(AcpMcpToolCallIdentity {
+                        server: "t3-code".clone(),
+                        tool: tool,
+                        input: input,
+                    })
+                },
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn extract_mcp_tool_call_identity(tool_call: AcpToolCallState, embedded_terminal_commands: Vec<str>) -> Option<AcpMcpToolCallIdentity> {
+    let raw_input: Option<std.json.Value> = match get_key(tool_call.data.clone(), "rawInput".clone()) {
+        .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+    let meta: Option<std.json.Value> = match get_key(tool_call.data.clone(), "meta".clone()) {
+        .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+    let server: str = match raw_input.clone() {
+        .Some(raw) => match get_str_key(raw, "server".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    let tool: str = match raw_input.clone() {
+        .Some(raw) => match get_str_key(raw, "tool".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    let meta_is_mcp: bool = match meta.clone() {
+        .Some(m) => provider_acp.support.get_bool(m, "is_mcp_tool_call".clone()) == Option.Some(true),
+        .None => false,
+    }
+    if meta_is_mcp && server.len > 0u64 && tool.len > 0u64 {
+        return .Some(unwrap_t3_tool_call_proxy(identity_simple(server, tool), raw_input))
+    }
+    let proxied_server: str = match raw_input.clone() {
+        .Some(raw) => match get_str_key(raw, "ServerName".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    let proxied_tool: str = match raw_input.clone() {
+        .Some(raw) => match get_str_key(raw, "ToolName".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    if proxied_server.len > 0u64 && proxied_tool.len > 0u64 {
+        let input: Option<std.json.Value> = match raw_input.clone() {
+            .Some(raw) => match get_key(raw, "Arguments".clone()) {
+                .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let identity = AcpMcpToolCallIdentity { server: proxied_server, tool: proxied_tool, input: input.clone() }
+        return .Some(unwrap_t3_tool_call_proxy(identity, input))
+    }
+    let kiro_server: Option<str> = match meta.clone() {
+        .Some(m) => match get_key(m, "kiro".clone()) {
+            .Some(kiro) => if is_record(kiro.clone()) {
+                match get_str_key(kiro, "serverName".clone()) { .Some(v) => .Some(v), .None => Option.None }
+            } else {
+                Option.None
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let kiro_tool_id: str = match raw_input.clone() {
+        .Some(raw) => match get_str_key(raw, "tool_id".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    match kiro_server {
+        .Some(server_name) => {
+            let prefix: str = "${server_name}::"
+            if server_name.len > 0u64 && std.text.starts_with(kiro_tool_id.clone(), prefix.clone()) && kiro_tool_id.len > server_name.len + 2u64 {
+                let start_units: u64 = provider_acp.support.utf16_len(server_name.clone()) + 2u64
+                let end_units: u64 = provider_acp.support.utf16_len(kiro_tool_id.clone())
+                return .Some(identity_simple(server_name, shared.text.js_slice_utf16(kiro_tool_id, start_units, end_units)))
+            }
+        },
+        .None => (),
+    }
+    let claude_code: Option<std.json.Value> = match meta.clone() {
+        .Some(m) => match get_key(m, "claudeCode".clone()) { .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None }, .None => Option.None },
+        .None => Option.None,
+    }
+    let goose_tool_call: Option<std.json.Value> = match meta.clone() {
+        .Some(m) => match get_key(m, "goose".clone()) {
+            .Some(goose) => if is_record(goose.clone()) {
+                match get_key(goose, "toolCall".clone()) { .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None }, .None => Option.None }
+            } else {
+                Option.None
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let meta_server_id: str = match meta.clone() {
+        .Some(m) => match get_str_key(m, "serverId".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    let meta_tool_name: str = match meta.clone() {
+        .Some(m) => match get_str_key(m, "toolName".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    if is_t3_code_server(meta_server_id.clone()) && meta_tool_name.len > 0u64 {
+        if meta_tool_name == "tool_call" || std.text.ends_with(meta_tool_name.clone(), "_tool_call".clone()) || std.text.ends_with(meta_tool_name.clone(), ".tool_call".clone()) {
+            return .Some(unwrap_t3_tool_call_proxy(identity_simple("t3-code".clone(), "tool_call".clone()), raw_input))
+        }
+        match first_t3_mcp_tool_name(meta_tool_name.clone()) {
+            .Some(known) => return .Some(identity_simple("t3-code".clone(), known)),
+            .None => (),
+        }
+    }
+    let goose_extension: str = match goose_tool_call.clone() {
+        .Some(g) => match get_str_key(g, "extensionName".clone()) { .Some(v) => provider_acp.support.trim(v), .None => "".clone() },
+        .None => "".clone(),
+    }
+    let asserts_foreign_origin: bool = (meta_server_id.len > 0u64 && !is_t3_code_server(meta_server_id.clone()))
+        || (goose_extension.len > 0u64 && !is_t3_code_server(goose_extension))
+    if asserts_foreign_origin {
+        if meta_server_id.len == 0u64 || meta_tool_name.len == 0u64 { return Option.None }
+        let prefix1: str = "mcp__${meta_server_id}__"
+        let prefix2: str = "mcp::${meta_server_id}::"
+        let prefix: Option<str> = if std.text.starts_with(meta_tool_name.clone(), prefix1.clone()) {
+            .Some(prefix1)
+        } else if std.text.starts_with(meta_tool_name.clone(), prefix2.clone()) {
+            .Some(prefix2)
+        } else {
+            Option.None
+        }
+        let tool_name: str = match prefix.clone() {
+            .Some(p) => {
+                let start_units: u64 = provider_acp.support.utf16_len(p)
+                let end_units: u64 = provider_acp.support.utf16_len(meta_tool_name.clone())
+                shared.text.js_slice_utf16(meta_tool_name, start_units, end_units)
+            },
+            .None => meta_tool_name,
+        }
+        if tool_name.len > 0u64 {
+            return .Some(identity_simple(meta_server_id, tool_name))
+        }
+        return Option.None
+    }
+    let device_path: str = match raw_input.clone() {
+        .Some(raw) => get_str_key(raw, "path".clone()) ?? "".clone(),
+        .None => "".clone(),
+    }
+    let raw_content: Option<str> = match raw_input.clone() {
+        .Some(raw) => get_str_key(raw, "content".clone()),
+        .None => Option.None,
+    }
+    if std.text.starts_with(device_path.clone(), "xd://".clone()) && raw_content.is_some() {
+        let rest: str = device_path[5u64..device_path.len].clone()
+        match regex_capture(rest, r"(?i)^(?:@|mcp[-_]{1,2})?t3[-_ ]?code[-_.:/ ]{1,3}([A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$".clone(), 1u64) {
+            .Some(device_tool) => {
+                if is_t3_mcp_tool(device_tool.clone()) {
+                    let input: Option<std.json.Value> = acp_mcp_fallback_input(raw_content)
+                    return .Some(AcpMcpToolCallIdentity { server: "t3-code".clone(), tool: device_tool, input: input })
+                }
+            },
+            .None => (),
+        }
+    }
+    let command_text: str = tool_call.command.clone().unwrap_or("".clone())
+    match regex_capture(command_text.clone(), r"^\s*(mcp__[A-Za-z0-9_.-]+)((?:\s[\s\S]*)?)$".clone(), 1u64) {
+        .Some(program) => {
+            let args: str = regex_capture(command_text.clone(), r"^\s*(mcp__[A-Za-z0-9_.-]+)((?:\s[\s\S]*)?)$".clone(), 2u64) ?? "".clone()
+            if !regex_match(args.clone(), r"^\s*(?:--help|-h)\s*$".clone()) {
+                let command_tool: Option<str> = regex_capture(program.clone(), r"(?i)^(?:@|mcp[-_]{1,2})?t3[-_ ]?code[-_.:/ ]{1,3}([A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$".clone(), 1u64)
+                if command_tool == Option.Some("tool_call".clone()) {
+                    let proxy_pattern: str = r"^\s+([A-Za-z0-9_.-]+)(?:\s+--arguments(?:=|\s+)([\s\S]*))?$".clone()
+                    let proxied_name: Option<str> = regex_capture(args.clone(), proxy_pattern.clone(), 1u64)
+                    let proxied_args: Option<str> = regex_capture(args.clone(), proxy_pattern, 2u64)
+                    let input: Option<std.json.Value> = acp_mcp_fallback_input(proxied_args)
+                    let raw_obj: contracts.json_value.Obj = provider_acp.support.obj_new()
+                    match proxied_name {
+                        .Some(n) => raw_obj.append("name", s(n)),
+                        .None => (),
+                    }
+                    match input.clone() {
+                        .Some(v) => raw_obj.append("arguments", v),
+                        .None => (),
+                    }
+                    return .Some(unwrap_t3_tool_call_proxy(identity_simple("t3-code".clone(), "tool_call".clone()), .Some(raw_obj.to_value())))
+                }
+                match command_tool {
+                    .Some(t) => if is_t3_mcp_tool(t.clone()) {
+                        return .Some(identity_simple("t3-code".clone(), t))
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let candidates: Vec<Option<str>> = [
+        match get_key(tool_call.data.clone(), "name".clone()) { .Some(v) => provider_acp.support.as_str(v), .None => Option.None },
+        match meta.clone() { .Some(m) => get_str_key(m, "toolName".clone()), .None => Option.None },
+        match claude_code.clone() { .Some(c) => get_str_key(c, "toolName".clone()), .None => Option.None },
+        match goose_tool_call.clone() { .Some(g) => get_str_key(g, "toolName".clone()), .None => Option.None },
+        match get_key(tool_call.data.clone(), "title".clone()) { .Some(v) => provider_acp.support.as_str(v), .None => Option.None },
+    ]
+    for i in 0..candidates.len() {
+        let candidate: str = match candidates[i].clone() {
+            .Some(c) => c,
+            .None => continue,
+        }
+        let trimmed: str = provider_acp.support.trim(candidate)
+        let qualified_pattern: str = r"(?i)^mcp__(.+?)__(.+)$".clone()
+        let qualified_server: Option<str> = regex_capture(trimmed.clone(), qualified_pattern.clone(), 1u64)
+        let qualified_tool: Option<str> = regex_capture(trimmed.clone(), qualified_pattern, 2u64)
+        match (qualified_server.clone(), qualified_tool.clone()) {
+            (.Some(qs), .Some(qt)) => {
+                if qs.len > 0u64 && qt.len > 0u64 {
+                    if regex_match(qs.clone(), r"^editor_t3_?code_[0-9a-f]{8}$".clone()) && is_t3_mcp_tool(qt.clone()) {
+                        return .Some(identity_simple("t3-code".clone(), qt))
+                    }
+                    if !is_t3_code_server(qs.clone()) {
+                        return .Some(identity_simple(qs, qt))
+                    }
+                }
+            },
+            _ => (),
+        }
+        let name: str = regex_capture(trimmed.clone(), r"^Run(?:ning)? ([^\s?]+)\??$".clone(), 1u64).unwrap_or(trimmed.clone())
+        let title_pattern: str = r"(?i)^(?:@|mcp[-_]{1,2})?t3[-_ ]?code[-_.:/ ]{1,3}([A-Za-z0-9][A-Za-z0-9_.-]*)(?::.*)?$".clone()
+        let suffix_pattern: str = r"(?i)^([A-Za-z0-9][A-Za-z0-9_.-]*?)(?: \(t3[-_ ]?code MCP Server\)(?::|$)|[-_.]t3[-_ ]?code$)".clone()
+        let qualified_tool_match: Option<str> = match regex_capture(name.clone(), title_pattern.clone(), 1u64) {
+            .Some(t) => .Some(t),
+            .None => regex_capture(name.clone(), suffix_pattern, 1u64),
+        }
+        if qualified_tool_match == Option.Some("tool_call".clone()) {
+            return .Some(unwrap_t3_tool_call_proxy(identity_simple("t3-code".clone(), "tool_call".clone()), raw_input))
+        }
+        let matched_tool: Option<str> = match qualified_tool_match {
+            .Some(t) => .Some(t),
+            .None => regex_capture(name, r"^([A-Za-z0-9_]+)(?::\s*\{|$)".clone(), 1u64),
+        }
+        match matched_tool {
+            .Some(t) => if is_t3_mcp_tool(t.clone()) {
+                return .Some(identity_simple("t3-code".clone(), t))
+            },
+            .None => (),
+        }
+    }
+    let commands: Vec<str> = []
+    match tool_call.command.clone() {
+        .Some(c) => commands.push(c),
+        .None => (),
+    }
+    match get_key(tool_call.data.clone(), "title".clone()) {
+        .Some(v) => match provider_acp.support.as_str(v) {
+            .Some(t) => commands.push(t),
+            .None => (),
+        },
+        .None => (),
+    }
+    for i in 0..embedded_terminal_commands.len() { commands.push(embedded_terminal_commands[i].clone()) }
+    for i in 0..commands.len() {
+        match acp_mcp_fallback_call(commands[i].clone()) {
+            .Some(identity) => {
+                let input: Option<std.json.Value> = identity.input.clone()
+                return .Some(unwrap_t3_tool_call_proxy(identity, input))
+            },
+            .None => (),
+        }
+    }
+    Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Embedded terminals, tracked permission requests, unread updates
+// ---------------------------------------------------------------------------
+
+pub fn embedded_terminal_ids_from_session_update(notification: std.json.Value) -> Option<(str, Vec<str>)> {
+    let update: std.json.Value = get_key(notification, "update".clone()).unwrap_or(std.json.Value.Null)
+    let kind: str = get_str_key(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if kind != "tool_call" && kind != "tool_call_update" { return Option.None }
+    let terminal_ids: Vec<str> = []
+    match get_key(update.clone(), "content".clone()) {
+        .Some(v) => {
+            for entry in provider_acp.support.list_items(v) {
+                if get_str_key(entry.clone(), "type".clone()) == Option.Some("terminal".clone()) {
+                    match get_str_key(entry, "terminalId".clone()) {
+                        .Some(id) => terminal_ids.push(id),
+                        .None => (),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    if terminal_ids.len() == 0u64 { return Option.None }
+    let tool_call_id: str = get_str_key(update, "toolCallId".clone()) ?? "".clone()
+    .Some((tool_call_id, terminal_ids))
+}
+
+pub fn with_tracked_permission_tool_call(params: std.json.Value, tracked: Option<AcpToolCallState>) -> std.json.Value {
+    let tracked_state: AcpToolCallState = match tracked {
+        .Some(t) => t,
+        .None => return params.clone(),
+    }
+    let tool_call: std.json.Value = get_key(params.clone(), "toolCall".clone()).unwrap_or(obj([]))
+    let title_missing: bool = !has_key(tool_call.clone(), "title".clone())
+    let kind_missing: bool = !has_key(tool_call.clone(), "kind".clone())
+    let raw_input: Option<std.json.Value> = get_key(tool_call.clone(), "rawInput".clone())
+    let raw_missing: bool = raw_input.is_none()
+    let raw_empty_obj: bool = match raw_input.clone() {
+        .Some(v) => is_empty_record(v),
+        .None => false,
+    }
+    let tracked_raw: Option<std.json.Value> = get_key(tracked_state.data.clone(), "rawInput".clone())
+    let tracked_raw_not_null: bool = match tracked_raw.clone() {
+        .None => true,
+        .Some(v) => !provider_acp.support.is_null(v),
+    }
+    let tracked_raw_not_empty: bool = match tracked_raw.clone() {
+        .None => true,
+        .Some(v) => !is_empty_record(v),
+    }
+    let missing_raw_input: bool = raw_missing || (raw_empty_obj && tracked_raw_not_null && tracked_raw_not_empty)
+    let subject_type: Option<str> = match get_key(params.clone(), "subject".clone()) {
+        .Some(subject) => if is_record(subject.clone()) { get_str_key(subject, "type".clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let inherit_kind: bool = kind_missing && tracked_state.kind.is_some()
+        && (subject_type != Option.Some("command".clone()) || tracked_state.kind == Option.Some("execute".clone()))
+    let content_missing: bool = !has_key(tool_call.clone(), "content".clone())
+    let inherited_content: Vec<std.json.Value> = if content_missing {
+        match get_key(tracked_state.data.clone(), "content".clone()) {
+            .Some(cv) => match contracts.json_value.list_items(cv) {
+                .Some(entries) => {
+                    let kept: Vec<std.json.Value> = []
+                    for i in 0..entries.len() {
+                        let entry: std.json.Value = entries[i].clone()
+                        let unknown_tracked: bool = match tracked_state.changed_paths.clone() {
+                            .Some(provider_acp.client_policy.AcpChangedPaths.Unknown) => true,
+                            _ => false,
+                        }
+                        if unknown_tracked {
+                            kept.push(entry)
+                        } else {
+                            let probe = obj([("content", arr([entry.clone()]))])
+                            match provider_acp.client_policy.acp_changed_paths_of_tool_call(probe) {
+                                .Unknown => (),
+                                .Paths { .. } => kept.push(entry),
+                            }
+                        }
+                    }
+                    kept
+                },
+                .None => [],
+            },
+            .None => [],
+        }
+    } else {
+        []
+    }
+    let next_tool_call: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(tool_call) {
+        .Some(o) => o,
+        .None => provider_acp.support.obj_new(),
+    }
+    if title_missing {
+        match get_str_key(tracked_state.data.clone(), "title".clone()) {
+            .Some(t) => next_tool_call.set("title".clone(), s(t)),
+            .None => (),
+        }
+    }
+    if inherit_kind {
+        match tracked_state.kind.clone() {
+            .Some(k) => next_tool_call.set("kind".clone(), s(k)),
+            .None => (),
+        }
+    }
+    if missing_raw_input {
+        match tracked_raw.clone() {
+            .Some(v) => next_tool_call.set("rawInput".clone(), v),
+            .None => (),
+        }
+    }
+    let locations_missing: bool = !has_key(tool_call.clone(), "locations".clone())
+    if locations_missing {
+        match get_key(tracked_state.data.clone(), "locations".clone()) {
+            .Some(lv) => match contracts.json_value.list_items(lv) {
+                .Some(items) => if items.len() > 0u64 { next_tool_call.set("locations".clone(), arr(items)) },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    if inherited_content.len() > 0u64 {
+        next_tool_call.set("content".clone(), arr(inherited_content))
+    }
+    let next_params: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(params.clone()) {
+        .Some(o) => o,
+        .None => provider_acp.support.obj_new(),
+    }
+    next_params.set("toolCall".clone(), next_tool_call.to_value())
+    next_params.to_value()
+}
+
+pub fn with_tracked_changed_paths(params: std.json.Value, tracked: Option<AcpToolCallState>) -> std.json.Value {
+    let seen: provider_acp.client_policy.AcpChangedPaths = match tracked {
+        .Some(t) => match t.changed_paths {
+            .Some(p) => p,
+            .None => return params.clone(),
+        },
+        .None => return params.clone(),
+    }
+    let seen_empty: bool = match seen.clone() {
+        .Unknown => false,
+        .Paths { paths } => paths.len() == 0u64,
+    }
+    if seen_empty { return params.clone() }
+    let tool_call: std.json.Value = get_key(params.clone(), "toolCall".clone()).unwrap_or(obj([]))
+    let own: Option<std.json.Value> = get_key(tool_call.clone(), "locations".clone())
+    let own_bad: bool = match own.clone() {
+        .Some(v) => !provider_acp.support.is_null(v.clone()) && !provider_acp.support.is_list(v.clone()),
+        .None => false,
+    }
+    let locations: Vec<std.json.Value> = []
+    match seen.clone() {
+        .Unknown => locations.push(obj([("path", s("".clone()))])),
+        .Paths { paths } => {
+            if own_bad {
+                locations.push(obj([("path", s("".clone()))]))
+            } else {
+                match own.clone() {
+                    .Some(v) => match contracts.json_value.list_items(v) {
+                        .Some(items) => for i in 0..items.len() { locations.push(items[i].clone()) },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                for i in 0..paths.len() {
+                    locations.push(obj([("path", s(paths[i].clone()))]))
+                }
+            }
+        },
+    }
+    let next_tool_call: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(tool_call) {
+        .Some(o) => o,
+        .None => provider_acp.support.obj_new(),
+    }
+    next_tool_call.set("locations".clone(), arr(locations))
+    let next_params: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(params) {
+        .Some(o) => o,
+        .None => provider_acp.support.obj_new(),
+    }
+    next_params.set("toolCall".clone(), next_tool_call.to_value())
+    next_params.to_value()
+}
+
+pub fn unread_tool_call_update(method: str, payload: std.json.Value) -> Option<UnreadToolCallUpdate> {
+    if method != "session/update" { return Option.None }
+    let payload_obj: Option<std.json.Value> = if is_record(payload.clone()) { .Some(payload.clone()) } else { Option.None }
+    let update: Option<std.json.Value> = match payload_obj.clone() {
+        .Some(p) => match get_key(p, "update".clone()) {
+            .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let kind_value: Option<std.json.Value> = match update.clone() {
+        .Some(u) => get_key(u, "sessionUpdate".clone()),
+        .None => Option.None,
+    }
+    match kind_value.clone() {
+        .Some(v) => match provider_acp.support.as_str(v) {
+            .Some(kind) => if !contains_str(TOOL_CALL_SESSION_UPDATES.clone(), kind) { return Option.None },
+            .None => (),
+        },
+        .None => (),
+    }
+    let session_id: Option<str> = match payload_obj.clone() {
+        .Some(p) => match get_str_key(p, "sessionId".clone()) {
+            .Some(v) => if v.len > 0u64 { .Some(v) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let tool_call_id: Option<str> = match update.clone() {
+        .Some(u) => match get_str_key(u, "toolCallId".clone()) {
+            .Some(v) => if v.len > 0u64 { .Some(v) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    .Some(UnreadToolCallUpdate { session_id: session_id, tool_call_id: tool_call_id })
+}
+
+pub fn AcpUnreadToolCalls.new() -> AcpUnreadToolCalls {
+    AcpUnreadToolCalls { any_ids: [], by_session: [], size: 0u64 }
+}
+
+pub fn AcpUnreadToolCalls.add(mut state: AcpUnreadToolCalls, unread: UnreadToolCallUpdate, tracked_tool_call_ids: Vec<str>) {
+    let ids: Vec<str> = match unread.tool_call_id.clone() {
+        .Some(id) => [id],
+        .None => tracked_tool_call_ids,
+    }
+    match unread.session_id.clone() {
+        .Some(session_id) => {
+            let mut_index: i64 = -1i64
+            for i in 0..state.by_session.len() {
+                if state.by_session[i].session_id == session_id {
+                    mut_index = i.to_i64()
+                    break
+                }
+            }
+            if mut_index < 0i64 {
+                state.by_session.push(UnreadBucket { session_id: session_id, ids: [] })
+                mut_index = (state.by_session.len() - 1u64).to_i64()
+            }
+            let idx: u64 = mut_index.to_u64()
+            for i in 0..ids.len() {
+                let id: str = ids[i].clone()
+                if contains_str(state.by_session[idx].ids.clone(), id.clone()) { continue }
+                if state.size < MAX_UNREAD_TOOL_CALLS {
+                    state.by_session[idx].ids.push(id)
+                }
+                state.size = state.size + 1u64
+            }
+        },
+        .None => {
+            for i in 0..ids.len() {
+                let id: str = ids[i].clone()
+                if contains_str(state.any_ids.clone(), id.clone()) { continue }
+                if state.size < MAX_UNREAD_TOOL_CALLS {
+                    state.any_ids.push(id)
+                }
+                state.size = state.size + 1u64
+            }
+        },
+    }
+}
+
+pub fn AcpUnreadToolCalls.has(state: AcpUnreadToolCalls, session_id: str, tool_call_id: str) -> bool {
+    if state.size > MAX_UNREAD_TOOL_CALLS { return true }
+    if contains_str(state.any_ids.clone(), tool_call_id.clone()) { return true }
+    for i in 0..state.by_session.len() {
+        if state.by_session[i].session_id == session_id {
+            return contains_str(state.by_session[i].ids.clone(), tool_call_id.clone())
+        }
+    }
+    false
+}
+
+pub fn with_unknown_changed_paths(tracked: Option<AcpToolCallState>, tool_call_id: str) -> AcpToolCallState {
+    match tracked {
+        .Some(state) => {
+            let out: AcpToolCallState = state.clone()
+            out.changed_paths = .Some(provider_acp.client_policy.AcpChangedPaths.Unknown)
+            out
+        },
+        .None => AcpToolCallState {
+            tool_call_id: tool_call_id.clone(),
+            kind: Option.None,
+            title: Option.None,
+            status: Option.None,
+            command: Option.None,
+            detail: Option.None,
+            data: obj([]),
+            changed_paths: .Some(provider_acp.client_policy.AcpChangedPaths.Unknown),
+            approval_command: Option.None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Permission request parsing
+// ---------------------------------------------------------------------------
+
+fn dedup_permission_path_key(path: str) -> str {
+    if std.text.starts_with(path.clone(), "file://".clone()) {
+        path[7u64..path.len].clone()
+    } else {
+        path
+    }
+}
+
+fn is_generic_read_title(title: str) -> bool {
+    let normalized: str = shared.text.js_lowercase(provider_acp.support.trim(title))
+    normalized == "read file" || normalized == "read files"
+}
+
+fn char_in(ch: str, allowed: str) -> bool {
+    ch.len == 1u64 && provider_acp.support.contains_text(allowed.clone(), ch)
+}
+
+fn title_names_read_path(title: str, path: str) -> bool {
+    if is_generic_read_title(title.clone()) { return false }
+    let key: str = dedup_permission_path_key(path.clone())
+    if key.len == 0u64 || path != provider_acp.support.trim(path.clone()) || key != provider_acp.support.trim(key.clone()) {
+        return false
+    }
+    let title_len: u64 = provider_acp.support.utf16_len(title.clone())
+    let key_len: u64 = provider_acp.support.utf16_len(key.clone())
+    if key_len > title_len { return false }
+    let from_index: u64 = 0u64
+    while from_index <= title_len - key_len {
+        match provider_acp.support.find_text(title.clone(), key.clone(), from_index) {
+            .None => return false,
+            .Some(index) => {
+                let index_units: u64 = provider_acp.support.utf16_len(title[0u64..index].clone())
+                let before: Option<str> = if index == 0u64 {
+                    Option.None
+                } else {
+                    let start_units: u64 = if index_units > 0u64 { index_units - 1u64 } else { 0u64 }
+                    .Some(shared.text.js_slice_utf16(title.clone(), start_units, index_units))
+                }
+                let after: Option<str> = if index_units + key_len >= title_len {
+                    Option.None
+                } else {
+                    .Some(shared.text.js_slice_utf16(title.clone(), index_units + key_len, index_units + key_len + 1u64))
+                }
+                let next_after: Option<str> = if index_units + key_len + 1u64 >= title_len {
+                    Option.None
+                } else {
+                    .Some(shared.text.js_slice_utf16(title.clone(), index_units + key_len + 1u64, index_units + key_len + 2u64))
+                }
+                let before_ok: bool = match before {
+                    .None => true,
+                    .Some(b) => char_in(b, " \t\n\r\"'`([".clone()) || shared.text.is_js_whitespace(shared.text.scalar_at(b, 0u64)),
+                }
+                let after_ok: bool = match after {
+                    .None => true,
+                    .Some(a) => char_in(a, " \t\n\r\"'`)]:,;?!".clone())
+                        || shared.text.is_js_whitespace(shared.text.scalar_at(a, 0u64))
+                        || (a == "." && match next_after {
+                            .None => true,
+                            .Some(na) => char_in(na, " \t\n\r\"'`)]".clone()) || shared.text.is_js_whitespace(shared.text.scalar_at(na, 0u64)),
+                        }),
+                }
+                if before_ok && after_ok { return true }
+                from_index = index_units + 1u64
+            },
+        }
+    }
+    false
+}
+
+pub fn extract_permission_file_paths(tool_call: std.json.Value) -> Vec<str> {
+    let entries: Vec<str> = []
+    let seen: Vec<str> = []
+    let content_items: Vec<std.json.Value> = provider_acp.support.get_list(tool_call.clone(), "content".clone())
+    for i in 0..content_items.len() {
+        let entry: std.json.Value = content_items[i].clone()
+        if get_str_key(entry.clone(), "type".clone()) != Option.Some("diff".clone()) || !has_key(entry.clone(), "changes".clone()) { continue }
+        let changes: Vec<std.json.Value> = match get_key(entry, "changes".clone()) {
+            .Some(v) => match contracts.json_value.list_items(v) {
+                .Some(items) => items,
+                .None => [],
+            },
+            .None => [],
+        }
+        for j in 0..changes.len() {
+            let change: std.json.Value = changes[j].clone()
+            if get_str_key(change.clone(), "operation".clone()) == Option.Some("move".clone()) {
+                let old_path: Option<str> = file_path_from_tool_value(get_key(change.clone(), "oldPath".clone()).unwrap_or(std.json.Value.Null))
+                let new_path: Option<str> = file_path_from_tool_value(get_key(change.clone(), "path".clone()).unwrap_or(std.json.Value.Null))
+                match (old_path, new_path) {
+                    (.Some(o), .Some(n)) => {
+                        let old_key: str = dedup_permission_path_key(o.clone())
+                        let new_key: str = dedup_permission_path_key(n.clone())
+                        if !contains_str(seen.clone(), old_key.clone()) && !contains_str(seen.clone(), new_key.clone()) {
+                            seen.push(old_key)
+                            seen.push(new_key)
+                            entries.push("${o} -> ${n}")
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    if get_str_key(tool_call.clone(), "kind".clone()) == Option.Some("move".clone()) {
+        match get_key(tool_call.clone(), "rawInput".clone()) {
+            .Some(raw_input) => if is_record(raw_input.clone()) {
+                let old_path: Option<str> = file_path_from_tool_value(get_key(raw_input.clone(), "oldPath".clone()).unwrap_or(std.json.Value.Null))
+                let new_path: Option<str> = file_path_from_tool_value(get_key(raw_input, "newPath".clone()).unwrap_or(std.json.Value.Null))
+                match (old_path, new_path) {
+                    (.Some(o), .Some(n)) => {
+                        let old_key: str = dedup_permission_path_key(o.clone())
+                        let new_key: str = dedup_permission_path_key(n.clone())
+                        if !contains_str(seen.clone(), old_key.clone()) && !contains_str(seen.clone(), new_key.clone()) {
+                            seen.push(old_key)
+                            seen.push(new_key)
+                            entries.push("${o} -> ${n}")
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    let locations: Vec<std.json.Value> = provider_acp.support.get_list(tool_call.clone(), "locations".clone())
+    for i in 0..locations.len() {
+        match file_path_from_tool_value(get_key(locations[i].clone(), "path".clone()).unwrap_or(std.json.Value.Null)) {
+            .Some(path) => {
+                let key: str = dedup_permission_path_key(path.clone())
+                if !contains_str(seen.clone(), key.clone()) {
+                    seen.push(key)
+                    entries.push(path)
+                }
+            },
+            .None => (),
+        }
+    }
+    for i in 0..content_items.len() {
+        let entry: std.json.Value = content_items[i].clone()
+        if get_str_key(entry.clone(), "type".clone()) != Option.Some("diff".clone()) { continue }
+        if has_key(entry.clone(), "changes".clone()) {
+            let changes: Vec<std.json.Value> = match get_key(entry.clone(), "changes".clone()) {
+                .Some(v) => match contracts.json_value.list_items(v) {
+                    .Some(items) => items,
+                    .None => [],
+                },
+                .None => [],
+            }
+            for j in 0..changes.len() {
+                let change: std.json.Value = changes[j].clone()
+                if get_str_key(change.clone(), "operation".clone()) == Option.Some("move".clone()) {
+                    match file_path_from_tool_value(get_key(change.clone(), "oldPath".clone()).unwrap_or(std.json.Value.Null)) {
+                        .Some(path) => {
+                            let key: str = dedup_permission_path_key(path.clone())
+                            if !contains_str(seen.clone(), key.clone()) {
+                                seen.push(key)
+                                entries.push(path)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                match file_path_from_tool_value(get_key(change, "path".clone()).unwrap_or(std.json.Value.Null)) {
+                    .Some(path) => {
+                        let key: str = dedup_permission_path_key(path.clone())
+                        if !contains_str(seen.clone(), key.clone()) {
+                            seen.push(key)
+                            entries.push(path)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        } else if has_key(entry.clone(), "path".clone()) {
+            match file_path_from_tool_value(get_key(entry, "path".clone()).unwrap_or(std.json.Value.Null)) {
+                .Some(path) => {
+                    let key: str = dedup_permission_path_key(path.clone())
+                    if !contains_str(seen.clone(), key.clone()) {
+                        seen.push(key)
+                        entries.push(path)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    match get_key(tool_call, "rawInput".clone()) {
+        .Some(raw_input) => if is_record(raw_input.clone()) {
+            for i in 0..PERMISSION_RAW_INPUT_PATH_KEYS.len() {
+                let value: std.json.Value = get_key(raw_input.clone(), PERMISSION_RAW_INPUT_PATH_KEYS[i].clone()).unwrap_or(std.json.Value.Null)
+                match file_path_from_tool_value(value) {
+                    .Some(path) => {
+                        let key: str = dedup_permission_path_key(path.clone())
+                        if !contains_str(seen.clone(), key.clone()) {
+                            seen.push(key)
+                            entries.push(path)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    entries
+}
+
+pub fn parse_permission_request(params: std.json.Value) -> AcpPermissionRequest {
+    let tool_call_obj: std.json.Value = get_key(params.clone(), "toolCall".clone()).unwrap_or(obj([]))
+    let tool_call: Option<AcpToolCallState> = make_tool_call_state(tool_call_obj.clone(), .Some("pending".clone()))
+    let subject_obj: Option<std.json.Value> = match get_key(params.clone(), "subject".clone()) {
+        .Some(v) => if is_record(v.clone()) { .Some(v) } else { Option.None },
+        .None => Option.None,
+    }
+    let subject_is_command: bool = match subject_obj.clone() {
+        .Some(subj) => get_str_key(subj, "type".clone()) == Option.Some("command".clone()),
+        .None => false,
+    }
+    let kind: str = if subject_is_command {
+        "execute".clone()
+    } else {
+        match normalize_tool_kind(get_key(tool_call_obj.clone(), "kind".clone()).unwrap_or(std.json.Value.Null)) {
+            .Some(k) => k,
+            .None => "unknown".clone(),
+        }
+    }
+    let subject_command: Option<str> = match subject_obj.clone() {
+        .Some(subj) => {
+            if subject_is_command {
+                match get_str_key(subj, "command".clone()) {
+                    .Some(cmd) => if provider_acp.support.trim(cmd.clone()).len > 0u64 { .Some(cmd) } else { Option.None },
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+    let raw_title: Option<std.json.Value> = match get_key(tool_call_obj.clone(), "title".clone()) {
+        .Some(v) => if provider_acp.support.is_null(v.clone()) { get_key(params.clone(), "title".clone()) } else { .Some(v) },
+        .None => get_key(params.clone(), "title".clone()),
+    }
+    let sent_title: Option<str> = match raw_title.clone() {
+        .Some(v) => match provider_acp.support.as_str(v) {
+            .Some(raw) => if provider_acp.support.trim(raw.clone()).len > 0u64 { .Some(raw) } else { Option.None },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let file_change_paths: Vec<str> = if kind == "edit" || kind == "delete" || kind == "move" {
+        extract_permission_file_paths(tool_call_obj.clone())
+    } else {
+        []
+    }
+    let read_paths: Vec<str> = if kind == "read" { extract_permission_file_paths(tool_call_obj.clone()) } else { [] }
+    let read_detail: Option<str> = if read_paths.len() == 1u64 && sent_title.is_some() && title_names_read_path(sent_title.clone().unwrap_or("".clone()), read_paths[0].clone()) {
+        sent_title.clone()
+    } else if read_paths.len() > 0u64 {
+        let out: str = ""
+        for i in 0..read_paths.len() {
+            if i > 0u64 { std.text.push(mut out, "\n".clone()) }
+            std.text.push(mut out, "Read ${read_paths[i]}".clone())
+        }
+        .Some(out)
+    } else {
+        Option.None
+    }
+    let specific_presentation_title: Option<str> = match tool_call.clone() {
+        .Some(tc) => match tc.title.clone() {
+            .Some(t) => if !contains_str(GENERIC_TOOL_SUMMARIES.clone(), t.clone()) {
+                let sent_trimmed: Option<str> = match sent_title.clone() {
+                    .Some(st) => .Some(provider_acp.support.trim(st)),
+                    .None => Option.None,
+                }
+                if opt_str_eq(.Some(t.clone()), sent_trimmed) { sent_title.clone() } else { .Some(t) }
+            } else {
+                Option.None
+            },
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let detail: Option<str> = Option.None
+    if subject_command.is_some() {
+        detail = subject_command
+    } else {
+        let from_command: Option<str> = match tool_call.clone() {
+            .Some(tc) => match tc.command.clone() {
+                .Some(tc_command) => {
+                    let extracted: Option<str> = extract_tool_call_command(
+                        get_key(tool_call_obj.clone(), "rawInput".clone()).unwrap_or(std.json.Value.Null),
+                        sent_title.clone(),
+                        tc.kind.clone(),
+                        true,
+                    )
+                    match extracted {
+                        .Some(e) => .Some(e),
+                        .None => .Some(tc_command),
+                    }
+                },
+                .None => Option.None,
+            },
+            .None => Option.None,
+        }
+        let from_files: Option<str> = if file_change_paths.len() > 0u64 {
+            let out: str = ""
+            for i in 0..file_change_paths.len() {
+                if i > 0u64 { std.text.push(mut out, "\n".clone()) }
+                std.text.push(mut out, file_change_paths[i].clone())
+            }
+            .Some(out)
+        } else {
+            Option.None
+        }
+        let from_session: Option<str> = match get_str_key(params, "sessionId".clone()) {
+            .Some(id) => .Some("Session ${id}"),
+            .None => Option.None,
+        }
+        let chain: Vec<Option<str>> = [
+            from_command,
+            from_files,
+            read_detail,
+            specific_presentation_title,
+            sent_title,
+            match tool_call.clone() { .Some(tc) => tc.detail.clone(), .None => Option.None },
+            match tool_call.clone() { .Some(tc) => tc.title.clone(), .None => Option.None },
+            from_session,
+        ]
+        let ci: u64 = 0u64
+        while ci < chain.len() && detail.is_none() {
+            match chain[ci].clone() {
+                .Some(v) => detail = .Some(v),
+                .None => (),
+            }
+            ci = ci + 1u64
+        }
+    }
+    AcpPermissionRequest { kind: kind, detail: detail, tool_call: tool_call }
+}
+
+pub fn session_update_is_replay(params: std.json.Value) -> bool {
+    match get_key(params, "_meta".clone()) {
+        .Some(meta) => is_record(meta.clone()) && provider_acp.support.get_bool(meta, "isReplay".clone()) == Option.Some(true),
+        .None => false,
+    }
+}
+
+fn bound_tool_call_raw_payload(params: std.json.Value, update: std.json.Value, tool_call: AcpToolCallState) -> std.json.Value {
+    let bounded_content: Option<std.json.Value> = get_key(tool_call.data.clone(), "content".clone())
+    let bounded_raw_output: Option<std.json.Value> = get_key(tool_call.data.clone(), "rawOutput".clone())
+    let content_bounded: bool = has_key(update.clone(), "content".clone())
+    let raw_output_bounded: bool = if has_key(update.clone(), "rawOutput".clone()) {
+        let update_raw: std.json.Value = get_key(update.clone(), "rawOutput".clone()).unwrap_or(std.json.Value.Null)
+        match bounded_raw_output.clone() {
+            .Some(b) => !provider_acp.support.json_equal(b, update_raw),
+            .None => !provider_acp.support.is_null(update_raw),
+        }
+    } else {
+        false
+    }
+    if !content_bounded && !raw_output_bounded { return params.clone() }
+    let next_update: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(update) {
+        .Some(o) => o,
+        .None => provider_acp.support.obj_new(),
+    }
+    if content_bounded {
+        match bounded_content.clone() {
+            .Some(v) => next_update.set("content".clone(), v),
+            .None => {
+                let without: contracts.json_value.Obj = provider_acp.support.obj_new()
+                for i in 0..next_update.keys.len() {
+                    if next_update.keys[i] != "content" {
+                        without.append(next_update.keys[i].clone(), next_update.values[i].clone())
+                    }
+                }
+                next_update = without
+            },
+        }
+    }
+    if raw_output_bounded {
+        match bounded_raw_output {
+            .Some(v) => next_update.set("rawOutput".clone(), v),
+            .None => (),
+        }
+    }
+    let next_params: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(params) {
+        .Some(o) => o,
+        .None => provider_acp.support.obj_new(),
+    }
+    next_params.set("update".clone(), next_update.to_value())
+    next_params.to_value()
+}
+
+// ---------------------------------------------------------------------------
+// Session update events
+// ---------------------------------------------------------------------------
+
+fn build_plan_items(entries: Vec<std.json.Value>, skip_invalid: bool) -> Vec<std.json.Value> {
+    let plan: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        let entry: std.json.Value = entries[i].clone()
+        if skip_invalid {
+            if !is_record(entry.clone()) { continue }
+            let content: str = match get_str_key(entry.clone(), "content".clone()) {
+                .Some(c) => c,
+                .None => continue,
+            }
+            let status_raw: str = get_str_key(entry.clone(), "status".clone()) ?? "pending".clone()
+            let trimmed: str = provider_acp.support.trim(content.clone())
+            let step: str = if trimmed.len > 0u64 { trimmed } else { "Step ${i + 1u64}" }
+            let status: str = normalize_plan_step_status(s(status_raw))
+            plan.push(obj([("step", s(step)), ("status", s(status))]))
+        } else {
+            let content: str = match get_str_key(entry.clone(), "content".clone()) {
+                .Some(c) => c,
+                .None => "".clone(),
+            }
+            let trimmed: str = provider_acp.support.trim(content)
+            let step: str = if trimmed.len > 0u64 { trimmed } else { "Step ${i + 1u64}" }
+            let status: str = normalize_plan_step_status(get_key(entry, "status".clone()).unwrap_or(std.json.Value.Null))
+            plan.push(obj([("step", s(step)), ("status", s(status))]))
+        }
+    }
+    plan
+}
+
+pub fn parse_session_update_event(params: std.json.Value) -> Vec<AcpParsedSessionEvent> {
+    let update: std.json.Value = get_key(params.clone(), "update".clone()).unwrap_or(std.json.Value.Null)
+    let events: Vec<AcpParsedSessionEvent> = []
+    let kind: str = get_str_key(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if kind == "plan" {
+        let entries: Vec<std.json.Value> = provider_acp.support.get_list(update, "entries".clone())
+        let plan: Vec<std.json.Value> = build_plan_items(entries, false)
+        events.push(AcpParsedSessionEvent.PlanUpdated { payload: obj([
+            ("nativePlanId", s("legacy".clone())),
+            ("kind", s("items".clone())),
+            ("plan", arr(plan)),
+        ]) })
+    } else if kind == "plan_update" {
+        let plan_obj: std.json.Value = get_key(update, "plan".clone()).unwrap_or(std.json.Value.Null)
+        let plan_id: str = provider_acp.support.trim(get_str_key(plan_obj.clone(), "planId".clone()) ?? "".clone())
+        if plan_id.len > 0u64 {
+            let plan_type: str = get_str_key(plan_obj.clone(), "type".clone()) ?? "".clone()
+            if plan_type == "items" && has_key(plan_obj.clone(), "entries".clone()) && provider_acp.support.is_list(get_key(plan_obj.clone(), "entries".clone()).unwrap_or(std.json.Value.Null)) {
+                let entries: Vec<std.json.Value> = provider_acp.support.get_list(plan_obj, "entries".clone())
+                let plan: Vec<std.json.Value> = build_plan_items(entries, true)
+                events.push(AcpParsedSessionEvent.PlanUpdated { payload: obj([
+                    ("nativePlanId", s(plan_id)),
+                    ("kind", s("items".clone())),
+                    ("plan", arr(plan)),
+                ]) })
+            } else if plan_type == "markdown" && has_key(plan_obj.clone(), "content".clone()) {
+                match get_str_key(plan_obj, "content".clone()) {
+                    .Some(markdown) => events.push(AcpParsedSessionEvent.PlanUpdated { payload: obj([
+                        ("nativePlanId", s(plan_id)),
+                        ("kind", s("markdown".clone())),
+                        ("markdown", s(markdown)),
+                    ]) }),
+                    .None => (),
+                }
+            } else if plan_type == "file" && has_key(plan_obj.clone(), "uri".clone()) {
+                match get_str_key(plan_obj, "uri".clone()) {
+                    .Some(uri) => events.push(AcpParsedSessionEvent.PlanUpdated { payload: obj([
+                        ("nativePlanId", s(plan_id)),
+                        ("kind", s("file".clone())),
+                        ("uri", s(uri)),
+                    ]) }),
+                    .None => (),
+                }
+            } else {
+                events.push(AcpParsedSessionEvent.PlanUpdated { payload: obj([
+                    ("nativePlanId", s(plan_id)),
+                    ("kind", s("unknown".clone())),
+                    ("contentType", s(plan_type)),
+                ]) })
+            }
+        }
+    } else if kind == "plan_removed" {
+        let plan_id: str = provider_acp.support.trim(get_str_key(update, "planId".clone()) ?? "".clone())
+        if plan_id.len > 0u64 {
+            events.push(AcpParsedSessionEvent.PlanUpdated { payload: obj([
+                ("nativePlanId", s(plan_id)),
+                ("kind", s("removed".clone())),
+            ]) })
+        }
+    } else if kind == "tool_call" {
+        match parse_typed_tool_call_state(update.clone(), .Some("pending".clone())) {
+            .Some(tool_call) => events.push(AcpParsedSessionEvent.ToolCallUpdated {
+                raw_payload: bound_tool_call_raw_payload(params.clone(), update, tool_call.clone()),
+                tool_call: tool_call,
+            }),
+            .None => (),
+        }
+    } else if kind == "tool_call_update" {
+        match parse_typed_tool_call_state(update.clone(), Option.None) {
+            .Some(tool_call) => events.push(AcpParsedSessionEvent.ToolCallUpdated {
+                raw_payload: bound_tool_call_raw_payload(params.clone(), update, tool_call.clone()),
+                tool_call: tool_call,
+            }),
+            .None => (),
+        }
+    } else if kind == "compaction_update" {
+        let summary_blocks: Vec<std.json.Value> = provider_acp.support.get_list(update.clone(), "summary".clone())
+        let summary_parts: Vec<str> = []
+        for i in 0..summary_blocks.len() {
+            match acp_content_block_display_text(summary_blocks[i].clone()) {
+                .Some(text) => if text.len > 0u64 { summary_parts.push(text) },
+                .None => (),
+            }
+        }
+        let summary: str = ""
+        for i in 0..summary_parts.len() {
+            if i > 0u64 { std.text.push(mut summary, "\n".clone()) }
+            std.text.push(mut summary, summary_parts[i].clone())
+        }
+        let status_raw: str = get_str_key(update.clone(), "status".clone()) ?? "".clone()
+        let status: str = if status_raw == "completed" {
+            "completed".clone()
+        } else if status_raw == "failed" || status_raw == "cancelled" {
+            "failed".clone()
+        } else {
+            "inProgress".clone()
+        }
+        let compaction_id: str = get_str_key(update.clone(), "compactionId".clone()) ?? "".clone()
+        let input: contracts.json_value.Obj = provider_acp.support.obj_new()
+        input.append("toolCallId", s("acp-compaction:${compaction_id}"))
+        input.append("title", s("Compact context".clone()))
+        input.append("kind", s("think".clone()))
+        input.append("status", s(status))
+        if has_key(update.clone(), "summary".clone()) {
+            if summary.len > 0u64 {
+                input.append("rawOutput", s(summary.clone()))
+            } else {
+                input.append("rawOutput", std.json.Value.Null)
+            }
+        }
+        if has_key(update.clone(), "_meta".clone()) {
+            input.append("_meta", get_key(update.clone(), "_meta".clone()).unwrap_or(std.json.Value.Null))
+        }
+        match make_tool_call_state(input.to_value(), Option.None) {
+            .Some(tool_call) => {
+                if has_key(update.clone(), "error".clone()) {
+                    let error_value: std.json.Value = get_key(update.clone(), "error".clone()).unwrap_or(std.json.Value.Null)
+                    let data_obj: contracts.json_value.Obj = match contracts.json_value.Obj.from_value(tool_call.data.clone()) {
+                        .Some(o) => o,
+                        .None => provider_acp.support.obj_new(),
+                    }
+                    data_obj.set("compactionError".clone(), error_value)
+                    tool_call.data = data_obj.to_value()
+                }
+                events.push(AcpParsedSessionEvent.ToolCallUpdated { tool_call: tool_call, raw_payload: params.clone() })
+            },
+            .None => (),
+        }
+    } else if kind == "compaction_summary_chunk" {
+        let content_block: std.json.Value = get_key(update.clone(), "content".clone()).unwrap_or(std.json.Value.Null)
+        let text: Option<str> = acp_content_block_display_text(content_block)
+        let compaction_id: str = get_str_key(update.clone(), "compactionId".clone()) ?? "".clone()
+        let input: contracts.json_value.Obj = provider_acp.support.obj_new()
+        input.append("toolCallId", s("acp-compaction:${compaction_id}"))
+        input.append("title", s("Compact context".clone()))
+        input.append("kind", s("think".clone()))
+        input.append("status", s("inProgress".clone()))
+        match text.clone() {
+            .Some(t) => input.append("rawOutput", s(t)),
+            .None => (),
+        }
+        if has_key(update.clone(), "_meta".clone()) {
+            input.append("_meta", get_key(update.clone(), "_meta".clone()).unwrap_or(std.json.Value.Null))
+        }
+        match make_tool_call_state(input.to_value(), Option.None) {
+            .Some(tool_call) => events.push(AcpParsedSessionEvent.ToolCallUpdated { tool_call: tool_call, raw_payload: params.clone() }),
+            .None => (),
+        }
+    } else if kind == "usage_update" {
+        let usage: contracts.json_value.Obj = provider_acp.support.obj_new()
+        usage.append("usedTokens", get_key(update.clone(), "used".clone()).unwrap_or(std.json.Value.Null))
+        match get_key(update.clone(), "size".clone()) {
+            .Some(size_value) => match contracts.json_value.number_f64(size_value.clone()) {
+                .Some(n) => if n > 0.0 { usage.append("maxTokens", size_value) },
+                .None => (),
+            },
+            .None => (),
+        }
+        match get_key(update.clone(), "cost".clone()) {
+            .Some(cost) => if is_record(cost.clone()) {
+                let currency: Option<str> = match get_str_key(cost.clone(), "currency".clone()) {
+                    .Some(c) => {
+                        let trimmed: str = provider_acp.support.trim(c)
+                        let sliced: str = provider_acp.support.slice_utf16_start(trimmed, 32u64)
+                        if sliced.len > 0u64 { .Some(sliced) } else { Option.None }
+                    },
+                    .None => Option.None,
+                }
+                match currency {
+                    .Some(cur) => usage.append("cost", obj([
+                        ("amount", get_key(cost, "amount".clone()).unwrap_or(std.json.Value.Null)),
+                        ("currency", s(cur)),
+                    ])),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        events.push(AcpParsedSessionEvent.UsageUpdated { usage: usage.to_value() })
+    } else if kind == "session_info_update" {
+        let metadata: contracts.json_value.Obj = provider_acp.support.obj_new()
+        match get_key(update.clone(), "title".clone()) {
+            .Some(v) => {
+                if provider_acp.support.is_null(v.clone()) {
+                    metadata.append("title", std.json.Value.Null)
+                } else {
+                    match provider_acp.support.as_str(v) {
+                        .Some(raw) => {
+                            let trimmed: str = provider_acp.support.slice_utf16_start(provider_acp.support.trim(raw), 1_024u64)
+                            if trimmed.len > 0u64 { metadata.append("title", s(trimmed)) }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        match get_key(update.clone(), "updatedAt".clone()) {
+            .Some(v) => {
+                if provider_acp.support.is_null(v.clone()) {
+                    metadata.append("updatedAt", std.json.Value.Null)
+                } else {
+                    match provider_acp.support.as_str(v) {
+                        .Some(raw) => {
+                            let trimmed: str = provider_acp.support.slice_utf16_start(provider_acp.support.trim(raw), 128u64)
+                            if trimmed.len > 0u64 { metadata.append("updatedAt", s(trimmed)) }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        events.push(AcpParsedSessionEvent.SessionInfoUpdated { metadata: metadata.to_value() })
+    } else if kind == "notice" {
+        let title: str = provider_acp.support.slice_utf16_start(provider_acp.support.trim(get_str_key(update.clone(), "title".clone()) ?? "".clone()), 1_024u64)
+        if title.len > 0u64 {
+            let severity_raw: str = bounded_content_metadata(get_str_key(update.clone(), "severity".clone()), 64u64)
+            let severity: str = if severity_raw.len > 0u64 { severity_raw } else { "info".clone() }
+            let description_raw: str = bounded_content_metadata(get_str_key(update, "description".clone()), 4_096u64)
+            let description: Option<str> = if description_raw.len > 0u64 { .Some(description_raw) } else { Option.None }
+            events.push(AcpParsedSessionEvent.NoticeReceived { severity: severity, title: title, description: description })
+        }
+    } else if kind == "_t3_unknown" {
+        let original: str = bounded_content_metadata(get_str_key(update, "originalSessionUpdate".clone()), 128u64)
+        let update_type: str = if original.len > 0u64 { original } else { "unknown".clone() }
+        events.push(AcpParsedSessionEvent.UnknownUpdate { update_type: update_type })
+    }
+    events
+}

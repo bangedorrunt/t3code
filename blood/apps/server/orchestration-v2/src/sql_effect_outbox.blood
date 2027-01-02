@@ -1,0 +1,1121 @@
+namespace orchestration_v2.sql_effect_outbox
+
+// Persistence-backed EffectOutboxV2 over `orchestration_v2_effect_outbox`
+// (apps/server/src/orchestration-v2/EffectOutbox.ts SQL layer).
+//
+// Lane routing, claim ordering/serialization, retry/backoff, cancellation and process-loss
+// reconciliation reuse the pure vocabulary in `orchestration_v2.effect_outbox`. The functions
+// below own the SQL: enqueue (idempotent per effect id + deleted-thread cleanup marks), reads,
+// claim (thread serialization + lane + title slot + deleted-cleanup priority), retry/fail/
+// succeed, clock-set-back rescheduling, process-loss reconciliation and batched settled pruning.
+
+pub struct SqlEffectRow {
+    pub id: str
+    pub command_id: str
+    pub thread_id: str
+    pub effect_type: str
+    pub payload_json: str
+    pub status: str
+    pub attempt_count: u64
+    pub available_at: str
+    pub lease_owner: Option<str>
+    pub created_at: str
+    pub updated_at: str
+    pub completed_at: Option<str>
+    pub last_error: Option<str>
+    pub deleted_thread_cleanup: bool
+}
+
+pub fn sql_fail(operation: str, effect_id: Option<str>, e: persistence.errors.StoreError) -> orchestration_v2.effect_outbox.OutboxError {
+    orchestration_v2.effect_outbox.outbox_error(
+        operation.clone(),
+        effect_id.clone(),
+        persistence.errors.store_error_message(e),
+    )
+}
+
+fn now_iso(now_ms: i64) -> str {
+    orchestration_v2.support.format_iso(now_ms)
+}
+
+fn row_from(rows: bsqlite.RowSet, i: u64) -> SqlEffectRow {
+    SqlEffectRow {
+        id: persistence.db_util.row_text(rows, i, 0u64) ?? "",
+        command_id: persistence.db_util.row_text(rows, i, 1u64) ?? "",
+        thread_id: persistence.db_util.row_text(rows, i, 2u64) ?? "",
+        effect_type: persistence.db_util.row_text(rows, i, 3u64) ?? "",
+        payload_json: persistence.db_util.row_text(rows, i, 4u64) ?? "",
+        status: persistence.db_util.row_text(rows, i, 5u64) ?? "",
+        attempt_count: match persistence.db_util.row_i64(rows, i, 6u64) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        available_at: persistence.db_util.row_text(rows, i, 7u64) ?? "",
+        lease_owner: persistence.db_util.row_text(rows, i, 8u64),
+        created_at: persistence.db_util.row_text(rows, i, 10u64) ?? "",
+        updated_at: persistence.db_util.row_text(rows, i, 11u64) ?? "",
+        completed_at: persistence.db_util.row_text(rows, i, 12u64),
+        last_error: persistence.db_util.row_text(rows, i, 13u64),
+        deleted_thread_cleanup: persistence.db_util.row_bool(rows, i, 14u64) ?? false,
+    }
+}
+
+const EFFECT_COLUMNS: str = "effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, lease_owner, lease_expires_at, created_at, updated_at, completed_at, last_error, deleted_thread_cleanup"
+
+fn request_readable(payload_json: str) -> bool {
+    let parsed = match (try std.json.Value.parse(payload_json.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !orchestration_v2.support.is_object(parsed.clone()) { return false }
+    let t = orchestration_v2.support.get_str(parsed, "type".clone()) ?? ""
+    orchestration_v2.effect_outbox.is_known_effect_type(t)
+}
+
+fn record_json(row: SqlEffectRow, request: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("id".clone(), orchestration_v2.support.str_val(row.id.clone())),
+        ("commandId".clone(), orchestration_v2.support.str_val(row.command_id.clone())),
+        ("threadId".clone(), orchestration_v2.support.str_val(row.thread_id.clone())),
+        ("request".clone(), request.clone()),
+        ("status".clone(), orchestration_v2.support.str_val(row.status.clone())),
+        ("attemptCount".clone(), orchestration_v2.support.int_val(row.attempt_count.to_i64())),
+        ("availableAt".clone(), orchestration_v2.support.str_val(row.available_at.clone())),
+        ("leaseOwner".clone(), match row.lease_owner.clone() {
+            .Some(v) => orchestration_v2.support.str_val(v),
+            .None => orchestration_v2.support.null_val(),
+        }),
+        ("createdAt".clone(), orchestration_v2.support.str_val(row.created_at.clone())),
+        ("updatedAt".clone(), orchestration_v2.support.str_val(row.updated_at.clone())),
+        ("completedAt".clone(), match row.completed_at.clone() {
+            .Some(v) => orchestration_v2.support.str_val(v),
+            .None => orchestration_v2.support.null_val(),
+        }),
+        ("lastError".clone(), match row.last_error.clone() {
+            .Some(v) => orchestration_v2.support.str_val(v),
+            .None => orchestration_v2.support.null_val(),
+        }),
+    ])
+}
+
+pub fn row_to_record(row: SqlEffectRow) -> Option<std.json.Value> {
+    let parsed = match (try std.json.Value.parse(row.payload_json.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !orchestration_v2.support.is_object(parsed.clone()) { return .None }
+    let t = orchestration_v2.support.get_str(parsed.clone(), "type".clone()) ?? ""
+    if !orchestration_v2.effect_outbox.is_known_effect_type(t) { return .None }
+    .Some(record_json(row, parsed))
+}
+
+fn rows_to_records(rows: bsqlite.RowSet) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = row_from(rows, i)
+        match row_to_record(row) {
+            .Some(v) => out.push(v),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn query_rows(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, op: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(sql, params.view_of())
+    match result {
+        .Ok(rows) => rows,
+        .Err(e) => fail persistence.errors.store_sql_error(op.clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+fn exec_rows(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, op: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.returning_params(sql, params.view_of())
+    match result {
+        .Ok(rows) => rows,
+        .Err(e) => fail persistence.errors.store_sql_error(op.clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+fn exec_only(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, op: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    match (try db.exec_params(sql, params.view_of())) {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_error(op.clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+pub fn enqueue(
+    mut db: bsqlite.Database,
+    effects: Vec<orchestration_v2.effect_outbox.PendingEffect>,
+    now_ms: i64,
+) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let created = now_iso(now_ms)
+    for i in 0..effects.len() {
+        let effect = effects[i].clone()
+        let available = match effect.available_at {
+            .Some(ms) => now_iso(ms),
+            .None => created.clone(),
+        }
+        let request_type = orchestration_v2.support.get_str(effect.request.clone(), "type".clone()) ?? ""
+        exec_only(
+            mut db,
+            "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?) ON CONFLICT(effect_id) DO NOTHING",
+            [
+                persistence.db_util.text(effect.id.clone()),
+                persistence.db_util.text(effect.command_id.clone()),
+                persistence.db_util.text(effect.thread_id.clone()),
+                persistence.db_util.text(request_type.clone()),
+                persistence.db_util.text(persistence.db_util.encode_json(effect.request.clone())),
+                persistence.db_util.text(available.clone()),
+                persistence.db_util.text(created.clone()),
+                persistence.db_util.text(created.clone()),
+            ],
+            "EffectOutbox.enqueue:query".clone(),
+        )?
+    }
+    for i in 0..effects.len() {
+        let effect = effects[i].clone()
+        let request_type = orchestration_v2.support.get_str(effect.request.clone(), "type".clone()) ?? ""
+        if request_type != "thread-content.purge" { continue }
+        exec_only(
+            mut db,
+            "UPDATE orchestration_v2_effect_outbox SET deleted_thread_cleanup = 1 WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup', 'attachment.cleanup', 'thread-content.purge')",
+            [persistence.db_util.text(effect.thread_id.clone())],
+            "EffectOutbox.enqueue:cleanup-mark".clone(),
+        )?
+    }
+}
+
+pub fn get(mut db: bsqlite.Database, effect_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = query_rows(
+        mut db,
+        "SELECT ${EFFECT_COLUMNS} FROM orchestration_v2_effect_outbox WHERE effect_id = ? LIMIT 1".clone(),
+        [persistence.db_util.text(effect_id.clone())],
+        "EffectOutbox.get:query".clone(),
+    )?
+    if rows.len() == 0u64 { return .None }
+    row_to_record(row_from(rows, 0u64))
+}
+
+pub fn has_unsettled_checkpoint_capture(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = query_rows(
+        mut db,
+        "SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type = 'checkpoint.capture' LIMIT 1".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "EffectOutbox.hasUnsettledCheckpointCapture:query".clone(),
+    )?
+    rows.len() > 0u64
+}
+
+pub fn has_pending_restart_continuation(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = query_rows(
+        mut db,
+        "SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type = 'provider-runtime.continue' LIMIT 1".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "EffectOutbox.hasPendingRestartContinuation:query".clone(),
+    )?
+    rows.len() > 0u64
+}
+
+pub fn list_unsettled_steer_effect_ids(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    message_id: Option<str>,
+) -> Vec<str> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let sql = match message_id.clone() {
+        .Some(_) => "SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type = 'provider-turn.steer' AND json_extract(payload_json, '$.messageId') = ? ORDER BY created_at ASC, effect_id ASC".clone(),
+        .None => "SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running') AND effect_type = 'provider-turn.steer' ORDER BY created_at ASC, effect_id ASC".clone(),
+    }
+    let params: Vec<bsqlite.OwnedVal> = match message_id {
+        .Some(id) => [persistence.db_util.text(thread_id.clone()), persistence.db_util.text(id)],
+        .None => [persistence.db_util.text(thread_id.clone())],
+    }
+    let rows = query_rows(mut db, sql, params, "EffectOutbox.listUnsettledSteerEffectIds:query".clone())?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(persistence.db_util.row_text(rows, i, 0u64) ?? "")
+    }
+    out
+}
+
+pub fn list_by_command_id(mut db: bsqlite.Database, command_id: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = query_rows(
+        mut db,
+        "SELECT ${EFFECT_COLUMNS} FROM orchestration_v2_effect_outbox WHERE command_id = ? ORDER BY created_at ASC, effect_id ASC".clone(),
+        [persistence.db_util.text(command_id.clone())],
+        "EffectOutbox.listByCommandId:query".clone(),
+    )?
+    rows_to_records(rows)
+}
+
+pub fn first_steers(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    message_ids: Vec<str>,
+) -> Vec<std.json.Value> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    if message_ids.len() == 0u64 { return [] }
+    let in_list = orchestration_v2.sql_support.repeat_placeholder(message_ids.len())
+    let sql = "SELECT ${EFFECT_COLUMNS} FROM orchestration_v2_effect_outbox WHERE rowid IN (SELECT MIN(rowid) FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND effect_type = 'provider-turn.steer' AND json_extract(payload_json, '$.messageId') IN (${in_list}) GROUP BY json_extract(payload_json, '$.messageId'))"
+    let params: Vec<bsqlite.OwnedVal> = [persistence.db_util.text(thread_id.clone())]
+    for i in 0..message_ids.len() {
+        params.push(persistence.db_util.text(message_ids[i].clone()))
+    }
+    let rows = query_rows(mut db, sql, params, "EffectOutbox.firstSteers:query".clone())?
+    rows_to_records(rows)
+}
+
+pub fn cancel_unsettled(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    thread_ids: Vec<str>,
+    effect_types: Vec<str>,
+    reason: str,
+    now_ms: i64,
+) -> Vec<str> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let targets: Vec<str> = if thread_ids.len() == 0u64 { [thread_id.clone()] } else { thread_ids.clone() }
+    if effect_types.len() == 0u64 || targets.len() == 0u64 { return [] }
+    let now = now_iso(now_ms)
+    let thread_ph = orchestration_v2.sql_support.repeat_placeholder(targets.len())
+    let type_ph = orchestration_v2.sql_support.repeat_placeholder(effect_types.len())
+    let sql = "UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = ? WHERE thread_id IN (${thread_ph}) AND status IN ('pending', 'running') AND effect_type IN (${type_ph}) RETURNING effect_id"
+    let params: Vec<bsqlite.OwnedVal> = [persistence.db_util.text(now.clone()), persistence.db_util.text(now.clone()), persistence.db_util.text(reason.clone())]
+    for i in 0..targets.len() {
+        params.push(persistence.db_util.text(targets[i].clone()))
+    }
+    for i in 0..effect_types.len() {
+        params.push(persistence.db_util.text(effect_types[i].clone()))
+    }
+    let rows = exec_rows(mut db, sql, params, "EffectOutbox.cancelUnsettled:query".clone())?
+    let out: Vec<str> = []
+    for i in 0..rows.len() {
+        out.push(persistence.db_util.row_text(rows, i, 0u64) ?? "")
+    }
+    out
+}
+
+/// Rows written later than now predate a clock set back. Restart each row's own delay from the
+/// current clock, or its thread waits until the old time comes around again.
+pub fn reschedule_after_clock_set_back(mut db: bsqlite.Database, now_ms: i64) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let rows = query_rows(
+        mut db,
+        "SELECT effect_id, available_at, updated_at FROM orchestration_v2_effect_outbox WHERE status = 'pending' AND updated_at > ?".clone(),
+        [persistence.db_util.text(now.clone())],
+        "EffectOutbox.rescheduleAfterClockSetBack:query".clone(),
+    )?
+    for i in 0..rows.len() {
+        let effect_id = persistence.db_util.row_text(rows, i, 0u64) ?? ""
+        let available_at = persistence.db_util.row_text(rows, i, 1u64) ?? ""
+        let updated_at = persistence.db_util.row_text(rows, i, 2u64) ?? ""
+        let avail_ms = orchestration_v2.support.parse_iso(available_at.clone()) ?? now_ms
+        let upd_ms = orchestration_v2.support.parse_iso(updated_at.clone()) ?? now_ms
+        let delay = avail_ms - upd_ms
+        let delay = if delay < 0i64 { 0i64 } else { delay }
+        exec_only(
+            mut db,
+            "UPDATE orchestration_v2_effect_outbox SET available_at = ?, updated_at = ? WHERE effect_id = ? AND status = 'pending' AND updated_at > ?".clone(),
+            [
+                persistence.db_util.text(now_iso(now_ms + delay)),
+                persistence.db_util.text(now.clone()),
+                persistence.db_util.text(effect_id.clone()),
+                persistence.db_util.text(now.clone()),
+            ],
+            "EffectOutbox.rescheduleAfterClockSetBack:update".clone(),
+        )?
+    }
+}
+
+pub fn reconcile_after_process_loss(mut db: bsqlite.Database, now_ms: i64) -> (u64, u64) needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let bound_ph = orchestration_v2.sql_support.repeat_placeholder(orchestration_v2.effect_outbox.PROCESS_BOUND_EFFECT_TYPES.len())
+    let cancel_sql = "UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = 'Cancelled because the server process ended before the effect completed.' WHERE status IN ('pending', 'running') AND effect_type IN (${bound_ph}) RETURNING effect_id"
+    let cancel_params: Vec<bsqlite.OwnedVal> = [persistence.db_util.text(now.clone()), persistence.db_util.text(now.clone())]
+    for i in 0..orchestration_v2.effect_outbox.PROCESS_BOUND_EFFECT_TYPES.len() {
+        cancel_params.push(persistence.db_util.text(orchestration_v2.effect_outbox.PROCESS_BOUND_EFFECT_TYPES[i].clone()))
+    }
+    let cancelled_rows = exec_rows(mut db, cancel_sql, cancel_params, "EffectOutbox.reconcileAfterProcessLoss:cancel".clone())?
+    let safe_ph = orchestration_v2.sql_support.repeat_placeholder(orchestration_v2.effect_outbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.len())
+    let requeue_sql = "UPDATE orchestration_v2_effect_outbox SET status = 'pending', lease_owner = NULL, available_at = ?, updated_at = ?, last_error = 'Requeued after the previous server process ended.' WHERE status = 'running' AND effect_type IN (${safe_ph}) RETURNING effect_id"
+    let requeue_params: Vec<bsqlite.OwnedVal> = [persistence.db_util.text(now.clone()), persistence.db_util.text(now.clone())]
+    for i in 0..orchestration_v2.effect_outbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS.len() {
+        requeue_params.push(persistence.db_util.text(orchestration_v2.effect_outbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS[i].clone()))
+    }
+    let requeued_rows = exec_rows(mut db, requeue_sql, requeue_params, "EffectOutbox.reconcileAfterProcessLoss:requeue".clone())?
+    (requeued_rows.len(), cancelled_rows.len())
+}
+
+pub struct SqlCandidate {
+    pub rowid: u64
+    pub row: SqlEffectRow
+}
+
+fn candidate_from(rows: bsqlite.RowSet, i: u64) -> SqlCandidate {
+    SqlCandidate {
+        rowid: match persistence.db_util.row_i64(rows, i, 15u64) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        row: row_from(rows, i),
+    }
+}
+
+fn lane_predicate(lane: Option<orchestration_v2.effect_outbox.EffectLane>) -> (str, Vec<bsqlite.OwnedVal>) {
+    let sql: str = ""
+    let params: Vec<bsqlite.OwnedVal> = []
+    match lane {
+        .None => (),
+        .Some(.Housekeeping) => {
+            let types: Vec<str> = []
+            for l in 0..orchestration_v2.effect_outbox.EFFECT_LANES.len() {
+                let other = orchestration_v2.effect_outbox.EFFECT_LANES[l]
+                if other == .Housekeeping { continue }
+                let group = orchestration_v2.effect_outbox.effect_types_by_lane(other)
+                for i in 0..group.len() {
+                    types.push(group[i].clone())
+                }
+            }
+            let ph = orchestration_v2.sql_support.repeat_placeholder(types.len())
+            std.text.push(mut sql, "candidate.effect_type NOT IN (${ph})")
+            for i in 0..types.len() {
+                params.push(persistence.db_util.text(types[i].clone()))
+            }
+        },
+        .Some(other) => {
+            let types = orchestration_v2.effect_outbox.effect_types_by_lane(other)
+            let ph = orchestration_v2.sql_support.repeat_placeholder(types.len())
+            std.text.push(mut sql, "candidate.effect_type IN (${ph})")
+            for i in 0..types.len() {
+                params.push(persistence.db_util.text(types[i].clone()))
+            }
+        },
+    }
+    (sql, params)
+}
+
+fn candidate_list(
+    mut db: bsqlite.Database,
+    available_before: Option<str>,
+    exclude_restart_continuations: bool,
+    lane: Option<orchestration_v2.effect_outbox.EffectLane>,
+    cleanup_only: bool,
+) -> Vec<SqlCandidate> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let sql = "SELECT ${EFFECT_COLUMNS}, rowid FROM orchestration_v2_effect_outbox AS candidate WHERE candidate.status = 'pending'"
+    let params: Vec<bsqlite.OwnedVal> = []
+    match available_before {
+        .Some(iso) => {
+            std.text.push(mut sql, " AND candidate.available_at <= ?")
+            params.push(persistence.db_util.text(iso))
+        },
+        .None => (),
+    }
+    if exclude_restart_continuations {
+        std.text.push(mut sql, " AND candidate.effect_type != 'provider-runtime.continue'")
+    }
+    let (lane_sql, lane_params) = lane_predicate(lane)
+    if lane_sql.len > 0u64 {
+        std.text.push(mut sql, " AND ${lane_sql}")
+        for i in 0..lane_params.len() {
+            params.push(lane_params[i].clone())
+        }
+    }
+    if cleanup_only {
+        std.text.push(mut sql, " AND candidate.deleted_thread_cleanup = 0")
+    }
+    std.text.push(mut sql, " ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id")
+    let rows = query_rows(mut db, sql, params, "EffectOutbox.claimNext:candidates".clone())?
+    let out: Vec<SqlCandidate> = []
+    for i in 0..rows.len() {
+        out.push(candidate_from(rows, i))
+    }
+    out
+}
+
+fn restore_files_zero(payload_json: str) -> bool {
+    let parsed = match (try std.json.Value.parse(payload_json.clone())) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    match orchestration_v2.support.get(parsed, "restoreFiles".clone()) {
+        .Some(v) => match v {
+            .Bool { value } => !value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+fn candidate_blocked(
+    mut db: bsqlite.Database,
+    candidate: SqlCandidate,
+    exclude_restart_continuations: bool,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = query_rows(
+        mut db,
+        "SELECT rowid, effect_type, status FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('running', 'pending')".clone(),
+        [persistence.db_util.text(candidate.row.thread_id.clone())],
+        "EffectOutbox.claimNext:blocking".clone(),
+    )?
+    let cand_type = candidate.row.effect_type.clone()
+    let cand_is_title = cand_type == "thread-title.generate"
+    for i in 0..rows.len() {
+        let active_rowid = persistence.db_util.row_i64(rows, i, 0u64) ?? 0i64
+        let active_type = persistence.db_util.row_text(rows, i, 1u64) ?? ""
+        let active_status = persistence.db_util.row_text(rows, i, 2u64) ?? ""
+        let active_rowid_u = if active_rowid < 0i64 { 0u64 } else { active_rowid.to_u64() }
+        if active_rowid_u == candidate.rowid && active_status == "pending" { continue }
+        let earlier = active_status == "running"
+            || (active_status == "pending" && active_rowid_u < candidate.rowid && (!exclude_restart_continuations || active_type != "provider-runtime.continue"))
+        if !earlier { continue }
+        let active_is_title = active_type == "thread-title.generate"
+        if cand_is_title != active_is_title { continue }
+        if cand_type == "provider-thread.rollback" && restore_files_zero(candidate.row.payload_json.clone()) && active_type == "checkpoint.capture" { continue }
+        if cand_type == "provider-turn.interrupt" && active_type == "provider-turn.steer" { continue }
+        return true
+    }
+    false
+}
+
+fn find_claimable(
+    mut db: bsqlite.Database,
+    available_before: Option<str>,
+    exclude_restart_continuations: bool,
+    lane: Option<orchestration_v2.effect_outbox.EffectLane>,
+    allow_cleanup: bool,
+) -> Option<SqlCandidate> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let normal = candidate_list(mut db, available_before.clone(), exclude_restart_continuations, lane, true)?
+    for i in 0..normal.len() {
+        if !candidate_blocked(mut db, normal[i].clone(), exclude_restart_continuations)? {
+            return .Some(normal[i].clone())
+        }
+    }
+    if allow_cleanup {
+        let all = candidate_list(mut db, available_before, exclude_restart_continuations, lane, false)?
+        for i in 0..all.len() {
+            if all[i].row.deleted_thread_cleanup && !candidate_blocked(mut db, all[i].clone(), exclude_restart_continuations)? {
+                return .Some(all[i].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn claim_next(
+    mut db: bsqlite.Database,
+    last_claim_ms: i64,
+    worker_id: str,
+    lane: Option<orchestration_v2.effect_outbox.EffectLane>,
+    exclude_restart_continuations: bool,
+    now_ms: i64,
+) -> (Option<std.json.Value>, i64) needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    if now_ms < last_claim_ms {
+        reschedule_after_clock_set_back(mut db, now_ms)?
+    }
+    let allow_cleanup = match lane {
+        .None => true,
+        .Some(.Housekeeping) => true,
+        .Some(_) => false,
+    }
+    while true {
+        let candidate = match find_claimable(mut db, .Some(now.clone()), exclude_restart_continuations, lane, allow_cleanup)? {
+            .Some(c) => c,
+            .None => return (.None, now_ms),
+        }
+        let rows = exec_rows(
+            mut db,
+            "UPDATE orchestration_v2_effect_outbox SET status = 'running', attempt_count = attempt_count + 1, lease_owner = ?, updated_at = ?, last_error = NULL WHERE effect_id = ? AND status = 'pending' RETURNING ${EFFECT_COLUMNS}".clone(),
+            [
+                persistence.db_util.text(worker_id.clone()),
+                persistence.db_util.text(now.clone()),
+                persistence.db_util.text(candidate.row.id.clone()),
+            ],
+            "EffectOutbox.claimNext:claim".clone(),
+        )?
+        if rows.len() == 0u64 { continue }
+        let row = row_from(rows, 0u64)
+        match row_to_record(row.clone()) {
+            .Some(record) => return (.Some(record), now_ms),
+            .None => {
+                // Left running, an unreadable row would block every later effect on its thread.
+                let message = "This server build cannot decode the ${row.effect_type} effect."
+                let _ = fail_claimed(mut db, row.id.clone(), worker_id.clone(), message, now_ms)?
+            },
+        }
+    }
+    (.None, now_ms)
+}
+
+fn fail_claimed(
+    mut db: bsqlite.Database,
+    effect_id: str,
+    worker_id: str,
+    error: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let rows = exec_rows(
+        mut db,
+        "UPDATE orchestration_v2_effect_outbox SET status = 'failed', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = ? WHERE effect_id = ? AND status = 'running' AND lease_owner = ? RETURNING effect_id".clone(),
+        [
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(error.clone()),
+            persistence.db_util.text(effect_id.clone()),
+            persistence.db_util.text(worker_id.clone()),
+        ],
+        "EffectOutbox.fail:query".clone(),
+    )?
+    rows.len() == 1u64
+}
+
+pub fn next_claimable_at(
+    mut db: bsqlite.Database,
+    lane: Option<orchestration_v2.effect_outbox.EffectLane>,
+    now_ms: i64,
+) -> Option<i64> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let allow_cleanup = match lane {
+        .None => true,
+        .Some(.Housekeeping) => true,
+        .Some(_) => false,
+    }
+    let first = match find_claimable(mut db, .None, false, lane, allow_cleanup)? {
+        .Some(c) => c,
+        .None => return .None,
+    }
+    // Claims cannot see a clock that was set back while the server was down.
+    if first.row.updated_at > now {
+        reschedule_after_clock_set_back(mut db, now_ms)?
+        match find_claimable(mut db, .None, false, lane, allow_cleanup)? {
+            .Some(c) => return orchestration_v2.support.parse_iso(c.row.available_at.clone()),
+            .None => return .None,
+        }
+    }
+    orchestration_v2.support.parse_iso(first.row.available_at.clone())
+}
+
+pub fn set_resend_waiting(
+    mut db: bsqlite.Database,
+    effect_id: str,
+    worker_id: str,
+    waiting: bool,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let next_count: i64 = if waiting { 0i64 } else { 1i64 }
+    let expected: i64 = if waiting { 1i64 } else { 0i64 }
+    let rows = exec_rows(
+        mut db,
+        "UPDATE orchestration_v2_effect_outbox SET attempt_count = ? WHERE effect_id = ? AND status = 'running' AND lease_owner = ? AND attempt_count = ? RETURNING effect_id".clone(),
+        [
+            persistence.db_util.int(next_count),
+            persistence.db_util.text(effect_id.clone()),
+            persistence.db_util.text(worker_id.clone()),
+            persistence.db_util.int(expected),
+        ],
+        "EffectOutbox.setResendWaiting:query".clone(),
+    )?
+    rows.len() > 0u64
+}
+
+pub fn succeed(
+    mut db: bsqlite.Database,
+    effect_id: str,
+    worker_id: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let rows = exec_rows(
+        mut db,
+        "UPDATE orchestration_v2_effect_outbox SET status = 'succeeded', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = NULL WHERE effect_id = ? AND status = 'running' AND lease_owner = ? RETURNING effect_id".clone(),
+        [
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(effect_id.clone()),
+            persistence.db_util.text(worker_id.clone()),
+        ],
+        "EffectOutbox.succeed:query".clone(),
+    )?
+    rows.len() == 1u64
+}
+
+pub fn retry(
+    mut db: bsqlite.Database,
+    effect_id: str,
+    worker_id: str,
+    error: str,
+    delay_ms: i64,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let delay = if delay_ms < 0i64 { 0i64 } else { delay_ms }
+    let rows = exec_rows(
+        mut db,
+        "UPDATE orchestration_v2_effect_outbox SET status = 'pending', available_at = ?, lease_owner = NULL, updated_at = ?, last_error = ? WHERE effect_id = ? AND status = 'running' AND lease_owner = ? RETURNING effect_id".clone(),
+        [
+            persistence.db_util.text(now_iso(now_ms + delay)),
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(error.clone()),
+            persistence.db_util.text(effect_id.clone()),
+            persistence.db_util.text(worker_id.clone()),
+        ],
+        "EffectOutbox.retry:query".clone(),
+    )?
+    rows.len() == 1u64
+}
+
+pub fn fail(
+    mut db: bsqlite.Database,
+    effect_id: str,
+    worker_id: str,
+    error: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now = now_iso(now_ms)
+    let rows = exec_rows(
+        mut db,
+        "UPDATE orchestration_v2_effect_outbox SET status = 'failed', lease_owner = NULL, completed_at = ?, updated_at = ?, last_error = ? WHERE effect_id = ? AND status = 'running' AND lease_owner = ? RETURNING effect_id".clone(),
+        [
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(now.clone()),
+            persistence.db_util.text(error.clone()),
+            persistence.db_util.text(effect_id.clone()),
+            persistence.db_util.text(worker_id.clone()),
+        ],
+        "EffectOutbox.fail:query".clone(),
+    )?
+    rows.len() == 1u64
+}
+
+pub fn prune_settled(mut db: bsqlite.Database, now_ms: i64) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let cutoff = now_iso(now_ms - orchestration_v2.effect_outbox.SETTLED_EFFECT_RETENTION_MS)
+    let rows = query_rows(
+        mut db,
+        "SELECT effect_id, effect_type, thread_id, payload_json FROM orchestration_v2_effect_outbox WHERE status IN ('succeeded', 'cancelled') AND completed_at < ? ORDER BY rowid".clone(),
+        [persistence.db_util.text(cutoff.clone())],
+        "EffectOutbox.pruneSettled:scan".clone(),
+    )?
+    let deletable: Vec<str> = []
+    for i in 0..rows.len() {
+        let effect_id = persistence.db_util.row_text(rows, i, 0u64) ?? ""
+        let effect_type = persistence.db_util.row_text(rows, i, 1u64) ?? ""
+        let thread_id = persistence.db_util.row_text(rows, i, 2u64) ?? ""
+        let payload_json = persistence.db_util.row_text(rows, i, 3u64) ?? ""
+        let keep = false
+        if effect_type == "provider-runtime.continue" {
+            let parsed = persistence.db_util.parse_json(payload_json.clone())
+            let source_run_id = match parsed {
+                .Some(v) => orchestration_v2.support.get_str(v, "sourceRunId".clone()) ?? "",
+                .None => "",
+            }
+            let live = query_rows(
+                mut db,
+                "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('queued', 'preparing', 'starting', 'running', 'waiting') AND json_extract(payload_json, '$.restartContinuationOfRunId') = ? LIMIT 1".clone(),
+                [persistence.db_util.text(thread_id.clone()), persistence.db_util.text(source_run_id.clone())],
+                "EffectOutbox.pruneSettled:continuation".clone(),
+            )?
+            if live.len() > 0u64 { keep = true }
+        }
+        if !keep { deletable.push(effect_id) }
+    }
+    let pruned: u64 = 0u64
+    let offset: u64 = 0u64
+    let batch: u64 = orchestration_v2.effect_outbox.PRUNE_BATCH_SIZE
+    while offset < deletable.len() {
+        let end = if offset + batch < deletable.len() { offset + batch } else { deletable.len() }
+        let chunk = deletable[offset..end]
+        let ph = orchestration_v2.sql_support.repeat_placeholder(chunk.len())
+        let params: Vec<bsqlite.OwnedVal> = []
+        for i in 0..chunk.len() {
+            params.push(persistence.db_util.text(chunk[i].clone()))
+        }
+        let deleted: Result<i64, bsqlite.Error> = try db.exec_params("DELETE FROM orchestration_v2_effect_outbox WHERE effect_id IN (${ph}) AND status IN ('succeeded', 'cancelled')", params.view_of())
+        match deleted {
+            .Ok(n) => if n > 0i64 { pruned += n.to_u64() },
+            .Err(e) => fail persistence.errors.store_sql_error("EffectOutbox.pruneSettled:delete".clone(), e, db.last_constraint_kind(), .None),
+        }
+        offset = end
+    }
+    pruned
+}
+
+// ---------------------------------------------------------------------------
+// Service + layers over a mutex-owned database (the slice-1 store seam).
+// ---------------------------------------------------------------------------
+
+pub struct SqlEffectOutboxHandle {
+    pub db: bsqlite.Database
+    pub last_claim_ms: i64
+}
+
+fn open_handle(move db: bsqlite.Database) -> std.sync.Mutex<SqlEffectOutboxHandle> {
+    std.sync.Mutex.new(SqlEffectOutboxHandle { db: db, last_claim_ms: 0i64 })
+}
+
+fn open_memory_handle() -> std.sync.Mutex<SqlEffectOutboxHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_effect_outbox.open_handle(move db),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.openMemory", .None, .None),
+    }
+}
+
+fn open_path_handle(path: str) -> std.sync.Mutex<SqlEffectOutboxHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(path.clone())?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_effect_outbox.open_handle(move db),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.open", .None, .None),
+    }
+}
+
+pub fn close_handle(move m: std.sync.Mutex<SqlEffectOutboxHandle>) needs { std.sys.Fs } {
+    let handle = std.sync.Mutex.into_inner<SqlEffectOutboxHandle>(move m)
+    bsqlite.Database.close(move handle.db)
+}
+
+fn svc_enqueue(store: view std.sync.Mutex<SqlEffectOutboxHandle>, effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<(), persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| {
+            orchestration_v2.sql_effect_outbox.enqueue(mut handle.db, effects.clone(), now_ms)?
+        })
+        .Ok(())
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("enqueue".clone(), .None, e),
+    }
+}
+
+fn svc_get(store: view std.sync.Mutex<SqlEffectOutboxHandle>, effect_id: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<Option<std.json.Value>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Option<std.json.Value> {
+            orchestration_v2.sql_effect_outbox.get(mut handle.db, effect_id.clone())?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("get".clone(), .Some(effect_id.clone()), e),
+    }
+}
+
+fn svc_has_unsettled_checkpoint_capture(store: view std.sync.Mutex<SqlEffectOutboxHandle>, thread_id: str) -> bool needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<bool, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> bool {
+            orchestration_v2.sql_effect_outbox.has_unsettled_checkpoint_capture(mut handle.db, thread_id.clone())?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("has-unsettled-checkpoint-capture".clone(), .None, e),
+    }
+}
+
+fn svc_has_pending_restart_continuation(store: view std.sync.Mutex<SqlEffectOutboxHandle>, thread_id: str) -> bool needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<bool, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> bool {
+            orchestration_v2.sql_effect_outbox.has_pending_restart_continuation(mut handle.db, thread_id.clone())?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("has-pending-restart-continuation".clone(), .None, e),
+    }
+}
+
+fn svc_list_unsettled_steer_effect_ids(store: view std.sync.Mutex<SqlEffectOutboxHandle>, thread_id: str, message_id: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<Vec<str>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Vec<str> {
+            orchestration_v2.sql_effect_outbox.list_unsettled_steer_effect_ids(mut handle.db, thread_id.clone(), message_id.clone())?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("list-unsettled-steers".clone(), .None, e),
+    }
+}
+
+fn svc_list_by_command_id(store: view std.sync.Mutex<SqlEffectOutboxHandle>, command_id: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<Vec<std.json.Value>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Vec<std.json.Value> {
+            orchestration_v2.sql_effect_outbox.list_by_command_id(mut handle.db, command_id.clone())?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("list".clone(), .None, e),
+    }
+}
+
+fn svc_first_steers(store: view std.sync.Mutex<SqlEffectOutboxHandle>, thread_id: str, message_ids: Vec<str>) -> Vec<std.json.Value> needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<Vec<std.json.Value>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Vec<std.json.Value> {
+            orchestration_v2.sql_effect_outbox.first_steers(mut handle.db, thread_id.clone(), message_ids.clone())?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("first-steer".clone(), .None, e),
+    }
+}
+
+fn svc_cancel_unsettled(store: view std.sync.Mutex<SqlEffectOutboxHandle>, thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<Vec<str>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Vec<str> {
+            orchestration_v2.sql_effect_outbox.cancel_unsettled(mut handle.db, thread_id.clone(), thread_ids.clone(), effect_types.clone(), reason.clone(), now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("cancel-unsettled".clone(), .None, e),
+    }
+}
+
+fn svc_reconcile(store: view std.sync.Mutex<SqlEffectOutboxHandle>) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<(u64, u64), persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> (u64, u64) {
+            orchestration_v2.sql_effect_outbox.reconcile_after_process_loss(mut handle.db, now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("reconcile-process-loss".clone(), .None, e),
+    }
+}
+
+fn svc_claim_next(store: view std.sync.Mutex<SqlEffectOutboxHandle>, worker_id: str, lane: Option<orchestration_v2.effect_outbox.EffectLane>, exclude_restart_continuations: bool) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<Option<std.json.Value>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Option<std.json.Value> {
+            let last = handle.last_claim_ms
+            let (claimed, next_last) = orchestration_v2.sql_effect_outbox.claim_next(mut handle.db, last, worker_id.clone(), lane, exclude_restart_continuations, now_ms)?
+            handle.last_claim_ms = next_last
+            claimed
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("claim".clone(), .None, e),
+    }
+}
+
+fn svc_next_claimable_at(store: view std.sync.Mutex<SqlEffectOutboxHandle>, lane: Option<orchestration_v2.effect_outbox.EffectLane>) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<Option<i64>, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> Option<i64> {
+            orchestration_v2.sql_effect_outbox.next_claimable_at(mut handle.db, lane, now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("next-claimable".clone(), .None, e),
+    }
+}
+
+fn svc_set_resend_waiting(store: view std.sync.Mutex<SqlEffectOutboxHandle>, effect_id: str, worker_id: str, waiting: bool) -> bool needs { std.sys.Fs } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let outcome: Result<bool, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> bool {
+            orchestration_v2.sql_effect_outbox.set_resend_waiting(mut handle.db, effect_id.clone(), worker_id.clone(), waiting)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("resend-wait".clone(), .Some(effect_id.clone()), e),
+    }
+}
+
+fn svc_succeed(store: view std.sync.Mutex<SqlEffectOutboxHandle>, effect_id: str, worker_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<bool, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> bool {
+            orchestration_v2.sql_effect_outbox.succeed(mut handle.db, effect_id.clone(), worker_id.clone(), now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("succeed".clone(), .Some(effect_id.clone()), e),
+    }
+}
+
+fn svc_retry(store: view std.sync.Mutex<SqlEffectOutboxHandle>, effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<bool, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> bool {
+            orchestration_v2.sql_effect_outbox.retry(mut handle.db, effect_id.clone(), worker_id.clone(), error.clone(), delay_ms, now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("retry".clone(), .Some(effect_id.clone()), e),
+    }
+}
+
+fn svc_fail(store: view std.sync.Mutex<SqlEffectOutboxHandle>, effect_id: str, worker_id: str, error: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<bool, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> bool {
+            orchestration_v2.sql_effect_outbox.fail(mut handle.db, effect_id.clone(), worker_id.clone(), error.clone(), now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("fail".clone(), .Some(effect_id.clone()), e),
+    }
+}
+
+fn svc_prune_settled(store: view std.sync.Mutex<SqlEffectOutboxHandle>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { orchestration_v2.effect_outbox.OutboxError } {
+    let now_ms = orchestration_v2.support.parse_iso(persistence.db_util.now_iso()) ?? 0i64
+    let outcome: Result<u64, persistence.errors.StoreError> = try {
+        let found = store.with(|mut handle: SqlEffectOutboxHandle| -> u64 {
+            orchestration_v2.sql_effect_outbox.prune_settled(mut handle.db, now_ms)?
+        })
+        .Ok(found)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_effect_outbox.sql_fail("prune-settled".clone(), .None, e),
+    }
+}
+
+pub service SqlEffectOutboxV2 {
+    fn enqueue(effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () fails { orchestration_v2.effect_outbox.OutboxError }
+    fn get(effect_id: str) -> Option<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn has_unsettled_checkpoint_capture(thread_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError }
+    fn has_pending_restart_continuation(thread_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError }
+    fn list_unsettled_steer_effect_ids(thread_id: str, message_id: Option<str>) -> Vec<str> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn list_by_command_id(command_id: str) -> Vec<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn first_steers(thread_id: str, message_ids: Vec<str>) -> Vec<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn cancel_unsettled(thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn reconcile_after_process_loss() -> (u64, u64) fails { orchestration_v2.effect_outbox.OutboxError }
+    fn claim_next(worker_id: str, lane: Option<orchestration_v2.effect_outbox.EffectLane>, exclude_restart_continuations: bool) -> Option<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn next_claimable_at(lane: Option<orchestration_v2.effect_outbox.EffectLane>) -> Option<i64> fails { orchestration_v2.effect_outbox.OutboxError }
+    fn set_resend_waiting(effect_id: str, worker_id: str, waiting: bool) -> bool fails { orchestration_v2.effect_outbox.OutboxError }
+    fn succeed(effect_id: str, worker_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError }
+    fn retry(effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool fails { orchestration_v2.effect_outbox.OutboxError }
+    fn fail(effect_id: str, worker_id: str, error: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError }
+    fn prune_settled() -> u64 fails { orchestration_v2.effect_outbox.OutboxError }
+}
+
+pub layer SqlEffectOutboxV2Memory: SqlEffectOutboxV2 needs { std.sys.Fs, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlEffectOutboxHandle> = orchestration_v2.sql_effect_outbox.open_memory_handle()?
+    defer orchestration_v2.sql_effect_outbox.close_handle(move store)
+    fn enqueue(effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_enqueue(store, effects.clone())?
+    }
+    fn get(effect_id: str) -> Option<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_get(store, effect_id.clone())?
+    }
+    fn has_unsettled_checkpoint_capture(thread_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_has_unsettled_checkpoint_capture(store, thread_id.clone())?
+    }
+    fn has_pending_restart_continuation(thread_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_has_pending_restart_continuation(store, thread_id.clone())?
+    }
+    fn list_unsettled_steer_effect_ids(thread_id: str, message_id: Option<str>) -> Vec<str> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_list_unsettled_steer_effect_ids(store, thread_id.clone(), message_id.clone())?
+    }
+    fn list_by_command_id(command_id: str) -> Vec<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_list_by_command_id(store, command_id.clone())?
+    }
+    fn first_steers(thread_id: str, message_ids: Vec<str>) -> Vec<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_first_steers(store, thread_id.clone(), message_ids.clone())?
+    }
+    fn cancel_unsettled(thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_cancel_unsettled(store, thread_id.clone(), thread_ids.clone(), effect_types.clone(), reason.clone())?
+    }
+    fn reconcile_after_process_loss() -> (u64, u64) fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_reconcile(store)?
+    }
+    fn claim_next(worker_id: str, lane: Option<orchestration_v2.effect_outbox.EffectLane>, exclude_restart_continuations: bool) -> Option<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_claim_next(store, worker_id.clone(), lane, exclude_restart_continuations)?
+    }
+    fn next_claimable_at(lane: Option<orchestration_v2.effect_outbox.EffectLane>) -> Option<i64> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_next_claimable_at(store, lane)?
+    }
+    fn set_resend_waiting(effect_id: str, worker_id: str, waiting: bool) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_set_resend_waiting(store, effect_id.clone(), worker_id.clone(), waiting)?
+    }
+    fn succeed(effect_id: str, worker_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_succeed(store, effect_id.clone(), worker_id.clone())?
+    }
+    fn retry(effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_retry(store, effect_id.clone(), worker_id.clone(), error.clone(), delay_ms)?
+    }
+    fn fail(effect_id: str, worker_id: str, error: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_fail(store, effect_id.clone(), worker_id.clone(), error.clone())?
+    }
+    fn prune_settled() -> u64 fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_prune_settled(store)?
+    }
+}
+
+pub layer SqlEffectOutboxV2Live(path: str): SqlEffectOutboxV2 needs { std.sys.Fs, std.sys.Clock } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlEffectOutboxHandle> = orchestration_v2.sql_effect_outbox.open_path_handle(path)?
+    defer orchestration_v2.sql_effect_outbox.close_handle(move store)
+    fn enqueue(effects: Vec<orchestration_v2.effect_outbox.PendingEffect>) -> () fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_enqueue(store, effects.clone())?
+    }
+    fn get(effect_id: str) -> Option<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_get(store, effect_id.clone())?
+    }
+    fn has_unsettled_checkpoint_capture(thread_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_has_unsettled_checkpoint_capture(store, thread_id.clone())?
+    }
+    fn has_pending_restart_continuation(thread_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_has_pending_restart_continuation(store, thread_id.clone())?
+    }
+    fn list_unsettled_steer_effect_ids(thread_id: str, message_id: Option<str>) -> Vec<str> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_list_unsettled_steer_effect_ids(store, thread_id.clone(), message_id.clone())?
+    }
+    fn list_by_command_id(command_id: str) -> Vec<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_list_by_command_id(store, command_id.clone())?
+    }
+    fn first_steers(thread_id: str, message_ids: Vec<str>) -> Vec<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_first_steers(store, thread_id.clone(), message_ids.clone())?
+    }
+    fn cancel_unsettled(thread_id: str, thread_ids: Vec<str>, effect_types: Vec<str>, reason: str) -> Vec<str> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_cancel_unsettled(store, thread_id.clone(), thread_ids.clone(), effect_types.clone(), reason.clone())?
+    }
+    fn reconcile_after_process_loss() -> (u64, u64) fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_reconcile(store)?
+    }
+    fn claim_next(worker_id: str, lane: Option<orchestration_v2.effect_outbox.EffectLane>, exclude_restart_continuations: bool) -> Option<std.json.Value> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_claim_next(store, worker_id.clone(), lane, exclude_restart_continuations)?
+    }
+    fn next_claimable_at(lane: Option<orchestration_v2.effect_outbox.EffectLane>) -> Option<i64> fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_next_claimable_at(store, lane)?
+    }
+    fn set_resend_waiting(effect_id: str, worker_id: str, waiting: bool) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_set_resend_waiting(store, effect_id.clone(), worker_id.clone(), waiting)?
+    }
+    fn succeed(effect_id: str, worker_id: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_succeed(store, effect_id.clone(), worker_id.clone())?
+    }
+    fn retry(effect_id: str, worker_id: str, error: str, delay_ms: i64) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_retry(store, effect_id.clone(), worker_id.clone(), error.clone(), delay_ms)?
+    }
+    fn fail(effect_id: str, worker_id: str, error: str) -> bool fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_fail(store, effect_id.clone(), worker_id.clone(), error.clone())?
+    }
+    fn prune_settled() -> u64 fails { orchestration_v2.effect_outbox.OutboxError } {
+        orchestration_v2.sql_effect_outbox.svc_prune_settled(store)?
+    }
+}

@@ -1,0 +1,140 @@
+namespace provider_acp_registry.session_pages
+
+// Port of packages/provider-acp-registry/src/server/sessionPages.ts.
+
+pub const MAX_LISTED_SESSIONS: u64 = 256
+pub const MAX_CONTINUATIONS: u64 = 16
+pub const CONTINUATION_TTL_MS: i64 = 10 * 60_000
+pub const CONTINUATION_PREFIX: str = "t3-sessions-"
+
+@derive(std.Show)
+pub struct AcpRegistryOperationError {
+    pub reason: str,
+    pub message: str,
+}
+
+@derive(std.Show)
+pub struct AcpSessionContinuation {
+    pub token: str,
+    pub cwd: str,
+    pub listed: std.json.Value,
+    pub expires_at: i64,
+}
+
+@derive(std.Show)
+pub struct AcpSessionPages {
+    pub continuations: Vec<AcpSessionContinuation> = [],
+}
+
+pub fn AcpSessionPages.new() -> AcpSessionPages {
+    AcpSessionPages { continuations: [] }
+}
+
+pub trait SessionPageFetcher {
+    fn fetch(this: Self, cursor: Option<str>) -> Result<std.json.Value, AcpRegistryOperationError>
+}
+
+/// Agents may return more sessions than the list result carries; the rest is kept behind a
+/// short-lived cursor, while agent cursors pass through untouched.
+pub fn AcpSessionPages.list<F: ?Discard + SessionPageFetcher>(
+    mut this: AcpSessionPages,
+    cwd: str,
+    cursor: Option<str>,
+    now_ms: i64,
+    new_token: str,
+    fetcher: F,
+) -> Result<std.json.Value, AcpRegistryOperationError> {
+    let stored_index: Option<u64> = Option.None
+    match cursor.clone() {
+        .Some(token) => {
+            for i in 0..this.continuations.len() {
+                if this.continuations[i].token == token { stored_index = .Some(i) }
+            }
+        },
+        .None => (),
+    }
+    match stored_index.clone() {
+        .Some(index) => {
+            let entry = this.continuations[index].clone()
+            if entry.cwd != cwd || entry.expires_at <= now_ms {
+                return .Err(AcpRegistryOperationError {
+                    reason: "probe_failed".clone(),
+                    message: "The ACP session list expired. List sessions again.".clone(),
+                })
+            }
+        },
+        .None => (),
+    }
+    let listed: std.json.Value = match stored_index.clone() {
+        .Some(index) => this.continuations[index].listed.clone(),
+        .None => match fetcher.fetch(cursor) {
+            .Ok(value) => value,
+            .Err(error) => return .Err(error),
+        },
+    }
+    let sessions = provider_acp.support.get_list(listed.clone(), "sessions".clone())
+    if sessions.len() <= MAX_LISTED_SESSIONS { return .Ok(listed) }
+    let token: str = "${CONTINUATION_PREFIX}${new_token}".clone()
+    let tail_sessions: Vec<std.json.Value> = []
+    let i: u64 = MAX_LISTED_SESSIONS
+    while i < sessions.len() {
+        tail_sessions.push(sessions[i].clone())
+        i = i + 1u64
+    }
+    let continuation_listed = provider_acp.support.set_key(
+        listed.clone(),
+        "sessions".clone(),
+        provider_acp.support.list_from(tail_sessions),
+    )
+    let continuation = AcpSessionContinuation {
+        token: token.clone(),
+        cwd: cwd.clone(),
+        listed: continuation_listed,
+        expires_at: now_ms + CONTINUATION_TTL_MS,
+    }
+    let live: Vec<AcpSessionContinuation> = []
+    for i in 0..this.continuations.len() {
+        if this.continuations[i].expires_at > now_ms {
+            live.push(this.continuations[i].clone())
+        }
+    }
+    let kept: Vec<AcpSessionContinuation> = []
+    let keep_count: u64 = std.num.min(live.len(), MAX_CONTINUATIONS - 1u64)
+    let start: u64 = live.len() - keep_count
+    let j: u64 = start
+    while j < live.len() {
+        kept.push(live[j].clone())
+        j = j + 1u64
+    }
+    kept.push(continuation)
+    this.continuations = kept
+    let head_sessions: Vec<std.json.Value> = []
+    for i in 0..MAX_LISTED_SESSIONS {
+        head_sessions.push(sessions[i].clone())
+    }
+    let head = provider_acp.support.remove_key(listed, "longNextCursor".clone())
+    let head = provider_acp.support.set_key(head, "sessions".clone(), provider_acp.support.list_from(head_sessions))
+    let head = provider_acp.support.set_key(head, "nextCursor".clone(), provider_acp.support.str_val(token))
+    .Ok(head)
+}
+
+pub fn AcpSessionPages.forget_session(mut this: AcpSessionPages, session_id: str) {
+    let updated: Vec<AcpSessionContinuation> = []
+    for i in 0..this.continuations.len() {
+        let entry = this.continuations[i].clone()
+        let sessions = provider_acp.support.get_list(entry.listed.clone(), "sessions".clone())
+        let kept: Vec<std.json.Value> = []
+        for j in 0..sessions.len() {
+            let id: str = provider_acp.support.get_str(sessions[j].clone(), "sessionId".clone()) ?? "".clone()
+            if id != session_id { kept.push(sessions[j].clone()) }
+        }
+        let listed = provider_acp.support.set_key(entry.listed.clone(), "sessions".clone(), provider_acp.support.list_from(kept))
+        updated.push(AcpSessionContinuation {
+            token: entry.token.clone(),
+            cwd: entry.cwd.clone(),
+            listed: listed,
+            expires_at: entry.expires_at,
+        })
+    }
+    this.continuations = updated
+}

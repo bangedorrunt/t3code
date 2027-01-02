@@ -1,0 +1,413 @@
+namespace provider_acp.adapter_pure
+
+// Pure helpers ported from packages/provider-acp/src/server/adapter.ts.
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+
+pub const ACP_PROTOCOL: str = "acp.ndjson-jsonrpc"
+
+/// Provider instance scoping for native item/thread IDs.
+pub fn acp_scoped_native_id(instance_id: str, native_id: str) -> str {
+    "provider-instance:${shared.text.js_encode_uri_component(instance_id)}:${native_id}".clone()
+}
+
+/// Stop reasons where the agent ended without finishing; ACP asks clients to show refusals.
+pub fn acp_unfinished_stop_message(stop_reason: Option<str>) -> Option<str> {
+    match stop_reason {
+        .Some(reason) => {
+            if reason == "refusal" {
+                .Some("The agent refused this request. The agent's next turn won't include this message or its reply.".clone())
+            } else if reason == "max_tokens" {
+                .Some("The agent stopped because its reply reached the output token limit.".clone())
+            } else if reason == "max_turn_requests" {
+                .Some("The agent stopped because it reached its request limit for this turn.".clone())
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn usage_number(usage: std.json.Value, key: str) -> Option<i64> {
+    match provider_acp.support.get(usage.clone(), key.clone()) {
+        .None => Option.None,
+        .Some(value) => {
+            if provider_acp.support.is_null(value.clone()) { return Option.None }
+            provider_acp.support.as_i64(value)
+        },
+    }
+}
+
+fn optional_number(value: Option<i64>, key: str, mut o: contracts.json_value.Obj) {
+    match value {
+        .Some(n) => o.append(key, std.json.Value.from_i64(n)),
+        .None => (),
+    }
+}
+
+/// Maps one per-turn `PromptResponse.usage` sample onto `TurnTokenUsage`.
+pub fn acp_per_turn_prompt_usage(
+    usage: Option<std.json.Value>,
+    has_subagents: bool,
+    terminal_status: str,
+    gemini_usage: bool,
+    partial: bool,
+) -> std.json.Value {
+    let raw: std.json.Value = match usage {
+        .Some(value) => value,
+        .None => return obj([
+            ("usageScope", s("main_agent".clone())),
+            ("usageStatus", s("unavailable".clone())),
+            ("hasSubagents", provider_acp.support.bool_val(has_subagents)),
+        ]),
+    }
+    if provider_acp.support.is_null(raw.clone()) {
+        return obj([
+            ("usageScope", s("main_agent".clone())),
+            ("usageStatus", s("unavailable".clone())),
+            ("hasSubagents", provider_acp.support.bool_val(has_subagents)),
+        ])
+    }
+    let raw_input: i64 = usage_number(raw.clone(), "inputTokens".clone()) ?? 0i64
+    let cached_read: Option<i64> = usage_number(raw.clone(), "cachedReadTokens".clone())
+    let input_tokens: i64 = if gemini_usage { raw_input + (cached_read ?? 0i64) } else { raw_input }
+    let output_tokens: i64 = usage_number(raw.clone(), "outputTokens".clone()) ?? 0i64
+    let cached_input: Option<i64> = match cached_read {
+        .Some(value) => .Some(std.num.min(value, input_tokens)),
+        .None => Option.None,
+    }
+    let cache_creation: Option<i64> = match usage_number(raw.clone(), "cachedWriteTokens".clone()) {
+        .Some(value) => .Some(std.num.min(value, input_tokens - (cached_input ?? 0i64))),
+        .None => Option.None,
+    }
+    let reasoning: Option<i64> = match usage_number(raw, "thoughtTokens".clone()) {
+        .Some(value) => .Some(std.num.min(value, output_tokens)),
+        .None => Option.None,
+    }
+    let status: str = if terminal_status == "completed" && !partial { "complete".clone() } else { "partial".clone() }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("usageScope", s("main_agent".clone()))
+    out.append("usageStatus", s(status))
+    out.append("hasSubagents", provider_acp.support.bool_val(has_subagents))
+    out.append("inputTokens", std.json.Value.from_i64(input_tokens))
+    out.append("outputTokens", std.json.Value.from_i64(output_tokens))
+    optional_number(cached_input, "cachedInputTokens".clone(), mut out)
+    optional_number(cache_creation, "cacheCreationTokens".clone(), mut out)
+    optional_number(reasoning, "reasoningTokens".clone(), mut out)
+    out.to_value()
+}
+
+/// Fence state of unnamed streaming ACP text; true when a new tool call would split Markdown.
+pub fn acp_unnamed_text_ends_inside_code(text: str) -> bool {
+    let fence_char: str = "".clone()
+    let fence_length: u64 = 0u64
+    let inline_ticks: u64 = 0u64
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len {
+        let at_end: bool = i == text.len
+        let newline: bool = !at_end && text.byte(i) == '\n'
+        if at_end || newline {
+            let mut_end: u64 = i
+            if mut_end > start && text.byte(mut_end - 1u64) == '\r' { mut_end = mut_end - 1u64 }
+            lines.push(text[start..mut_end].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    for li in 0..lines.len() {
+        let line: str = lines[li].clone()
+        if fence_char.len > 0u64 {
+            match provider_acp.support.regex_capture(line.clone(), "^[ ]{0,3}(`{3,}|~{3,})[ \\t]*$".clone(), 1u64) {
+                .Some(marker) => {
+                    if marker.byte(0u64) == fence_char.byte(0u64) && marker.len >= fence_length {
+                        fence_char = "".clone()
+                        fence_length = 0u64
+                        inline_ticks = 0u64
+                    }
+                },
+                .None => (),
+            }
+            continue
+        }
+        let open_match: Option<(u64, u64, str)> = provider_acp.support.regex_find_capture(line.clone(), "^[ ]{0,3}(`{3,}|~{3,})(.*)$".clone(), 1u64)
+        match open_match {
+            .Some((_, _, marker)) => {
+                let info: str = provider_acp.support.regex_capture(line.clone(), "^[ ]{0,3}(`{3,}|~{3,})(.*)$".clone(), 2u64) ?? "".clone()
+                if marker.byte(0u64) == '~' || !provider_acp.support.contains_text(info.clone(), "`".clone()) {
+                    fence_char = marker[0u64..1u64].clone()
+                    fence_length = marker.len
+                    inline_ticks = 0u64
+                    continue
+                }
+            },
+            .None => (),
+        }
+        if provider_acp.support.trim(line.clone()).len == 0u64 {
+            inline_ticks = 0u64
+            continue
+        }
+        let index: u64 = 0u64
+        while index < line.len {
+            let ch: u8 = line.byte(index)
+            if inline_ticks == 0u64 && ch == '\\' {
+                index = index + 2u64
+                continue
+            }
+            if ch != '`' {
+                index = index + 1u64
+                continue
+            }
+            let end: u64 = index + 1u64
+            while end < line.len && line.byte(end) == '`' { end = end + 1u64 }
+            let run_length: u64 = end - index
+            if inline_ticks == 0u64 { inline_ticks = run_length } else if run_length == inline_ticks { inline_ticks = 0u64 }
+            index = end
+        }
+    }
+    fence_char.len > 0u64 || inline_ticks > 0u64
+}
+
+pub struct SelfInvocation {
+    pub command: str,
+    pub entrypoint: Option<str> = Option.None,
+}
+
+pub fn self_invocation_args(self_invocation: SelfInvocation, args: Vec<str>) -> Vec<str> {
+    match self_invocation.entrypoint {
+        .None => args.clone(),
+        .Some(entrypoint) => {
+            let out: Vec<str> = [entrypoint.clone()]
+            for i in 0..args.len() { out.push(args[i].clone()) }
+            out
+        },
+    }
+}
+
+pub trait AcpCommandResolver {
+    fn resolve_command(this: Self, server: str, command: str) -> str
+}
+
+pub struct IdentityCommandResolver {}
+
+impl AcpCommandResolver for IdentityCommandResolver {
+    fn resolve_command(this: Self, server: str, command: str) -> str { command.clone() }
+}
+
+pub struct AcpDeferMcpTools {
+    pub mode: Option<str> = Option.None,
+}
+
+pub fn acp_defer_mcp_tools_none() -> AcpDeferMcpTools { AcpDeferMcpTools { mode: Option.None } }
+pub fn acp_defer_mcp_tools_deferred() -> AcpDeferMcpTools { AcpDeferMcpTools { mode: .Some("deferred".clone()) } }
+pub fn acp_defer_mcp_tools_proxy() -> AcpDeferMcpTools { AcpDeferMcpTools { mode: .Some("proxy".clone()) } }
+
+fn mcp_tool_exposure_mode(defer: AcpDeferMcpTools) -> Option<str> {
+    match defer.mode {
+        .None => Option.None,
+        .Some(mode) => {
+            if mode == "proxy" { .Some("deferred-proxy".clone()) }
+            else if mode == "deferred" { .Some("deferred".clone()) }
+            else { Option.None }
+        },
+    }
+}
+
+fn variable_record_entries(variables: std.json.Value) -> Vec<(str, str)> {
+    let record = contracts.agent_tools.mcp_server_variable_record(variables)
+    let out: Vec<(str, str)> = []
+    match record {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let value: str = provider_acp.support.as_str(values[i].clone()) ?? "".clone()
+                out.push((keys[i].clone(), value))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn env_entries_json(entries: Vec<(str, str)>) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        items.push(obj([("name", s(entries[i].0.clone())), ("value", s(entries[i].1.clone()))]))
+    }
+    provider_acp.support.list_from(items)
+}
+
+fn acp_user_mcp_servers<R: AcpCommandResolver>(servers: Vec<std.json.Value>, resolver: R) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..servers.len() {
+        let server: std.json.Value = servers[i].clone()
+        let name: str = provider_acp.support.get_str(server.clone(), "name".clone()) ?? "".clone()
+        let transport: std.json.Value = provider_acp.support.get(server, "transport".clone()) ?? obj([])
+        let kind: str = provider_acp.support.get_str(transport.clone(), "type".clone()) ?? "".clone()
+        if kind == "stdio" {
+            let command: str = provider_acp.support.get_str(transport.clone(), "command".clone()) ?? "".clone()
+            let resolved: str = resolver.resolve_command(name.clone(), command)
+            let args: Vec<std.json.Value> = provider_acp.support.get_list(transport.clone(), "args".clone())
+            let env_items: Vec<std.json.Value> = []
+            let env = variable_record_entries(provider_acp.support.get(transport, "env".clone()) ?? obj([]))
+            for j in 0..env.len() {
+                env_items.push(obj([("name", s(env[j].0.clone())), ("value", s(env[j].1.clone()))]))
+            }
+            let entry: contracts.json_value.Obj = provider_acp.support.obj_new()
+            entry.append("name", s(name))
+            entry.append("command", s(resolved))
+            entry.append("args", provider_acp.support.list_from(args))
+            entry.append("env", provider_acp.support.list_from(env_items))
+            out.push(entry.to_value())
+        } else {
+            let url: str = provider_acp.support.get_str(transport.clone(), "url".clone()) ?? "".clone()
+            let headers = variable_record_entries(provider_acp.support.get(transport, "headers".clone()) ?? obj([]))
+            let header_items: Vec<std.json.Value> = []
+            for j in 0..headers.len() {
+                header_items.push(obj([("name", s(headers[j].0.clone())), ("value", s(headers[j].1.clone()))]))
+            }
+            let entry: contracts.json_value.Obj = provider_acp.support.obj_new()
+            entry.append("type", s("http".clone()))
+            entry.append("name", s(name))
+            entry.append("url", s(url))
+            entry.append("headers", provider_acp.support.list_from(header_items))
+            out.push(entry.to_value())
+        }
+    }
+    out
+}
+
+fn mcp_bridge_server(command: str, args: Vec<str>, env: Vec<(str, str)>, name: Option<str>) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match name {
+        .Some(n) => o.append("name", s(n)),
+        .None => o.append("name", s("t3-code".clone())),
+    }
+    o.append("command", s(command))
+    let arg_items: Vec<std.json.Value> = []
+    for i in 0..args.len() { arg_items.push(s(args[i].clone())) }
+    o.append("args", provider_acp.support.list_from(arg_items))
+    o.append("env", env_entries_json(env))
+    o.to_value()
+}
+
+/// The user's MCP servers as ACP entries plus T3's own bridge/HTTP entries.
+pub fn acp_mcp_context<R: AcpCommandResolver>(
+    session: Option<provider_core.mcp_session.McpProviderSessionConfig>,
+    self_invocation: SelfInvocation,
+    mcp_over_http: bool,
+    defer_mcp_tools: AcpDeferMcpTools,
+    call_launcher: Option<str>,
+    resolver: R,
+) -> std.json.Value {
+    let config = match session {
+        .Some(value) => value,
+        .None => return obj([
+            ("servers", provider_acp.support.list_from([])),
+            ("acpServers", provider_acp.support.list_from([])),
+            ("httpServers", provider_acp.support.list_from([])),
+        ]),
+    }
+    let exposure: Option<str> = mcp_tool_exposure_mode(defer_mcp_tools)
+    let bridge_tool_exposure: Option<str> = match exposure.clone() {
+        .Some(e) => if e == "deferred-proxy" { .Some(e) } else { Option.None },
+        .None => Option.None,
+    }
+    let source_servers: Vec<std.json.Value> = match config.tools.clone() {
+        .Some(tools) => tools.servers.clone(),
+        .None => [],
+    }
+    let user_servers: Vec<std.json.Value> = acp_user_mcp_servers(source_servers.clone(), resolver)
+    let routed: Vec<std.json.Value> = []
+    let unrouted: Vec<std.json.Value> = []
+    for i in 0..source_servers.len() {
+        let server: std.json.Value = source_servers[i].clone()
+        let transport = provider_acp.support.get(server.clone(), "transport".clone()) ?? obj([])
+        let kind: str = provider_acp.support.get_str(transport.clone(), "type".clone()) ?? "".clone()
+        let url: str = provider_acp.support.get_str(transport, "url".clone()) ?? "".clone()
+        let prefix: str = "${config.endpoint}/up/"
+        let is_route: bool = kind == "http" && url.len >= prefix.len && url[0u64..prefix.len].clone() == prefix
+        if is_route { routed.push(server) } else { unrouted.push(server) }
+    }
+    let bridged_user_servers: Vec<std.json.Value> = acp_user_mcp_servers(unrouted, resolver)
+    let bridge_args: Vec<str> = self_invocation_args(self_invocation.clone(), ["acp-mcp-bridge".clone()])
+    for i in 0..routed.len() {
+        let server: std.json.Value = routed[i].clone()
+        let name: str = provider_acp.support.get_str(server.clone(), "name".clone()) ?? "".clone()
+        let transport = provider_acp.support.get(server, "transport".clone()) ?? obj([])
+        let url: str = provider_acp.support.get_str(transport, "url".clone()) ?? "".clone()
+        let env: Vec<(str, str)> = [
+            ("ELECTRON_RUN_AS_NODE".clone(), "1".clone()),
+            ("T3_ACP_MCP_ENDPOINT".clone(), url),
+            ("T3_ACP_MCP_AUTHORIZATION".clone(), config.authorization_header.clone()),
+        ]
+        bridged_user_servers.push(mcp_bridge_server(self_invocation.command.clone(), bridge_args.clone(), env, .Some(name)))
+    }
+    let t3_env: Vec<(str, str)> = [
+        ("ELECTRON_RUN_AS_NODE".clone(), "1".clone()),
+        ("T3_ACP_MCP_ENDPOINT".clone(), config.endpoint.clone()),
+        ("T3_ACP_MCP_AUTHORIZATION".clone(), config.authorization_header.clone()),
+    ]
+    let mut_t3_env: Vec<(str, str)> = t3_env
+    match bridge_tool_exposure.clone() {
+        .Some(value) => mut_t3_env.push(("T3_ACP_MCP_TOOL_EXPOSURE".clone(), value)),
+        .None => (),
+    }
+    let servers: Vec<std.json.Value> = [mcp_bridge_server(self_invocation.command.clone(), bridge_args.clone(), mut_t3_env, Option.None)]
+    for i in 0..bridged_user_servers.len() { servers.push(bridged_user_servers[i].clone()) }
+    let acp_servers: Vec<std.json.Value> = [obj([("type", s("acp".clone())), ("name", s("t3-code".clone())), ("serverId", s("t3-code".clone()))])]
+    for i in 0..bridged_user_servers.len() { acp_servers.push(bridged_user_servers[i].clone()) }
+    let http_servers: Vec<std.json.Value> = []
+    if mcp_over_http {
+        let headers: Vec<std.json.Value> = [obj([("name", s("Authorization".clone())), ("value", s(config.authorization_header.clone()))])]
+        match exposure.clone() {
+            .Some(value) => headers.push(obj([("name", s(provider_core.mcp_session.MCP_TOOL_EXPOSURE_HEADER.clone())), ("value", s(value))])),
+            .None => (),
+        }
+        http_servers.push(obj([
+            ("type", s("http".clone())),
+            ("name", s("t3-code".clone())),
+            ("url", s(config.endpoint.clone())),
+            ("headers", provider_acp.support.list_from(headers)),
+        ]))
+        for i in 0..user_servers.len() { http_servers.push(user_servers[i].clone()) }
+    }
+    let process_env: contracts.json_value.Obj = provider_acp.support.obj_new()
+    process_env.append("T3CODE_THREAD_ID", s(config.thread_id.clone()))
+    process_env.append("T3_ACP_MCP_ENDPOINT", s(config.endpoint.clone()))
+    process_env.append("T3_ACP_MCP_AUTHORIZATION", s(config.authorization_header.clone()))
+    process_env.append("T3_ACP_MCP_NODE", s(self_invocation.command.clone()))
+    match self_invocation.entrypoint {
+        .Some(value) => process_env.append("T3_ACP_MCP_ENTRYPOINT", s(value)),
+        .None => (),
+    }
+    match call_launcher {
+        .Some(value) => process_env.append("T3_ACP_MCP_CALL", s(value)),
+        .None => (),
+    }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("servers", provider_acp.support.list_from(servers))
+    out.append("acpServers", provider_acp.support.list_from(acp_servers))
+    out.append("httpServers", provider_acp.support.list_from(http_servers))
+    out.append("endpoint", s(config.endpoint.clone()))
+    out.append("authorization", s(config.authorization_header.clone()))
+    match bridge_tool_exposure {
+        .Some(value) => out.append("bridgeToolExposure", s(value)),
+        .None => (),
+    }
+    out.append("processEnvironment", process_env.to_value())
+    out.to_value()
+}
+
+pub fn acp_mcp_context_identity(
+    session: Option<provider_core.mcp_session.McpProviderSessionConfig>,
+    self_invocation: SelfInvocation,
+    mcp_over_http: bool,
+    defer_mcp_tools: AcpDeferMcpTools,
+    call_launcher: Option<str>,
+) -> std.json.Value {
+    acp_mcp_context(session, self_invocation, mcp_over_http, defer_mcp_tools, call_launcher, IdentityCommandResolver {})
+}

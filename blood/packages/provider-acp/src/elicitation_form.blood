@@ -1,0 +1,1022 @@
+namespace provider_acp.elicitation_form
+
+// Port of packages/provider-acp/src/server/elicitationForm.ts: schema-driven elicitation
+// questions (titles/descriptions/message folding, distinct option labels, companion free-text
+// fields) and typed answer content (text/number/integer/boolean/choice/multiChoice), including
+// the optional-choice required override for flavor-mapped native forms.
+
+@derive(Eq, Show)
+pub struct ElicitationOption {
+    pub label: str,
+    pub description: str,
+    pub value: Option<str>,
+}
+
+pub enum FieldKind {
+    Text { allows_empty: bool },
+    Number { integer: bool },
+    Boolean,
+    Choice { values: Vec<str> },
+    MultiChoice { values: Vec<str>, min_items: i64, max_items: Option<i64> },
+}
+
+pub struct FormField {
+    pub id: str,
+    pub field: FieldKind,
+    pub companion: Option<str>,
+    pub folded: bool,
+}
+
+pub struct ElicitationForm {
+    pub questions: Vec<std.json.Value>,
+    pub fields: Vec<FormField>,
+    pub required: Vec<str>,
+    pub allow_other: bool,
+}
+
+pub enum ElicitationResponder {
+    Parsed { form: ElicitationForm },
+    /// Accepts every answer and reports its keys as `content.answered` (native-form test double).
+    EchoAnswerKeys,
+}
+
+pub struct ElicitationQuestionForm {
+    pub questions: Vec<std.json.Value>,
+    pub responder: ElicitationResponder,
+    pub required_guard: Vec<str>,
+}
+
+struct ParsedField {
+    field: FieldKind,
+    options: Vec<ElicitationOption>,
+}
+
+struct ParsedQuestion {
+    id: str,
+    property: std.json.Value,
+    options: Vec<ElicitationOption>,
+}
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+
+fn json_string(value: str) -> str {
+    std.json.encode(s(value))
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value { return true }
+    }
+    false
+}
+
+fn unique_str(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if !contains_str(out.clone(), items[i].clone()) {
+            out.push(items[i].clone())
+        }
+    }
+    out
+}
+
+fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn text_of_value(value: std.json.Value) -> Option<str> {
+    match provider_acp.support.as_str(value) {
+        .Some(raw) => {
+            let trimmed: str = provider_acp.support.trim(raw)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+fn text_field(value: std.json.Value, key: str) -> Option<str> {
+    match provider_acp.support.get(value, key) {
+        .Some(v) => text_of_value(v),
+        .None => Option.None,
+    }
+}
+
+fn option_value(option: ElicitationOption) -> str {
+    match option.value {
+        .Some(v) => v.clone(),
+        .None => option.label.clone(),
+    }
+}
+
+fn option_to_json(option: ElicitationOption) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("label", s(option.label.clone()))
+    o.append("description", s(option.description.clone()))
+    match option.value {
+        .Some(v) => o.append("value", s(v)),
+        .None => (),
+    }
+    o.to_value()
+}
+
+fn has_distinct_labels(options: Vec<ElicitationOption>) -> bool {
+    for i in 0..options.len() {
+        for j in (i + 1u64)..options.len() {
+            if options[i].label == options[j].label { return false }
+        }
+    }
+    true
+}
+
+fn quoted_label(option: ElicitationOption) -> ElicitationOption {
+    let label: str = match option.value {
+        .Some(v) => json_string(v),
+        .None => json_string(option.label.clone()),
+    }
+    let description: str = if option.description == option.label { label.clone() } else { option.description.clone() }
+    ElicitationOption { label: label, description: description, value: option.value.clone() }
+}
+
+fn label_count(options: Vec<ElicitationOption>, label: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..options.len() {
+        if options[i].label == label { count = count + 1u64 }
+    }
+    count
+}
+
+fn distinct_labels(options: Vec<ElicitationOption>) -> Vec<ElicitationOption> {
+    if has_distinct_labels(options.clone()) { return options.clone() }
+    let relabeled: Vec<ElicitationOption> = []
+    for i in 0..options.len() {
+        if label_count(options.clone(), options[i].label.clone()) == 1u64 {
+            relabeled.push(options[i].clone())
+        } else {
+            relabeled.push(quoted_label(options[i].clone()))
+        }
+    }
+    if has_distinct_labels(relabeled.clone()) { return relabeled }
+    let all_quoted: Vec<ElicitationOption> = []
+    for i in 0..options.len() {
+        all_quoted.push(quoted_label(options[i].clone()))
+    }
+    all_quoted
+}
+
+fn titled_option(entry: std.json.Value) -> Option<ElicitationOption> {
+    if !provider_acp.support.is_object(entry.clone()) { return Option.None }
+    let constant: str = match provider_acp.support.get_str(entry.clone(), "const".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let label: str = match text_field(entry.clone(), "title".clone()) {
+        .Some(t) => t,
+        .None => match text_of_value(s(constant.clone())) {
+            .Some(t) => t,
+            .None => json_string(constant.clone()),
+        },
+    }
+    let description: str = match text_field(entry.clone(), "description".clone()) {
+        .Some(d) => d,
+        .None => label.clone(),
+    }
+    .Some(ElicitationOption { label: label, description: description, value: .Some(constant) })
+}
+
+fn titled_choice_options(entries: std.json.Value) -> Option<Vec<ElicitationOption>> {
+    if !provider_acp.support.is_list(entries.clone()) { return Option.None }
+    let items: Vec<std.json.Value> = provider_acp.support.list_items(entries)
+    if items.len() == 0u64 { return Option.None }
+    let options: Vec<ElicitationOption> = []
+    for i in 0..items.len() {
+        match titled_option(items[i].clone()) {
+            .Some(option) => options.push(option),
+            .None => return Option.None,
+        }
+    }
+    .Some(distinct_labels(options))
+}
+
+fn enum_options(entries: std.json.Value) -> Option<Vec<ElicitationOption>> {
+    if !provider_acp.support.is_list(entries.clone()) { return Option.None }
+    let items: Vec<std.json.Value> = provider_acp.support.list_items(entries)
+    if items.len() == 0u64 { return Option.None }
+    let raw_values: Vec<str> = []
+    for i in 0..items.len() {
+        match provider_acp.support.as_str(items[i].clone()) {
+            .Some(v) => raw_values.push(v),
+            .None => return Option.None,
+        }
+    }
+    let trimmed: Vec<str> = []
+    for i in 0..raw_values.len() {
+        trimmed.push(provider_acp.support.trim(raw_values[i].clone()))
+    }
+    let options: Vec<ElicitationOption> = []
+    for i in 0..raw_values.len() {
+        let plain: str = trimmed[i].clone()
+        let count: u64 = {
+            let n: u64 = 0u64
+            for j in 0..trimmed.len() {
+                if trimmed[j] == plain { n = n + 1u64 }
+            }
+            n
+        }
+        let label: str = if plain.len > 0u64 && count == 1u64 {
+            plain.clone()
+        } else {
+            json_string(raw_values[i].clone())
+        }
+        options.push(ElicitationOption {
+            label: label.clone(),
+            description: label.clone(),
+            value: .Some(raw_values[i].clone()),
+        })
+    }
+    if has_distinct_labels(options.clone()) { return .Some(options) }
+    let quoted: Vec<ElicitationOption> = []
+    for i in 0..options.len() {
+        let label: str = json_string(raw_values[i].clone())
+        quoted.push(ElicitationOption {
+            label: label.clone(),
+            description: label.clone(),
+            value: .Some(raw_values[i].clone()),
+        })
+    }
+    .Some(quoted)
+}
+
+fn number_int(value: std.json.Value) -> Option<i64> {
+    match contracts.json_value.number_f64(value) {
+        .Some(x) => {
+            if std.f64.is_finite(x) && std.f64.trunc(x) == x && x >= -9_007_199_254_740_991.0 && x <= 9_007_199_254_740_991.0 {
+                .Some(x.to_i64())
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+fn property_number(property: std.json.Value, key: str) -> Option<i64> {
+    match provider_acp.support.get(property, key) {
+        .Some(v) => number_int(v),
+        .None => Option.None,
+    }
+}
+
+fn parse_field(property: std.json.Value) -> Option<ParsedField> {
+    let option_type: str = provider_acp.support.get_str(property.clone(), "type".clone()) ?? ""
+    if option_type == "string" {
+        let enum_value: Option<std.json.Value> = match provider_acp.support.get(property.clone(), "enum".clone()) {
+            .Some(v) => if provider_acp.support.is_null(v.clone()) { Option.None } else { .Some(v) },
+            .None => Option.None,
+        }
+        let one_of: Option<std.json.Value> = match provider_acp.support.get(property.clone(), "oneOf".clone()) {
+            .Some(v) => if provider_acp.support.is_null(v.clone()) { Option.None } else { .Some(v) },
+            .None => Option.None,
+        }
+        if enum_value.is_none() && one_of.is_none() {
+            let min_length: Option<f64> = provider_acp.support.get_f64(property, "minLength".clone())
+            let allows_empty: bool = !(min_length.is_some() && min_length.unwrap_or(0.0) > 0.0)
+            return .Some(ParsedField { field: FieldKind.Text { allows_empty: allows_empty }, options: [] })
+        }
+        let options: Option<Vec<ElicitationOption>> = match one_of {
+            .Some(v) => if provider_acp.support.is_list(v.clone()) { titled_choice_options(v) } else {
+                match enum_value {
+                    .Some(e) => enum_options(e),
+                    .None => Option.None,
+                }
+            },
+            .None => match enum_value {
+                .Some(e) => enum_options(e),
+                .None => Option.None,
+            },
+        }
+        let options = match options {
+            .Some(o) => o,
+            .None => return Option.None,
+        }
+        let values: Vec<str> = []
+        for i in 0..options.len() {
+            values.push(option_value(options[i].clone()))
+        }
+        return .Some(ParsedField {
+            field: FieldKind.Choice { values: unique_str(values) },
+            options: options,
+        })
+    }
+    if option_type == "array" {
+        let items: std.json.Value = match provider_acp.support.get(property.clone(), "items".clone()) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        if !provider_acp.support.is_object(items.clone()) { return Option.None }
+        let items_type: Option<std.json.Value> = provider_acp.support.get(items.clone(), "type".clone())
+        let options: Option<Vec<ElicitationOption>> = match items_type {
+            .Some(t) => {
+                let is_string_type: bool = provider_acp.support.as_str(t) == Option.Some("string".clone())
+                if is_string_type {
+                    match provider_acp.support.get(items, "enum".clone()) {
+                        .Some(e) => enum_options(e),
+                        .None => Option.None,
+                    }
+                } else {
+                    Option.None
+                }
+            },
+            .None => match provider_acp.support.get(items, "anyOf".clone()) {
+                .Some(a) => titled_choice_options(a),
+                .None => Option.None,
+            },
+        }
+        let options = match options {
+            .Some(o) => o,
+            .None => return Option.None,
+        }
+        let values: Vec<str> = []
+        for i in 0..options.len() {
+            values.push(option_value(options[i].clone()))
+        }
+        let values = unique_str(values)
+        let min_items: i64 = property_number(property.clone(), "minItems".clone()) ?? 0i64
+        let max_items: Option<i64> = property_number(property, "maxItems".clone())
+        if max_items == .Some(0i64) || min_items > max_items.unwrap_or(9_007_199_254_740_991i64) || min_items > values.len().to_i64() {
+            return Option.None
+        }
+        return .Some(ParsedField {
+            field: FieldKind.MultiChoice { values: values, min_items: min_items, max_items: max_items },
+            options: options,
+        })
+    }
+    if option_type == "boolean" {
+        return .Some(ParsedField {
+            field: FieldKind.Boolean,
+            options: [
+                ElicitationOption { label: "true".clone(), description: "Yes".clone(), value: .Some("true".clone()) },
+                ElicitationOption { label: "false".clone(), description: "No".clone(), value: .Some("false".clone()) },
+            ],
+        })
+    }
+    if option_type == "number" || option_type == "integer" {
+        return .Some(ParsedField {
+            field: FieldKind.Number { integer: option_type == "integer" },
+            options: [],
+        })
+    }
+    Option.None
+}
+
+fn required_ids(schema: std.json.Value) -> Vec<str> {
+    if !provider_acp.support.is_object(schema.clone()) { return [] }
+    let required_value: std.json.Value = match provider_acp.support.get(schema, "required".clone()) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    let items: Vec<std.json.Value> = provider_acp.support.list_items(required_value)
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        match provider_acp.support.as_str(items[i].clone()) {
+            .Some(key) => out.push(key),
+            .None => (),
+        }
+    }
+    unique_str(out)
+}
+
+struct DecimalParts {
+    neg: bool,
+    digits: str,
+    scale: i64,
+}
+
+fn is_digit(b: u8) -> bool { b >= 0x30u8 && b <= 0x39u8 }
+
+fn radix_prefix(literal: str) -> Option<(u32, u64)> {
+    if literal.len < 2u64 { return Option.None }
+    if literal.byte(0u64) != 0x30u8 { return Option.None }
+    let b: u8 = literal.byte(1u64)
+    if b == 0x78u8 || b == 0x58u8 { return .Some((16u32, 2u64)) }
+    if b == 0x6fu8 || b == 0x4fu8 { return .Some((8u32, 2u64)) }
+    if b == 0x62u8 || b == 0x42u8 { return .Some((2u32, 2u64)) }
+    Option.None
+}
+
+fn digit_valid_for_radix(b: u8, radix: u32) -> bool {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8).to_u32() < radix }
+    if radix == 16u32 {
+        return (b >= 0x61u8 && b <= 0x66u8) || (b >= 0x41u8 && b <= 0x46u8)
+    }
+    false
+}
+
+fn parse_radix_value(literal: str, radix: u32, prefix_len: u64) -> Option<std.bigint.BigInt> {
+    if literal.len <= prefix_len { return Option.None }
+    for i in prefix_len..literal.len {
+        if !digit_valid_for_radix(literal.byte(i), radix) { return Option.None }
+    }
+    let digits: str = literal[prefix_len..literal.len].clone()
+    let parsed = try { std.bigint.BigInt.parse_radix(digits, radix)? } catch { std.Malformed { .. } => return Option.None }
+    .Some(parsed)
+}
+
+fn parse_decimal_parts(literal: str) -> Option<DecimalParts> {
+    if literal.len == 0u64 { return Option.None }
+    let i: u64 = 0u64
+    let neg: bool = if literal.byte(0u64) == 0x2du8 { i = 1u64; true } else if literal.byte(0u64) == 0x2bu8 { i = 1u64; false } else { false }
+    let whole_start: u64 = i
+    while i < literal.len && is_digit(literal.byte(i)) { i = i + 1u64 }
+    let whole_len: u64 = i - whole_start
+    let frac_len: u64 = 0u64
+    if i < literal.len && literal.byte(i) == 0x2eu8 {
+        i = i + 1u64
+        let frac_start: u64 = i
+        while i < literal.len && is_digit(literal.byte(i)) { i = i + 1u64 }
+        frac_len = i - frac_start
+    }
+    if whole_len == 0u64 && frac_len == 0u64 { return Option.None }
+    let exp: i64 = 0i64
+    if i < literal.len && (literal.byte(i) == 0x65u8 || literal.byte(i) == 0x45u8) {
+        i = i + 1u64
+        let exp_neg: bool = false
+        if i < literal.len && (literal.byte(i) == 0x2du8 || literal.byte(i) == 0x2bu8) {
+            exp_neg = literal.byte(i) == 0x2du8
+            i = i + 1u64
+        }
+        let exp_start: u64 = i
+        let value: i64 = 0i64
+        while i < literal.len && is_digit(literal.byte(i)) {
+            let digit: i64 = (literal.byte(i) - 0x30u8).to_i64()
+            if value < 1_000_000_000i64 {
+                value = value * 10i64 + digit
+                if value > 1_000_000_000i64 { value = 1_000_000_000i64 }
+            }
+            i = i + 1u64
+        }
+        if i == exp_start { return Option.None }
+        exp = if exp_neg { 0i64 - value } else { value }
+    }
+    if i != literal.len { return Option.None }
+    let raw: str = ""
+    let j: u64 = whole_start
+    while j < whole_start + whole_len {
+        std.text.push(mut raw, literal[j..j + 1u64].clone())
+        j = j + 1u64
+    }
+    let frac_start: u64 = whole_start + whole_len + 1u64
+    let k: u64 = 0u64
+    while k < frac_len {
+        std.text.push(mut raw, literal[frac_start + k..frac_start + k + 1u64].clone())
+        k = k + 1u64
+    }
+    let start: u64 = 0u64
+    while start < raw.len && raw.byte(start) == 0x30u8 { start = start + 1u64 }
+    let end: u64 = raw.len
+    while end > start && raw.byte(end - 1u64) == 0x30u8 { end = end - 1u64 }
+    if start == end {
+        return .Some(DecimalParts { neg: neg, digits: "".clone(), scale: 0i64 })
+    }
+    let digits: str = raw[start..end].clone()
+    let scale: i64 = exp - frac_len.to_i64() + (raw.len - end).to_i64()
+    .Some(DecimalParts { neg: neg, digits: digits, scale: scale })
+}
+
+fn parse_js_number(literal: str) -> Option<f64> {
+    if literal.len == 0u64 { return Option.None }
+    match radix_prefix(literal.clone()) {
+        .Some(prefix) => {
+            let big = match parse_radix_value(literal, prefix.0, prefix.1) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let value: f64 = std.bigint.BigInt.to_f64(big)
+            if std.f64.is_finite(value) { .Some(value) } else { Option.None }
+        },
+        .None => {
+            let parts: DecimalParts = match parse_decimal_parts(literal) {
+                .Some(p) => p,
+                .None => return Option.None,
+            }
+            if parts.digits.len == 0u64 {
+                return .Some(if parts.neg { -0.0 } else { 0.0 })
+            }
+            let sign: str = if parts.neg { "-".clone() } else { "".clone() }
+            let token: str = "${sign}${parts.digits}e${parts.scale}"
+            let parsed: Option<f64> = try { .Some(std.num.parse_f64(token)?) } catch { std.Malformed { .. } => Option.None }
+            match parsed {
+                .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { Option.None },
+                .None => {
+                    let effective: i64 = parts.scale + parts.digits.len.to_i64() - 1i64
+                    if effective < -400i64 {
+                        return .Some(if parts.neg { -0.0 } else { 0.0 })
+                    }
+                    if effective > 400i64 { return Option.None }
+                    let prefix_len: u64 = if parts.digits.len < 18u64 { parts.digits.len } else { 18u64 }
+                    let prefix: str = parts.digits[0u64..prefix_len].clone()
+                    let adjusted: i64 = parts.scale + (parts.digits.len - prefix_len).to_i64()
+                    let fallback: str = "${sign}${prefix}e${adjusted}"
+                    let value: Option<f64> = try { .Some(std.num.parse_f64(fallback)?) } catch { std.Malformed { .. } => Option.None }
+                    match value {
+                        .Some(x) => if std.f64.is_finite(x) { .Some(x) } else { Option.None },
+                        .None => Option.None,
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn exact_decimal(literal: str) -> Option<str> {
+    match radix_prefix(literal.clone()) {
+        .Some(prefix) => {
+            let big = match parse_radix_value(literal, prefix.0, prefix.1) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let decimal: str = std.bigint.BigInt.to_str(big)
+            exact_decimal(decimal)
+        },
+        .None => {
+            let parts: DecimalParts = match parse_decimal_parts(literal) {
+                .Some(p) => p,
+                .None => return Option.None,
+            }
+            if parts.digits.len == 0u64 { return .Some("0".clone()) }
+            let sign: str = if parts.neg { "-".clone() } else { "".clone() }
+            .Some("${sign}${parts.digits}e${parts.scale}")
+        },
+    }
+}
+
+fn number_value(x: f64) -> std.json.Value {
+    std.json.Value.Number { value: std.json.Number { text: shared.text.js_number_text_from_f64(x) } }
+}
+
+fn typed_answer(field: FieldKind, answer: std.json.Value) -> Option<std.json.Value> {
+    match field {
+        .Text { allows_empty } => match provider_acp.support.as_str(answer) {
+            .Some(v) => if v != "" || allows_empty { .Some(s(v)) } else { Option.None },
+            .None => Option.None,
+        },
+        .Boolean => match answer {
+            .Bool { value } => .Some(std.json.Value.Bool { value: value }),
+            .Str { value } => if value == "true" {
+                .Some(std.json.Value.Bool { value: true })
+            } else if value == "false" {
+                .Some(std.json.Value.Bool { value: false })
+            } else {
+                Option.None
+            },
+            _ => Option.None,
+        },
+        .Number { integer } => {
+            let literal: Option<str> = match provider_acp.support.as_str(answer.clone()) {
+                .Some(v) => .Some(provider_acp.support.trim(v)),
+                .None => Option.None,
+            }
+            let parsed: Option<f64> = match answer {
+                .Number { .. } => contracts.json_value.number_f64(answer.clone()),
+                _ => match literal {
+                    .Some(l) => if l.len > 0u64 { parse_js_number(l) } else { Option.None },
+                    .None => Option.None,
+                },
+            }
+            let parsed = match parsed {
+                .Some(x) => x,
+                .None => return Option.None,
+            }
+            if !std.f64.is_finite(parsed) { return Option.None }
+            if !integer { return .Some(number_value(parsed)) }
+            if std.f64.trunc(parsed) != parsed { return Option.None }
+            let literal_text: Option<str> = match literal {
+                .Some(l) => if l.len > 0u64 { .Some(l) } else { Option.None },
+                .None => Option.None,
+            }
+            match literal_text {
+                .Some(l) => {
+                    let parsed_text: str = shared.text.js_number_text_from_f64(parsed)
+                    let left: Option<str> = exact_decimal(l)
+                    let right: Option<str> = exact_decimal(parsed_text)
+                    if opt_str_eq(left, right) {
+                        .Some(number_value(parsed))
+                    } else {
+                        Option.None
+                    }
+                },
+                .None => .Some(number_value(parsed)),
+            }
+        },
+        .Choice { values } => match provider_acp.support.as_str(answer) {
+            .Some(v) => if contains_str(values, v.clone()) { .Some(s(v)) } else { Option.None },
+            .None => Option.None,
+        },
+        .MultiChoice { values, min_items, max_items } => {
+            let items: Vec<std.json.Value> = match contracts.json_value.list_items(answer.clone()) {
+                .Some(list) => list,
+                .None => return Option.None,
+            }
+            let selected: Vec<str> = []
+            for i in 0..items.len() {
+                match provider_acp.support.as_str(items[i].clone()) {
+                    .Some(entry) => {
+                        if contains_str(values.clone(), entry.clone()) && !contains_str(selected.clone(), entry.clone()) {
+                            selected.push(entry)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if selected.len() == 0u64 && items.len() > 0u64 { return Option.None }
+            let count: i64 = selected.len().to_i64()
+            if count < min_items { return Option.None }
+            match max_items {
+                .Some(maximum) => if count > maximum { return Option.None },
+                .None => (),
+            }
+            let out: Vec<std.json.Value> = []
+            for i in 0..selected.len() {
+                out.push(s(selected[i].clone()))
+            }
+            .Some(arr(out))
+        },
+    }
+}
+
+fn field_index(fields: Vec<FormField>, id: str) -> Option<u64> {
+    for i in 0..fields.len() {
+        if fields[i].id == id { return .Some(i) }
+    }
+    Option.None
+}
+
+fn is_text_field(field: FieldKind) -> bool {
+    match field {
+        .Text { .. } => true,
+        _ => false,
+    }
+}
+
+fn is_choice_field(field: FieldKind) -> bool {
+    match field {
+        .Choice { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn parse_elicitation_form(
+    requested_schema: std.json.Value,
+    message: str,
+    allow_other: bool,
+) -> Option<ElicitationForm> {
+    let schema: std.json.Value = if provider_acp.support.is_object(requested_schema.clone()) {
+        requested_schema
+    } else {
+        obj([])
+    }
+    let required: Vec<str> = required_ids(schema.clone())
+    let fields: Vec<FormField> = []
+    let parsed_fields: Vec<ParsedQuestion> = []
+    let properties_value: std.json.Value = match provider_acp.support.get(schema.clone(), "properties".clone()) {
+        .Some(v) => v,
+        .None => obj([]),
+    }
+    if provider_acp.support.is_object(properties_value.clone()) {
+        let properties: contracts.json_value.Obj = contracts.json_value.Obj.from_value(properties_value).unwrap_or(provider_acp.support.obj_new())
+        for i in 0..properties.keys.len() {
+            let id: str = properties.keys[i].clone()
+            let value: std.json.Value = properties.values[i].clone()
+            if !provider_acp.support.is_object(value.clone()) { return Option.None }
+            let parsed: ParsedField = match parse_field(value.clone()) {
+                .Some(p) => p,
+                .None => return Option.None,
+            }
+            if !opt_str_eq(text_of_value(s(id.clone())), .Some(id.clone())) { return Option.None }
+            fields.push(FormField {
+                id: id.clone(),
+                field: parsed.field,
+                companion: Option.None,
+                folded: false,
+            })
+            parsed_fields.push(ParsedQuestion { id: id, property: value, options: parsed.options })
+        }
+    }
+    let companions: Vec<(str, str)> = []
+    for i in 0..fields.len() {
+        if !is_choice_field(fields[i].field.clone()) { continue }
+        let id: str = fields[i].id.clone()
+        if contains_str(required.clone(), id.clone()) { continue }
+        let candidates: Vec<str> = ["${id}__other".clone(), "${id}_other".clone()]
+        let companion_id: Option<str> = Option.None
+        for c in 0..candidates.len() {
+            let candidate: str = candidates[c].clone()
+            match field_index(fields.clone(), candidate.clone()) {
+                .Some(index) => {
+                    if is_text_field(fields[index].field.clone()) && !contains_str(required.clone(), candidate.clone()) {
+                        companion_id = .Some(candidate)
+                        break
+                    }
+                },
+                .None => (),
+            }
+        }
+        match companion_id {
+            .Some(cid) => {
+                companions.push((id, cid))
+            },
+            .None => (),
+        }
+    }
+    for i in 0..companions.len() {
+        let choice_id: str = companions[i].0.clone()
+        let companion_id: str = companions[i].1.clone()
+        match field_index(fields.clone(), choice_id) {
+            .Some(index) => {
+                fields[index].companion = .Some(companion_id.clone())
+            },
+            .None => (),
+        }
+        match field_index(fields.clone(), companion_id.clone()) {
+            .Some(index) => {
+                fields[index].folded = true
+            },
+            .None => (),
+        }
+    }
+    let folded_count: u64 = {
+        let n: u64 = 0u64
+        for i in 0..fields.len() {
+            if fields[i].folded { n = n + 1u64 }
+        }
+        n
+    }
+    let several_questions: bool = fields.len() - folded_count > 1u64
+    let message_text: Option<str> = text_of_value(s(message.clone()))
+    let message_shown: bool = false
+    let questions: Vec<std.json.Value> = []
+    for i in 0..parsed_fields.len() {
+        let id: str = parsed_fields[i].id.clone()
+        let index: u64 = match field_index(fields.clone(), id.clone()) {
+            .Some(idx) => idx,
+            .None => continue,
+        }
+        if fields[index].folded { continue }
+        let field: FieldKind = fields[index].field.clone()
+        let companion: Option<str> = fields[index].companion.clone()
+        let property: std.json.Value = parsed_fields[i].property.clone()
+        let title: Option<str> = text_field(property.clone(), "title".clone())
+        let description: Option<str> = text_field(property.clone(), "description".clone())
+        let title_asks: bool = several_questions && title.is_some() && description.is_none()
+        let intro: Option<str> = if message_shown || opt_str_eq(message_text.clone(), title.clone()) {
+            Option.None
+        } else {
+            message_text.clone()
+        }
+        if description.is_none() { message_shown = true }
+        let header: str = if title_asks || title.is_none() {
+            "Question ${questions.len() + 1u64}"
+        } else {
+            title.clone().unwrap_or("".clone())
+        }
+        let question: str = if title_asks {
+            let base: str = title.clone().unwrap_or("".clone())
+            match intro {
+                .Some(part) => "${base}\n\n${part}",
+                .None => base,
+            }
+        } else {
+            match description {
+                .Some(d) => d,
+                .None => message.clone(),
+            }
+        }
+        let option_values: Vec<std.json.Value> = []
+        for j in 0..parsed_fields[i].options.len() {
+            option_values.push(option_to_json(parsed_fields[i].options[j].clone()))
+        }
+        let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+        o.append("id", s(id.clone()))
+        o.append("header", s(header))
+        o.append("question", s(question))
+        o.append("options", arr(option_values))
+        let is_text: bool = match field { .Text { .. } => true, _ => false }
+        let is_number: bool = match field { .Number { .. } => true, _ => false }
+        let is_choice: bool = is_choice_field(field.clone())
+        let is_multi: bool = match field { .MultiChoice { .. } => true, _ => false }
+        if !(is_text || is_number || companion.is_some() || (allow_other && is_choice)) {
+            o.append("allowCustomAnswer", std.json.Value.Bool { value: false })
+        }
+        if is_multi {
+            o.append("multiSelect", std.json.Value.Bool { value: true })
+        }
+        match field.clone() {
+            .MultiChoice { values, min_items, max_items } => {
+                if min_items > 1i64 {
+                    o.append("minSelections", std.json.Value.from_i64(min_items))
+                }
+                match max_items {
+                    .Some(maximum) => if maximum < values.len().to_i64() {
+                        o.append("maxSelections", std.json.Value.from_i64(maximum))
+                    },
+                    .None => (),
+                }
+                if min_items > 0i64 && contains_str(required.clone(), id.clone()) {
+                    o.append("required", std.json.Value.Bool { value: true })
+                }
+            },
+            _ => {
+                if !contains_str(required.clone(), id.clone()) {
+                    o.append("required", std.json.Value.Bool { value: false })
+                }
+            },
+        }
+        questions.push(o.to_value())
+    }
+    .Some(ElicitationForm {
+        questions: questions,
+        fields: fields,
+        required: required,
+        allow_other: allow_other,
+    })
+}
+
+pub fn elicitation_form_content(form: ElicitationForm, answers: std.json.Value) -> Option<std.json.Value> {
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    for i in 0..form.fields.len() {
+        let entry: FormField = form.fields[i].clone()
+        if entry.folded { continue }
+        let answer: Option<std.json.Value> = if provider_acp.support.is_object(answers.clone()) && provider_acp.support.has_key(answers.clone(), entry.id.clone()) {
+            provider_acp.support.get(answers.clone(), entry.id.clone())
+        } else {
+            Option.None
+        }
+        let typed: Option<std.json.Value> = match answer.clone() {
+            .Some(a) => typed_answer(entry.field.clone(), a),
+            .None => Option.None,
+        }
+        match typed {
+            .Some(value) => out.append(entry.id.clone(), value),
+            .None => {
+                let handled: bool = false
+                match entry.companion {
+                    .Some(companion_id) => {
+                        match field_index(form.fields.clone(), companion_id.clone()) {
+                            .Some(companion_index) => {
+                                match answer.clone() {
+                                    .Some(a) => match typed_answer(form.fields[companion_index].field.clone(), a) {
+                                        .Some(companion_answer) => {
+                                            out.append(companion_id.clone(), companion_answer)
+                                            handled = true
+                                        },
+                                        .None => (),
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                if !handled {
+                    let other_handled: bool = false
+                    if form.allow_other && is_choice_field(entry.field.clone()) {
+                        match answer {
+                            .Some(a) => match provider_acp.support.as_str(a) {
+                                .Some(raw) => if provider_acp.support.trim(raw.clone()).len > 0u64 {
+                                    out.append(entry.id.clone(), s(raw))
+                                    other_handled = true
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                    if !other_handled && contains_str(form.required.clone(), entry.id.clone()) {
+                        return Option.None
+                    }
+                }
+            },
+        }
+    }
+    .Some(out.to_value())
+}
+
+fn cancel_response() -> std.json.Value {
+    obj([("action", s("cancel".clone()))])
+}
+
+fn answers_has(answers: std.json.Value, key: str) -> bool {
+    provider_acp.support.is_object(answers.clone()) && provider_acp.support.has_key(answers, key)
+}
+
+fn question_id(question: std.json.Value) -> Option<str> {
+    provider_acp.support.get_str(question, "id".clone())
+}
+
+pub fn elicitation_question_form_respond(
+    form: ElicitationQuestionForm,
+    answers: std.json.Value,
+) -> std.json.Value {
+    for i in 0..form.required_guard.len() {
+        if !answers_has(answers.clone(), form.required_guard[i].clone()) {
+            return cancel_response()
+        }
+    }
+    let responder: ElicitationResponder = form.responder.clone()
+    match responder {
+        .Parsed { form: parsed } => match elicitation_form_content(parsed, answers.clone()) {
+            .Some(content) => obj([
+                ("action", s("accept".clone())),
+                ("content", content),
+            ]),
+            .None => cancel_response(),
+        },
+        .EchoAnswerKeys => {
+            let keys: Vec<std.json.Value> = []
+            match contracts.json_value.Obj.from_value(answers.clone()) {
+                .Some(o) => {
+                    for i in 0..o.keys.len() {
+                        keys.push(s(o.keys[i].clone()))
+                    }
+                },
+                .None => (),
+            }
+            obj([
+                ("action", s("accept".clone())),
+                ("content", obj([("answered", arr(keys))])),
+            ])
+        },
+    }
+}
+
+pub fn with_optional_choices(
+    form: ElicitationQuestionForm,
+    requested_schema: std.json.Value,
+) -> ElicitationQuestionForm {
+    let schema: std.json.Value = if provider_acp.support.is_object(requested_schema.clone()) {
+        requested_schema
+    } else {
+        obj([])
+    }
+    let properties: std.json.Value = match provider_acp.support.get(schema.clone(), "properties".clone()) {
+        .Some(v) => if provider_acp.support.is_object(v.clone()) { v } else { obj([]) },
+        .None => obj([]),
+    }
+    let required: Vec<str> = required_ids(schema)
+    let questions: Vec<std.json.Value> = []
+    for i in 0..form.questions.len() {
+        let question: std.json.Value = form.questions[i].clone()
+        let id: Option<str> = question_id(question.clone())
+        let multi_select: bool = provider_acp.support.get_bool(question.clone(), "multiSelect".clone()) == Option.Some(true)
+        let options_len: u64 = provider_acp.support.get_list(question.clone(), "options".clone()).len()
+        let should_update: bool = !provider_acp.support.has_key(question.clone(), "required".clone()) && !multi_select && options_len > 0u64
+        if should_update {
+            match id.clone() {
+                .Some(qid) => {
+                    if !provider_acp.support.has_key(properties.clone(), qid.clone()) || contains_str(required.clone(), qid.clone()) {
+                        should_update = false
+                    }
+                },
+                .None => should_update = false,
+            }
+        }
+        if should_update {
+            questions.push(provider_acp.support.set_key(question, "required".clone(), std.json.Value.Bool { value: false }))
+        } else {
+            questions.push(question)
+        }
+    }
+    let guard: Vec<str> = form.required_guard.clone()
+    let question_ids: Vec<str> = []
+    for i in 0..form.questions.len() {
+        match question_id(form.questions[i].clone()) {
+            .Some(qid) => if !contains_str(question_ids.clone(), qid.clone()) { question_ids.push(qid) },
+            .None => (),
+        }
+    }
+    for i in 0..required.len() {
+        if contains_str(question_ids.clone(), required[i].clone()) && !contains_str(guard.clone(), required[i].clone()) {
+            guard.push(required[i].clone())
+        }
+    }
+    ElicitationQuestionForm {
+        questions: questions,
+        responder: form.responder.clone(),
+        required_guard: guard,
+    }
+}
+
+pub fn parsed_question_form(form: ElicitationForm) -> ElicitationQuestionForm {
+    ElicitationQuestionForm {
+        questions: form.questions.clone(),
+        responder: ElicitationResponder.Parsed { form: form.clone() },
+        required_guard: [],
+    }
+}
