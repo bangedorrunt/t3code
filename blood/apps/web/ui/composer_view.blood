@@ -1,0 +1,585 @@
+/// Thread composer UI: markdown-aware textarea with live preview, @-mention / slash-command /
+/// skill / PR / context popover, attachment chips with image previews, model/provider and
+/// permission + interaction-mode pickers, follow-up behavior toggle, queued-message strip,
+/// stash popover, character-limit feedback and send / stop actions.
+namespace t3web.ui
+
+priv fn ct(locale: str, key: str) -> str {
+    t3web.composer.label(locale, key)
+}
+
+priv fn ext_badge(name: str) -> str {
+    let mut_i = name.len()
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        if name.byte(mut_i) == 0x2eu8 {
+            let ext = name[mut_i + 1u64..name.len()].clone()
+            if ext.len() > 0u64 && ext.len() <= 4u64 { return ext }
+            return "file".clone()
+        }
+    }
+    "file".clone()
+}
+
+priv fn followup_hint(loc: str, follow: str) -> str {
+    let v = i18n.Vars.new()
+    i18n.Vars.text(mut v, "modifier", "⌘/Ctrl")
+    i18n.Vars.text(mut v, "shortcut", "Enter")
+    if follow == "queue" {
+        i18n.t(loc.clone(), t3web.composer.K_CLICK_QUEUE, v)
+    } else {
+        i18n.t(loc.clone(), t3web.composer.K_CLICK_STEER, v)
+    }
+}
+
+priv fn restore_stash_label(loc: str, body: str) -> str {
+    let v = i18n.Vars.new()
+    i18n.Vars.text(mut v, "snippet", t3web.composer.first_line(body.clone(), 48u64))
+    i18n.t(loc.clone(), t3web.composer.K_RESTORE_STASH, v)
+}
+
+priv fn format_button(mut v: web.View<Msg>, kind: str, label: str, aria: str) {
+    let key = "fmt-${kind}".clone()
+    ui_kit.button(mut v, key, label.clone(), .ComposerFormat(kind.clone()), ui_kit.ButtonProps {
+        variant: .Ghost,
+        size: .Sm,
+        aria_label: aria.clone(),
+        title: aria.clone(),
+    })
+}
+
+// ── popover: trigger menu (@ mentions, / commands, $ skills, # PRs) ─────────────────────────
+
+priv fn draw_menu(s: State, loc: str, mut v: web.View<Msg>) {
+    let items = s.composer.menu_items.clone()
+    let title = s.composer.menu_title(loc.clone())
+    let empty = s.composer.menu_empty(loc.clone())
+    let active_idx = s.composer.menu_active
+    v.div(class: "composer-menu", id: "composer-menu", role: "listbox") { v =>
+        v.attr("aria-label", title.clone())
+        v.attr("data-composer-menu", s.composer.menu_kind.clone())
+        v.div(class: "composer-menu-head") { v => v.text(title.clone()) }
+        if items.len() == 0u64 {
+            v.div(class: "composer-menu-empty") { v => v.text(empty.clone()) }
+        } else {
+            for i in 0..items.len() {
+                let item = items[i].clone()
+                let active = i == active_idx
+                let cls = if active { "composer-menu-item composer-menu-item--active" } else { "composer-menu-item" }
+                let badge = t3web.composer.menu_item_badge(loc.clone(), item.kind.clone())
+                v.button_with("menu-item-${i}", .MenuAcceptIndex(i), web.ButtonOptions {
+                    class: cls,
+                    label: item.label.clone(),
+                    title: item.description.clone(),
+                }) { v =>
+                    v.attr("id", "composer-menu-item-${i}")
+                    v.attr("role", "option")
+                    v.attr("aria-selected", if active { "true" } else { "false" })
+                    v.attr("data-kind", item.kind.clone())
+                    v.attr("data-item-id", item.id.clone())
+                    v.span(class: "composer-menu-label") { v => v.text(item.label.clone()) }
+                    if !item.description.is_empty() {
+                        v.span(class: "composer-menu-desc") { v => v.text(item.description.clone()) }
+                    }
+                    if !badge.is_empty() {
+                        v.span(class: "composer-menu-badge") { v => v.text(badge.clone()) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── queued / pending message strip ─────────────────────────────────────────────────────────
+
+priv fn draw_queued(s: State, loc: str, mut v: web.View<Msg>) {
+    let pending = s.workspace.pending_for_thread()
+    if pending.len() == 0u64 { return }
+    let newest_idx = pending.len() - 1u64
+    let running = s.workspace.thread_running()
+    let badge = if running { ct(loc.clone(), t3web.composer.K_QUEUED) } else { t3web.strings.t(loc.clone(), t3web.strings.K_SENDING) }
+    let send_now = ct(loc.clone(), t3web.composer.K_SEND_NOW)
+    let edit_label = ct(loc.clone(), t3web.composer.K_EDIT_QUEUED)
+    let remove_label = ct(loc.clone(), t3web.composer.K_REMOVE_QUEUED)
+    v.div(class: "composer-queued", role: "list", label: ct(loc.clone(), t3web.composer.K_QUEUED)) { v =>
+        for i in 0..pending.len() {
+            let p = pending[i].clone()
+            let is_newest = i == newest_idx
+            let cancellable = s.workspace.pending_cancellable(p.queue_id)
+            let qkey = "queued-${p.queue_id}".clone()
+            v.div(key: qkey.clone(), class: "composer-queued-item", role: "listitem") { v =>
+                v.attr("data-queue-id", "${p.queue_id}")
+                v.span(class: "composer-queued-badge") { v => v.text(badge.clone()) }
+                v.span(class: "composer-queued-text") { v => v.text(t3web.composer.first_line(p.text.clone(), 120u64)) }
+                v.button_with("queued-now", .SendPendingNow(p.queue_id), web.ButtonOptions {
+                    class: "composer-queued-action",
+                    label: send_now.clone(),
+                    title: send_now.clone(),
+                    disabled: !cancellable,
+                }) { v =>
+                    v.text(send_now.clone())
+                }
+                if is_newest {
+                    v.button_with("queued-edit", .EditPending(p.queue_id), web.ButtonOptions {
+                        class: "composer-queued-action",
+                        label: edit_label.clone(),
+                        title: edit_label.clone(),
+                        disabled: !cancellable,
+                    }) { v =>
+                        v.html(ui_kit.icon_html("copy", 12u64, ""))
+                    }
+                }
+                ui_kit.button(mut v, "queued-remove", "", .CancelPending(p.queue_id), ui_kit.ButtonProps {
+                    variant: .Ghost,
+                    size: .Icon,
+                    icon: "x",
+                    disabled: !cancellable,
+                    aria_label: remove_label.clone(),
+                    title: remove_label.clone(),
+                })
+            }
+        }
+    }
+}
+
+// ── attachments ────────────────────────────────────────────────────────────────────────────
+
+priv fn draw_composer_attachments(s: State, loc: str, key: str, mut v: web.View<Msg>) {
+    let atts = t3web.threads.Store.attachments_for(s.threads, key.clone())
+    if atts.len() == 0u64 { return }
+    let discard = ct(loc.clone(), t3web.composer.K_DISCARD_ATTACHMENT)
+    let image_alt = ct(loc.clone(), t3web.composer.K_ATTACHED_IMAGE)
+    v.div(class: "composer-attachments", role: "list", label: ct(loc.clone(), t3web.composer.K_ATTACH)) { v =>
+        for i in 0..atts.len() {
+            let a = atts[i].clone()
+            let is_image = a.kind == "image"
+            let akey = "att-${a.id}".clone()
+            v.div(key: akey.clone(), class: "composer-attachment", role: "listitem") { v =>
+                v.attr("data-attachment-id", a.id.clone())
+                v.attr("data-attachment-kind", a.kind.clone())
+                if is_image && !a.preview.is_empty() {
+                    v.el("img", key: "thumb", class: "composer-attachment-thumb", label: image_alt.clone()) { v =>
+                        v.attr("alt", a.name.clone())
+                        v.attr("data-preview", a.preview.clone())
+                    }
+                } else {
+                    v.span(class: "composer-file-badge", title: a.mime_type.clone()) { v => v.text(ext_badge(a.name.clone())) }
+                }
+                v.span(class: "composer-attachment-body") { v =>
+                    v.span(class: "composer-attachment-name", title: a.name.clone()) { v => v.text(a.name.clone()) }
+                    v.span(class: "composer-attachment-meta") { v => v.text(t3web.composer.format_bytes(a.size_bytes)) }
+                }
+                ui_kit.button(mut v, "remove-attachment", "", .RemoveAttachment(a.id.clone()), ui_kit.ButtonProps {
+                    variant: .Ghost,
+                    size: .Icon,
+                    icon: "x",
+                    aria_label: discard.clone(),
+                    title: discard.clone(),
+                })
+            }
+        }
+    }
+}
+
+// ── preview ────────────────────────────────────────────────────────────────────────────────
+
+priv fn draw_preview(draft: str, dark: bool, mut v: web.View<Msg>) {
+    if draft.trim().is_empty() { return }
+    let html = t3web.mdview.render_markdown(draft.clone(), dark)
+    let wrapped = "<div class=\"md-body\">${html.trim()}</div>"
+    v.div(class: "composer-preview", role: "region") { v =>
+        v.attr("data-composer-preview", "true")
+        v.html(web.Html.trusted(wrapped))
+    }
+}
+
+// ── model + permission / interaction-mode pickers ──────────────────────────────────────────
+
+priv fn draw_model_popover(s: State, loc: str, mut v: web.View<Msg>) {
+    let provider = if !s.workspace.thread_provider.is_empty() { s.workspace.thread_provider.clone() } else { s.composer.default_instance.clone() }
+    let current_model = if !s.workspace.thread_model.is_empty() { s.workspace.thread_model.clone() } else { s.composer.default_model.clone() }
+    let models = t3web.composer.filtered_models(s.composer.catalog.clone(), s.composer.model_query.clone())
+    let title = ct(loc.clone(), t3web.composer.K_MODELS)
+    let search_label = ct(loc.clone(), t3web.composer.K_SEARCH_MODELS)
+    let no_models = ct(loc.clone(), t3web.composer.K_NO_MODELS)
+    v.div(class: "composer-popover composer-model-popover", role: "dialog") { v =>
+        v.attr("aria-label", title.clone())
+        v.attr("data-composer-popover", "model")
+        v.div(class: "composer-popover-head") { v => v.text(title.clone()) }
+        v.el("input", key: "model-query", class: "composer-popover-search", label: search_label.clone(), id: "composer-model-query") { v =>
+            v.attr("type", "search")
+            v.attr("name", "model-query")
+            v.attr("placeholder", search_label.clone())
+            v.attr("autocomplete", "off")
+            v.value(s.composer.model_query.clone())
+            v.on(web.INPUT) { ev => if ev.composing { .None } else { .Some(.ModelQueryChanged(ev.value.clone())) } }
+        }
+        v.div(class: "composer-popover-list", role: "listbox", label: title.clone()) { v =>
+            if models.len() == 0u64 {
+                v.div(class: "composer-popover-empty") { v => v.text(no_models.clone()) }
+            } else {
+                for i in 0..models.len() {
+                    let pair = models[i].clone()
+                    let instance = pair.0.clone()
+                    let m = pair.1.clone()
+                    let selected = instance == provider && m.slug == current_model
+                    let cls = if selected { "composer-option composer-option--selected" } else { "composer-option" }
+                    let meta = "${s.composer.catalog.provider_label(instance.clone())} · ${m.slug}".clone()
+                    let mkey = "model-${instance}-${m.slug}".clone()
+                    let mlabel = "${m.name} (${meta})".clone()
+                    let mtitle = "${m.name} · ${meta}".clone()
+                    v.button_with(mkey, .SelectModel(instance.clone(), m.slug.clone()), web.ButtonOptions {
+                        class: cls,
+                        label: mlabel.clone(),
+                        title: mtitle.clone(),
+                    }) { v =>
+                        v.attr("role", "option")
+                        v.attr("aria-selected", if selected { "true" } else { "false" })
+                        v.attr("data-instance", instance.clone())
+                        v.attr("data-model", m.slug.clone())
+                        v.span(class: "composer-option-body") { v =>
+                            v.span(class: "composer-option-name") { v => v.text(m.name.clone()) }
+                            v.span(class: "composer-option-meta") { v => v.text(meta.clone()) }
+                        }
+                        if selected { v.html(ui_kit.icon_html("check", 13u64, "")) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_mode_popover(s: State, loc: str, provider: str, current_rm: str, current_im: str, mut v: web.View<Msg>) {
+    let title = ct(loc.clone(), t3web.composer.K_PERMISSIONS)
+    let mut_modes = s.composer.catalog.runtime_modes(provider.clone())
+    if mut_modes.len() == 0u64 { mut_modes = t3web.composer.runtime_modes() }
+    let default_label = ct(loc.clone(), t3web.composer.K_DEFAULT)
+    let plan_label = ct(loc.clone(), t3web.composer.K_PLAN)
+    v.div(class: "composer-popover composer-mode-popover", role: "dialog") { v =>
+        v.attr("aria-label", title.clone())
+        v.attr("data-composer-popover", "mode")
+        v.div(class: "composer-popover-head") { v => v.text(title.clone()) }
+        v.div(class: "composer-popover-list", role: "listbox", label: title.clone()) { v =>
+            for i in 0..mut_modes.len() {
+                let mode = mut_modes[i].clone()
+                let selected = mode == current_rm
+                let cls = if selected { "composer-option composer-option--selected" } else { "composer-option" }
+                let name = t3web.composer.runtime_mode_label(loc.clone(), mode.clone())
+                let desc = t3web.composer.runtime_mode_desc(loc.clone(), mode.clone())
+                let tip = if desc.is_empty() { name.clone() } else { "${name} — ${desc}".clone() }
+                let rkey = "mode-${mode}".clone()
+                v.button_with(rkey, .SelectRuntimeMode(mode.clone()), web.ButtonOptions {
+                    class: cls,
+                    label: name.clone(),
+                    title: tip.clone(),
+                }) { v =>
+                    v.attr("role", "option")
+                    v.attr("aria-selected", if selected { "true" } else { "false" })
+                    v.attr("data-runtime-mode", mode.clone())
+                    v.span(class: "composer-option-body") { v =>
+                        v.span(class: "composer-option-name") { v => v.text(name.clone()) }
+                        if !desc.is_empty() { v.span(class: "composer-option-meta") { v => v.text(desc.clone()) } }
+                    }
+                    if selected { v.html(ui_kit.icon_html("check", 13u64, "")) }
+                }
+            }
+        }
+        v.div(class: "composer-popover-head composer-popover-head--sub") { v => v.text(t3web.strings.t(loc.clone(), t3web.strings.K_INTERFACE)) }
+        v.div(class: "composer-popover-list", role: "listbox", label: t3web.strings.t(loc.clone(), t3web.strings.K_INTERFACE)) { v =>
+            let plan_selected = current_im == "plan"
+            let plan_cls = if plan_selected { "composer-option composer-option--selected" } else { "composer-option" }
+            v.button_with("interaction-plan", .SelectInteractionMode("plan".clone()), web.ButtonOptions {
+                class: plan_cls,
+                label: plan_label.clone(),
+                title: plan_label.clone(),
+            }) { v =>
+                v.attr("role", "option")
+                v.attr("aria-selected", if plan_selected { "true" } else { "false" })
+                v.attr("data-interaction-mode", "plan")
+                v.span(class: "composer-option-body") { v =>
+                    v.span(class: "composer-option-name") { v => v.text(plan_label.clone()) }
+                }
+                if plan_selected { v.html(ui_kit.icon_html("check", 13u64, "")) }
+            }
+            let default_selected = !plan_selected
+            let default_cls = if default_selected { "composer-option composer-option--selected" } else { "composer-option" }
+            v.button_with("interaction-default", .SelectInteractionMode("default".clone()), web.ButtonOptions {
+                class: default_cls,
+                label: default_label.clone(),
+                title: default_label.clone(),
+            }) { v =>
+                v.attr("role", "option")
+                v.attr("aria-selected", if default_selected { "true" } else { "false" })
+                v.attr("data-interaction-mode", "default")
+                v.span(class: "composer-option-body") { v =>
+                    v.span(class: "composer-option-name") { v => v.text(default_label.clone()) }
+                }
+                if default_selected { v.html(ui_kit.icon_html("check", 13u64, "")) }
+            }
+        }
+    }
+}
+
+priv fn draw_stash_popover(s: State, loc: str, key: str, mut v: web.View<Msg>) {
+    let has = t3web.threads.Store.has_stash(s.threads, key.clone())
+    let body = t3web.threads.Store.stash_body(s.threads, key.clone())
+    let title = ct(loc.clone(), t3web.composer.K_STASHED)
+    let close_label = ct(loc.clone(), t3web.composer.K_CLOSE_STASH)
+    v.div(class: "composer-popover composer-stash-popover", role: "dialog") { v =>
+        v.attr("aria-label", title.clone())
+        v.attr("data-composer-popover", "stash")
+        v.div(class: "composer-popover-head") { v =>
+            v.span { v => v.text(title.clone()) }
+            ui_kit.button(mut v, "close-stash", "", .ToggleStashMenu, ui_kit.ButtonProps {
+                variant: .Ghost, size: .Icon, icon: "x", aria_label: close_label.clone(), title: close_label.clone(),
+            })
+        }
+        if has {
+            v.div(class: "composer-stash-body") { v => v.text(t3web.composer.first_line(body.clone(), 160u64)) }
+            let restore_aria = restore_stash_label(loc.clone(), body.clone())
+            v.button_with("restore-stash", .RestoreStash, web.ButtonOptions {
+                class: "ui-btn ui-btn--primary ui-btn--sm composer-stash-restore",
+                label: restore_aria.clone(),
+                title: restore_aria.clone(),
+            }) { v =>
+                v.html(ui_kit.icon_html("check", 13u64, ""))
+                v.text(t3web.composer.label(loc.clone(), t3web.composer.K_STASH))
+            }
+        } else {
+            v.div(class: "composer-popover-empty") { v => v.text(ct(loc.clone(), t3web.composer.K_NOTHING_STASHED)) }
+        }
+    }
+}
+
+// ── toolbar + footer ───────────────────────────────────────────────────────────────────────
+
+priv fn draw_tools(s: State, loc: str, draft: str, key: str, mut v: web.View<Msg>) {
+    let preview = s.composer.preview_open
+    let preview_aria = if preview { ct(loc.clone(), t3web.composer.K_SHOW_SOURCE) } else { ct(loc.clone(), t3web.composer.K_SHOW_RENDERED) }
+    let attach_label = ct(loc.clone(), t3web.composer.K_ATTACH)
+    let stash_label = ct(loc.clone(), t3web.composer.K_STASH)
+    let stashed_label = ct(loc.clone(), t3web.composer.K_STASHED)
+    let has_stash = t3web.threads.Store.has_stash(s.threads, key.clone())
+    let can_stash = !draft.trim().is_empty() || has_stash
+    v.div(class: "composer-tools", role: "toolbar", label: t3web.strings.t(loc.clone(), t3web.strings.K_MESSAGE)) { v =>
+        format_button(mut v, "bold".clone(), "B", "Bold")
+        format_button(mut v, "italic".clone(), "I", "Italic")
+        format_button(mut v, "code".clone(), "`c`", "Inline code")
+        format_button(mut v, "heading".clone(), "H2", "Heading")
+        format_button(mut v, "quote".clone(), "❝", "Quote")
+        format_button(mut v, "bullet".clone(), "•", "Bullet list")
+        format_button(mut v, "number".clone(), "1.", "Numbered list")
+        format_button(mut v, "code_block".clone(), "```", "Code block")
+        format_button(mut v, "link".clone(), "↗", "Link")
+        ui_kit.button(mut v, "toggle-preview", ct(loc.clone(), t3web.composer.K_PREVIEW), .TogglePreview, ui_kit.ButtonProps {
+            variant: if preview { .Secondary } else { .Ghost },
+            size: .Sm,
+            icon: "monitor",
+            aria_label: preview_aria.clone(),
+            title: preview_aria.clone(),
+        })
+        v.el("button", key: "attach-files", class: "ui-btn ui-btn--ghost ui-btn--sm ui-btn--icon-plus", label: attach_label.clone(), title: attach_label.clone()) { v =>
+            v.attr("type", "button")
+            v.attr("data-open-files", "true")
+        }
+        ui_kit.button(mut v, "stash-draft", "", .StashAction, ui_kit.ButtonProps {
+            variant: .Ghost,
+            size: .Sm,
+            icon: "copy",
+            disabled: !can_stash,
+            aria_label: stash_label.clone(),
+            title: stash_label.clone(),
+        })
+        if has_stash {
+            ui_kit.button(mut v, "stash-menu", "", .ToggleStashMenu, ui_kit.ButtonProps {
+                variant: if s.composer.stash_open { .Secondary } else { .Ghost },
+                size: .Sm,
+                icon: "menu",
+                aria_label: stashed_label.clone(),
+                title: stashed_label.clone(),
+            })
+        }
+    }
+}
+
+priv fn draw_footer(s: State, loc: str, provider: str, model: str, rmode: str, imode: str, count: u64, over: bool, can_send: bool, mut v: web.View<Msg>) {
+    let running = s.workspace.thread_running()
+    let provider_label = s.composer.catalog.provider_label(provider.clone())
+    let model_label = s.composer.catalog.model_name(provider.clone(), model.clone())
+    let rmode_label = t3web.composer.runtime_mode_label(loc.clone(), rmode.clone())
+    let imode_label = t3web.composer.interaction_mode_label(loc.clone(), imode.clone())
+    let follow = s.composer.followup.clone()
+    let follow_label = if follow == "queue" { ct(loc.clone(), t3web.composer.K_QUEUE) } else { ct(loc.clone(), t3web.composer.K_STEER) }
+    let follow_hint = followup_hint(loc.clone(), follow.clone())
+    let model_aria = "${ct(loc.clone(), t3web.composer.K_MODEL)}: ${provider_label.clone()} · ${model_label.clone()}"
+    let mode_aria = "${ct(loc.clone(), t3web.composer.K_PERMISSIONS)}: ${rmode_label.clone()}"
+    let plan = imode == "plan"
+    let model_cls = if s.composer.model_open { "composer-picker composer-picker--open" } else { "composer-picker" }
+    let mode_cls = if s.composer.mode_open { "composer-picker composer-picker--open" } else { "composer-picker" }
+    let im_cls = if plan { "composer-picker composer-picker--plan" } else { "composer-picker" }
+    v.div(class: "composer-footer") { v =>
+        v.div(class: "composer-pickers") { v =>
+            v.button_with("model-picker", .ToggleModelPicker, web.ButtonOptions {
+                class: model_cls,
+                label: model_aria.clone(),
+                title: model_aria.clone(),
+            }) { v =>
+                v.attr("aria-haspopup", "listbox")
+                v.attr("aria-expanded", if s.composer.model_open { "true" } else { "false" })
+                let picker_text = "${provider_label.clone()} · ${model_label.clone()}".clone()
+                v.span(class: "composer-picker-text") { v => v.text(picker_text.clone()) }
+                v.html(ui_kit.icon_html("chevron-down", 13u64, ""))
+            }
+            v.button_with("mode-picker", .ToggleModePicker, web.ButtonOptions {
+                class: mode_cls,
+                label: mode_aria.clone(),
+                title: mode_aria.clone(),
+            }) { v =>
+                v.attr("aria-haspopup", "dialog")
+                v.attr("aria-expanded", if s.composer.mode_open { "true" } else { "false" })
+                v.html(ui_kit.icon_html("sliders-horizontal", 13u64, ""))
+                v.span(class: "composer-picker-text") { v => v.text(rmode_label.clone()) }
+                v.html(ui_kit.icon_html("chevron-down", 13u64, ""))
+            }
+            v.button_with("interaction-toggle", .ToggleInteractionMode, web.ButtonOptions {
+                class: im_cls,
+                label: imode_label.clone(),
+                title: imode_label.clone(),
+            }) { v =>
+                v.attr("aria-pressed", if plan { "true" } else { "false" })
+                v.html(ui_kit.icon_html(if plan { "check" } else { "sparkles" }, 13u64, ""))
+                v.span(class: "composer-picker-text") { v => v.text(imode_label.clone()) }
+            }
+            v.button_with("followup-toggle", .ToggleFollowup, web.ButtonOptions {
+                class: "composer-picker composer-followup",
+                label: ct(loc.clone(), t3web.composer.K_FOLLOWUP),
+                title: follow_hint.clone(),
+            }) { v =>
+                v.attr("data-followup", follow.clone())
+                v.span(class: "composer-picker-text") { v => v.text(follow_label.clone()) }
+            }
+        }
+        v.div(class: "composer-actions") { v =>
+            if over {
+                v.span(class: "composer-limit", role: "alert") { v => v.text(t3web.composer.format_chars_line(loc.clone(), count)) }
+            } else if count > 0u64 {
+                v.span(class: "composer-count") { v => v.text(t3web.composer.format_count_line(count)) }
+            }
+            if running {
+                let stop_label = ct(loc.clone(), t3web.composer.K_STOP)
+                ui_kit.button(mut v, "stop-thread", stop_label.clone(), .StopThread, ui_kit.ButtonProps {
+                    variant: .Outline,
+                    size: .Sm,
+                    icon: "x",
+                    aria_label: stop_label.clone(),
+                    title: stop_label.clone(),
+                    loading: s.workspace.stopping,
+                })
+            }
+            ui_kit.button(mut v, "send-message", t3web.strings.t(loc.clone(), t3web.strings.K_SEND), .SendMessage, ui_kit.ButtonProps {
+                variant: .Primary,
+                size: .Sm,
+                icon: "chevron-right",
+                disabled: !can_send,
+                aria_label: t3web.strings.t(loc.clone(), t3web.strings.K_SEND_MESSAGE),
+            })
+        }
+    }
+}
+
+// ── entry point ────────────────────────────────────────────────────────────────────────────
+
+pub fn draw_composer(s: State, thread_id: str, mut v: web.View<Msg>) {
+    let loc = s.appearance.locale.clone()
+    let dark = s.appearance.dark()
+    let key = t3web.shell.draft_key(s.shell.route.clone())
+    let draft = t3web.threads.Store.body_for(s.threads, key.clone())
+    let atts = t3web.threads.Store.attachments_for(s.threads, key.clone())
+    let count = t3web.composer.char_count(draft.clone())
+    let over = t3web.composer.over_limit(draft.clone())
+    let has_content = !draft.trim().is_empty() || atts.len() > 0u64
+    let can_send = has_content && !over
+    let provider = if !s.workspace.thread_provider.is_empty() { s.workspace.thread_provider.clone() } else { s.composer.default_instance.clone() }
+    let model = if !s.workspace.thread_model.is_empty() { s.workspace.thread_model.clone() } else { s.composer.default_model.clone() }
+    let rmode = if !s.workspace.thread_runtime_mode.is_empty() { s.workspace.thread_runtime_mode.clone() } else { s.composer.default_runtime_mode.clone() }
+    let imode = if !s.workspace.thread_interaction_mode.is_empty() { s.workspace.thread_interaction_mode.clone() } else { s.composer.default_interaction_mode.clone() }
+    let placeholder = ct(loc.clone(), t3web.composer.K_PLACEHOLDER)
+    let message_label = t3web.strings.t(loc.clone(), t3web.strings.K_MESSAGE)
+    let active_desc = if s.composer.menu_open && s.composer.menu_items.len() > 0u64 {
+        "composer-menu-item-${s.composer.menu_active}".clone()
+    } else {
+        "".clone()
+    }
+    if !s.workspace.send_error.is_empty() {
+        v.div(class: "error-banner error-banner--send", role: "alert") { v =>
+            v.span { v => v.text(t3web.strings.t(loc.clone(), t3web.strings.K_SEND_FAILED)) }
+            v.span(class: "error-detail") { v => v.text(s.workspace.send_error.clone()) }
+        }
+    }
+    if !s.workspace.action_error.is_empty() {
+        v.div(class: "error-banner error-banner--action", role: "alert") { v =>
+            v.span(class: "error-detail") { v => v.text(s.workspace.action_error.clone()) }
+        }
+    }
+    if !s.composer.catalog_error.is_empty() {
+        v.div(class: "error-banner error-banner--catalog", role: "alert") { v =>
+            v.span(class: "error-detail") { v => v.text(s.composer.catalog_error.clone()) }
+            ui_kit.button(mut v, "retry-catalog", t3web.strings.t(loc.clone(), t3web.strings.K_RETRY), .RetryCatalog, ui_kit.ButtonProps {
+                variant: .Outline, size: .Sm,
+            })
+        }
+    }
+    v.div(class: "composer") { v =>
+        v.attr("data-composer", thread_id.clone())
+        if s.composer.menu_open { draw_menu(s, loc.clone(), mut v) }
+        if s.composer.model_open { draw_model_popover(s, loc.clone(), mut v) }
+        if s.composer.mode_open { draw_mode_popover(s, loc.clone(), provider.clone(), rmode.clone(), imode.clone(), mut v) }
+        if s.composer.stash_open { draw_stash_popover(s, loc.clone(), key.clone(), mut v) }
+        if s.composer.model_open || s.composer.mode_open || s.composer.stash_open {
+            v.div(class: "composer-backdrop") { v =>
+                v.on_click(.ClosePickers)
+            }
+        }
+        draw_queued(s, loc.clone(), mut v)
+        draw_composer_attachments(s, loc.clone(), key.clone(), mut v)
+        if !s.composer.attachment_error.is_empty() {
+            v.div(class: "error-banner error-banner--attachment", role: "alert") { v =>
+                v.span(class: "error-detail") { v => v.text(s.composer.attachment_error.clone()) }
+            }
+        }
+        v.el("textarea", key: "composer-input", class: "composer-input", label: message_label.clone(), id: t3web.composer.INPUT_ID) { v =>
+            v.attr("name", "message")
+            v.attr("placeholder", placeholder.clone())
+            v.attr("rows", "1")
+            v.attr("autocomplete", "off")
+            v.attr("spellcheck", "true")
+            v.attr("aria-autocomplete", "list")
+            v.attr("aria-expanded", if s.composer.menu_open { "true" } else { "false" })
+            if s.composer.menu_open {
+                v.attr("aria-controls", "composer-menu")
+                if !active_desc.is_empty() { v.attr("aria-activedescendant", active_desc.clone()) }
+            }
+            v.value(draft.clone())
+            v.on(web.INPUT) { ev => if ev.composing { .None } else { .Some(.DraftChanged(ev.value.clone())) } }
+            v.on(web.KEY_DOWN) { ev => .Some(.ComposerKey(ev.key.clone(), ev.shift, ev.ctrl, ev.alt, ev.meta, ev.composing, ev.repeat)) }
+        }
+        if s.composer.preview_open { draw_preview(draft.clone(), dark, mut v) }
+        draw_tools(s, loc.clone(), draft.clone(), key.clone(), mut v)
+        draw_footer(s, loc.clone(), provider.clone(), model.clone(), rmode.clone(), imode.clone(), count, over, can_send, mut v)
+        v.el("input", key: "composer-file", class: "composer-file-input", id: t3web.composer.FILE_INPUT_ID, hidden: true) { v =>
+            v.attr("type", "file")
+            v.attr("name", "attachments")
+            v.attr("multiple", "")
+            v.attr("tabindex", "-1")
+            v.on(web.CHANGE) { _ev => .Some(.FilesPicked) }
+        }
+        v.el("input", key: "composer-caret", class: "composer-caret-input", id: t3web.composer.CARET_INPUT_ID, hidden: true) { v =>
+            v.attr("type", "text")
+            v.attr("name", "composer-caret")
+            v.attr("aria-hidden", "true")
+            v.attr("tabindex", "-1")
+            v.value("${s.composer.caret}")
+            v.on(web.INPUT) { ev => .Some(.CaretChanged(ev.value.clone())) }
+        }
+    }
+}

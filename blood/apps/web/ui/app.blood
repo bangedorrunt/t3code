@@ -12,6 +12,7 @@ pub struct State {
     pub session: t3web.session.Store,
     pub threads: t3web.threads.Store,
     pub workspace: t3web.workspace.Workspace,
+    pub composer: t3web.composer.Store,
     pub demo: t3web.demo.Store,
 }
 
@@ -26,16 +27,47 @@ pub enum Msg {
     StoredTheme(Option<str>)
     StoredMode(Option<str>)
     StoredLocale(Option<str>)
+    StoredDrafts(Option<str>)
+    StoredPrefs(Option<str>)
     Clock(i64)
     FetchReply(t3web.workspace.RpcReply)
     Live(web.StreamEvent)
     RetryShell
     RetryThread
+    RetryCatalog
     SearchChanged(str)
     NewThreadTitleChanged(str)
     CreateThread
     DraftChanged(str)
+    CaretChanged(str)
+    ComposerKey(str, bool, bool, bool, bool, bool, bool)
+    MenuAccept
+    MenuAcceptIndex(u64)
+    MenuDismiss
+    ComposerSubmit(bool)
     SendMessage
+    StopThread
+    FilesPicked
+    FilesRead(Result<Vec<web.FileData>, web.FileError>)
+    RemoveAttachment(str)
+    ComposerFormat(str)
+    TogglePreview
+    ToggleModelPicker
+    ModelQueryChanged(str)
+    SelectModel(str, str)
+    ToggleModePicker
+    SelectRuntimeMode(str)
+    SelectInteractionMode(str)
+    ToggleInteractionMode
+    ToggleFollowup
+    StashAction
+    ToggleStashMenu
+    RestoreStash
+    CancelPending(u64)
+    SendPendingNow(u64)
+    EditPending(u64)
+    RecallHistory(i64)
+    ClosePickers
     TimelineScroll(web.ScrollEvent)
     LoadEarlier
     JumpToLatest
@@ -64,6 +96,7 @@ pub fn init(move p: t3web.api.Props) -> State {
         session: t3web.session.Store.new(move p.greeting),
         threads: t3web.threads.Store.new(),
         workspace: t3web.workspace.Workspace.new(),
+        composer: t3web.composer.Store.new(),
         demo: t3web.demo.Store.new(),
     }
 }
@@ -74,6 +107,9 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     c.storage_get(t3web.appearance.THEME_KEY)
     c.storage_get(t3web.appearance.MODE_KEY)
     c.storage_get(t3web.appearance.LOCALE_KEY)
+    c.storage_get(t3web.composer.DRAFTS_KEY)
+    c.storage_get(t3web.composer.PREFS_KEY)
+    s.composer.load_catalog(mut c)
     c.clock("clock")
     s.workspace.load_shell(false, mut c)
     let tid = route_thread_id(s.shell.route.clone())
@@ -121,27 +157,119 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             }
             s.appearance.apply_doc(mut c)
         },
+        .StoredDrafts(raw) => {
+            match raw {
+                .Some(value) => {
+                    let _ = t3web.threads.Store.apply_persisted(mut s.threads, value)
+                    refresh_menu(mut s)
+                },
+                .None => (),
+            }
+        },
+        .StoredPrefs(raw) => {
+            match raw {
+                .Some(value) => {
+                    s.composer.apply_prefs(value)
+                    s.composer.prefs_loaded = true
+                    refresh_menu(mut s)
+                },
+                .None => (),
+            }
+        },
         .Clock(ms) => s.workspace.now_ms = ms,
         .FetchReply(rep) => handle_fetch_reply(mut s, move rep, mut c),
         .Live(ev) => handle_live(mut s, move ev, mut c),
         .RetryShell => s.workspace.retry_shell(mut c),
         .RetryThread => s.workspace.retry_thread(mut c),
+        .RetryCatalog => s.composer.retry_catalog(mut c),
         .SearchChanged(text) => s.workspace.search = move text,
         .NewThreadTitleChanged(text) => s.workspace.new_thread_title = move text,
         .CreateThread => {
             let title = s.workspace.new_thread_title.clone()
-            let _ = s.workspace.new_thread(title, mut c)
+            let instance = s.composer.default_instance.clone()
+            let model = s.composer.default_model.clone()
+            let rmode = s.composer.default_runtime_mode.clone()
+            let imode = s.composer.default_interaction_mode.clone()
+            let _ = s.workspace.new_thread(title, instance, model, rmode, imode, mut c)
         },
-        .DraftChanged(text) => {
-            let key = t3web.shell.draft_key(s.shell.route.clone())
-            t3web.threads.Store.set_body(mut s.threads, key, move text)
+        .DraftChanged(text) => handle_draft_changed(mut s, move text, mut c),
+        .CaretChanged(raw) => handle_caret_changed(mut s, raw, mut c),
+        .ComposerKey(key, shift, ctrl, alt, meta, composing, repeat) => handle_composer_key(mut s, key, shift, ctrl, alt, meta, composing, repeat, mut c),
+        .MenuAccept => {
+            let idx = if s.composer.menu_active < s.composer.menu_items.len() { s.composer.menu_active } else { 0u64 }
+            accept_menu_index(mut s, idx, mut c)
         },
-        .SendMessage => {
-            let key = t3web.shell.draft_key(s.shell.route.clone())
-            let text = t3web.threads.Store.body_for(s.threads, key.clone())
-            if s.workspace.send_message(text, mut c) {
-                t3web.threads.Store.clear(mut s.threads, key)
-            }
+        .MenuAcceptIndex(idx) => accept_menu_index(mut s, idx, mut c),
+        .MenuDismiss => s.composer.close_menu(),
+        .ComposerSubmit(alternate) => submit_message(mut s, alternate, mut c),
+        .SendMessage => submit_message(mut s, false, mut c),
+        .StopThread => {
+            let _ = s.workspace.stop_thread(mut c);
+        },
+        .FilesPicked => {
+            c.read_files(t3web.composer.FILES_KEY, .Select("#${t3web.composer.FILE_INPUT_ID}"), web.ReadFilesOptions {
+                max_bytes: t3web.composer.MAX_READ_BYTES,
+                max_files: t3web.composer.MAX_ATTACHMENTS.to_u32(),
+            })
+        },
+        .FilesRead(res) => handle_files_read(mut s, move res, mut c),
+        .RemoveAttachment(id) => {
+            let key = draft_key_of(s)
+            t3web.threads.Store.remove_attachment(mut s.threads, key, id)
+            persist_drafts(s, mut c)
+        },
+        .ComposerFormat(kind) => apply_format(mut s, kind, mut c),
+        .TogglePreview => s.composer.preview_open = !s.composer.preview_open,
+        .ToggleModelPicker => {
+            s.composer.model_open = !s.composer.model_open
+            s.composer.mode_open = false
+            s.composer.stash_open = false
+            s.composer.model_query = ""
+        },
+        .ModelQueryChanged(query) => s.composer.model_query = move query,
+        .SelectModel(instance, slug) => {
+            s.composer.model_open = false
+            select_model(mut s, instance, slug, mut c)
+        },
+        .ToggleModePicker => {
+            s.composer.mode_open = !s.composer.mode_open
+            s.composer.model_open = false
+            s.composer.stash_open = false
+        },
+        .SelectRuntimeMode(mode) => {
+            s.composer.mode_open = false
+            select_runtime_mode(mut s, mode, mut c)
+        },
+        .SelectInteractionMode(mode) => {
+            s.composer.mode_open = false
+            select_interaction_mode(mut s, mode, mut c)
+        },
+        .ToggleInteractionMode => {
+            let current = current_interaction_mode(s)
+            let next = if current == "plan" { "default".clone() } else { "plan".clone() }
+            select_interaction_mode(mut s, next, mut c)
+        },
+        .ToggleFollowup => {
+            s.composer.toggle_followup()
+            persist_prefs(s, mut c)
+        },
+        .StashAction => stash_action(mut s, mut c),
+        .ToggleStashMenu => {
+            s.composer.stash_open = !s.composer.stash_open
+            s.composer.model_open = false
+            s.composer.mode_open = false
+        },
+        .RestoreStash => restore_stash(mut s, mut c),
+        .CancelPending(queue_id) => {
+            let _ = s.workspace.cancel_pending(queue_id, mut c);
+        },
+        .SendPendingNow(queue_id) => send_pending_now(mut s, queue_id, mut c),
+        .EditPending(queue_id) => edit_pending(mut s, queue_id, mut c),
+        .RecallHistory(delta) => recall_history(mut s, delta, mut c),
+        .ClosePickers => {
+            s.composer.model_open = false
+            s.composer.mode_open = false
+            s.composer.stash_open = false
         },
         .TimelineScroll(ev) => s.workspace.on_scroll(ev),
         .LoadEarlier => s.workspace.load_earlier(),
@@ -176,6 +304,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     }
 }
 
+// ── composer helpers ────────────────────────────────────────────────────────────────────────
+
 priv fn route_thread_id(route: t3web.api.Route) -> str {
     match route {
         .Thread { thread_id, .. } => thread_id.clone(),
@@ -184,23 +314,453 @@ priv fn route_thread_id(route: t3web.api.Route) -> str {
     }
 }
 
+priv fn draft_key_of(s: State) -> str {
+    t3web.shell.draft_key(s.shell.route.clone())
+}
+
+priv fn persist_drafts(s: State, mut c: web.Cmds<Msg>) {
+    c.storage_set(t3web.composer.DRAFTS_KEY, t3web.threads.Store.encode(s.threads))
+}
+
+priv fn persist_prefs(s: State, mut c: web.Cmds<Msg>) {
+    c.storage_set(t3web.composer.PREFS_KEY, t3web.composer.encode_prefs(s.composer))
+}
+
+priv fn thread_choices(s: State) -> Vec<t3web.composer.ThreadChoice> {
+    let out: Vec<t3web.composer.ThreadChoice> = []
+    for i in 0..s.workspace.rows.len() {
+        let r = s.workspace.rows[i].clone()
+        out.push(t3web.composer.ThreadChoice { id: r.id.clone(), title: r.title.clone(), project_title: r.project_title.clone() })
+    }
+    out
+}
+
+priv fn project_choices(s: State) -> Vec<t3web.composer.ProjectChoice> {
+    let out: Vec<t3web.composer.ProjectChoice> = []
+    for i in 0..s.workspace.projects.len() {
+        let p = s.workspace.projects[i].clone()
+        out.push(t3web.composer.ProjectChoice { id: p.id.clone(), title: p.title.clone(), root: p.workspace_root.clone() })
+    }
+    out
+}
+
+priv fn composer_provider(s: State) -> str {
+    if !s.workspace.thread_provider.is_empty() { s.workspace.thread_provider.clone() } else { s.composer.default_instance.clone() }
+}
+
+priv fn current_interaction_mode(s: State) -> str {
+    if !route_thread_id(s.shell.route.clone()).is_empty() && !s.workspace.thread_interaction_mode.is_empty() {
+        s.workspace.thread_interaction_mode.clone()
+    } else {
+        s.composer.default_interaction_mode.clone()
+    }
+}
+
+priv fn refresh_menu(mut s: State) {
+    let key = draft_key_of(s)
+    if key.is_empty() {
+        s.composer.close_menu()
+        return
+    }
+    let text = t3web.threads.Store.body_for(s.threads, key)
+    let threads = thread_choices(s)
+    let projects = project_choices(s)
+    let loc = s.appearance.locale.clone()
+    let tid = route_thread_id(s.shell.route.clone())
+    let provider = composer_provider(s)
+    s.composer.refresh_menu(text, threads, projects, loc, tid, provider)
+}
+
+priv fn reset_composer_for_route(mut s: State) {
+    s.composer.close_menu()
+    s.composer.model_open = false
+    s.composer.mode_open = false
+    s.composer.stash_open = false
+    s.composer.attachment_error = ""
+    s.composer.caret = 0u64
+    s.composer.history_index = 0u64
+    refresh_menu(mut s)
+}
+
+priv fn handle_draft_changed(mut s: State, move text: str, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    t3web.threads.Store.set_body(mut s.threads, key.clone(), move text)
+    let len = t3web.threads.Store.body_for(s.threads, key).len()
+    s.composer.caret = len
+    s.composer.history_index = 0u64
+    s.composer.attachment_error = ""
+    persist_drafts(s, mut c)
+    refresh_menu(mut s)
+}
+
+priv fn handle_caret_changed(mut s: State, raw: str, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    if key.is_empty() { return }
+    let text = t3web.threads.Store.body_for(s.threads, key)
+    let mut_n: u64 = try { std.text.parse_u64(raw.trim())? } catch { _ => 0u64 }
+    if mut_n > text.len() { mut_n = text.len() }
+    s.composer.caret = mut_n
+    refresh_menu(mut s)
+}
+
+priv fn accept_menu_index(mut s: State, idx: u64, mut c: web.Cmds<Msg>) {
+    if !s.composer.menu_open || idx >= s.composer.menu_items.len() {
+        s.composer.close_menu()
+        return
+    }
+    let item = s.composer.menu_items[idx].clone()
+    let key = draft_key_of(s)
+    let text = t3web.threads.Store.body_for(s.threads, key.clone())
+    let (new_text, new_caret) = t3web.composer.accept_item(text, s.composer.menu_start, s.composer.menu_end, item.clone())
+    s.composer.close_menu()
+    s.composer.caret = new_caret
+    t3web.threads.Store.set_body(mut s.threads, key.clone(), new_text.clone())
+    let action = item.action.clone()
+    if !action.is_empty() {
+        if action == "model" {
+            s.composer.model_open = true
+            s.composer.mode_open = false
+            s.composer.model_query = ""
+        } else if action == "plan" {
+            select_interaction_mode(mut s, "plan".clone(), mut c)
+        } else if action == "default" {
+            select_interaction_mode(mut s, "default".clone(), mut c)
+        } else if action == "clear" {
+            if s.workspace.send_message("/clear".clone(), [], "start_immediately".clone(), true, mut c) {
+                t3web.threads.Store.clear(mut s.threads, key.clone())
+                s.composer.caret = 0u64
+            }
+        }
+    }
+    persist_drafts(s, mut c)
+    refresh_menu(mut s)
+}
+
+priv fn submit_message(mut s: State, alternate: bool, mut c: web.Cmds<Msg>) {
+    let tid = route_thread_id(s.shell.route.clone())
+    if tid.is_empty() { return }
+    let key = draft_key_of(s)
+    let draft = t3web.threads.Store.body_for(s.threads, key.clone())
+    let atts = t3web.threads.Store.attachments_for(s.threads, key.clone())
+    if draft.trim().is_empty() && atts.len() == 0u64 { return }
+    if t3web.composer.over_limit(draft.clone()) {
+        let loc = s.appearance.locale.clone()
+        s.workspace.send_error = t3web.composer.format_chars_line(loc, t3web.composer.char_count(draft.clone()))
+        return
+    }
+    let att_json: Vec<std.json.Value> = []
+    for i in 0..atts.len() {
+        att_json.push(t3web.composer.attachment_json(atts[i].clone()))
+    }
+    let running = s.workspace.thread_running()
+    let mode = t3web.composer.resolve_dispatch_mode(running, alternate, s.composer.followup.clone())
+    let fresh = t3web.composer.is_clear_command(draft.clone())
+    if s.workspace.send_message(draft.clone(), att_json, mode, fresh, mut c) {
+        t3web.threads.Store.push_history(mut s.threads, key.clone(), draft.clone())
+        t3web.threads.Store.clear(mut s.threads, key.clone())
+        s.composer.close_menu()
+        s.composer.caret = 0u64
+        s.composer.history_index = 0u64
+        persist_drafts(s, mut c)
+    }
+}
+
+priv fn apply_format(mut s: State, kind: str, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    if key.is_empty() { return }
+    let text = t3web.threads.Store.body_for(s.threads, key.clone())
+    let next = t3web.composer.format_toggle(text, kind)
+    let len = next.len()
+    t3web.threads.Store.set_body(mut s.threads, key.clone(), next)
+    s.composer.caret = len
+    s.composer.history_index = 0u64
+    persist_drafts(s, mut c)
+    refresh_menu(mut s)
+}
+
+priv fn stash_action(mut s: State, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    if key.is_empty() { return }
+    let draft = t3web.threads.Store.body_for(s.threads, key.clone())
+    let atts = t3web.threads.Store.attachments_for(s.threads, key.clone())
+    if !draft.trim().is_empty() || atts.len() > 0u64 {
+        if t3web.threads.Store.stash(mut s.threads, key.clone()) {
+            s.composer.caret = 0u64
+            s.composer.close_menu()
+            persist_drafts(s, mut c)
+            refresh_menu(mut s)
+        }
+    } else if t3web.threads.Store.has_stash(s.threads, key.clone()) {
+        restore_stash(mut s, mut c)
+    }
+}
+
+priv fn restore_stash(mut s: State, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    if key.is_empty() { return }
+    if t3web.threads.Store.restore_stash(mut s.threads, key.clone()) {
+        let len = t3web.threads.Store.body_for(s.threads, key.clone()).len()
+        s.composer.caret = len
+        s.composer.stash_open = false
+        s.composer.history_index = 0u64
+        persist_drafts(s, mut c)
+        refresh_menu(mut s)
+    }
+}
+
+priv fn recall_history(mut s: State, delta: i64, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    if key.is_empty() { return }
+    let hist = t3web.threads.Store.history_for(s.threads, key.clone())
+    let n = hist.len()
+    if n == 0u64 { return }
+    let idx = s.composer.history_index
+    if delta > 0i64 {
+        let next = if idx == 0u64 { 1u64 } else if idx < n { idx + 1u64 } else { n }
+        s.composer.history_index = next
+        let text = hist[n - next].clone()
+        t3web.threads.Store.set_body(mut s.threads, key.clone(), text)
+    } else {
+        if idx == 0u64 { return }
+        let next = idx - 1u64
+        s.composer.history_index = next
+        let text = if next == 0u64 { "".clone() } else { hist[n - next].clone() }
+        t3web.threads.Store.set_body(mut s.threads, key.clone(), text)
+    }
+    let len = t3web.threads.Store.body_for(s.threads, key.clone()).len()
+    s.composer.caret = len
+    persist_drafts(s, mut c)
+    refresh_menu(mut s)
+}
+
+priv fn edit_pending(mut s: State, queue_id: u64, mut c: web.Cmds<Msg>) {
+    let pending = s.workspace.pending_for_thread()
+    let mut_text = "".clone()
+    for i in 0..pending.len() {
+        if pending[i].queue_id == queue_id {
+            mut_text = pending[i].text.clone()
+            break
+        }
+    }
+    if mut_text.is_empty() { return }
+    if s.workspace.cancel_pending(queue_id, mut c) {
+        let key = draft_key_of(s)
+        if key.is_empty() { return }
+        let existing = t3web.threads.Store.body_for(s.threads, key.clone())
+        let combined = if existing.trim().is_empty() { mut_text.clone() } else { "${mut_text}\n${existing}" }
+        let len = combined.len()
+        t3web.threads.Store.set_body(mut s.threads, key.clone(), combined)
+        s.composer.caret = len
+        s.composer.history_index = 0u64
+        persist_drafts(s, mut c)
+        refresh_menu(mut s)
+    }
+}
+
+priv fn send_pending_now(mut s: State, queue_id: u64, mut c: web.Cmds<Msg>) {
+    let pending = s.workspace.pending_for_thread()
+    let mut_text = "".clone()
+    for i in 0..pending.len() {
+        if pending[i].queue_id == queue_id {
+            mut_text = pending[i].text.clone()
+            break
+        }
+    }
+    if mut_text.is_empty() { return }
+    if s.workspace.cancel_pending(queue_id, mut c) {
+        let _ = s.workspace.send_message(mut_text, [], "start_immediately".clone(), false, mut c)
+    }
+}
+
+priv fn select_model(mut s: State, instance_id: str, slug: str, mut c: web.Cmds<Msg>) {
+    let tid = route_thread_id(s.shell.route.clone())
+    if tid.is_empty() {
+        s.composer.set_default_model(instance_id, slug)
+        persist_prefs(s, mut c)
+        return
+    }
+    let _ = s.workspace.set_model_selection(instance_id, slug, mut c)
+}
+
+priv fn select_runtime_mode(mut s: State, mode: str, mut c: web.Cmds<Msg>) {
+    if !t3web.composer.known_runtime_mode(mode.clone()) { return }
+    let tid = route_thread_id(s.shell.route.clone())
+    if tid.is_empty() {
+        s.composer.default_runtime_mode = mode.clone()
+        persist_prefs(s, mut c)
+        return
+    }
+    let _ = s.workspace.set_runtime_mode(mode, mut c)
+}
+
+priv fn select_interaction_mode(mut s: State, mode: str, mut c: web.Cmds<Msg>) {
+    if !t3web.composer.known_interaction_mode(mode.clone()) { return }
+    let tid = route_thread_id(s.shell.route.clone())
+    if tid.is_empty() {
+        s.composer.default_interaction_mode = mode.clone()
+        persist_prefs(s, mut c)
+        return
+    }
+    let _ = s.workspace.set_interaction_mode(mode, mut c)
+}
+
+priv fn handle_composer_key(mut s: State, key: str, shift: bool, ctrl: bool, alt: bool, meta: bool, composing: bool, repeat: bool, mut c: web.Cmds<Msg>) {
+    let _ = repeat;
+    if composing { return }
+    let lower = std.text.lower(key.clone())
+    let has_mod = meta || ctrl
+    if s.composer.menu_open {
+        if key == "ArrowDown" {
+            c.prevent_default()
+            s.composer.move_active(1i64)
+            return
+        }
+        if key == "ArrowUp" {
+            c.prevent_default()
+            s.composer.move_active(-1i64)
+            return
+        }
+        if key == "Tab" || (key == "Enter" && !shift) {
+            c.prevent_default()
+            if s.composer.menu_items.len() == 0u64 {
+                s.composer.close_menu()
+            } else {
+                let idx = if s.composer.menu_active < s.composer.menu_items.len() { s.composer.menu_active } else { 0u64 }
+                accept_menu_index(mut s, idx, mut c)
+            }
+            return
+        }
+        if key == "Escape" {
+            c.prevent_default()
+            s.composer.close_menu()
+            return
+        }
+    }
+    if key == "Enter" {
+        if shift { return }
+        c.prevent_default()
+        submit_message(mut s, has_mod, mut c)
+        return
+    }
+    if key == "Escape" {
+        if s.composer.model_open || s.composer.mode_open || s.composer.stash_open || s.composer.preview_open {
+            c.prevent_default()
+            s.composer.model_open = false
+            s.composer.mode_open = false
+            s.composer.stash_open = false
+            s.composer.preview_open = false
+        }
+        return
+    }
+    if alt && key == "ArrowUp" {
+        match s.workspace.newest_pending() {
+            .Some(p) => {
+                c.prevent_default()
+                edit_pending(mut s, p.queue_id, mut c)
+            },
+            .None => (),
+        }
+        return
+    }
+    if (key == "ArrowUp" || key == "ArrowDown") && !alt && !shift && !ctrl && !meta {
+        let key_d = draft_key_of(s)
+        let draft = t3web.threads.Store.body_for(s.threads, key_d)
+        if draft.is_empty() || s.composer.history_index > 0u64 {
+            c.prevent_default()
+            let delta = if key == "ArrowUp" { 1i64 } else { -1i64 }
+            recall_history(mut s, delta, mut c)
+        }
+        return
+    }
+    if has_mod && lower == "s" {
+        c.prevent_default()
+        stash_action(mut s, mut c)
+        return
+    }
+    if has_mod && lower == "b" {
+        c.prevent_default()
+        apply_format(mut s, "bold".clone(), mut c)
+        return
+    }
+    if has_mod && lower == "i" {
+        c.prevent_default()
+        apply_format(mut s, "italic".clone(), mut c)
+        return
+    }
+    if has_mod && lower == "e" {
+        c.prevent_default()
+        apply_format(mut s, "code".clone(), mut c)
+        return
+    }
+}
+
+priv fn handle_files_read(mut s: State, move res: Result<Vec<web.FileData>, web.FileError>, mut c: web.Cmds<Msg>) {
+    let key = draft_key_of(s)
+    let loc = s.appearance.locale.clone()
+    match move res {
+        .Ok(files) => {
+            if key.is_empty() { return }
+            while files.len() > 0u64 {
+                let f = try { files.remove(0u64)? } catch { std.NotFound { .. } => return }
+                let atts = t3web.threads.Store.attachments_for(s.threads, key.clone())
+                if atts.len() >= t3web.composer.MAX_ATTACHMENTS {
+                    let msg = "Too many attachments (limit ${t3web.composer.MAX_ATTACHMENTS})."
+                    s.composer.attachment_error = msg.clone()
+                    break
+                }
+                let mut_idx = 0u64
+                while true {
+                    let cand = "att-upload-${mut_idx}".clone()
+                    let exists = for j in 0..atts.len() {
+                        if atts[j].id == cand { break true }
+                    } else { false }
+                    if !exists { break }
+                    mut_idx += 1u64
+                }
+                let a = t3web.composer.attachment_from_file(mut_idx, f)
+                t3web.threads.Store.add_attachment(mut s.threads, key.clone(), a)
+                s.composer.attachment_error = ""
+            }
+            persist_drafts(s, mut c)
+            refresh_menu(mut s)
+        },
+        .Err(err) => {
+            match err {
+                .NotFound => s.composer.attachment_error = "No files selected.".clone(),
+                .TooLarge { name, size, max } => s.composer.attachment_error = "${name} is too large (${size} bytes; limit ${max}).",
+                .TooMany { count, max } => s.composer.attachment_error = "Too many files selected (${count}; limit ${max}).",
+                .ReadFailed(msg) => s.composer.attachment_error = "Could not read file: ${msg}",
+            }
+            let _ = loc;
+        },
+    }
+}
+
+// ── routing + fetch + live ──────────────────────────────────────────────────────────────────
+
 priv fn handle_route(mut s: State, route: t3web.api.Route, mut c: web.Cmds<Msg>) {
     let tid = route_thread_id(route.clone())
     if !tid.is_empty() {
         s.workspace.ensure_thread(tid, mut c)
         s.workspace.maybe_stick(mut c)
+        reset_composer_for_route(mut s)
         return
     }
     s.workspace.leave_thread()
     if route is .New {
         s.workspace.create_error = ""
     }
+    reset_composer_for_route(mut s)
     if !s.workspace.shell_loaded && !s.workspace.shell_loading {
         s.workspace.load_shell(false, mut c)
     }
 }
 
 priv fn handle_fetch_reply(mut s: State, move rep: t3web.workspace.RpcReply, mut c: web.Cmds<Msg>) {
+    if s.composer.handle_catalog_reply(rep.id, rep.ok, rep.body.clone(), rep.error.clone()) {
+        refresh_menu(mut s)
+        return
+    }
     if s.workspace.handle_shell_reply(rep.clone()) { return }
     if s.workspace.handle_thread_reply(rep.clone()) {
         s.workspace.maybe_stick(mut c)
@@ -281,6 +841,9 @@ pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.storage(t3web.appearance.THEME_KEY) { move v => .StoredTheme(move v) }
     sub.storage(t3web.appearance.MODE_KEY) { move v => .StoredMode(move v) }
     sub.storage(t3web.appearance.LOCALE_KEY) { move v => .StoredLocale(move v) }
+    sub.storage(t3web.composer.DRAFTS_KEY) { move v => .StoredDrafts(move v) }
+    sub.storage(t3web.composer.PREFS_KEY) { move v => .StoredPrefs(move v) }
+    sub.files(t3web.composer.FILES_KEY) { move res => .FilesRead(move res) }
     sub.clock("clock") { ev => .Clock(ev.epoch_ms) }
     sub.window_scroll { e => .TimelineScroll(e) }
     sub.media("(prefers-color-scheme: dark)") { on => .SystemDark(on) }

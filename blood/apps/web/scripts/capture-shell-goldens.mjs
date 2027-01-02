@@ -98,6 +98,109 @@ const GOLDENS = [
     },
   },
   {
+    id: "web/composer-empty",
+    route: "/threads/local/thread-welcome",
+    state: "hydrated · live-subscription connected · empty composer with markdown toolbar, pickers and disabled send",
+    screenshot: "composer-empty.png",
+    a11y: "composer-empty.a11y.json",
+    wait: composerWait,
+    prepare: async (page) => {
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/composer-light",
+    route: "/threads/local/thread-welcome",
+    state: "hydrated · live-subscription connected · light composer with typed markdown draft and live preview",
+    screenshot: "composer-light.png",
+    a11y: "composer-light.a11y.json",
+    wait: composerWait,
+    prepare: async (page) => {
+      await page.emulateMedia({ colorScheme: "light" });
+      await page.waitForFunction(() => !document.querySelector(".app-shell")?.classList.contains("dark"), null, { timeout: 5000 });
+      await page.locator('textarea[name="message"]').fill("## Release plan\n\n**Ship** the composer with `markdown` preview.\n\n- mentions\n- slash commands\n\n> Ready for review");
+      await page.locator('button[aria-label="Show rendered markdown"]').click();
+      await page.waitForSelector("[data-composer-preview]", { timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/composer-mention",
+    route: "/threads/local/thread-welcome",
+    state: "hydrated · live-subscription connected · composer @-mention context menu over file results",
+    screenshot: "composer-mention.png",
+    a11y: "composer-mention.a11y.json",
+    wait: composerWait,
+    prepare: async (page) => {
+      const ta = page.locator('textarea[name="message"]');
+      await ta.fill("");
+      await ta.pressSequentially("@comp");
+      await page.waitForSelector(".composer-menu", { timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/composer-attachments",
+    route: "/threads/local/thread-welcome",
+    state: "hydrated · live-subscription connected · composer attachment chips with image thumbnail and file badge",
+    screenshot: "composer-attachments.png",
+    a11y: "composer-attachments.a11y.json",
+    wait: composerWait,
+    prepare: async (page) => {
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAPElEQVR42mPw7/r+HxnLWXWhYELyDJRoBokxUKIZbgC5msEGUKIZwwByApSBEs1wAyiJSobRdDCaDoAYAK9fWB9yq5EXAAAAAElFTkSuQmCC", "base64");
+      await page.locator("#composer-file-input").setInputFiles([
+        { name: "composer-spec.md", mimeType: "text/markdown", buffer: Buffer.from("# Composer spec\n") },
+        { name: "preview-tile.png", mimeType: "image/png", buffer: png },
+      ]);
+      await page.waitForFunction(
+        () => document.querySelectorAll(".composer-attachment").length === 2 &&
+          (document.querySelector(".composer-attachment-thumb")?.getAttribute("src") || "").startsWith("data:image/png"),
+        null,
+        { timeout: 8000 },
+      );
+      await page.locator('textarea[name="message"]').fill("Review these before I send");
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/composer-model-picker",
+    route: "/threads/local/thread-welcome",
+    state: "hydrated · live-subscription connected · composer model picker popover with search and provider groups",
+    screenshot: "composer-model-picker.png",
+    a11y: "composer-model-picker.a11y.json",
+    wait: composerWait,
+    prepare: async (page) => {
+      await page.locator('button[aria-label^="Model:"]').click();
+      await page.waitForSelector('[data-composer-popover="model"]', { timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/composer-mode-picker",
+    route: "/threads/local/thread-welcome",
+    state: "hydrated · live-subscription connected · composer permission + interaction-mode picker popover",
+    screenshot: "composer-mode-picker.png",
+    a11y: "composer-mode-picker.a11y.json",
+    wait: composerWait,
+    prepare: async (page) => {
+      await page.locator('button[aria-label^="Permissions:"]').click();
+      await page.waitForSelector('[data-composer-popover="mode"]', { timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/composer-streaming",
+    route: "/threads/local/thread-showcase",
+    state: "hydrated · live-subscription connected · running showcase thread with Stop button and disabled empty Send",
+    screenshot: "composer-streaming.png",
+    a11y: "composer-streaming.a11y.json",
+    wait: showcaseWait,
+    prepare: async (page) => {
+      await page.waitForSelector('button[aria-label="Stop"]', { timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
     id: "web/timeline-tools",
     route: "/threads/local/thread-showcase",
     state: "hydrated · live-subscription connected · timeline showcase · expanded command, diff, search, subagent and tool activity rows",
@@ -113,6 +216,16 @@ const GOLDENS = [
     },
   },
 ];
+
+async function composerWait(page) {
+  await page.waitForFunction(
+    () => document.querySelectorAll(".msg").length === 2 &&
+      document.querySelector('button[aria-label^="Model:"]')?.textContent?.includes("Codex · GPT-5 Codex") &&
+      !!document.querySelector(".composer-tools"),
+    null,
+    { timeout: 10000 },
+  );
+}
 
 async function showcaseWait(page) {
   await page.waitForFunction(
