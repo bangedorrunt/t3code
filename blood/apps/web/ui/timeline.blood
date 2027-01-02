@@ -19,6 +19,8 @@ pub struct SubRow {
     pub detail: str
     pub href: str
     pub status: str
+    pub warning: str = ""
+    pub scope: str = ""
 }
 
 @derive(Copy, Eq, Show, web.Wire)
@@ -65,6 +67,10 @@ pub struct Row {
     pub attachments: Vec<AttachmentRow>
     pub subs: Vec<SubRow>
     pub order: u64
+    pub request_id: str = ""
+    pub run_id: str = ""
+    pub unresponsive_at: str = ""
+    pub decision: str = ""
 }
 
 pub fn Row.is_message(r: Row) -> bool {
@@ -157,44 +163,47 @@ pub fn parse_attachments(v: std.json.Value) -> Vec<AttachmentRow> {
 
 // ── messages ────────────────────────────────────────────────────────────────────────────────
 
+pub fn parse_message_value(m: std.json.Value, order: u64) -> Row {
+    let role = jstr(m.clone(), "role")
+    let kind: Kind = match role.clone() {
+        "user" => .UserMessage,
+        "assistant" => .AssistantMessage,
+        "system" => .SystemMessage,
+        _ => .Other,
+    }
+    let streaming = jbool(m.clone(), "streaming", false)
+    let id = jstr(m.clone(), "id")
+    let text = jstr(m.clone(), "text")
+    let created = jstr(m.clone(), "createdAt")
+    Row {
+        id: id,
+        kind: kind,
+        role: role.clone(),
+        title: "".clone(),
+        summary: "".clone(),
+        text: text,
+        detail: "".clone(),
+        meta: "".clone(),
+        status: if streaming { "running".clone() } else { "completed".clone() },
+        at: created.clone(),
+        completed_at: if streaming { "".clone() } else { created },
+        streaming: streaming,
+        pending: false,
+        open: false,
+        additions: 0i64,
+        deletions: 0i64,
+        exit_code: .None,
+        attachments: parse_attachments(m),
+        subs: [],
+        order: order,
+    }
+}
+
 pub fn parse_messages(projection: std.json.Value) -> Vec<Row> {
     let out: Vec<Row> = []
     let messages = jlist(projection, "messages")
     for i in 0..messages.len() {
-        let m = messages[i].clone()
-        let role = jstr(m.clone(), "role")
-        let kind: Kind = match role.clone() {
-            "user" => .UserMessage,
-            "assistant" => .AssistantMessage,
-            "system" => .SystemMessage,
-            _ => .Other,
-        }
-        let streaming = jbool(m.clone(), "streaming", false)
-        let id = jstr(m.clone(), "id")
-        let text = jstr(m.clone(), "text")
-        let created = jstr(m.clone(), "createdAt")
-        out.push(Row {
-            id: id,
-            kind: kind,
-            role: role.clone(),
-            title: "".clone(),
-            summary: "".clone(),
-            text: text,
-            detail: "".clone(),
-            meta: "".clone(),
-            status: if streaming { "running".clone() } else { "completed".clone() },
-            at: created.clone(),
-            completed_at: if streaming { "".clone() } else { created },
-            streaming: streaming,
-            pending: false,
-            open: false,
-            additions: 0i64,
-            deletions: 0i64,
-            exit_code: .None,
-            attachments: parse_attachments(m),
-            subs: [],
-            order: i,
-        })
+        out.push(parse_message_value(messages[i].clone(), i))
     }
     out
 }
@@ -291,7 +300,15 @@ fn open_default(kind: Kind, status: str, streaming: bool, exit_code: Option<i64>
     false
 }
 
-fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
+fn request_for(requests: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    if id.is_empty() { return .None }
+    for i in 0..requests.len() {
+        if jstr(requests[i].clone(), "id") == id { return .Some(requests[i].clone()) }
+    }
+    .None
+}
+
+fn parse_turn_item(item: std.json.Value, fallback_order: u64, requests: Vec<std.json.Value>) -> Option<Row> {
     let ty = jstr(item.clone(), "type")
     if ty.is_empty() || ty == "user_message" || ty == "assistant_message" { return .None }
     let id = jstr(item.clone(), "id")
@@ -306,6 +323,7 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
     let completed = jstr(item.clone(), "completedAt")
     let at = if !started.is_empty() { started } else { updated }
     let streaming = jbool(item.clone(), "streaming", false)
+    let run_id = jstr(item.clone(), "runId")
     let kind: Kind = .Other
     let title: str = title_field
     let summary: str = "".clone()
@@ -316,6 +334,9 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
     let deletions: i64 = 0i64
     let exit_code: Option<i64> = .None
     let subs: Vec<SubRow> = []
+    let request_id: str = "".clone()
+    let unresponsive_at: str = "".clone()
+    let decision: str = "".clone()
     match ty.clone() {
         "reasoning" => {
             kind = .Reasoning
@@ -363,7 +384,7 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
             }
             let child = jstr(item.clone(), "childThreadId")
             if !child.is_empty() {
-                subs.push(SubRow { label: "child thread".clone(), detail: "".clone(), href: "/threads/local/${child}".clone(), status: "".clone() })
+                subs.push(SubRow { label: "Open subagent thread".clone(), detail: child.clone(), href: "/threads/local/${child}".clone(), status: "".clone() })
             }
         },
         "dynamic_tool" => {
@@ -400,6 +421,7 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
         },
         "approval_request" => {
             kind = .Approval
+            request_id = jstr(item.clone(), "requestId")
             summary = jstr(item.clone(), "prompt")
             if summary.is_empty() { summary = jstr(item.clone(), "requestKind") }
             detail = jstr(item.clone(), "reason")
@@ -412,16 +434,32 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
                     detail: jstr(o.clone(), "decision"),
                     href: "".clone(),
                     status: "".clone(),
+                    warning: jstr(o.clone(), "warning"),
+                    scope: jstr(o.clone(), "scope"),
                 })
+            }
+            match request_for(requests, request_id.clone()) {
+                .Some(req) => {
+                    let rstatus = jstr(req.clone(), "status")
+                    decision = jstr(req.clone(), "decision")
+                    if rstatus == "resolved" {
+                        status = if decision.starts_with("accept") { "completed".clone() } else { "cancelled".clone() }
+                    } else if rstatus == "cancelled" || rstatus == "expired" {
+                        status = "cancelled".clone()
+                    }
+                },
+                .None => (),
             }
         },
         "proposed_plan" => {
             kind = .Plan
             text = jstr(item.clone(), "markdown")
+            meta = jstr(item.clone(), "planId")
         },
         "todo_list" => {
             kind = .TodoList
             text = jstr(item.clone(), "explanation")
+            meta = jstr(item.clone(), "planId")
             let steps = jlist(item.clone(), "steps")
             for i in 0..steps.len() {
                 let s = steps[i].clone()
@@ -482,6 +520,7 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
             title = "Stop".clone()
             text = jstr(item.clone(), "message")
             summary = text.clone()
+            unresponsive_at = jstr(item.clone(), "unresponsiveAt")
         },
         _ => {
             kind = .Other
@@ -511,24 +550,29 @@ fn parse_turn_item(item: std.json.Value, fallback_order: u64) -> Option<Row> {
         attachments: [],
         subs: subs,
         order: 100_000u64 + ordinal,
+        request_id: request_id,
+        run_id: run_id,
+        unresponsive_at: unresponsive_at,
+        decision: decision,
     })
 }
 
 pub fn parse_turn_items(projection: std.json.Value) -> Vec<Row> {
     let out: Vec<Row> = []
+    let requests = jlist(projection.clone(), "runtimeRequests")
     let visible = jlist(projection.clone(), "visibleTurnItems")
     if visible.len() > 0u64 {
         for i in 0..visible.len() {
             let wrapper = visible[i].clone()
             if jobj(wrapper.clone(), "item") is .Some(item) {
-                if parse_turn_item(item, i) is .Some(row) { out.push(row) }
+                if parse_turn_item(item, i, requests.clone()) is .Some(row) { out.push(row) }
             }
         }
         return out
     }
     let items = jlist(projection, "turnItems")
     for i in 0..items.len() {
-        if parse_turn_item(items[i].clone(), i) is .Some(row) { out.push(row) }
+        if parse_turn_item(items[i].clone(), i, requests.clone()) is .Some(row) { out.push(row) }
     }
     out
 }
@@ -599,4 +643,142 @@ pub fn pending_row(id: str, text: str, at: str) -> Row {
 /// First visible index when showing the last `window_size` rows of `total`.
 pub fn visible_start(total: u64, window_size: u64) -> u64 {
     if window_size == 0u64 || total <= window_size { 0u64 } else { total - window_size }
+}
+
+// ── live row patching (append/patch by item id, preserving expansion state) ──────────────────
+
+pub fn row_index_by_id(rows: Vec<Row>, id: str) -> Option<u64> {
+    let mut_idx: Option<u64> = .None
+    for i in 0..rows.len() {
+        if rows[i].id == id { mut_idx = .Some(i) }
+    }
+    mut_idx
+}
+
+pub fn upsert_turn_row(rows: Vec<Row>, item: std.json.Value, fallback_order: u64) -> Vec<Row> {
+    upsert_turn_row_with_requests(rows, item, fallback_order, [])
+}
+
+pub fn upsert_turn_row_with_requests(rows: Vec<Row>, item: std.json.Value, fallback_order: u64, requests: Vec<std.json.Value>) -> Vec<Row> {
+    let parsed = match parse_turn_item(item, fallback_order, requests) {
+        .Some(r) => r,
+        .None => return rows.clone(),
+    }
+    let out: Vec<Row> = []
+    for i in 0..rows.len() { out.push(rows[i].clone()) }
+    match row_index_by_id(out.clone(), parsed.id.clone()) {
+        .Some(idx) => {
+            let prev_open = out[idx].open
+            out[idx] = parsed
+            out[idx].open = prev_open
+        },
+        .None => out.push(parsed),
+    }
+    sort_rows(out)
+}
+
+pub fn upsert_message_row(rows: Vec<Row>, msg: std.json.Value, fallback_order: u64) -> Vec<Row> {
+    let parsed = parse_message_value(msg, fallback_order)
+    let out: Vec<Row> = []
+    for i in 0..rows.len() { out.push(rows[i].clone()) }
+    match row_index_by_id(out.clone(), parsed.id.clone()) {
+        .Some(idx) => {
+            out[idx] = parsed
+        },
+        .None => out.push(parsed),
+    }
+    sort_rows(out)
+}
+
+/// Appends a streamed text chunk to the row with `id` when its streaming text length matches
+/// `offset`; returns `.None` when the delta does not apply (caller resyncs from a snapshot).
+pub fn patch_row_text_delta(rows: Vec<Row>, id: str, offset: u64, chunk: str, done: bool, updated_at: str) -> Option<Vec<Row>> {
+    let idx = match row_index_by_id(rows.clone(), id) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let out: Vec<Row> = []
+    for i in 0..rows.len() { out.push(rows[i].clone()) }
+    if !out[idx].streaming || out[idx].status != "running" { return .None }
+    if out[idx].text.len() != offset { return .None }
+    let prev = out[idx].text.clone()
+    out[idx].text = "${prev}${chunk}"
+    if done {
+        out[idx].streaming = false
+        out[idx].status = "completed".clone()
+        out[idx].completed_at = updated_at.clone()
+    }
+    .Some(out)
+}
+
+// ── run stop presentation (Stop → Stopping → unresponsive → Force stop) ─────────────────────
+
+@derive(Eq, Show, web.Wire)
+pub struct RunStopInfo {
+    pub state: str
+    pub run_id: str
+    pub requested_at: str
+}
+
+pub fn RunStopInfo.none() -> RunStopInfo {
+    RunStopInfo { state: "".clone(), run_id: "".clone(), requested_at: "".clone() }
+}
+
+fn interruptible_status(status: str) -> bool {
+    status == "preparing" || status == "queued" || status == "starting" || status == "running" || status == "waiting"
+}
+
+/// Mirrors the upstream `presentRunStop` derivation: the active (or latest non-queued) run, its
+/// non-cancelled `run_interrupt_request` item, and `unresponsiveAt` for Force stop.
+pub fn compute_run_stop(projection: std.json.Value) -> RunStopInfo {
+    let runs = jlist(projection.clone(), "runs")
+    let mut_active_idx: Option<u64> = .None
+    let mut_active_ord: i64 = -1i64
+    let mut_latest_idx: Option<u64> = .None
+    let mut_latest_ord: i64 = -1i64
+    for i in 0..runs.len() {
+        let r = runs[i].clone()
+        let status = jstr(r.clone(), "status")
+        let ord = jint(r, "ordinal") ?? 0i64
+        if status != "queued" && ord > mut_latest_ord {
+            mut_latest_ord = ord
+            mut_latest_idx = .Some(i)
+        }
+        if interruptible_status(status.clone()) && ord > mut_active_ord {
+            mut_active_ord = ord
+            mut_active_idx = .Some(i)
+        }
+    }
+    let active_is_none = mut_active_idx is .None
+    let mut_chosen: Option<u64> = mut_active_idx
+    if mut_chosen is .None { mut_chosen = mut_latest_idx }
+    let run = match mut_chosen {
+        .Some(i) => runs[i].clone(),
+        .None => return RunStopInfo.none(),
+    }
+    let run_id = jstr(run, "id")
+    if run_id.is_empty() { return RunStopInfo.none() }
+    let items = jlist(projection, "turnItems")
+    let mut_request: Option<std.json.Value> = .None
+    for i in 0..items.len() {
+        let it = items[i].clone()
+        if jstr(it.clone(), "runId") != run_id { continue }
+        let ty = jstr(it.clone(), "type")
+        if jstr(it.clone(), "status") == "cancelled" { continue }
+        if ty == "run_interrupt_result" { return RunStopInfo.none() }
+        if ty == "run_interrupt_request" { mut_request = .Some(it) }
+    }
+    let request = match mut_request {
+        .Some(r) => r,
+        .None => return RunStopInfo.none(),
+    }
+    let unresponsive = jstr(request.clone(), "unresponsiveAt")
+    if active_is_none && unresponsive.is_empty() { return RunStopInfo.none() }
+    let started = jstr(request.clone(), "startedAt")
+    let requested_at = if !started.is_empty() { started } else { jstr(request, "updatedAt") }
+    RunStopInfo {
+        state: if unresponsive.is_empty() { "stopping".clone() } else { "unresponsive".clone() },
+        run_id: run_id,
+        requested_at: requested_at,
+    }
 }

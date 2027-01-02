@@ -133,6 +133,20 @@ pub struct Workspace {
     pub next_local_id: u64
     pub next_cmd_seq: u64
     pub now_ms: i64
+    pub thread_seq: u64
+    pub thread_resyncing: bool
+    pub thread_parent_id: str
+    pub run_stop_state: str
+    pub run_stop_run_id: str
+    pub run_stop_requested_at: str
+    pub approval_req: u64
+    pub approval_pending_id: str
+    pub approval_pending_decision: str
+    pub approval_rollback_status: str
+    pub approval_rollback_decision: str
+    pub force_stop_req: u64
+    pub force_stopping: bool
+    pub plan_copied_id: str
 }
 
 pub const SHELL_KEY: str = "shell"
@@ -192,6 +206,20 @@ pub fn Workspace.new() -> Workspace {
         next_local_id: 1u64,
         next_cmd_seq: 1u64,
         now_ms: 0i64,
+        thread_seq: 0u64,
+        thread_resyncing: false,
+        thread_parent_id: "",
+        run_stop_state: "",
+        run_stop_run_id: "",
+        run_stop_requested_at: "",
+        approval_req: 0u64,
+        approval_pending_id: "",
+        approval_pending_decision: "",
+        approval_rollback_status: "",
+        approval_rollback_decision: "",
+        force_stop_req: 0u64,
+        force_stopping: false,
+        plan_copied_id: "",
     }
 }
 
@@ -625,6 +653,18 @@ pub fn Workspace.ensure_thread<M>(mut w: Workspace, id: str, mut c: web.Cmds<M>)
     w.thread_status = ""
     w.thread_project = ""
     w.thread_branch = ""
+    w.thread_parent_id = ""
+    w.thread_seq = 0u64
+    w.thread_resyncing = false
+    w.run_stop_state = ""
+    w.run_stop_run_id = ""
+    w.run_stop_requested_at = ""
+    w.approval_req = 0u64
+    w.approval_pending_id = ""
+    w.approval_pending_decision = ""
+    w.force_stop_req = 0u64
+    w.force_stopping = false
+    w.plan_copied_id = ""
     update_thread_header_from_rows(mut w)
     let key = thread_sub_key(id.clone())
     let _ = w.runtime.subs.subscribe(key, w.now_u64())
@@ -700,8 +740,20 @@ pub fn Workspace.leave_thread(mut w: Workspace) {
     w.thread_runtime_mode = ""
     w.thread_interaction_mode = ""
     w.thread_active_run_id = ""
+    w.thread_parent_id = ""
+    w.thread_seq = 0u64
+    w.thread_resyncing = false
+    w.run_stop_state = ""
+    w.run_stop_run_id = ""
+    w.run_stop_requested_at = ""
     w.stop_req = 0u64
     w.stopping = false
+    w.approval_req = 0u64
+    w.approval_pending_id = ""
+    w.approval_pending_decision = ""
+    w.force_stop_req = 0u64
+    w.force_stopping = false
+    w.plan_copied_id = ""
 }
 
 pub fn Workspace.handle_thread_reply(mut w: Workspace, rep: RpcReply) -> bool {
@@ -729,6 +781,8 @@ pub fn Workspace.handle_thread_reply(mut w: Workspace, rep: RpcReply) -> bool {
         w.runtime.query.finish_fetch(cache_key, parsed.clone(), true)
         let _ = w.runtime.subs.publish(thread_sub_key(tid.clone()), parsed.clone())
         if w.thread_id == tid {
+            w.thread_seq = seq
+            w.thread_resyncing = false
             if get_obj(parsed, "projection") is .Some(projection) {
                 w.apply_thread_projection(projection)
             }
@@ -753,23 +807,153 @@ priv fn finish_thread_error(mut w: Workspace, tid: str, message: str) -> bool {
 
 /// Applies one `OrchestrationV2ThreadStreamItem` from SSE; returns true when it matched a cache entry.
 pub fn Workspace.apply_thread_item(mut w: Workspace, item: std.json.Value) -> bool {
-    let kind = str_field(item.clone(), "kind")
-    if kind != "snapshot" { return false }
-    let projection = match get_obj(item.clone(), "projection") { .Some(p) => p, .None => return false }
-    let thread = get_obj(projection.clone(), "thread") ?? std.json.Value.Null
-    let tid = str_field(thread, "id")
-    if tid.is_empty() { return false }
-    let seq = u64_field(item.clone(), "snapshotSequence")
-    let cache_key = thread_key(tid.clone())
-    if w.runtime.query.value(cache_key.clone()) is .Some(existing) {
-        if u64_field(existing, "snapshotSequence") > seq { return false }
-    }
-    w.runtime.query.finish_fetch(cache_key, item.clone(), true)
-    let _ = w.runtime.subs.publish(thread_sub_key(tid.clone()), item);
-    if w.thread_id == tid {
-        w.apply_thread_projection(projection)
-    }
+    let _ = w.apply_thread_stream_item(item, "");
     true
+}
+
+/// Applies one live `OrchestrationV2ThreadStreamItem` (snapshot, event, or text-delta). Live
+/// events/deltas are reduced into the cached projection and patched onto the active timeline
+/// incrementally; returns true when the active thread's stream is out of sync and needs a resync.
+pub fn Workspace.apply_thread_stream_item(mut w: Workspace, item: std.json.Value, hint_thread_id: str) -> bool {
+    let kind = str_field(item.clone(), "kind")
+    if kind == "snapshot" {
+        let projection = match get_obj(item.clone(), "projection") { .Some(p) => p, .None => return false }
+        let thread = get_obj(projection.clone(), "thread") ?? std.json.Value.Null
+        let tid = str_field(thread, "id")
+        if tid.is_empty() { return false }
+        let seq = u64_field(item.clone(), "snapshotSequence")
+        let cache_key = thread_key(tid.clone())
+        if w.runtime.query.value(cache_key.clone()) is .Some(existing) {
+            if u64_field(existing, "snapshotSequence") > seq { return false }
+        }
+        w.runtime.query.finish_fetch(cache_key, item.clone(), true)
+        let _ = w.runtime.subs.publish(thread_sub_key(tid.clone()), item);
+        if w.thread_id == tid {
+            w.thread_seq = seq
+            w.thread_resyncing = false
+            w.apply_thread_projection(projection)
+        }
+        return false
+    }
+    if kind != "event" && kind != "text-delta" { return false }
+    let tid = hint_thread_id.clone()
+    if kind == "event" {
+        match get_obj(item.clone(), "event") {
+            .Some(ev) => {
+                let etid = str_field(ev, "threadId")
+                if !etid.is_empty() { tid = etid }
+            },
+            .None => (),
+        }
+    }
+    if tid.is_empty() { return false }
+    let cache_key = thread_key(tid.clone())
+    let entry = match w.runtime.query.value(cache_key.clone()) { .Some(e) => e, .None => return false }
+    let projection = match get_obj(entry.clone(), "projection") { .Some(p) => p, .None => return false }
+    let cur_seq = u64_field(entry, "snapshotSequence")
+    let res = t3web.live.apply_thread_item(projection, cur_seq, item.clone())
+    let status = res.status.clone()
+    if status == "duplicate" { return false }
+    if status == "mismatch" {
+        if w.thread_id == tid {
+            w.thread_resyncing = true
+            return true
+        }
+        w.runtime.query.invalidate(cache_key)
+        return false
+    }
+    let entry_out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    entry_out.set("kind", contracts.json_value.str_value("snapshot"))
+    entry_out.set("snapshotSequence", std.json.Value.from_i64(res.sequence.to_i64()))
+    entry_out.set("projection", res.projection.clone())
+    w.runtime.query.finish_fetch(cache_key, entry_out.to_value(), true)
+    if w.thread_id != tid { return false }
+    w.thread_seq = res.sequence
+    if status != "applied" { return false }
+    let changed = res.changed.clone()
+    if changed == "turn_item" {
+        let fallback_order = 100_000u64 + w.timeline.len()
+        let requests = list_field(res.projection.clone(), "runtimeRequests")
+        w.timeline = t3web.timeline.upsert_turn_row_with_requests(w.timeline.clone(), res.item.clone(), fallback_order, requests)
+        update_run_stop(mut w, res.projection.clone())
+    } else if changed == "message" {
+        let fallback_order = w.messages.len()
+        w.timeline = t3web.timeline.upsert_message_row(w.timeline.clone(), res.item.clone(), fallback_order)
+        sync_message_row(mut w, res.item.clone())
+    } else if changed == "run" {
+        update_run_stop(mut w, res.projection.clone())
+    } else if changed == "runtime_request" {
+        // The matching approval item event carries the row's status and decision.
+    } else if changed == "text_delta_turn_item" {
+        match t3web.timeline.patch_row_text_delta(w.timeline.clone(), res.id.clone(), res.offset, res.chunk.clone(), res.done, res.updated_at.clone()) {
+            .Some(rows) => { w.timeline = rows },
+            .None => {
+                w.thread_resyncing = true
+                return true
+            },
+        }
+    } else if changed == "text_delta_message" {
+        match t3web.timeline.patch_row_text_delta(w.timeline.clone(), res.id.clone(), res.offset, res.chunk.clone(), res.done, res.updated_at.clone()) {
+            .Some(rows) => { w.timeline = rows },
+            .None => {
+                w.thread_resyncing = true
+                return true
+            },
+        }
+        patch_message_row(mut w, res.id.clone(), res.chunk.clone(), res.done)
+    } else if changed == "text_delta_plan" {
+        match t3web.timeline.patch_row_text_delta(w.timeline.clone(), res.id.clone(), res.offset, res.chunk.clone(), false, res.updated_at.clone()) {
+            .Some(rows) => { w.timeline = rows },
+            .None => {
+                w.thread_resyncing = true
+                return true
+            },
+        }
+    } else if changed == "thread" {
+        w.apply_thread_projection(res.projection.clone())
+    }
+    false
+}
+
+priv fn update_run_stop(mut w: Workspace, projection: std.json.Value) {
+    let stop = t3web.timeline.compute_run_stop(projection)
+    w.run_stop_state = stop.state
+    w.run_stop_run_id = stop.run_id
+    w.run_stop_requested_at = stop.requested_at
+}
+
+priv fn sync_message_row(mut w: Workspace, msg: std.json.Value) {
+    let id = str_field(msg.clone(), "id")
+    let text = str_field(msg.clone(), "text")
+    let streaming = contracts.json_value.get_bool(msg.clone(), "streaming") ?? false
+    let found = false
+    for i in 0..w.messages.len() {
+        if w.messages[i].id == id {
+            w.messages[i].text = text.clone()
+            w.messages[i].streaming = streaming
+            found = true
+        }
+    }
+    if !found {
+        w.messages.push(MessageRow {
+            id: id,
+            role: str_field(msg.clone(), "role"),
+            text: text,
+            created_at: str_field(msg.clone(), "createdAt"),
+            pending: false,
+            streaming: streaming,
+            attachments: t3web.timeline.parse_attachments(msg),
+        })
+    }
+}
+
+priv fn patch_message_row(mut w: Workspace, id: str, chunk: str, done: bool) {
+    for i in 0..w.messages.len() {
+        if w.messages[i].id == id {
+            if !chunk.is_empty() { w.messages[i].text.push(chunk.clone()) }
+            if done { w.messages[i].streaming = false }
+        }
+    }
 }
 
 pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.Value) {
@@ -788,8 +972,14 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
     let projection_model = model_field(thread.clone())
     let runtime_mode = str_field(thread.clone(), "runtimeMode")
     let interaction_mode = str_field(thread.clone(), "interactionMode")
-    let project_id = str_field(thread, "projectId")
+    let project_id = str_field(thread.clone(), "projectId")
     let project = project_title_for(w.projects.clone(), project_id)
+    let parent_id = match get_obj(thread.clone(), "lineage") {
+        .Some(lin) => str_field(lin, "parentThreadId"),
+        .None => "".clone(),
+    }
+    let active_run = str_field(thread.clone(), "activeRunId")
+    let stop_info = t3web.timeline.compute_run_stop(projection.clone())
     let server_rows: Vec<MessageRow> = []
     let messages = list_field(projection.clone(), "messages")
     for i in 0..messages.len() {
@@ -826,6 +1016,11 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
         if !projection_model.is_empty() { w.thread_model = projection_model.clone() }
         if !runtime_mode.is_empty() { w.thread_runtime_mode = runtime_mode.clone() }
         if !interaction_mode.is_empty() { w.thread_interaction_mode = interaction_mode.clone() }
+        w.thread_parent_id = parent_id.clone()
+        w.thread_active_run_id = active_run.clone()
+        w.run_stop_state = stop_info.state.clone()
+        w.run_stop_run_id = stop_info.run_id.clone()
+        w.run_stop_requested_at = stop_info.requested_at.clone()
         let rows = server_rows.clone()
         let timeline_rows = t3web.timeline.parse_projection(projection.clone())
         for i in 0..kept_pending.len() {
@@ -864,6 +1059,7 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
             if !projection_model.is_empty() { w.rows[i].model = projection_model.clone() }
             if !runtime_mode.is_empty() { w.rows[i].runtime_mode = runtime_mode.clone() }
             if !interaction_mode.is_empty() { w.rows[i].interaction_mode = interaction_mode.clone() }
+            w.rows[i].active_run_id = active_run.clone()
         }
     }
 }
@@ -1009,6 +1205,91 @@ pub fn Workspace.handle_stop_reply<M>(mut w: Workspace, rep: RpcReply, mut c: we
         w.refresh_thread(mut c)
     }
     true
+}
+
+pub fn Workspace.respond_approval<M>(mut w: Workspace, request_id: str, decision: str, mut c: web.Cmds<M>) -> bool {
+    let tid = w.thread_id.clone()
+    if tid.is_empty() || request_id.is_empty() || decision.is_empty() { return false }
+    if w.approval_req != 0u64 { return false }
+    let command_id = "cmd-approval-${w.next_cmd_seq}"
+    w.next_cmd_seq += 1u64
+    let payload = t3web.api.runtime_request_respond_command(command_id, tid, request_id.clone(), decision.clone())
+    let req = web.Request.post(t3web.api.dispatch_command_path(), .Json(std.json.encode(payload)))
+    let req_id = c.fetch(req)
+    w.approval_req = web.RequestId.raw(req_id)
+    w.approval_pending_id = request_id.clone()
+    w.approval_pending_decision = decision.clone()
+    w.action_error = ""
+    w.approval_rollback_status = "waiting".clone()
+    w.approval_rollback_decision = "".clone()
+    let next_status = if decision.starts_with("accept") { "completed".clone() } else { "cancelled".clone() }
+    for i in 0..w.timeline.len() {
+        if w.timeline[i].kind is .Approval && w.timeline[i].request_id == request_id {
+            w.approval_rollback_status = w.timeline[i].status.clone()
+            w.approval_rollback_decision = w.timeline[i].decision.clone()
+            w.timeline[i].status = next_status.clone()
+            w.timeline[i].decision = decision.clone()
+        }
+    }
+    true
+}
+
+pub fn Workspace.handle_approval_reply(mut w: Workspace, rep: RpcReply) -> bool {
+    if rep.id != w.approval_req || w.approval_req == 0u64 { return false }
+    w.approval_req = 0u64
+    let rid = w.approval_pending_id.clone()
+    if rep.ok {
+        w.action_error = ""
+        w.approval_pending_id = ""
+        w.approval_pending_decision = ""
+    } else {
+        w.action_error = rpc_error(rep)
+        for i in 0..w.timeline.len() {
+            if w.timeline[i].kind is .Approval && w.timeline[i].request_id == rid {
+                w.timeline[i].status = w.approval_rollback_status.clone()
+                w.timeline[i].decision = w.approval_rollback_decision.clone()
+            }
+        }
+        w.approval_pending_id = ""
+        w.approval_pending_decision = ""
+    }
+    true
+}
+
+pub fn Workspace.force_stop_thread<M>(mut w: Workspace, mut c: web.Cmds<M>) -> bool {
+    let tid = w.thread_id.clone()
+    if tid.is_empty() || w.force_stopping { return false }
+    let run_id = w.run_stop_run_id.clone()
+    let payload = t3web.api.force_stop_payload(tid, run_id)
+    let req = web.Request.post(t3web.api.force_stop_path(), .Json(std.json.encode(payload)))
+    let req_id = c.fetch(req)
+    w.force_stop_req = web.RequestId.raw(req_id)
+    w.force_stopping = true
+    w.action_error = ""
+    true
+}
+
+pub fn Workspace.handle_force_stop_reply<M>(mut w: Workspace, rep: RpcReply, mut c: web.Cmds<M>) -> bool {
+    if rep.id != w.force_stop_req || w.force_stop_req == 0u64 { return false }
+    w.force_stop_req = 0u64
+    w.force_stopping = false
+    if rep.ok {
+        w.action_error = ""
+    } else {
+        w.action_error = rpc_error(rep)
+        w.refresh_thread(mut c)
+    }
+    true
+}
+
+pub fn Workspace.request_thread_resync<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    if w.thread_id.is_empty() || w.thread_req != 0u64 { return }
+    w.thread_resyncing = true
+    w.refresh_thread(mut c)
+}
+
+pub fn Workspace.mark_plan_copied(mut w: Workspace, plan_id: str) {
+    w.plan_copied_id = plan_id.clone()
 }
 
 priv fn Workspace.enqueue_setting<M>(mut w: Workspace, kind: str, field: str, value: std.json.Value, payload: std.json.Value, mut c: web.Cmds<M>) -> bool {
@@ -1195,6 +1476,16 @@ priv fn Workspace.start_next_command<M>(mut w: Workspace, mut c: web.Cmds<M>) {
 }
 
 pub fn Workspace.handle_command_reply<M>(mut w: Workspace, rep: RpcReply, mut c: web.Cmds<M>) -> CommandReplyOutcome {
+    if rep.id == w.approval_req && w.approval_req != 0u64 {
+        let was_ok = rep.ok
+        let _ = w.handle_approval_reply(rep)
+        return CommandReplyOutcome { handled: true, ok: was_ok, kind: "approval", thread_id: w.thread_id.clone(), error: "" }
+    }
+    if rep.id == w.force_stop_req && w.force_stop_req != 0u64 {
+        let was_ok = rep.ok
+        let _ = w.handle_force_stop_reply(rep, mut c)
+        return CommandReplyOutcome { handled: true, ok: was_ok, kind: "force_stop", thread_id: w.thread_id.clone(), error: "" }
+    }
     if rep.id == w.stop_req && w.stop_req != 0u64 {
         let _ = w.handle_stop_reply(rep, mut c)
         return CommandReplyOutcome { handled: true, ok: true, kind: "stop", thread_id: w.thread_id.clone(), error: "" }

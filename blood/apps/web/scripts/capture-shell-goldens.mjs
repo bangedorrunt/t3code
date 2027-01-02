@@ -215,6 +215,73 @@ const GOLDENS = [
       await page.evaluate(() => window.scrollBy(0, -80));
     },
   },
+  {
+    id: "web/approval-pending",
+    route: "/threads/local/thread-showcase",
+    state: "hydrated · live-subscription connected · pending approval row with approve, session allow, and decline buttons",
+    screenshot: "approval-pending.png",
+    a11y: "approval-pending.a11y.json",
+    wait: showcaseWait,
+    prepare: async (page) => {
+      await page.waitForSelector(".activity--approval .approval-actions", { timeout: 5000 });
+      await page.locator(".activity--approval").scrollIntoViewIfNeeded();
+      await page.evaluate(() => window.scrollBy(0, -120));
+    },
+  },
+  {
+    id: "web/streaming-deltas",
+    route: "/threads/local/thread-appearance",
+    state: "hydrated · live-subscription connected · live turn-item deltas streaming reasoning and command rows into the timeline",
+    screenshot: "streaming-deltas.png",
+    a11y: "streaming-deltas.a11y.json",
+    wait: async (page) => {
+      await page.waitForFunction(
+        () => document.querySelector(".thread-title")?.textContent === "Theme and locale settings" &&
+          document.querySelectorAll(".msg").length === 2 &&
+          !!document.querySelector(".composer-tools"),
+        null,
+        { timeout: 10000 },
+      );
+    },
+    prepare: async (page) => {
+      await page.locator('textarea[name="message"]').fill("stream the live deltas");
+      await page.locator('button[aria-label="Send message"]').click();
+      await page.waitForFunction(
+        () => {
+          const r = document.querySelector(".activity--reasoning .activity-text")?.textContent || "";
+          const c = document.querySelector(".activity--command .activity-code")?.textContent || "";
+          return r.includes("Inspecting the request") && r.includes("Drafting the changes.") && c.includes("running 8 tests");
+        },
+        null,
+        { timeout: 10000 },
+      );
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
+  {
+    id: "web/stop-state",
+    route: "/threads/local/thread-routes",
+    state: "hydrated · live-subscription connected · unresponsive run banner with Force stop after Stop on a waiting approval run",
+    screenshot: "stop-state.png",
+    a11y: "stop-state.a11y.json",
+    wait: async (page) => {
+      await page.waitForFunction(
+        () => document.querySelector(".thread-title")?.textContent === "Porting the 49-route table" &&
+          document.querySelectorAll(".msg").length === 2 &&
+          !!document.querySelector(".composer-tools"),
+        null,
+        { timeout: 10000 },
+      );
+    },
+    prepare: async (page) => {
+      await page.locator('textarea[name="message"]').fill("please get stuck");
+      await page.locator('button[aria-label="Send message"]').click();
+      await page.waitForFunction(() => !!document.querySelector('.activity--approval .approval-actions button[data-decision="accept"]'), null, { timeout: 10000 });
+      await page.locator('button[aria-label="Stop"]').click();
+      await page.waitForFunction(() => document.querySelector('.run-stop[data-run-stop="unresponsive"]') !== null, null, { timeout: 10000 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    },
+  },
 ];
 
 async function composerWait(page) {
