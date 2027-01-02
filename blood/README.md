@@ -27,8 +27,14 @@ blood/
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
     p2p/                       Remote R1 transport adapter: T3 Connect identity, relay signaling, p2p_conn endpoint runtime, stream bridge, pairing, client supervisor
       package.blood            Package { name: "p2p", deps: crypto, http, tls + pinned blood-p2p @86eaf735 pure packages }
-      src/                     identity, close, session, streams, relay, endpoint, pairing, bridge, supervisor, interop_peer + *_tests.blood
+      src/                     identity, close, session, streams, relay, endpoint, pairing, bridge, supervisor + *_tests.blood
       interop/                 ts_sdk_peer.ts + README (Bun FFI SDK <-> Blood endpoint live relay ping/pong)
+    p2p-interop/               Runnable TS SDK interop peer entry (`blood run p2p_interop.peer.main`)
+      package.blood            Package { name: "p2p_interop", entry: "p2p_interop.peer.main", deps: p2p, crypto, http, tls }
+      src/                     peer.blood (moved from p2p/src/interop_peer.blood so p2p stays a pure library)
+    connect/                   Remote R2 slice 1: self-hosted T3 Connect replacement core (directory, host runtime, devices, pairing, CLI)
+      package.blood            Package { name: "connect", entry: "connect.cli.main", deps: p2p, crypto, http, tls, p2p_core, p2p_conn, t3.server.persistence, bsqlite }
+      src/                     config, state, directory, registry, devices, pairing_protocol, client, host, sql_auth, cli + unit_tests, sql_cli_tests, loopback_tests
     provider-core/             @t3tools/provider-core (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
       src/                     slice 1 provider framework/pure surface + slice 2 Effect-service state machines, handoff/subagent/text-generation/usage logic, MCP sessions, snapshot/auth/maintenance + *_tests.blood
@@ -623,7 +629,10 @@ agent-feedback telemetry.
 | `src/pairing.blood` | `p2p_pair` 128-bit token pairing host/joiner state machines, token issue/claim/respond/accept, `PairStream` message framing |
 | `src/bridge.blood` | Authenticated stream codec (auth as first stream message), typed text/binary/close frames, HTTP/1.1 over stream (`HttpStream`, request/response builders, frame splitter) |
 | `src/supervisor.blood` | Client peer supervisor: connect/connected/path change/close/dial-failure transitions, backoff ladder, direct-upgrade state, relay failover, retry/stop |
-| `src/interop_peer.blood` | Runnable live-relay peer (`blood run p2p.interop_peer.main`) used by the TS SDK interop script |
+
+The runnable interop peer moved to `packages/p2p-interop` (`blood run p2p_interop.peer.main`)
+because a package consumed as a dependency cannot carry a `provide`-based `main`; `p2p` stays a
+pure library.
 
 ### Tests and live relay
 
@@ -647,8 +656,9 @@ Loopback throughput recorded on 0.0.30 (Mikasa, loopback, DTLS/SCTP inside):
 
 ### Interop and R1 scope
 
-- `interop/ts_sdk_peer.ts` spawns the Blood endpoint peer and dials it with the pinned
-  `@anomaly/p2p` Bun FFI SDK over the live relay (`t3code/ws/1`, stream `ping` → `pong`).
+- `interop/ts_sdk_peer.ts` spawns the Blood endpoint peer (`blood run p2p_interop.peer.main` from
+  `packages/p2p-interop`) and dials it with the pinned `@anomaly/p2p` Bun FFI SDK over the live
+  relay (`t3code/ws/1`, stream `ping` → `pong`).
   Verified on 0.0.30 (`mode=relay reply=pong`). Upstream SDK suite: 42 pass / 4 skip / 1 fail
   (`test/sdk.test.ts:554`, a TS SDK close-reason reporting mismatch for malformed `authed`);
   see `interop/README.md`.
@@ -656,6 +666,119 @@ Loopback throughput recorded on 0.0.30 (Mikasa, loopback, DTLS/SCTP inside):
   sessions, and the client supervisor. Deferred to R2+: self-hosted relay deployment, cloud/tunnel
   replacement, peer/guest services, routes/identity UI integration, and TS server wiring.
 
+
+## Self-hosted T3 Connect replacement (`packages/connect`, Remote R2 slice 1)
+
+Additive replacement core for t3code's hosted T3 Connect control plane: a self-hosted `p2p-relay`
+(pinned blood-p2p rev `86eaf73502f3d351ded9b5ffea060f25c247b1b5`) plus a stateless directory HTTP
+service, host runtime, keys-only device authority, pairing protocol, scoped WS stream auth, and the
+`t3 connect` / `t3 pair` CLI skeleton. Cloudflare Worker, Clerk, T3 Chat billing, Axiom telemetry
+and install identity are not ported — no telemetry is emitted.
+
+| Source | Symbols / behavior |
+| --- | --- |
+| `src/config.blood` | `RelayConfig` from CLI flags / `T3_CONNECT_*` env (`from_env`, `from_env_lenient`), URL validation/normalization, endpoint config, `default_home_dir` |
+| `src/state.blood` | JSON file persistence under `T3_CONNECT_HOME` (`identity.seed`, `authority.json`, `state.json`, `session.json`) for authority/links/devices/sessions, host registration state, device session, repair state |
+| `src/directory.blood` | Stateless in-memory directory service and HTTP client: `GET /health`, `POST /v1/environments/register`, `POST /v1/environments/heartbeat`, `POST /v1/environments/unlink`, `GET /v1/environments`, `GET /v1/environments/{id}`; TTL expiry, seq bump, `DirectoryExchange.Live` layer |
+| `src/registry.blood` | Host registration state machine (`waiting_relay` → `registering` → `registered` → `outage` / `unlinking` → `unlinked`), heartbeat cadence, TTL expiry, backoff, register/heartbeat payloads, `HostStatus` snapshot |
+| `src/devices.blood` | Keys-only `ConnectAuthority`: pairing links (one-time token, approval-aware connect credential, trusted-device link), claim/pending/approve-by-code, device trust, scoped sessions, stream authentication, revoke/revoke-other/logout, unlink semantics, outage renewal decision (23 h cap), verification codes |
+| `src/pairing_protocol.blood` | `t3code://pair` QR payload encode/parse, pair claim/result framing, enrolled/pending/error results, verification code formatting |
+| `src/client.blood` | Device-side `PairProbe` (`join_pair`) and `DeviceProbe` (WS stream auth + text roundtrip) over the pinned endpoint runtime |
+| `src/host.blood` | `HostRuntime` reactor: relay auth → directory register/heartbeat, outage/reconnect, pair-link claim handling (single-use conn, aborted after result), stream open/auth/text/binary, device revoke closing active conns with `CloseReason.Revoked`, unlink |
+| `src/sql_auth.blood` | Persistence-backed auth wiring over `t3.server.persistence` (`AuthPairingLinks`, `AuthConnectDevices`, `AuthSessions`): approve-by-code, link/device/session sync, issue connect credential, credential verification |
+| `src/cli.blood` | `connect.cli.main` / `run_cli`: `t3 connect status|serve|unlink|logout`, `t3 pair create|list|status|approve|revoke|join|disconnect`, `--json`, `--version`, `--help`, flag/env resolution |
+| `src/loopback_tests.blood` | 3 real-relay loopback tests (see below) |
+
+### Relay and directory recipe
+
+The directory is served in-process by `connect.directory.DirectoryExchange.Live`; the relay is the
+pinned `p2p-relay` binary from `anomalyco/blood-p2p` (build from the pinned rev; the loopback tests
+look for `P2P_RELAY_BIN`, then `/tmp/t3code-p2p-relay-bin`, then
+`$HOME/.capy/work/blood-p2p-study/blood-p2p/.build/p2p-relay`).
+
+`p2p-relay` environment contract used by the loopback tests:
+
+```sh
+INFERNO_PUBLIC_IP=127.0.0.1 \
+TURN_AUTH_SECRET=<64 hex> TURN_NONCE_SECRET=<64 hex> \
+HTTP_LISTEN_ADDR=127.0.0.1:28080 \
+TURN_BIND_IP=127.0.0.1 TURN_PORT=28081 TURN_PORT_MIN=28082 TURN_PORT_MAX=28089 \
+MAX_CONNS=256 RELAY_MAX_DATA_TX_BYTES=1048576 \
+RELAY_RATE_PER_SEC=100000 RELAY_RATE_BURST=100000 RELAY_STATS_INTERVAL_SECS=0 \
+p2p-relay
+```
+
+`GET http://127.0.0.1:28080/health` returns `ok`; the relay WebSocket path is `/ws`
+(`ws://127.0.0.1:28080/ws`).
+
+Host/CLI configuration (CLI flags override env):
+
+| Env / flag | Default | Meaning |
+| --- | --- | --- |
+| `T3_CONNECT_RELAY_URLS` / `T3_CONNECT_RELAY_URL` / `P2P_RELAY_URL` / `--relay` | none | Comma-separated relay WS URLs (wss/https in production; ws/http allowed for loopback) |
+| `T3_CONNECT_DIRECTORY_URL` / `--directory` | `https://connect.t3code.dev` (normalized; loopback http allowed by tests) | Directory base URL |
+| `T3_CONNECT_ENVIRONMENT_ID` / `--env-id` | derived from peer key (`env_<hash>`) | Environment registration id |
+| `T3_CONNECT_LABEL` / `--label` | `t3code` | Environment label |
+| `T3_CONNECT_HOME` / `--home` | `$HOME/.t3code/connect` | CLI state dir (`identity.seed`, `authority.json`, `state.json`, `session.json`) |
+| `T3_CONNECT_HEARTBEAT_MS` | 15000 | Heartbeat interval |
+| `T3_CONNECT_REGISTRATION_TTL_MS` | 45000 | Directory registration TTL |
+| `T3_CONNECT_RELAY_KEEPALIVE_MS` | 15000 | Relay keepalive |
+| `T3_CONNECT_BACKOFF_MIN_MS` / `_MAX_MS` | 250 / 16000 | Relay reconnect backoff |
+| `T3_CONNECT_PAIR_TTL_SECS` | 300 | Pairing link TTL |
+| `T3_CONNECT_CONNECT_TTL_SECS` | 600 | Approval-aware connect credential TTL |
+| `T3_CONNECT_REQUIRE_APPROVAL` | off | Default approval requirement |
+
+### Tests and loopback measurements
+
+`blood test packages/connect` runs 17 tests: 10 pure unit tests (`unit_tests.blood`), 2 SQL/CLI
+tests (`sql_cli_tests.blood`), and 3 real-relay loopback tests (`loopback_tests.blood`, skipped
+when no relay binary is available). The loopback suite starts the real `p2p-relay` and an
+in-process directory server and covers:
+
+1. registration, heartbeat refresh, relay outage → TTL expiry, relay restart → reconnect and
+   re-registration, trusted device session surviving the outage;
+2. two-peer pairing (QR payload roundtrip, claim → enrolled), WS stream auth and text roundtrip
+   over the relay, 32 KiB text throughput both ways, approval flow (pending → approve by code →
+   enroll), revoke while connected (peer sees `CloseReason.Revoked`, session rejected on re-dial),
+   revoked pairing link rejection (`unavailable`), and unlink;
+3. CLI end-to-end: `t3 pair create` → `t3 connect serve` registers with the directory →
+   `t3 pair join` enrolls and saves the device session → `connect status` / `pair disconnect` →
+   serve shutdown → `connect unlink` → `connect logout` clears devices.
+
+Loopback measurements recorded on 0.0.30 (Mikasa, real `p2p-relay`, loopback):
+
+| Flow | Bytes | Time | Throughput |
+| --- | --- | --- | --- |
+| register | 0 | 3.7 ms | — |
+| heartbeat | 0 | 280 ms | — |
+| outage detect | 0 | 5.7 ms | — |
+| outage → directory TTL expiry | 0 | 1.50 s | — |
+| outage → reconnect + re-register | 0 | 152 ms | — |
+| pair claim | 0 | 41.9 ms | — |
+| WS stream auth | 0 | 32.5 ms | — |
+| WS text device → host | 32,768 | 10.5 ms | ~3.1 MB/s |
+| WS text host → device | 32,768 | 10.6 ms | ~3.1 MB/s |
+| approval pending / enroll | 0 | 41.7 / 41.6 ms | — |
+
+Measurements are appended to `/tmp/t3code-connect-bench.txt` on each run.
+
+### R2 slice 1 decisions and gaps
+
+- Keys-only identity: the p2p Ed25519 peer key (64 hex) is the proof key; there is no account,
+  billing, or hosted control plane. Relay and directory are self-hosted.
+- The directory is stateless in-memory for slice 1 (restart loses registrations; hosts
+  re-register via heartbeat/backoff).
+- CLI state is JSON files under `T3_CONNECT_HOME`; cross-process live sharing with the SQL auth
+  stores (`connect.sql_auth`) and the desktop/web clients is slice 2 work.
+- `pair create` defaults to a single-use token with no approval; `--require-approval` / `--for HEX`
+  issues an approval-aware 10-minute pending connect credential that is reused on retry; trusted
+  devices get a 2-minute non-approval link; approved pending links cannot be revoked.
+- The host closes the pair-link connection right after sending the claim result; stale peer
+  connections left open by a vanished client are cleared by the pinned endpoint's idle timeout
+  (or by revoke/unlink), so a reconnecting peer with a different protocol should retry `busy`
+  closes with backoff.
+- Outage renewal (known trusted device during relay loss / TTL expiry) is allowed up to 23 hours
+  (`OUTAGE_RENEWAL_CAP_MS = 82_800_000`).
 
 ## Orchestration-v2 persistence integration slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
 
@@ -784,8 +907,8 @@ blood check
 blood test
 ```
 
-`blood test` runs **880** tests across the workspace (35 in `packages/contracts`, 19 in
-`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 8 in `packages/i18n`,
+`blood test` runs **897** tests across the workspace (35 in `packages/contracts`, 19 in
+`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 17 in `packages/connect`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
 `apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
 (mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 218 in

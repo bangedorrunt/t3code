@@ -1,0 +1,1258 @@
+/// Loopback integration tests for the self-hosted T3 Connect replacement: spawns the real
+/// `p2p-relay` binary (from `P2P_RELAY_BIN`, `/tmp/t3code-p2p-relay-bin`, or the blood-p2p
+/// study build) plus an in-process directory HTTP server, and drives the host runtime,
+/// pairing probes, stream probes, and CLI over real loopback sockets. Tests are skipped when
+/// no relay binary is available. Sizes/throughput and outage timings are appended to
+/// `/tmp/t3code-connect-bench.txt`.
+namespace connect.loopback
+
+fn bench_append(label: str, bytes: u64, elapsed_ns: u64) needs { std.sys.Fs } {
+    let path = "/tmp/t3code-connect-bench.txt"
+    let b = std.text.Builder.with_capacity(160u64)
+    b.push_str("connect ")
+    b.push_str(label)
+    b.push_byte(32u8)
+    b.push_u64(bytes)
+    b.push_str(" bytes in ")
+    b.push_u64(elapsed_ns)
+    b.push_str(" ns\n")
+    let line = b.to_str()
+    let existing = std.sys.Fs.read_text(path.clone()) catch { _ => "" }
+    let _ = try { std.sys.write_text(path, "${existing}${line}".clone())?; true } catch { _ => false }
+}
+
+fn decode_pair_create(text: str) -> Result<connect.cli.PairCreateView, std.json.Bad> {
+    try { .Ok(std.json.decode<connect.cli.PairCreateView>(text.clone())?) } catch { e => .Err(e) }
+}
+
+fn decode_pair_join_enrolled(text: str) -> Result<connect.cli.PairJoinEnrolledView, std.json.Bad> {
+    try { .Ok(std.json.decode<connect.cli.PairJoinEnrolledView>(text.clone())?) } catch { e => .Err(e) }
+}
+
+fn decode_connect_status(text: str) -> Result<connect.cli.ConnectStatusView, std.json.Bad> {
+    try { .Ok(std.json.decode<connect.cli.ConnectStatusView>(text.clone())?) } catch { e => .Err(e) }
+}
+
+fn decode_pair_list(text: str) -> Result<connect.cli.PairListView, std.json.Bad> {
+    try { .Ok(std.json.decode<connect.cli.PairListView>(text.clone())?) } catch { e => .Err(e) }
+}
+
+fn decode_host_status(text: str) -> Result<connect.registry.HostStatus, std.json.Bad> {
+    try { .Ok(std.json.decode<connect.registry.HostStatus>(text.clone())?) } catch { e => .Err(e) }
+}
+
+fn fixed_env(home: str) -> std.sys.EnvMap {
+    let res: Result<std.sys.EnvMap, std.Malformed> = try {
+        .Ok(std.sys.EnvMap.from([
+            ("HOME".clone(), home.clone()),
+            ("T3_CONNECT_HOME".clone(), "${home}/.t3code/connect".clone()),
+        ])?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(m) => m,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+}
+
+fn lower_ascii(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lo)
+    }
+    out
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) catch { _ => false }
+}
+
+fn relay_binary() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("P2P_RELAY_BIN") {
+        .Some(v) => if v.len() > 0u64 && file_exists(v.clone()) { return .Some(v) },
+        .None => (),
+    }
+    if file_exists("/tmp/t3code-p2p-relay-bin".clone()) {
+        return .Some("/tmp/t3code-p2p-relay-bin".clone())
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            let p = "${home}/.capy/work/blood-p2p-study/blood-p2p/.build/p2p-relay".clone()
+            if file_exists(p.clone()) { return .Some(p) }
+        },
+        .None => (),
+    }
+    .None
+}
+
+struct RelayHandle {
+    child: Option<std.sys.IoChild>,
+    http_port: u16,
+    turn_port: u16,
+    ws_url: str,
+}
+
+fn now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+fn relay_health(port: u16) -> bool needs { http.Client } {
+    let url = "http://127.0.0.1:${port}/health".clone()
+    let req = http.ClientRequest.get(url.clone())
+    let res: Result<http.ClientResponse, http.ClientError> = try { .Ok(http.Client.execute(req)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(r) => r.status == 200u16,
+        .Err(_) => false,
+    }
+}
+
+fn wait_relay_ready(port: u16, timeout_ms: u64) -> bool needs { http.Client, std.sys.Clock } {
+    let deadline = p2p_core.mc_sat_add(now_ns(), timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        if relay_health(port) { return true }
+        if now_ns() >= deadline { return false }
+        sleep_ms(50i64)
+    }
+}
+
+fn spawn_relay(bin: str, http_port: u16, turn_port: u16) -> Result<RelayHandle, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin.clone())
+    std.sys.in_dir(mut cmd, "/tmp".clone())
+    let secret_a = std.text.repeat("ab", 32u64)
+    let secret_b = std.text.repeat("cd", 32u64)
+    cmd.env = .Some([
+        "INFERNO_PUBLIC_IP=127.0.0.1".clone(),
+        "TURN_AUTH_SECRET=${secret_a}".clone(),
+        "TURN_NONCE_SECRET=${secret_b}".clone(),
+        "HTTP_LISTEN_ADDR=127.0.0.1:${http_port}".clone(),
+        "TURN_BIND_IP=127.0.0.1".clone(),
+        "TURN_PORT=${turn_port}".clone(),
+        "TURN_PORT_MIN=${turn_port + 1u16}".clone(),
+        "TURN_PORT_MAX=${turn_port + 8u16}".clone(),
+        "MAX_CONNS=256".clone(),
+        "RELAY_MAX_DATA_TX_BYTES=1048576".clone(),
+        "RELAY_RATE_PER_SEC=100000".clone(),
+        "RELAY_RATE_BURST=100000".clone(),
+        "RELAY_STATS_INTERVAL_SECS=0".clone(),
+    ])
+    let res: Result<std.sys.IoChild, std.sys.IoError> = try { .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch { e => .Err(e) }
+    match res {
+        .Ok(child) => .Ok(RelayHandle {
+            child: .Some(child),
+            http_port,
+            turn_port,
+            ws_url: "ws://127.0.0.1:${http_port}/ws".clone(),
+        }),
+        .Err(_) => .Err("relay spawn failed".clone()),
+    }
+}
+
+fn stop_relay(move relay: RelayHandle) needs { std.sys.Process } {
+    let child = relay.child
+    match child {
+        .Some(c) => c.abort(),
+        .None => (),
+    }
+}
+
+fn start_relay(bin: str, base_port: u16) -> Result<RelayHandle, str> needs { std.sys.Process, http.Client, std.sys.Clock } {
+    let attempt = 0u16
+    while attempt < 12u16 {
+        let http_port = base_port + attempt * 12u16
+        let turn_port = http_port + 1u16
+        match spawn_relay(bin.clone(), http_port, turn_port) {
+            .Ok(h) => {
+                let handle = h
+                if wait_relay_ready(http_port, 4_000u64) { return .Ok(handle) }
+                stop_relay(move handle)
+            },
+            .Err(_) => (),
+        }
+        attempt += 1u16
+    }
+    .Err("could not start p2p-relay".clone())
+}
+
+fn restart_relay(bin: str, http_port: u16, turn_port: u16) -> Result<RelayHandle, str> needs { std.sys.Process, http.Client, std.sys.Clock } {
+    let attempt = 0u64
+    while attempt < 40u64 {
+        match spawn_relay(bin.clone(), http_port, turn_port) {
+            .Ok(h) => {
+                let handle = h
+                if wait_relay_ready(http_port, 2_000u64) { return .Ok(handle) }
+                stop_relay(move handle)
+            },
+            .Err(_) => (),
+        }
+        sleep_ms(100i64)
+        attempt += 1u64
+    }
+    .Err("relay restart failed".clone())
+}
+
+fn base_port() -> u16 needs { std.sys.Process, std.sys.Clock } {
+    let pid_part = std.sys.Process.pid().to_u64() % 200u64
+    let time_part = (now_ns() / 1_000_000u64) % 200u64
+    (30000u64 + ((pid_part + time_part) % 400u64) * 24u64).to_u16()
+}
+
+fn loop_config(relay_url: str, directory_url: str, env_id: str, label: str) -> connect.config.RelayConfig {
+    connect.config.RelayConfig {
+        relay_urls: [relay_url.clone()],
+        directory_url: directory_url.clone(),
+        environment_id: env_id.clone(),
+        label: label.clone(),
+        home_dir: "/tmp/t3-connect-loop".clone(),
+        heartbeat_ms: 300u64,
+        registration_ttl_ms: 1_500u64,
+        relay_keepalive_ms: 1_000u64,
+        backoff_min_ms: 100u64,
+        backoff_max_ms: 400u64,
+        pair_ttl_secs: 300u64,
+        connect_ttl_secs: 600u64,
+        require_approval: false,
+    }
+}
+
+fn peer_hex_of(seed: [u8; 32]) -> str needs { crypto.Crypto } {
+    p2p.identity.Identity.peer_hex(p2p.identity.identity_from_seed(seed))
+}
+
+fn wait_host_registered(mut host: connect.host.HostRuntime, timeout_ms: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client
+} {
+    let registered = false
+    let deadline = p2p_core.mc_sat_add(now_ns(), timeout_ms.saturating_mul(1_000_000u64))
+    while !registered && now_ns() < deadline {
+        let now = now_ns()
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .Registered { .. } => registered = true,
+                _ => (),
+            }
+        }
+    }
+    registered
+}
+
+fn wait_probe_outcome(
+    mut host: connect.host.HostRuntime,
+    mut probe: connect.client.PairProbe,
+    timeout_ms: u64,
+) -> Option<connect.client.JoinOutcome> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client
+} {
+    let deadline = p2p_core.mc_sat_add(now_ns(), timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        let now = now_ns()
+        let _ = connect.client.pair_probe_step(mut probe, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        match probe.outcome.clone() {
+            .Some(o) => return .Some(o),
+            .None => (),
+        }
+        if probe.closed || now_ns() >= deadline { break }
+    }
+    .None
+}
+
+fn settle_pair_close(mut host: connect.host.HostRuntime, move probe: connect.client.PairProbe, at_ns: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client
+} {
+    match probe.conn {
+        .Some(cid) => {
+            p2p.endpoint.ep_conn_close(mut probe.ep, cid, at_ns)
+            let deadline = p2p_core.mc_sat_add(at_ns, 3_000_000_000u64)
+            while !p2p.endpoint.ep_conn_is_closed(probe.ep, cid) && now_ns() < deadline {
+                let now = now_ns()
+                let _ = p2p.endpoint.ep_step(mut probe.ep, 5u64)
+                let _ = connect.host.host_step(mut host, 5u64, now)
+            }
+        },
+        .None => (),
+    }
+    connect.client.pair_probe_close(move probe, at_ns)
+}
+
+fn settle_device_close(mut host: connect.host.HostRuntime, move probe: connect.client.DeviceProbe, at_ns: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client
+} {
+    match probe.conn {
+        .Some(cid) => {
+            p2p.endpoint.ep_conn_close(mut probe.ep, cid, at_ns)
+            let deadline = p2p_core.mc_sat_add(at_ns, 3_000_000_000u64)
+            while !p2p.endpoint.ep_conn_is_closed(probe.ep, cid) && now_ns() < deadline {
+                let now = now_ns()
+                let _ = p2p.endpoint.ep_step(mut probe.ep, 5u64)
+                let _ = connect.host.host_step(mut host, 5u64, now)
+            }
+        },
+        .None => (),
+    }
+    connect.client.device_probe_close(move probe, at_ns)
+}
+
+fn drain_pair_enrolled(mut host: connect.host.HostRuntime, session_id: str, peer_key: str) -> bool {
+    let seen = false
+    while connect.host.host_pop_event(mut host) is .Some(ev) {
+        match ev {
+            .PairEnrolled { session_id: sid, peer_key: pk } => {
+                if sid == session_id && pk == peer_key { seen = true }
+            },
+            _ => (),
+        }
+    }
+    seen
+}
+
+fn drain_pair_pending(mut host: connect.host.HostRuntime, code: str) -> bool {
+    let seen = false
+    while connect.host.host_pop_event(mut host) is .Some(ev) {
+        match ev {
+            .PairPending { verification_code, .. } => {
+                if verification_code == code { seen = true }
+            },
+            _ => (),
+        }
+    }
+    seen
+}
+
+// ── Test 1: directory registration, heartbeat, outage, reconnect ─────────────────────────────
+
+fn reconnect_checks(
+    mut host: connect.host.HostRuntime,
+    dir_url: str,
+    env_id: str,
+    known_token: str,
+    dev_hex: str,
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Fs
+} {
+    let t_rec = now_ns()
+    let reconnected = false
+    let rec_deadline = p2p_core.mc_sat_add(t_rec, 10_000_000_000u64)
+    while !reconnected && now_ns() < rec_deadline {
+        let now = now_ns()
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .Registered { .. } => reconnected = true,
+                _ => (),
+            }
+        }
+    }
+    if !reconnected { return false }
+    bench_append("outage-reconnect", 0u64, p2p_core.mc_sat_sub(now_ns(), t_rec))
+    let status = connect.host.host_status(host, now_ns())
+    if status.outage || !status.online || status.reconnects < 1u64 || status.outage_count < 1u64 { return false }
+    if status.register_acks < 2u64 { return false }
+    match connect.directory.lookup_remote(dir_url.clone(), env_id.clone()) {
+        .Ok(.Some(view)) => {
+            if !view.online || view.seq < 1u64 { return false }
+        },
+        _ => return false,
+    }
+    // The known device's session still authenticates after recovery.
+    match connect.devices.authenticate_stream(mut host.authority, known_token.clone(), dev_hex.clone(), now_ns()) {
+        .Ok(_) => (),
+        .Err(_) => return false,
+    }
+    true
+}
+
+fn pre_outage_checks(
+    mut host: connect.host.HostRuntime,
+    dir_url: str,
+    env_id: str,
+    peer_hex: str,
+    dev_hex: str,
+) -> Option<str> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Fs
+} {
+    // Phase 1: register with the directory once the relay authenticates.
+    let t_reg = now_ns()
+    if !wait_host_registered(mut host, 10_000u64) { return .None }
+    bench_append("register", 0u64, p2p_core.mc_sat_sub(now_ns(), t_reg))
+    let status = connect.host.host_status(host, now_ns())
+    if !status.online || !status.registered || status.phase != connect.registry.PHASE_REGISTERED { return .None }
+    match connect.directory.lookup_remote(dir_url.clone(), env_id.clone()) {
+        .Ok(.Some(view)) => {
+            if !view.online || view.peer_key != peer_hex { return .None }
+        },
+        _ => return .None,
+    }
+
+    // A trusted device enrolled on this host keeps its session through the outage.
+    let issued = match connect.host.host_issue_pairing(mut host, connect.devices.IssuePairingInput {
+        ttl_ms: 0u64,
+        scopes: [],
+        subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+        label: .Some("Known".clone()),
+        proof_key_thumbprint: .None,
+        requires_connect_approval: false,
+    }, now_ms()) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let known_token = match connect.devices.claim_pair_token(mut host.authority, issued.credential.clone(), dev_hex.clone(), .Some(connect.devices.ClientInfo.with_label("Known".clone())), now_ms()) {
+        .Ok(.Enrolled { session, .. }) => session.token,
+        _ => return .None,
+    }
+
+    // Phase 2: heartbeat refreshes the registration TTL.
+    let t_hb = now_ns()
+    let saw_hb = false
+    let hb_deadline = p2p_core.mc_sat_add(t_hb, 5_000_000_000u64)
+    while !saw_hb && now_ns() < hb_deadline {
+        let now = now_ns()
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .Heartbeat { .. } => saw_hb = true,
+                _ => (),
+            }
+        }
+    }
+    if !saw_hb { return .None }
+    bench_append("heartbeat", 0u64, p2p_core.mc_sat_sub(now_ns(), t_hb))
+    let status = connect.host.host_status(host, now_ns())
+    if status.heartbeats_sent < 1u64 || !status.online || status.expires_at_ms <= now_ms() { return .None }
+    .Some(known_token)
+}
+
+fn outage_checks(
+    mut host: connect.host.HostRuntime,
+    dir_url: str,
+    env_id: str,
+    known_token: str,
+    dev_hex: str,
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Fs
+} {
+    let t_out = now_ns()
+    let saw_outage = false
+    let out_deadline = p2p_core.mc_sat_add(t_out, 8_000_000_000u64)
+    while !saw_outage && now_ns() < out_deadline {
+        let now = now_ns()
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .Outage { .. } => saw_outage = true,
+                _ => (),
+            }
+        }
+    }
+    if !saw_outage { return false }
+    bench_append("outage-detect", 0u64, p2p_core.mc_sat_sub(now_ns(), t_out))
+    let status = connect.host.host_status(host, now_ns())
+    if !status.outage || status.registered || status.phase != connect.registry.PHASE_OUTAGE { return false }
+    match connect.devices.authenticate_stream(mut host.authority, known_token.clone(), dev_hex.clone(), now_ns()) {
+        .Ok(p) => if p.scopes.len() != p2p.session.standard_client_scopes().len() { return false },
+        .Err(_) => return false,
+    }
+    let decision = connect.devices.outage_renewal_decision(false, true, false, now_ms(), now_ms())
+    if !decision.allow || decision.reason != "relay_outage" { return false }
+    let expired = false
+    let exp_deadline = p2p_core.mc_sat_add(now_ns(), 6_000_000_000u64)
+    while !expired && now_ns() < exp_deadline {
+        let now = now_ns()
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        match connect.directory.lookup_remote(dir_url.clone(), env_id.clone()) {
+            .Ok(.None) => expired = true,
+            _ => (),
+        }
+        if !expired { sleep_ms(20i64) }
+    }
+    if !expired { return false }
+    bench_append("outage-to-expiry", 0u64, p2p_core.mc_sat_sub(now_ns(), t_out))
+    true
+}
+
+fn registration_flow(
+    mut host: connect.host.HostRuntime,
+    move relay: RelayHandle,
+    bin: str,
+    dir_url: str,
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Process, std.sys.Fs
+} {
+    let env_id = host.config.environment_id.clone()
+    let peer_hex = connect.host.host_peer_hex(host)
+    let dev_seed: [u8; 32] = [42u8; 32]
+    let dev_hex = peer_hex_of(dev_seed)
+    let known_token = match pre_outage_checks(mut host, dir_url.clone(), env_id.clone(), peer_hex.clone(), dev_hex.clone()) {
+        .Some(t) => t,
+        .None => {
+            stop_relay(move relay)
+            return false
+        },
+    }
+    let relay_http_port = relay.http_port
+    let relay_turn_port = relay.turn_port
+    stop_relay(move relay)
+    if !outage_checks(mut host, dir_url.clone(), env_id.clone(), known_token.clone(), dev_hex.clone()) { return false }
+    let relay2 = match restart_relay(bin.clone(), relay_http_port, relay_turn_port) {
+        .Ok(h) => h,
+        .Err(_) => return false,
+    }
+    let ok = reconnect_checks(mut host, dir_url.clone(), env_id.clone(), known_token.clone(), dev_hex.clone())
+    stop_relay(move relay2)
+    ok
+}
+
+test "loopback relay registration, heartbeat, outage, and reconnect with directory" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Host,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let bin = match relay_binary() {
+            .Some(b) => b,
+            .None => return,
+        }
+        let base = base_port()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let dir_port = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let dir_state = std.sync.Shared.new_mutex<connect.directory.DirectoryState>(connect.directory.DirectoryState.new())
+        defer dir_state.release_mutex()
+        let dir_url = "http://127.0.0.1:${dir_port}".clone()
+        let outcome = scope {
+            let t_driver: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok = false
+                match start_relay(bin.clone(), base) {
+                    .Ok(h) => {
+                        let relay = h
+                        let ws_url = relay.ws_url.clone()
+                        let cfg = loop_config(ws_url.clone(), dir_url.clone(), "env_loop".clone(), "loop-host".clone())
+                        match connect.host.host_bind(cfg, [41u8; 32], false, "", "loop-test".clone()) {
+                            .Ok(hh) => {
+                                let host = hh
+                                ok = registration_flow(mut host, move relay, bin.clone(), dir_url.clone())
+                                connect.host.host_close(move host, now_ns())
+                            },
+                            .Err(_) => stop_relay(move relay),
+                        }
+                    },
+                    .Err(_) => (),
+                }
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide {
+                connect.directory.DirectoryExchange.Live(dir_state),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok = srv_res is .Some(())
+            let driver_ok = std.tasks.Task.join_ok<bool>(move t_driver)
+            srv_ok && driver_ok
+        }
+        assert outcome
+    }
+    }
+}
+
+// ── Test 2: two-peer pairing, approval, revoke, WS stream auth, unlink ───────────────────────
+
+fn pairing_flow(
+    mut host: connect.host.HostRuntime,
+    bin: str,
+    dir_url: str,
+    relay_url: str,
+) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Fs
+} {
+    let host_peer = connect.host.host_peer_hex(host)
+    if !wait_host_registered(mut host, 10_000u64) { return false }
+
+    // Plain one-time token: QR payload roundtrips and the device enrolls over the relay.
+    let issued = match connect.host.host_issue_pairing(mut host, connect.devices.IssuePairingInput {
+        ttl_ms: 0u64,
+        scopes: [],
+        subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+        label: .Some("laptop".clone()),
+        proof_key_thumbprint: .None,
+        requires_connect_approval: false,
+    }, now_ms()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let pair_url = connect.host.host_build_pair_url(host, issued.credential.clone(), issued.expires_at_ms)
+    let target = match connect.pairing_protocol.parse_pair_url(pair_url.clone()) {
+        .Ok(t) => t,
+        .Err(_) => return false,
+    }
+    if target.relay_urls.len() != 1u64 || target.relay_urls[0] != relay_url { return false }
+    if target.peer_key != host_peer || target.token != issued.credential { return false }
+    let seed_a: [u8; 32] = [42u8; 32]
+    let peer_a = peer_hex_of(seed_a)
+    let probe_a = match connect.client.pair_probe_new(seed_a, target.relay_urls.clone(), target.peer_key.clone(), target.token.clone(), connect.devices.ClientInfo.with_label("Laptop".clone())) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let t_claim = now_ns()
+    let outcome_a = wait_probe_outcome(mut host, mut probe_a, 10_000u64)
+    bench_append("pair-claim", 0u64, p2p_core.mc_sat_sub(now_ns(), t_claim))
+    let session_a_token = ""
+    let session_a_id = ""
+    match outcome_a {
+        .Some(.Enrolled { session_token, session_id, scopes, peer_key, pairing_link_id }) => {
+            if pairing_link_id != issued.id || peer_key != peer_a { settle_pair_close(mut host, move probe_a, now_ns()); return false }
+            if scopes.len() != p2p.session.standard_client_scopes().len() { settle_pair_close(mut host, move probe_a, now_ns()); return false }
+            session_a_token = session_token
+            session_a_id = session_id
+        },
+        _ => {
+            settle_pair_close(mut host, move probe_a, now_ns())
+            return false
+        },
+    }
+    settle_pair_close(mut host, move probe_a, now_ns())
+    if !drain_pair_enrolled(mut host, session_a_id.clone(), peer_a.clone()) { return false }
+    if !connect.devices.is_trusted_device(host.authority.clone(), peer_a.clone()) { return false }
+    if connect.devices.list_sessions(host.authority.clone()).len() != 1u64 { return false }
+
+    // WS stream auth + text roundtrips over the relay using the scoped session.
+    let probe_ws = match connect.client.device_probe_new(seed_a, target.relay_urls.clone(), host_peer.clone(), p2p.streams.PROTOCOL_WS.clone(), session_a_token.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let t_auth = now_ns()
+    let authed = false
+    let host_conn: Option<p2p_core.ConnId> = .None
+    let host_stream_id: u16 = 0u16
+    let auth_deadline = p2p_core.mc_sat_add(t_auth, 10_000_000_000u64)
+    while !authed && now_ns() < auth_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .StreamAuthed { conn, stream_id, session_id, scopes } => {
+                    if session_id == session_a_id && scopes.len() == p2p.session.standard_client_scopes().len() {
+                        authed = true
+                        host_conn = .Some(conn)
+                        host_stream_id = stream_id
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !authed {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    bench_append("stream-auth", 0u64, p2p_core.mc_sat_sub(now_ns(), t_auth))
+
+    if !connect.client.device_probe_send_text(mut probe_ws, "hello-connect".clone()) {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    let got_hello = false
+    let hello_deadline = p2p_core.mc_sat_add(now_ns(), 8_000_000_000u64)
+    while !got_hello && now_ns() < hello_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .StreamText { session_id, text, .. } => {
+                    if session_id == session_a_id && text == "hello-connect" { got_hello = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !got_hello {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+
+    let host_sent = match host_conn {
+        .Some(cid) => connect.host.host_send_text(mut host, cid, host_stream_id, "echo: hello-connect".clone(), now_ns()),
+        .None => false,
+    }
+    if !host_sent {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    let got_echo = false
+    let echo_deadline = p2p_core.mc_sat_add(now_ns(), 8_000_000_000u64)
+    while !got_echo && now_ns() < echo_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        for t in connect.client.device_probe_texts(probe_ws) {
+            if t == "echo: hello-connect" { got_echo = true }
+        }
+    }
+    if !got_echo {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+
+    // Bulk text throughput in both directions (32 KiB each way).
+    let size: u64 = 32_768u64
+    let payload = std.text.repeat("0123456789abcdef", 2_048u64)
+    if payload.len() != size {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    let t_d2h = now_ns()
+    if !connect.client.device_probe_send_text(mut probe_ws, payload.clone()) {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    let got_bulk = false
+    let d2h_deadline = p2p_core.mc_sat_add(t_d2h, 15_000_000_000u64)
+    while !got_bulk && now_ns() < d2h_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .StreamText { session_id, text, .. } => {
+                    if session_id == session_a_id && text.len() == size && text == payload { got_bulk = true }
+                },
+                _ => (),
+            }
+        }
+    }
+    if !got_bulk {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    bench_append("ws-text-device-to-host", size, p2p_core.mc_sat_sub(now_ns(), t_d2h))
+
+    let t_h2d = now_ns()
+    let bulk_sent = match host_conn {
+        .Some(cid) => connect.host.host_send_text(mut host, cid, host_stream_id, payload.clone(), now_ns()),
+        .None => false,
+    }
+    if !bulk_sent {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    let got_back = false
+    let h2d_deadline = p2p_core.mc_sat_add(t_h2d, 15_000_000_000u64)
+    while !got_back && now_ns() < h2d_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        for t in connect.client.device_probe_texts(probe_ws) {
+            if t.len() == size && t == payload { got_back = true }
+        }
+    }
+    if !got_back {
+        settle_device_close(mut host, move probe_ws, now_ns())
+        return false
+    }
+    bench_append("ws-text-host-to-device", size, p2p_core.mc_sat_sub(now_ns(), t_h2d))
+    settle_device_close(mut host, move probe_ws, now_ns())
+
+    // Approval flow: pending -> approve_by_code -> enroll.
+    let seed_c: [u8; 32] = [43u8; 32]
+    let peer_c = peer_hex_of(seed_c)
+    let cred = match connect.host.host_issue_connect_credential(mut host, peer_c.clone(), true, now_ms()) {
+        .Ok(c) => c,
+        .Err(_) => return false,
+    }
+    if !cred.requires_approval || !cred.pending_approval { return false }
+    if cred.verification_code != connect.devices.verification_code(peer_c.clone()) { return false }
+    let probe_c1 = match connect.client.pair_probe_new(seed_c, target.relay_urls.clone(), host_peer.clone(), cred.credential.clone(), connect.devices.ClientInfo.with_label("Phone".clone())) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let t_pend = now_ns()
+    let outcome_c1 = wait_probe_outcome(mut host, mut probe_c1, 10_000u64)
+    bench_append("pair-approval-pending", 0u64, p2p_core.mc_sat_sub(now_ns(), t_pend))
+    match outcome_c1 {
+        .Some(.Pending { verification_code, pairing_link_id }) => {
+            if verification_code != cred.verification_code || pairing_link_id != cred.pairing_link_id {
+                settle_pair_close(mut host, move probe_c1, now_ns())
+                return false
+            }
+        },
+        _ => {
+            settle_pair_close(mut host, move probe_c1, now_ns())
+            return false
+        },
+    }
+    settle_pair_close(mut host, move probe_c1, now_ns())
+    if connect.devices.is_trusted_device(host.authority.clone(), peer_c.clone()) { return false }
+    if !drain_pair_pending(mut host, cred.verification_code.clone()) { return false }
+    if connect.devices.pending_approval_count(host.authority.clone(), now_ms()) != 1u64 { return false }
+    let approve_target = lower_ascii(cred.verification_code.replace("-", "").clone())
+    match connect.host.host_approve_by_code(mut host, approve_target, now_ms()) {
+        .Ok(dev) => if dev.proof_key_thumbprint != peer_c { return false },
+        .Err(_) => return false,
+    }
+    if !connect.devices.is_trusted_device(host.authority.clone(), peer_c.clone()) { return false }
+    let probe_c2 = match connect.client.pair_probe_new(seed_c, target.relay_urls.clone(), host_peer.clone(), cred.credential.clone(), connect.devices.ClientInfo.with_label("Phone".clone())) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let t_enr = now_ns()
+    let outcome_c2 = wait_probe_outcome(mut host, mut probe_c2, 10_000u64)
+    bench_append("pair-approval-enroll", 0u64, p2p_core.mc_sat_sub(now_ns(), t_enr))
+    let session_c_token = ""
+    let session_c_id = ""
+    match outcome_c2 {
+        .Some(.Enrolled { session_token, session_id, peer_key, .. }) => {
+            if peer_key != peer_c {
+                settle_pair_close(mut host, move probe_c2, now_ns())
+                return false
+            }
+            session_c_token = session_token
+            session_c_id = session_id
+        },
+        _ => {
+            settle_pair_close(mut host, move probe_c2, now_ns())
+            return false
+        },
+    }
+    settle_pair_close(mut host, move probe_c2, now_ns())
+    if !drain_pair_enrolled(mut host, session_c_id.clone(), peer_c.clone()) { return false }
+
+    // Revoke the device while its WS stream is connected: session + connection are dropped.
+    let probe_c_ws = match connect.client.device_probe_new(seed_c, target.relay_urls.clone(), host_peer.clone(), p2p.streams.PROTOCOL_WS.clone(), session_c_token.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let c_authed = false
+    let c_deadline = p2p_core.mc_sat_add(now_ns(), 10_000_000_000u64)
+    while !c_authed && now_ns() < c_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_c_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .StreamAuthed { session_id, .. } => if session_id == session_c_id { c_authed = true },
+                _ => (),
+            }
+        }
+    }
+    if !c_authed {
+        settle_device_close(mut host, move probe_c_ws, now_ns())
+        return false
+    }
+    let revoked = connect.host.host_revoke_device(mut host, peer_c.clone(), now_ns())
+    if !revoked.device_removed || revoked.sessions_revoked < 1u64 {
+        settle_device_close(mut host, move probe_c_ws, now_ns())
+        return false
+    }
+    let peer_closed = false
+    let rev_deadline = p2p_core.mc_sat_add(now_ns(), 8_000_000_000u64)
+    while !peer_closed && now_ns() < rev_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_c_ws, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        if probe_c_ws.closed { peer_closed = true }
+    }
+    let close_reason_ok = match probe_c_ws.close_reason.clone() {
+        .Some(.Revoked) => true,
+        _ => false,
+    }
+    settle_device_close(mut host, move probe_c_ws, now_ns())
+    if !peer_closed || !close_reason_ok { return false }
+    match connect.devices.authenticate_stream(mut host.authority, session_c_token.clone(), peer_c.clone(), now_ns()) {
+        .Err(.Unavailable) => (),
+        _ => return false,
+    }
+    // A revoked session cannot re-authenticate on a new stream.
+    let probe_c_revoked = match connect.client.device_probe_new(seed_c, target.relay_urls.clone(), host_peer.clone(), p2p.streams.PROTOCOL_WS.clone(), session_c_token.clone()) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let rejected = false
+    let rej_deadline = p2p_core.mc_sat_add(now_ns(), 10_000_000_000u64)
+    while !rejected && now_ns() < rej_deadline {
+        let now = now_ns()
+        let _ = connect.client.device_probe_step(mut probe_c_revoked, 5u64, now)
+        let _ = connect.host.host_step(mut host, 5u64, now)
+        while connect.host.host_pop_event(mut host) is .Some(ev) {
+            match ev {
+                .StreamRejected { code, .. } => if code == "unauthorized" { rejected = true },
+                _ => (),
+            }
+        }
+    }
+    settle_device_close(mut host, move probe_c_revoked, now_ns())
+    if !rejected { return false }
+
+    // Revoked pairing link: claim over the relay fails with `unavailable`.
+    let link = match connect.host.host_issue_pairing(mut host, connect.devices.IssuePairingInput {
+        ttl_ms: 0u64,
+        scopes: [],
+        subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+        label: .None,
+        proof_key_thumbprint: .None,
+        requires_connect_approval: false,
+    }, now_ms()) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    if !connect.host.host_revoke_pairing_link(mut host, link.id.clone(), now_ms()) { return false }
+    let seed_rev: [u8; 32] = [45u8; 32]
+    let probe_rev = match connect.client.pair_probe_new(seed_rev, target.relay_urls.clone(), host_peer.clone(), link.credential.clone(), connect.devices.ClientInfo.with_label("Revoked".clone())) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let outcome_rev = wait_probe_outcome(mut host, mut probe_rev, 10_000u64)
+    match outcome_rev {
+        .Some(.Failed { code, .. }) => {
+            if code != "unavailable" {
+                settle_pair_close(mut host, move probe_rev, now_ns())
+                return false
+            }
+        },
+        _ => {
+            settle_pair_close(mut host, move probe_rev, now_ns())
+            return false
+        },
+    }
+    settle_pair_close(mut host, move probe_rev, now_ns())
+
+    // Unlink removes the directory registration.
+    if !connect.host.host_unlink(mut host, now_ns()) { return false }
+    let saw_unlinked = false
+    while connect.host.host_pop_event(mut host) is .Some(ev) {
+        match ev {
+            .Unlinked { removed } => if removed { saw_unlinked = true },
+            _ => (),
+        }
+    }
+    if !saw_unlinked { return false }
+    match connect.directory.lookup_remote(dir_url.clone(), "env_pair".clone()) {
+        .Ok(.None) => (),
+        _ => return false,
+    }
+    let status = connect.host.host_status(host, now_ns())
+    if status.linked || status.phase != connect.registry.PHASE_UNLINKED { return false }
+    true
+}
+
+test "loopback relay two-peer pairing, approval, revoke, WS stream auth, and unlink" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Host,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let bin = match relay_binary() {
+            .Some(b) => b,
+            .None => return,
+        }
+        let base = base_port()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let dir_port = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let dir_state = std.sync.Shared.new_mutex<connect.directory.DirectoryState>(connect.directory.DirectoryState.new())
+        defer dir_state.release_mutex()
+        let dir_url = "http://127.0.0.1:${dir_port}".clone()
+        let outcome = scope {
+            let t_driver: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok = false
+                match start_relay(bin.clone(), base) {
+                    .Ok(h) => {
+                        let relay = h
+                        let ws_url = relay.ws_url.clone()
+                        let cfg = loop_config(ws_url.clone(), dir_url.clone(), "env_pair".clone(), "pair-host".clone())
+                        match connect.host.host_bind(cfg, [44u8; 32], false, "", "loop-test".clone()) {
+                            .Ok(hh) => {
+                                let host = hh
+                                ok = pairing_flow(mut host, bin.clone(), dir_url.clone(), ws_url.clone())
+                                connect.host.host_close(move host, now_ns())
+                            },
+                            .Err(_) => (),
+                        }
+                        stop_relay(move relay)
+                    },
+                    .Err(_) => (),
+                }
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide {
+                connect.directory.DirectoryExchange.Live(dir_state),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok = srv_res is .Some(())
+            let driver_ok = std.tasks.Task.join_ok<bool>(move t_driver)
+            srv_ok && driver_ok
+        }
+        assert outcome
+    }
+    }
+}
+
+// ── Test 3: CLI end-to-end (pair create, connect serve, pair join, unlink, logout) ───────────
+
+test "loopback CLI pair create/join and connect serve register with directory" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Host,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let bin = match relay_binary() {
+            .Some(b) => b,
+            .None => return,
+        }
+        let root = "/tmp/t3-connect-loop-cli-${std.sys.Process.pid()}".clone()
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        }
+        provide { std.sys.Env.Fixed(fixed_env(root.clone())) } {
+        let host_home = "${root}/host".clone()
+        let device_home = "${root}/device".clone()
+        let base = base_port()
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let dir_port = srv.port()
+        let h_cli: http.ServerHandle = handle.share()
+        defer h_cli.release()
+        let dir_state = std.sync.Shared.new_mutex<connect.directory.DirectoryState>(connect.directory.DirectoryState.new())
+        defer dir_state.release_mutex()
+        let serve_done = std.sync.Shared.new_mutex<bool>(false)
+        defer serve_done.release_mutex()
+        let dir_url = "http://127.0.0.1:${dir_port}".clone()
+        let relay = match start_relay(bin.clone(), base) {
+            .Ok(h) => h,
+            .Err(_) => {
+                h_cli.shutdown()
+                let r: Option<()> = provide {
+                    connect.directory.DirectoryExchange.Live(dir_state),
+                    http.Ticker.None,
+                    http.SseHub.None,
+                    http.WorkerLane.None,
+                    http.PipeLane.None,
+                } {
+                    let r: Option<()> = try srv.run()
+                    r
+                }
+                return
+            },
+        }
+        let ws_url = relay.ws_url.clone()
+
+        let created = connect.cli.run_cli([
+            "pair".clone(), "create".clone(), "--home".clone(), host_home.clone(),
+            "--relay".clone(), ws_url.clone(), "--directory".clone(), dir_url.clone(),
+            "--env-id".clone(), "env_cli_e2e".clone(), "--label".clone(), "loopback".clone(), "--json".clone(),
+        ])
+        let created_ok = created.code == 0u8
+        let created_view = connect.cli.PairCreateView {
+            id: "".clone(), token: "".clone(), formatted_token: "".clone(), expires_at_ms: 0u64,
+            scopes: [], subject: "".clone(), requires_approval: false, verification_code: "",
+            relay_urls: [], peer_key: "".clone(), environment_id: "".clone(), label: "".clone(), qr_payload: "".clone(),
+        }
+        if created_ok {
+            match decode_pair_create(created.text.clone()) {
+                .Ok(v) => created_view = v,
+                .Err(_) => created_ok = false,
+            }
+        }
+        let outcome = scope {
+            let t_serve: std.tasks.Task<connect.cli.CliOutput, std.tasks.NoError> = fork {
+                let out = connect.cli.run_cli([
+                    "connect".clone(), "serve".clone(), "--home".clone(), host_home.clone(),
+                    "--relay".clone(), ws_url.clone(), "--directory".clone(), dir_url.clone(),
+                    "--env-id".clone(), "env_cli_e2e".clone(), "--label".clone(), "loopback".clone(),
+                    "--no-udp".clone(), "--run-ms".clone(), "4000".clone(), "--json".clone(),
+                ])
+                serve_done.with_mutex { v => v = true }
+                out
+            }
+            let t_driver: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok = created_ok
+                let host_peer = created_view.peer_key.clone()
+                let env_id = created_view.environment_id.clone()
+                if ok {
+                    // Wait for the serve loop to register the environment.
+                    let online = false
+                    let online_deadline = p2p_core.mc_sat_add(now_ns(), 8_000_000_000u64)
+                    while !online && now_ns() < online_deadline {
+                        match connect.directory.lookup_remote(dir_url.clone(), env_id.clone()) {
+                            .Ok(.Some(view)) => if view.online && view.peer_key == host_peer { online = true },
+                            _ => (),
+                        }
+                        if !online { sleep_ms(50i64) }
+                    }
+                    if !online { ok = false }
+                }
+                let join_session_id = ""
+                let join_session_token = ""
+                let join_peer_key = ""
+                if ok {
+                    let joined = connect.cli.run_cli([
+                        "pair".clone(), "join".clone(), created_view.qr_payload.clone(),
+                        "--home".clone(), device_home.clone(), "--label".clone(), "cli-device".clone(),
+                        "--timeout-ms".clone(), "8000".clone(), "--json".clone(),
+                    ])
+                    if joined.code != 0u8 {
+                        ok = false
+                    } else {
+                        match decode_pair_join_enrolled(joined.text.clone()) {
+                            .Ok(v) => {
+                                if v.status != "enrolled" || !v.session_id.starts_with("ses_") || v.peer_key.len() != 64u64 || v.session_token.len() == 0u64 || v.scopes.len() != p2p.session.standard_client_scopes().len() {
+                                    ok = false
+                                } else {
+                                    join_session_id = v.session_id.clone()
+                                    join_session_token = v.session_token.clone()
+                                    join_peer_key = v.peer_key.clone()
+                                }
+                            },
+                            .Err(_) => ok = false,
+                        }
+                    }
+                }
+                if ok {
+                    match connect.state.load_device_session(device_home.clone()) {
+                        .Some(rec) => {
+                            if rec.session_id != join_session_id || rec.session_token != join_session_token || rec.peer_key != join_peer_key { ok = false }
+                        },
+                        .None => ok = false,
+                    }
+                    let status_out = connect.cli.run_cli(["connect".clone(), "status".clone(), "--home".clone(), device_home.clone(), "--json".clone()])
+                    if status_out.code != 0u8 {
+                        ok = false
+                    } else {
+                        match decode_connect_status(status_out.text.clone()) {
+                            .Ok(v) => match v.device_session {
+                                .Some(s) => if s.session_id != join_session_id || s.peer_key != join_peer_key { ok = false },
+                                .None => ok = false,
+                            },
+                            .Err(_) => ok = false,
+                        }
+                    }
+                    let disc = connect.cli.run_cli(["connect".clone(), "disconnect".clone(), "--home".clone(), device_home.clone()])
+                    if disc.code != 0u8 || !disc.text.contains("removed saved device session") { ok = false }
+                    if connect.state.load_device_session(device_home.clone()) is .Some(_) { ok = false }
+                }
+                // Wait for the serve loop to stop, then unlink/logout against the live directory.
+                let serve_finished = false
+                let done_deadline = p2p_core.mc_sat_add(now_ns(), 10_000_000_000u64)
+                while !serve_finished && now_ns() < done_deadline {
+                    serve_finished = serve_done.with_mutex { v => v }
+                    if !serve_finished { sleep_ms(50i64) }
+                }
+                if !serve_finished { ok = false }
+                if ok {
+                    let auth_before = connect.state.load_authority(host_home.clone())
+                    if auth_before.devices.len() != 1u64 {
+                        ok = false
+                    } else {
+                        let dev_id = match connect.state.load_identity(device_home.clone()) {
+                            .Ok(id) => p2p.identity.Identity.peer_hex(id),
+                            .Err(_) => "".clone(),
+                        }
+                        if auth_before.devices[0].proof_key_thumbprint != dev_id { ok = false }
+                    }
+                }
+                if ok {
+                    let unlink_out = connect.cli.run_cli([
+                        "connect".clone(), "unlink".clone(), "--home".clone(), host_home.clone(),
+                        "--relay".clone(), ws_url.clone(), "--directory".clone(), dir_url.clone(),
+                        "--env-id".clone(), env_id.clone(),
+                    ])
+                    if unlink_out.code != 0u8 || !unlink_out.text.contains("removed=true") { ok = false }
+                    match connect.directory.lookup_remote(dir_url.clone(), env_id.clone()) {
+                        .Ok(.None) => (),
+                        _ => ok = false,
+                    }
+                    let logout = connect.cli.run_cli(["connect".clone(), "logout".clone(), "--home".clone(), host_home.clone(), "--json".clone()])
+                    if logout.code != 0u8 { ok = false }
+                    let auth = connect.state.load_authority(host_home.clone())
+                    if auth.devices.len() != 0u64 { ok = false }
+                    if connect.devices.list_active_links(auth.clone(), now_ms()).len() != 0u64 { ok = false }
+                    let list = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), host_home.clone(), "--json".clone()])
+                    if list.code != 0u8 {
+                        ok = false
+                    } else {
+                        match decode_pair_list(list.text.clone()) {
+                            .Ok(v) => if v.links.len() != 0u64 || v.devices.len() != 0u64 { ok = false },
+                            .Err(_) => ok = false,
+                        }
+                    }
+                }
+                h_cli.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide {
+                connect.directory.DirectoryExchange.Live(dir_state),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                let r: Option<()> = try srv.run()
+                r
+            }
+            let srv_ok = srv_res is .Some(())
+            let serve_out = std.tasks.Task.join_ok<connect.cli.CliOutput>(move t_serve)
+            let driver_ok = std.tasks.Task.join_ok<bool>(move t_driver)
+            let serve_ok = serve_out.code == 0u8
+            if serve_ok {
+                match decode_host_status(serve_out.text.clone()) {
+                    .Ok(st) => {
+                        if !st.registered || st.outage || st.register_acks < 1u64 || st.reconnects != 0u64 || st.outage_count != 0u64 {
+                            serve_ok = false
+                        }
+                        if st.environment_id != "env_cli_e2e" || st.label != "loopback" { serve_ok = false }
+                    },
+                    .Err(_) => serve_ok = false,
+                }
+            }
+            let host_auth = connect.state.load_authority(host_home.clone())
+            let cleared_ok = host_auth.devices.len() == 0u64
+            srv_ok && driver_ok && serve_ok && created_ok && cleared_ok
+        }
+        stop_relay(move relay)
+        assert outcome
+        }
+    }
+    }
+}
