@@ -1,147 +1,808 @@
 namespace t3web.ui
 
+// ── fixtures ────────────────────────────────────────────────────────────────────────────────
+
+priv fn jstr(x: str) -> std.json.Value { contracts.json_value.str_value(x) }
+priv fn jint(n: u64) -> std.json.Value { std.json.Value.from_i64(n.to_i64()) }
+priv fn jbool(b: bool) -> std.json.Value { std.json.Value.Bool { value: b } }
+priv fn jlist(move xs: Vec<std.json.Value>) -> std.json.Value { contracts.json_value.list_from(move xs) }
+priv fn jnull() -> std.json.Value { std.json.Value.Null }
+
+priv fn ts(seq: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (1_798_761_600_000i64 + seq.to_i64() * 1000i64) * 1_000_000i64 })
+}
+
+priv fn shell_thread(id: str, title: str, latest_user_seq: u64, updated_seq: u64, branch: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr(id))
+    o.set("title", jstr(title))
+    o.set("projectId", jstr("project-1"))
+    o.set("status", jstr("idle"))
+    o.set("createdAt", jstr(ts(1u64)))
+    o.set("updatedAt", jstr(ts(updated_seq)))
+    o.set("latestUserMessageAt", jstr(ts(latest_user_seq)))
+    o.set("branch", if branch.is_empty() { jnull() } else { jstr(branch) })
+    o.to_value()
+}
+
+priv fn project_json() -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr("project-1"))
+    o.set("title", jstr("t3code"))
+    o.set("workspaceRoot", jstr("/workspace/t3code"))
+    o.to_value()
+}
+
+priv fn shell_snapshot(seq: u64) -> std.json.Value {
+    let threads: Vec<std.json.Value> = [
+        shell_thread("thread-welcome", "Welcome to t3code", 3u64, 4u64, "blood"),
+        shell_thread("thread-appearance", "Theme and locale settings", 6u64, 7u64, ""),
+        shell_thread("thread-routes", "Porting the 49-route table", 9u64, 10u64, "blood-c1-web-shell-1"),
+    ]
+    let projects: Vec<std.json.Value> = [project_json()]
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("schemaVersion", jint(1u64))
+    o.set("snapshotSequence", jint(seq))
+    o.set("threads", jlist(move threads))
+    o.set("archivedThreads", jlist([]))
+    o.set("projects", jlist(move projects))
+    o.to_value()
+}
+
+priv fn shell_item(seq: u64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("kind", jstr("snapshot"))
+    o.set("snapshot", shell_snapshot(seq))
+    o.to_value()
+}
+
+priv fn thread_updated_item(seq: u64, location: str, thread: std.json.Value) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("kind", jstr("thread.updated"))
+    o.set("sequence", jint(seq))
+    o.set("location", jstr(location))
+    o.set("thread", thread)
+    o.to_value()
+}
+
+priv fn message_json(id: str, role: str, text: str, seq: u64) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("id", jstr(id))
+    o.set("role", jstr(role))
+    o.set("text", jstr(text))
+    o.set("createdAt", jstr(ts(seq)))
+    o.to_value()
+}
+
+priv fn thread_snapshot_item(id: str, title: str, seq: u64, move messages: Vec<std.json.Value>) -> std.json.Value {
+    let thread: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    thread.set("id", jstr(id))
+    thread.set("title", jstr(title))
+    thread.set("projectId", jstr("project-1"))
+    thread.set("status", jstr("idle"))
+    thread.set("branch", jnull())
+    let projection: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    projection.set("thread", thread.to_value())
+    projection.set("messages", jlist(move messages))
+    projection.set("updatedAt", jstr(ts(seq)))
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    o.set("kind", jstr("snapshot"))
+    o.set("snapshotSequence", jint(seq))
+    o.set("projection", projection.to_value())
+    o.to_value()
+}
+
+priv fn welcome_thread_item(seq: u64) -> std.json.Value {
+    let messages: Vec<std.json.Value> = [
+        message_json("msg-welcome-1", "user", "How does the Blood web client work?", 3u64),
+        message_json("msg-welcome-2", "assistant", "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.", 4u64),
+    ]
+    thread_snapshot_item("thread-welcome", "Welcome to t3code", seq, move messages)
+}
+
 priv fn mount(path: str) -> web.TestApp<State, Msg> fails { std.NotFound } {
     web.TestApp.new(app(), t3web.api.Props { path: path.clone(), greeting: "hello from SSR" }, web.Env { seed: (7u64, 11u64) })?
 }
 
-test "route table covers 47 URL routes and 29 settings routes" {
+priv fn pending_id(t: web.TestApp<State, Msg>, url: str) -> Option<web.RequestId> {
+    let list = t.pending_fetches()
+    for i in 0..list.len() {
+        if list[i].1.url == url { return .Some(list[i].0) }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum TestErr { MissingFetch }
+
+priv fn must_pending(t: web.TestApp<State, Msg>, url: str) -> web.RequestId fails { TestErr } {
+    match pending_id(t, url) {
+        .Some(id) => id,
+        .None => fail .MissingFetch,
+    }
+}
+
+priv fn fetch_count(t: web.TestApp<State, Msg>, url: str) -> u64 {
+    let list = t.fetches()
+    let count = 0u64
+    for i in 0..list.len() {
+        if list[i].1.url == url { count += 1u64 }
+    }
+    count
+}
+
+priv fn pending_body(t: web.TestApp<State, Msg>, url: str) -> str {
+    let list = t.pending_fetches()
+    for i in 0..list.len() {
+        if list[i].1.url == url {
+            match list[i].1.body {
+                .Json(text) => return text.clone(),
+                _ => return "",
+            }
+        }
+    }
+    ""
+}
+
+priv fn parse_json(text: str) -> std.json.Value {
+    match try { std.json.decode<std.json.Value>(text)? } {
+        .Ok(v) => v,
+        .Err(_) => std.json.Value.Null,
+    }
+}
+
+priv fn reply_shell(mut t: web.TestApp<State, Msg>, seq: u64) {
+    match pending_id(t, t3web.api.subscribe_shell_path()) {
+        .Some(id) => t.reply_text(id, 200u16, std.json.encode(shell_item(seq))),
+        .None => (),
+    }
+}
+
+priv fn reply_thread(mut t: web.TestApp<State, Msg>, item: std.json.Value) {
+    match pending_id(t, t3web.api.subscribe_thread_path()) {
+        .Some(id) => t.reply_text(id, 200u16, std.json.encode(item)),
+        .None => (),
+    }
+}
+
+priv fn load_thread_route(mut t: web.TestApp<State, Msg>) {
+    reply_shell(mut t, 10u64)
+    reply_thread(mut t, welcome_thread_item(10u64))
+}
+
+// ── route table ─────────────────────────────────────────────────────────────────────────────
+
+test "49-route table maps upstream files to 47 addressable routes and 29 settings routes" {
+    let files = t3web.api.route_files()
+    assert files.len() == 49u64
+    assert t3web.api.route_file_count() == 49u64
+    let pages = 0u64
+    let layouts = 0u64
+    let expected_files = [
+        "__root.tsx", "_chat.$$environmentId.$$threadId.tsx", "_chat.draft.$$draftId.tsx", "_chat.index.tsx",
+        "_chat.issues.tsx", "_chat.linked.$$viaEnvironmentId.$$linkedEnvironmentId.$$linkedThreadId.tsx",
+        "_chat.new.tsx", "_chat.pull-requests.tsx", "_chat.settings.about.tsx", "_chat.settings.access.tsx",
+        "_chat.settings.appearance.tsx", "_chat.settings.archived.tsx", "_chat.settings.beta.tsx",
+        "_chat.settings.browser.tsx", "_chat.settings.chat.tsx", "_chat.settings.connections.tsx",
+        "_chat.settings.devices.tsx", "_chat.settings.diagnostics.tsx", "_chat.settings.diffs.tsx",
+        "_chat.settings.general.tsx", "_chat.settings.integrations.tsx", "_chat.settings.keybindings.tsx",
+        "_chat.settings.labs.tsx", "_chat.settings.maintenance.tsx", "_chat.settings.open-source-licenses.tsx",
+        "_chat.settings.projects.tsx", "_chat.settings.providers.tsx", "_chat.settings.scheduled-tasks.tsx",
+        "_chat.settings.secrets.tsx", "_chat.settings.snap-shot.tsx", "_chat.settings.source-control.tsx",
+        "_chat.settings.storage.tsx", "_chat.settings.threads.tsx", "_chat.settings.tools.tsx",
+        "_chat.settings.tsx", "_chat.settings.voice.tsx", "_chat.settings.worktrees.tsx", "_chat.tsx",
+        "_chat.usage.tsx", "_chat.workflows.tsx", "approve-agent.tsx", "connect-agent.tsx", "connect.tsx",
+        "guest.tsx", "pair.tsx", "projects.$$projectKey.tsx", "threads.$$environmentId.$$threadId.tsx",
+        "welcome.tsx", "wrapped.tsx",
+    ]
+    assert expected_files.len() == 49u64
+    for i in 0..files.len() {
+        let f = files[i].clone()
+        assert expected_files[i] == f.file
+        if f.kind is .Page {
+            pages += 1u64
+            assert f.route is .Some(_)
+        } else {
+            layouts += 1u64
+            assert f.route is .None
+        }
+    }
+    assert pages == 47u64
+    assert layouts == 2u64
     let routes = t3web.api.sample_routes()
     assert routes.len() == 47u64
     assert t3web.api.settings_all().len() == 29u64
     for i in 0..routes.len() {
         let r = routes[i].clone()
-        let path = t3web.api.path_of(r)
-        assert t3web.api.parse_path(path) == r
-        assert web.Route.href(r) == path
+        let path = t3web.api.path_of(r.clone())
+        assert t3web.api.parse_path(path.clone()) == r
+        assert web.Route.href(r.clone()) == path
         assert !t3web.api.title(r.clone()).is_empty()
-        assert !t3web.api.route_id(r).is_empty()
+        assert !t3web.api.route_id(r.clone()).is_empty()
     }
     assert t3web.api.parse_path("/") == .Home
     assert t3web.api.parse_path("/settings") == .Settings(.Index)
     assert t3web.api.parse_path("/settings/general?tab=1") == .Settings(.General)
     assert t3web.api.parse_path("/threads/local/abc#top") == .Thread { environment_id: "local", thread_id: "abc" }
     assert t3web.api.parse_path("/local/abc") == .ChatThread { environment_id: "local", thread_id: "abc" }
-    assert t3web.api.parse_path("/linked/a/b/c") == .Linked {
-        via_environment_id: "a",
-        linked_environment_id: "b",
-        linked_thread_id: "c",
-    }
     assert t3web.api.parse_path("/settings/nope") == .NotFound
     assert t3web.api.parse_path("/draft/") == .NotFound
-    assert t3web.api.parse_path("/draft/a/b") == .NotFound
     assert t3web.api.parse_path("/x") == .NotFound
-    assert t3web.api.parse_path("/x/y/z") == .NotFound
     assert t3web.api.parse_path("/ui-kit") == .UiKit
-    assert t3web.api.path_of(.UiKit) == "/ui-kit"
-    assert t3web.api.title(.UiKit) == "UI kit"
-    assert t3web.api.route_id(.UiKit) == "ui-kit"
 }
 
-test "SSR renders the shell for a deep route" {
+// ── SSR shell + routes ──────────────────────────────────────────────────────────────────────
+
+test "SSR renders sidebar, topbar, and main pane for home, appearance, thread, and placeholder routes" {
     let t = mount("/settings/general")?
     let html = t.render_html()
-    assert html.contains("route-title")
-    assert html.contains(">General<")
-    assert html.contains("path: /settings/general")
-    assert html.contains("Settings section: General")
-    assert html.contains("hello from SSR")
-    assert html.contains("live: connecting · seq 0")
+    assert html.contains("class=\"app-shell\"")
+    assert html.contains("class=\"sidebar\"")
+    assert html.contains("class=\"topbar\"")
+    assert html.contains("class=\"main\"")
+    assert html.contains("data-theme-id=\"t3-chat\"")
+    assert html.contains("t3code")
+    assert html.contains("data-placeholder-route=\"settings.general\"")
+    assert html.contains("Settings section general ships in a later C1 slice.")
+    assert html.contains("route-id")
     assert t.state().shell.route == .Settings(.General)
+
+    let app = mount("/settings/appearance")?
+    let app_html = app.render_html()
+    assert app_html.contains("data-appearance-page=\"1\"")
+    assert app_html.contains("data-theme-option=\"t3-chat\"")
+    assert app_html.contains("data-theme-option=\"grove\"")
+    assert app_html.contains("data-theme-option=\"ocean\"")
+    assert app_html.contains("data-theme-option=\"ember\"")
+    assert app_html.contains("data-theme-option=\"iris\"")
+    assert app_html.contains("data-mode=\"light\"")
+    assert app_html.contains("data-mode=\"dark\"")
+    assert app_html.contains("data-mode=\"system\"")
+    assert app_html.contains("id=\"language-select\"")
+    assert app_html.contains("Deutsch")
+    assert app_html.contains("日本語")
+    assert app_html.contains("Reset to default")
+    assert app_html.contains("Appearance")
+    assert app_html.contains("Theme")
+    assert app_html.contains("Language")
+
+    let home = mount("/")?
+    let home_html = home.render_html()
+    assert home_html.contains("Threads")
+    assert home_html.contains("Loading threads")
+
+    let thread = mount("/threads/local/thread-welcome")?
+    let thread_html = thread.render_html()
+    assert thread_html.contains("class=\"thread-page\"")
+    assert thread_html.contains("path: /threads/local/thread-welcome")
+    assert thread_html.contains("composer-input")
+    assert thread_html.contains("Send")
+
+    let issues = mount("/issues")?
+    let issues_html = issues.render_html()
+    assert issues_html.contains("data-placeholder-route=\"issues\"")
+    assert issues_html.contains("path: /issues")
+    assert issues_html.contains("Issues")
+
+    let nf = mount("/does-not-exist")?
+    assert nf.render_html().contains("Not found")
+
+    let settings_index = mount("/settings")?
+    let idx_html = settings_index.render_html()
+    assert idx_html.contains("class=\"settings-layout\"")
+    assert idx_html.contains("class=\"settings-nav\"")
+    assert idx_html.contains("class=\"settings-grid\"")
 }
 
-test "route navigation keeps scoped stores alive" {
+// ── appearance ──────────────────────────────────────────────────────────────────────────────
+
+test "appearance store validates themes, modes, locales, hydration, reset, and document attrs" {
+    let s = t3web.appearance.Store.new()
+    assert s.theme_id == "t3-chat"
+    assert s.mode is .System
+    assert !s.dark()
+    assert s.locale == "en"
+    assert t3web.appearance.canonical_theme("t3-grove") == "grove"
+    assert t3web.appearance.canonical_theme("t3-ocean") == "ocean"
+    assert t3web.appearance.canonical_theme("not-a-theme") == "t3-chat"
+    assert t3web.appearance.canonical_locale("de-AT") == "de"
+    assert t3web.appearance.canonical_locale("xx") == "en"
+    assert t3web.appearance.Mode.as_str(.Light) == "light"
+    assert t3web.appearance.parse_mode("dark") is .Dark
+    assert t3web.appearance.parse_mode("weird") is .System
+
+    let t = mount("/settings/appearance")?
+    t.send(.ThemeSelected("grove"))
+    assert t.state().appearance.theme_id == "grove"
+    assert t.state().appearance.dark() == false
+    let grove_html = t.render_html()
+    assert grove_html.contains("data-theme-id=\"grove\"")
+    assert grove_html.contains("data-theme-option=\"grove\"")
+    assert !grove_html.contains("app-shell dark")
+
+    t.send(.ThemeSelected("not-a-theme"))
+    assert t.state().appearance.theme_id == "grove"
+
+    t.send(.ModeSelected(.Dark))
+    assert t.state().appearance.dark()
+    let dark_html = t.render_html()
+    assert dark_html.contains("class=\"app-shell dark\"")
+    assert dark_html.contains("theme-swatches dark")
+
+    t.send(.ModeSelected(.Light))
+    assert !t.state().appearance.dark()
+    t.send(.ModeSelected(.System))
+    t.send(.SystemDark(true))
+    assert t.state().appearance.dark()
+    t.send(.SystemDark(false))
+    assert !t.state().appearance.dark()
+
+    t.send(.LocaleSelected("de"))
+    assert t.state().appearance.locale == "de"
+    let de_html = t.render_html()
+    assert de_html.contains("lang=\"de\"")
+    assert de_html.contains("Darstellung")
+    assert de_html.contains("Design")
+    assert de_html.contains("Sprache")
+    assert de_html.contains("Hell")
+    assert de_html.contains("Dunkel")
+
+    t.send(.LocaleSelected("xx"))
+    assert t.state().appearance.locale == "de"
+
+    t.send(.ResetAppearance)
+    assert t.state().appearance.theme_id == "t3-chat"
+    assert t.state().appearance.mode is .System
+    assert t.state().appearance.locale == "en"
+    assert t.render_html().contains("data-theme-id=\"t3-chat\"")
+
+    let t2 = mount("/settings/appearance")?
+    t2.send(.StoredTheme(.Some("ocean")))
+    t2.send(.StoredMode(.Some("light")))
+    t2.send(.StoredLocale(.Some("ja")))
+    assert t2.state().appearance.theme_id == "ocean"
+    assert t2.state().appearance.mode is .Light
+    assert t2.state().appearance.locale == "ja"
+    let ja_html = t2.render_html()
+    assert ja_html.contains("data-theme-id=\"ocean\"")
+    assert ja_html.contains("lang=\"ja\"")
+    assert ja_html.contains("外観")
+    t2.send(.StoredTheme(.None))
+    assert t2.state().appearance.theme_id == "ocean"
+}
+
+// ── thread list (query cache + selectors + SSE) ─────────────────────────────────────────────
+
+test "thread list loads from subscribeShell, sorts by activity, filters by search, and applies SSE deltas" {
+    let t = mount("/")?
+    let id = must_pending(t, t3web.api.subscribe_shell_path())?
+    assert t.state().workspace.shell_loading
+    t.reply_text(id, 200u16, std.json.encode(shell_item(10u64)))
+    assert t.state().workspace.shell_loaded
+    assert !t.state().workspace.shell_loading
+    assert t.state().workspace.shell_seq == 10u64
+    assert t.state().workspace.rows.len() == 3u64
+    assert t.state().workspace.rows[0u64].title == "Porting the 49-route table"
+    assert t.state().workspace.rows[1u64].title == "Theme and locale settings"
+    assert t.state().workspace.rows[2u64].title == "Welcome to t3code"
+    assert t.state().workspace.rows[0u64].project_title == "t3code"
+    assert t.state().workspace.projects.len() == 1u64
+    let html = t.render_html()
+    assert html.contains("Porting the 49-route table")
+    assert html.contains("Theme and locale settings")
+    assert html.contains("Welcome to t3code")
+    assert html.contains("thread-card")
+    assert html.contains("data-thread-id=\"thread-welcome\"")
+
+    t.send(.SearchChanged("theme"))
+    assert t.state().workspace.filtered_rows().len() == 1u64
+    let filtered = t.render_html()
+    assert filtered.contains("Theme and locale settings")
+    assert !filtered.contains("Welcome to t3code")
+    t.send(.SearchChanged(""))
+
+    t.emit_event("live", .Event {
+        id: "11",
+        name: "shell",
+        data: std.json.encode(thread_updated_item(11u64, "active", shell_thread("thread-new", "Fresh from SSE", 11u64, 11u64, ""))),
+    })
+    assert t.state().workspace.shell_seq == 11u64
+    assert t.state().workspace.rows.len() == 4u64
+    assert t.state().workspace.rows[0u64].id == "thread-new"
+    assert t.render_html().contains("Fresh from SSE")
+
+    t.emit_event("live", .Event {
+        id: "12",
+        name: "shell",
+        data: std.json.encode(thread_updated_item(12u64, "archive", shell_thread("thread-appearance", "Theme and locale settings", 6u64, 12u64, ""))),
+    })
+    assert t.state().workspace.rows.len() == 3u64
+    assert t.state().workspace.archived_count == 1u64
+    let mut_found = false
+    for i in 0..t.state().workspace.rows.len() {
+        if t.state().workspace.rows[i].id == "thread-appearance" { mut_found = true }
+    }
+    assert !mut_found
+
+    t.emit_event("live", .Event {
+        id: "13",
+        name: "shell",
+        data: std.json.encode(thread_updated_item(13u64, "active", shell_thread("thread-new", "Fresh from SSE (renamed)", 11u64, 13u64, ""))),
+    })
+    assert t.state().workspace.rows.len() == 3u64
+    let mut_renamed = false
+    for i in 0..t.state().workspace.rows.len() {
+        if t.state().workspace.rows[i].id == "thread-new" && t.state().workspace.rows[i].title == "Fresh from SSE (renamed)" { mut_renamed = true }
+    }
+    assert mut_renamed
+}
+
+test "thread list error state retries through subscribeShell" {
+    let t = mount("/")?
+    let id = must_pending(t, t3web.api.subscribe_shell_path())?
+    t.reply_text(id, 500u16, "{\"error\":\"boom\",\"message\":\"backend offline\"}")
+    assert t.state().workspace.shell_error == "backend offline"
+    assert !t.state().workspace.shell_loaded
+    let html = t.render_html()
+    assert html.contains("backend offline")
+    assert html.contains("Retry")
+    t.send(.RetryShell)
+    let id2 = must_pending(t, t3web.api.subscribe_shell_path())?
+    t.reply_text(id2, 200u16, std.json.encode(shell_item(10u64)))
+    assert t.state().workspace.shell_loaded
+    assert t.state().workspace.rows.len() == 3u64
+    assert t.state().workspace.shell_error.is_empty()
+}
+
+// ── thread view (query cache + multiplexer + SSE) ───────────────────────────────────────────
+
+test "thread view fetches projection, renders messages, caches by thread, and applies SSE snapshots" {
+    let t = mount("/threads/local/thread-welcome")?
+    let body = pending_body(t, t3web.api.subscribe_thread_path())
+    let req = parse_json(body)
+    assert contracts.json_value.get_str(req, "threadId") == .Some("thread-welcome")
+    load_thread_route(mut t)
+    assert t.state().workspace.thread_loaded
+    assert t.state().workspace.thread_id == "thread-welcome"
+    assert t.state().workspace.thread_title == "Welcome to t3code"
+    assert t.state().workspace.messages.len() == 2u64
+    assert t.state().workspace.messages[0u64].role == "user"
+    assert t.state().workspace.messages[1u64].role == "assistant"
+    let html = t.render_html()
+    assert html.contains("How does the Blood web client work?")
+    assert html.contains("It hydrates one zero-import island")
+    assert html.contains("msg--assistant")
+    assert html.contains("thread-title")
+    assert t.state().workspace.runtime.subs.is_active(t3web.workspace.thread_sub_key("thread-welcome"))
+
+    t.emit_route("/threads/local/thread-appearance")
+    assert t.state().workspace.thread_id == "thread-appearance"
+    assert t.state().workspace.thread_loading
+    assert t.state().workspace.messages.len() == 0u64
+    assert !t.state().workspace.runtime.subs.is_active(t3web.workspace.thread_sub_key("thread-welcome"))
+    assert t.state().workspace.runtime.subs.is_active(t3web.workspace.thread_sub_key("thread-appearance"))
+    let id2 = must_pending(t, t3web.api.subscribe_thread_path())?
+    let req2 = parse_json(pending_body(t, t3web.api.subscribe_thread_path()))
+    assert contracts.json_value.get_str(req2, "threadId") == .Some("thread-appearance")
+    let msgs: Vec<std.json.Value> = [message_json("msg-app-1", "user", "Can I switch themes without reloading?", 6u64)]
+    t.reply_text(id2, 200u16, std.json.encode(thread_snapshot_item("thread-appearance", "Theme and locale settings", 10u64, move msgs)))
+    assert t.state().workspace.thread_title == "Theme and locale settings"
+    assert t.state().workspace.messages.len() == 1u64
+    assert t.render_html().contains("Can I switch themes without reloading?")
+
+    // Returning to a cached thread uses the query cache (no new subscribeThread fetch).
+    let fetches_before = t.fetches().len()
+    t.emit_route("/threads/local/thread-welcome")
+    assert t.state().workspace.thread_id == "thread-welcome"
+    assert t.state().workspace.thread_loaded
+    assert t.state().workspace.messages.len() == 2u64
+    assert pending_id(t, t3web.api.subscribe_thread_path()) is .None
+    assert t.fetches().len() == fetches_before
+
+    // SSE thread snapshot updates the active view.
+    let msgs2: Vec<std.json.Value> = [
+        message_json("msg-welcome-1", "user", "How does the Blood web client work?", 3u64),
+        message_json("msg-welcome-2", "assistant", "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.", 4u64),
+        message_json("msg-welcome-3", "assistant", "Live updates arrive over SSE.", 11u64),
+    ]
+    t.emit_event("live", .Event {
+        id: "11",
+        name: "thread",
+        data: std.json.encode(thread_snapshot_item("thread-welcome", "Welcome to t3code", 11u64, move msgs2)),
+    })
+    assert t.state().workspace.messages.len() == 3u64
+    assert t.render_html().contains("Live updates arrive over SSE.")
+}
+
+test "thread view error state retries through subscribeThread" {
+    let t = mount("/threads/local/thread-welcome")?
+    reply_shell(mut t, 10u64)
+    let id = must_pending(t, t3web.api.subscribe_thread_path())?
+    t.reply_text(id, 404u16, "{\"error\":\"thread_not_found\",\"message\":\"thread not found\"}")
+    assert t.state().workspace.thread_error == "thread not found"
+    let html = t.render_html()
+    assert html.contains("thread not found")
+    assert html.contains("Retry")
+    t.send(.RetryThread)
+    reply_thread(mut t, welcome_thread_item(10u64))
+    assert t.state().workspace.thread_loaded
+    assert t.state().workspace.messages.len() == 2u64
+}
+
+// ── command queue: send message ─────────────────────────────────────────────────────────────
+
+test "send message queues an optimistic patch, dispatches message.dispatch, confirms on shell seq, and renders the server message" {
+    let t = mount("/threads/local/thread-welcome")?
+    load_thread_route(mut t)
+    t.send(.Clock(1_798_761_611_000i64))
+    t.send(.DraftChanged("Hello from Blood"))
+    assert t3web.threads.Store.body_for(t.state().threads, "thread-welcome") == "Hello from Blood"
+    t.send(.SendMessage)
+    assert t3web.threads.Store.body_for(t.state().threads, "thread-welcome").is_empty()
+    let dispatch_id = must_pending(t, t3web.api.dispatch_command_path())?
+    let body = parse_json(pending_body(t, t3web.api.dispatch_command_path()))
+    assert contracts.json_value.get_str(body.clone(), "type") == .Some("message.dispatch")
+    assert contracts.json_value.get_str(body.clone(), "threadId") == .Some("thread-welcome")
+    assert contracts.json_value.get_str(body.clone(), "messageId") == .Some("msg-web-1")
+    assert contracts.json_value.get_str(body.clone(), "commandId") == .Some("cmd-web-1")
+    assert contracts.json_value.get_str(body.clone(), "text") == .Some("Hello from Blood")
+    assert contracts.json_value.get_str(body.clone(), "createdBy") == .Some("user")
+    assert contracts.json_value.get_str(body.clone(), "creationSource") == .Some("web")
+    let mode = match contracts.json_value.get(body.clone(), "dispatchMode") {
+        .Some(m) => m,
+        .None => jnull(),
+    }
+    assert contracts.json_value.get_str(mode, "type") == .Some("start_immediately")
+    let attachments = contracts.json_value.list_items(contracts.json_value.get(body, "attachments") ?? jnull()) ?? []
+    assert attachments.len() == 0u64
+
+    assert t.state().workspace.runtime.queue.len() == 1u64
+    assert t.state().workspace.active_job is .Some(1u64)
+    assert t.state().workspace.pending_messages.len() == 1u64
+    assert t.state().workspace.messages.len() == 3u64
+    assert t.state().workspace.messages[2u64].pending
+    let pending_html = t.render_html()
+    assert pending_html.contains("Hello from Blood")
+    assert pending_html.contains("msg--pending")
+    assert pending_html.contains("Sending…")
+
+    // Dispatch accepted: patch stays until the shell snapshot reaches the returned sequence.
+    t.reply_text(dispatch_id, 200u16, "{\"sequence\":11}")
+    assert t.state().workspace.active_job is .None
+    assert t.state().workspace.runtime.queue.len() == 1u64
+    assert t.state().workspace.runtime.queue.get(1u64) is .Some(_)
+
+    // SSE shell delta confirms the optimistic patch; SSE thread snapshot replaces the pending row.
+    t.emit_event("live", .Event {
+        id: "11",
+        name: "shell",
+        data: std.json.encode(thread_updated_item(11u64, "active", shell_thread("thread-welcome", "Welcome to t3code", 11u64, 11u64, "blood"))),
+    })
+    assert t.state().workspace.runtime.queue.len() == 0u64
+    let msgs: Vec<std.json.Value> = [
+        message_json("msg-welcome-1", "user", "How does the Blood web client work?", 3u64),
+        message_json("msg-welcome-2", "assistant", "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.", 4u64),
+        message_json("msg-web-1", "user", "Hello from Blood", 11u64),
+    ]
+    t.emit_event("live", .Event {
+        id: "11",
+        name: "thread",
+        data: std.json.encode(thread_snapshot_item("thread-welcome", "Welcome to t3code", 11u64, move msgs)),
+    })
+    assert t.state().workspace.pending_messages.len() == 0u64
+    assert t.state().workspace.messages.len() == 3u64
+    assert t.state().workspace.messages[2u64].id == "msg-web-1"
+    assert !t.state().workspace.messages[2u64].pending
+    assert t.state().workspace.rows[0u64].id == "thread-welcome"
+    let done_html = t.render_html()
+    assert done_html.contains("Hello from Blood")
+    assert !done_html.contains("msg--pending")
+}
+
+test "send message failure drops the optimistic patch and shows the localized error" {
+    let t = mount("/threads/local/thread-welcome")?
+    load_thread_route(mut t)
+    t.send(.Clock(1_798_761_611_000i64))
+    t.send(.DraftChanged("Will fail"))
+    t.send(.SendMessage)
+    let dispatch_id = must_pending(t, t3web.api.dispatch_command_path())?
+    t.reply_text(dispatch_id, 422u16, "{\"error\":\"invalid_command\",\"message\":\"command rejected\"}")
+    assert t.state().workspace.send_error == "command rejected"
+    assert t.state().workspace.runtime.queue.len() == 0u64
+    assert t.state().workspace.pending_messages.len() == 0u64
+    assert t.state().workspace.active_job is .None
+    assert t.state().workspace.messages.len() == 2u64
+    let html = t.render_html()
+    assert html.contains("Failed to send message.")
+    assert html.contains("command rejected")
+    assert !html.contains("Will fail")
+}
+
+test "commands queue per-thread lane: second send waits for the first dispatch to finish" {
+    let t = mount("/threads/local/thread-welcome")?
+    load_thread_route(mut t)
+    t.send(.Clock(1_798_761_611_000i64))
+    t.send(.DraftChanged("First"))
+    t.send(.SendMessage)
+    let first_id = must_pending(t, t3web.api.dispatch_command_path())?
+    t.send(.DraftChanged("Second"))
+    t.send(.SendMessage)
+    assert t.state().workspace.runtime.queue.len() == 2u64
+    assert t.state().workspace.runtime.queue.queued_len("local", "thread-welcome") == 1u64
+    assert t.state().workspace.pending_messages.len() == 2u64
+    assert fetch_count(t, t3web.api.dispatch_command_path()) == 1u64
+    assert pending_body(t, t3web.api.dispatch_command_path()).contains("First")
+    t.reply_text(first_id, 200u16, "{\"sequence\":11}")
+    let second_id = must_pending(t, t3web.api.dispatch_command_path())?
+    let body = parse_json(pending_body(t, t3web.api.dispatch_command_path()))
+    assert contracts.json_value.get_str(body.clone(), "text") == .Some("Second")
+    assert contracts.json_value.get_str(body, "messageId") == .Some("msg-web-2")
+    assert fetch_count(t, t3web.api.dispatch_command_path()) == 2u64
+    t.reply_text(second_id, 200u16, "{\"sequence\":12}")
+    assert t.state().workspace.active_job is .None
+    assert t.state().workspace.runtime.queue.queued_len("local", "thread-welcome") == 0u64
+}
+
+// ── new thread (thread.create) ──────────────────────────────────────────────────────────────
+
+test "new thread dispatches thread.create and navigates to the created thread" {
+    let t = mount("/new")?
+    reply_shell(mut t, 10u64)
+    t.send(.NewThreadTitleChanged("Fresh thread"))
+    t.send(.CreateThread)
+    let dispatch_id = must_pending(t, t3web.api.dispatch_command_path())?
+    let body = parse_json(pending_body(t, t3web.api.dispatch_command_path()))
+    assert contracts.json_value.get_str(body.clone(), "type") == .Some("thread.create")
+    assert contracts.json_value.get_str(body.clone(), "threadId") == .Some("thread-local-1")
+    assert contracts.json_value.get_str(body.clone(), "projectId") == .Some("project-1")
+    assert contracts.json_value.get_str(body.clone(), "title") == .Some("Fresh thread")
+    assert contracts.json_value.get_str(body.clone(), "createdBy") == .Some("user")
+    assert contracts.json_value.get_str(body.clone(), "creationSource") == .Some("web")
+    assert contracts.json_value.get_str(body.clone(), "runtimeMode") == .Some("full-access")
+    assert contracts.json_value.get_str(body, "interactionMode") == .Some("default")
+    assert t.state().workspace.new_thread_id == "thread-local-1"
+
+    t.reply_text(dispatch_id, 200u16, "{\"sequence\":11}")
+    assert t.state().workspace.new_thread_id.is_empty()
+    assert t.state().shell.route == .Thread { environment_id: "local", thread_id: "thread-local-1" }
+    let navs = t.navigations()
+    assert navs.len() == 1u64
+    assert navs[0u64].0 == "/threads/local/thread-local-1"
+    assert t.state().workspace.thread_id == "thread-local-1"
+    let req = parse_json(pending_body(t, t3web.api.subscribe_thread_path()))
+    assert contracts.json_value.get_str(req, "threadId") == .Some("thread-local-1")
+    let empty: Vec<std.json.Value> = []
+    reply_thread(mut t, thread_snapshot_item("thread-local-1", "Fresh thread", 11u64, move empty))
+    assert t.state().workspace.thread_loaded
+    assert t.state().workspace.thread_title == "Fresh thread"
+    let html = t.render_html()
+    assert html.contains("Fresh thread")
+    assert html.contains("Send a message to start the conversation.")
+}
+
+test "new thread failure keeps the form and reports the backend error" {
+    let t = mount("/new")?
+    reply_shell(mut t, 10u64)
+    t.send(.NewThreadTitleChanged("Broken"))
+    t.send(.CreateThread)
+    let id = must_pending(t, t3web.api.dispatch_command_path())?
+    t.reply_text(id, 409u16, "{\"error\":\"thread_exists\",\"message\":\"thread already exists\"}")
+    assert t.state().workspace.create_error == "thread already exists"
+    assert t.state().workspace.new_thread_id.is_empty()
+    assert t.state().shell.route == .New
+    assert t.navigations().len() == 0u64
+    let html = t.render_html()
+    assert html.contains("thread already exists")
+    assert html.contains("Broken")
+}
+
+// ── connection + SSE hello/reconnect ────────────────────────────────────────────────────────
+
+test "connection pill follows SSE lifecycle and reconnecting refreshes shell and thread" {
+    let t = mount("/threads/local/thread-welcome")?
+    load_thread_route(mut t)
+    assert t.state().session.live is .Connecting
+    assert t.render_html().contains("Connecting")
+    t.emit_event("live", .Open)
+    assert t.state().session.live is .Live
+    assert t.render_html().contains("Connected")
+    t.emit_event("live", .Event {
+        id: "3",
+        name: "hello",
+        data: "{\"seq\":3,\"kind\":\"hello\",\"message\":\"connected\"}",
+    })
+    assert t.state().session.live_seq == 3u64
+    assert t.state().session.live_kind == "hello"
+    assert t.state().session.live_message == "connected"
+
+    t.emit_event("live", .Retrying(1000u32))
+    assert t.state().session.live is .Reconnecting
+    assert t.render_html().contains("Reconnecting")
+    t.emit_event("live", .Open)
+    assert t.state().session.live is .Live
+    assert pending_id(t, t3web.api.subscribe_shell_path()) is .Some(_)
+    assert pending_id(t, t3web.api.subscribe_thread_path()) is .Some(_)
+    reply_shell(mut t, 11u64)
+    reply_thread(mut t, welcome_thread_item(11u64))
+    assert t.state().workspace.shell_seq == 11u64
+
+    t.emit_event("live", .Stopped(0u16))
+    assert t.state().session.live is .Stopped
+    assert t.render_html().contains("Not connected")
+}
+
+// ── shell store + drafts + route navigation ─────────────────────────────────────────────────
+
+test "route navigation keeps scoped stores alive and drafts keyed by route" {
     let t = mount("/threads/local/demo")?
-    t.send(.Inc)
-    t.send(.Inc)
-    t.send(.ToggleTheme)
-    t.send(.ThreadDraftChanged("draft one"))
-    assert t.state().shell.count == 2u64
-    assert t.state().shell.theme == "light"
-    assert t.state().threads.body_for("demo") == "draft one"
+    assert t.state().shell.route == .Thread { environment_id: "local", thread_id: "demo" }
+    t.send(.ToggleSidebar)
+    assert !t.state().shell.sidebar_open
+    assert t3web.shell.Store.shell_class(t.state().shell) == "app-shell sidebar-closed"
+    assert t.render_html().contains("sidebar-closed")
+    t.send(.ToggleSidebar)
+    assert t.state().shell.sidebar_open
+
+    t.send(.DraftChanged("draft one"))
+    assert t3web.threads.Store.body_for(t.state().threads, "demo") == "draft one"
     assert t.state().threads.len() == 1u64
 
     t.emit_route("/")
     assert t.state().shell.route == .Home
-    assert t.state().shell.count == 2u64
-    assert t.state().threads.body_for("demo") == "draft one"
-    assert t.render_html().contains("49-route shell prototype")
+    assert t3web.threads.Store.body_for(t.state().threads, "demo") == "draft one"
+    assert t.render_html().contains("draft one") == false
+    t.emit_route("/threads/local/demo")
+    assert t.state().shell.route == .Thread { environment_id: "local", thread_id: "demo" }
+    assert t3web.threads.Store.body_for(t.state().threads, "demo") == "draft one"
+
+    t.emit_route("/new")
+    t.send(.DraftChanged("new thread draft"))
+    assert t3web.threads.Store.body_for(t.state().threads, "new") == "new thread draft"
+    assert t3web.threads.Store.body_for(t.state().threads, "demo") == "draft one"
+    assert t.state().threads.len() == 2u64
+
+    t.emit_route("/draft/draft-1")
+    t.send(.DraftChanged("draft two"))
+    assert t3web.threads.Store.body_for(t.state().threads, "draft-1") == "draft two"
+    assert t.state().threads.len() == 3u64
+    assert t.state().threads.keys() == "demo, new, draft-1"
 
     t.emit_route("/settings/general")
     assert t.state().shell.route == .Settings(.General)
-    assert t.state().threads.len() == 1u64
-
+    assert t.render_html().contains("data-placeholder-route=\"settings.general\"")
     t.emit_route("/threads/local/demo")
-    assert t.state().shell.route == .Thread { environment_id: "local", thread_id: "demo" }
-    let html = t.render_html()
-    assert html.contains("saved draft: draft one")
-    assert html.contains("cached drafts: 1 (demo)")
-
-    t.emit_route("/draft/draft-1")
-    t.send(.ThreadDraftChanged("draft two"))
-    assert t.state().threads.body_for("draft-1") == "draft two"
-    assert t.state().threads.len() == 2u64
-    assert t.state().threads.keys() == "demo, draft-1"
+    assert t3web.threads.Store.body_for(t.state().threads, "demo") == "draft one"
 }
 
-test "typed JSON mutation builds a request and decodes success" {
-    let t = mount("/")?
+// ── diagnostics (C0 typed JSON + Wire echo mutations) ───────────────────────────────────────
+
+test "diagnostics keeps typed JSON and Wire echo mutations plus live updates" {
+    let t = mount("/settings/diagnostics")?
+    reply_shell(mut t, 10u64)
     t.send(.NameChanged("Ada"))
     t.send(.EchoJson)
-    let pending = t.pending_fetches()
-    assert pending.len() == 1u64
-    let id = pending[0u64].0
-    let req = pending[0u64].1
-    assert req.method is .Post
-    assert req.url == "/rpc/echo"
+    let id = must_pending(t, "/rpc/echo")?
     t.reply_json(id, 200u16, t3web.api.EchoOut { greeting: "hello Ada" })
     assert t3web.session.result_line(t.state().session.echo) == "ok: hello Ada"
     assert t.render_html().contains("ok: hello Ada")
-}
 
-test "typed JSON mutation decodes a 422 domain error" {
-    let t = mount("/")?
-    t.send(.EchoJson)
-    let pending = t.pending_fetches()
-    assert pending.len() == 1u64
-    t.reply_json(pending[0u64].0, 422u16, t3web.api.EchoErr { reason: "empty_name" })
-    assert t3web.session.result_line(t.state().session.echo) == "error 422: empty_name"
-}
-
-test "typed Wire mutation builds a request and decodes success and 422" {
-    let t = mount("/")?
-    t.send(.NameChanged("Ada"))
     t.send(.EchoWire)
-    let pending = t.pending_fetches()
-    assert pending.len() == 1u64
-    let id = pending[0u64].0
-    let req = pending[0u64].1
-    assert req.method is .Post
-    assert req.url == "/rpc/echo-wire"
+    let id2 = must_pending(t, "/rpc/echo-wire")?
     let body = web.encode<t3web.api.EchoOut>(t3web.api.EchoOut { greeting: "hello Ada" })
-    t.reply(id, .Ok(web.Response { status: 200u16, headers: [], body: move body }))
+    t.reply(id2, .Ok(web.Response { status: 200u16, headers: [], body: move body }))
     assert t3web.session.result_line(t.state().session.echo_wire) == "ok: hello Ada"
 
-    t.send(.EchoWire)
-    let pending2 = t.pending_fetches()
-    assert pending2.len() == 1u64
-    let err_body = web.encode_wire_error<t3web.api.EchoErr>(t3web.api.EchoErr { reason: "empty_name" })
-    t.reply_text(pending2[0u64].0, 422u16, err_body)
-    assert t3web.session.result_line(t.state().session.echo_wire) == "error 422: empty_name"
-}
+    t.send(.EchoJson)
+    let id3 = must_pending(t, "/rpc/echo")?
+    t.reply_text(id3, 422u16, "{\"reason\":\"empty_name\"}")
+    assert t3web.session.result_line(t.state().session.echo) == "error 422: empty_name"
 
-test "live SSE subscription updates session state" {
-    let t = mount("/")?
-    assert t.state().session.live == .Connecting
-    t.emit_event("live", .Open)
-    assert t.state().session.live == .Live
-    t.emit_event("live", .Event {
-        id: "0",
-        name: "hello",
-        data: "{\"seq\":0,\"kind\":\"hello\",\"message\":\"connected\"}",
-    })
-    assert t.state().session.live_seq == 0u64
-    assert t.state().session.live_kind == "hello"
-    assert t.state().session.live_message == "connected"
+    t.send(.EchoWire)
+    let id4 = must_pending(t, "/rpc/echo-wire")?
+    let err_body = web.encode_wire_error<t3web.api.EchoErr>(t3web.api.EchoErr { reason: "empty_name" })
+    t.reply_text(id4, 422u16, err_body)
+    assert t3web.session.result_line(t.state().session.echo_wire) == "error 422: empty_name"
+
     t.emit_event("live", .Event {
         id: "1",
         name: "update",
@@ -151,28 +812,9 @@ test "live SSE subscription updates session state" {
     assert t.state().session.live_kind == "echo"
     assert t.state().session.live_message == "hello Ada"
     assert t.render_html().contains("live: live · seq 1")
-    t.emit_event("live", .Retrying(1000u32))
-    assert t.state().session.live == .Reconnecting
-    t.emit_event("live", .Stopped(0u16))
-    assert t.state().session.live == .Stopped
 }
 
-test "shell store toggles sidebar and theme" {
-    let s = t3web.shell.Store.from_path("/issues")
-    assert s.route == .Issues
-    assert s.sidebar_open
-    assert t3web.shell.Store.shell_class(s) == "app-shell"
-    t3web.shell.Store.on_toggle_sidebar(mut s)
-    assert !s.sidebar_open
-    assert t3web.shell.Store.shell_class(s) == "app-shell sidebar-closed"
-    t3web.shell.Store.on_toggle_theme(mut s)
-    assert s.theme == "light"
-    t3web.shell.Store.on_toggle_theme(mut s)
-    assert s.theme == "dark"
-    assert t3web.shell.draft_key(.Thread { environment_id: "e", thread_id: "t" }) == "t"
-    assert t3web.shell.draft_key(.Draft { draft_id: "d" }) == "d"
-    assert t3web.shell.draft_key(.Home) == ""
-}
+// ── /ui-kit demo route ──────────────────────────────────────────────────────────────────────
 
 test "ui-kit demo route renders primitives and switches theme and locale" {
     let t = mount("/ui-kit")?

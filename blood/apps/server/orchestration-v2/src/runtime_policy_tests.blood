@@ -1,0 +1,220 @@
+namespace orchestration_v2.runtime_policy_tests
+
+// Ported from apps/server/src/orchestration-v2/RuntimePolicy.test.ts as pure policy decisions
+// (Effect layers and provider/workspace registries are replaced by loaded inputs).
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+fn make_thread(worktree_path: Option<str>, runtime_mode: str) -> std.json.Value {
+    let worktree_json = match worktree_path {
+        .Some(value) => "\"${value}\"".clone(),
+        .None => "null".clone(),
+    }
+    parse("{\"createdBy\":\"user\",\"creationSource\":\"web\",\"id\":\"thread:runtime-policy\",\"projectId\":\"project:runtime-policy\",\"title\":\"Runtime policy\",\"providerInstanceId\":\"codex\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"gpt-5.5\"},\"runtimeMode\":\"${runtime_mode}\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":${worktree_json},\"activeProviderThreadId\":null,\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null,\"rootThreadId\":\"thread:runtime-policy\"},\"forkedFrom\":null,\"createdAt\":\"2026-06-21T00:00:00.000Z\",\"updatedAt\":\"2026-06-21T00:00:00.000Z\",\"archivedAt\":null,\"settledOverride\":null,\"settledAt\":null,\"lastVisitedAt\":null,\"deletedAt\":null}")
+}
+
+fn input(
+    thread: std.json.Value,
+    instance_id: str,
+    managed_policy: std.json.Value,
+    supported: std.json.Value,
+    workspace_folders: std.json.Value,
+    agent_environment: std.json.Value,
+    include_workspace: Option<bool>,
+    instance_sets_token: bool,
+) -> std.json.Value {
+    let base = orchestration_v2.support.obj_with([
+        ("thread", thread.clone()),
+        ("modelSelection", parse("{\"instanceId\":\"${instance_id}\",\"model\":\"gpt-5.5\"}")),
+        ("managedPolicy", managed_policy.clone()),
+        ("project", parse("{\"found\":true,\"workspaceRoot\":\"/project-root\"}")),
+        ("supportedRuntimeModes", supported.clone()),
+        ("workspaceFolders", workspace_folders.clone()),
+        ("agentEnvironment", agent_environment.clone()),
+        ("instanceSetsGitHubToken", orchestration_v2.support.bool_val(instance_sets_token)),
+    ])
+    match include_workspace {
+        .Some(value) => orchestration_v2.support.set_key(base, "includeWorkspace", orchestration_v2.support.bool_val(value)),
+        .None => base,
+    }
+}
+
+
+fn resolve_mode(instance_id: str, mode: str, supported: std.json.Value) -> str {
+    let policy = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        make_thread(.None, mode),
+        instance_id,
+        std.json.Value.Null,
+        supported,
+        std.json.Value.Null,
+        std.json.Value.Null,
+        .None,
+        false,
+    ))
+    orchestration_v2.support.get_str(policy, "runtimeMode") ?? ""
+}
+
+const TRACKED_WORKSPACE: str = "{\"folders\":[{\"name\":\"api\",\"path\":\"/project-root/api\",\"isGitRepository\":true},{\"name\":\"docs\",\"path\":\"/elsewhere/docs\",\"isGitRepository\":false}],\"extraRoots\":[\"/elsewhere/docs\"]}"
+
+test "resolves the checkpoint root without walking the workspace until turn start" {
+    let thread = make_thread(.None, "full-access".clone())
+    let tracked = parse(TRACKED_WORKSPACE)
+    let checkpoint = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        thread.clone(),
+        "codex".clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        tracked.clone(),
+        std.json.Value.Null,
+        .Some(false),
+        false,
+    ))
+    assert orchestration_v2.support.get_str(checkpoint.clone(), "cwd") == .Some("/project-root")
+    assert !orchestration_v2.support.has_key(checkpoint.clone(), "workspace")
+    let turn = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        thread.clone(),
+        "codex".clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        tracked.clone(),
+        std.json.Value.Null,
+        .None,
+        false,
+    ))
+    assert orchestration_v2.support.get_str(turn.clone(), "cwd") == .Some("/project-root")
+    match orchestration_v2.support.get(turn, "workspace") {
+        .Some(workspace) => assert orchestration_v2.support.json_equal(workspace, tracked),
+        .None => assert false,
+    }
+    // A missing project with no worktree cannot resolve a checkout.
+    let missing_input = orchestration_v2.support.set_key(
+        input(thread, "codex".clone(), std.json.Value.Null, std.json.Value.Null, std.json.Value.Null, std.json.Value.Null, .None, false),
+        "project",
+        parse("{\"found\":false,\"workspaceRoot\":\"/project-root\"}"),
+    )
+    let missing = orchestration_v2.runtime_policy.resolve_runtime_policy(missing_input)
+    assert orchestration_v2.support.get_str(missing.clone(), "_tag") == .Some("RuntimePolicyResolveError")
+    assert orchestration_v2.support.get_str(missing, "message") == .Some("Failed to resolve runtime policy for provider instance codex in project project:runtime-policy.")
+}
+
+test "hands a turn its checkout's forge variables, kept secret until an adapter reads them" {
+    let thread = make_thread(.None, "full-access".clone())
+    let environment = parse("{\"GH_TOKEN\":\"work-token\"}")
+    let checkpoint = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        thread.clone(),
+        "codex".clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        parse(TRACKED_WORKSPACE),
+        environment.clone(),
+        .Some(false),
+        false,
+    ))
+    assert !orchestration_v2.support.has_key(checkpoint, "environment")
+    let turn = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        thread,
+        "codex".clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        parse(TRACKED_WORKSPACE),
+        environment.clone(),
+        .None,
+        false,
+    ))
+    match orchestration_v2.support.get(turn.clone(), "environment") {
+        .Some(value) => assert orchestration_v2.support.json_equal(value, environment),
+        .None => assert false,
+    }
+    assert orchestration_v2.support.json_equal(orchestration_v2.runtime_policy.runtime_policy_environment(turn), environment)
+}
+
+test "leaves a provider instance's own GitHub token in charge of its agents" {
+    let thread = make_thread(.None, "full-access".clone())
+    let turn = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        thread,
+        "codex".clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        parse(TRACKED_WORKSPACE),
+        parse("{\"GH_TOKEN\":\"work-token\"}"),
+        .None,
+        true,
+    ))
+    assert !orchestration_v2.support.has_key(turn, "environment")
+}
+
+test "runs a mode the provider does not offer in Supervised" {
+    let grok_supported = parse("[\"approval-required\",\"auto\",\"full-access\"]")
+    assert orchestration_v2.runtime_policy.provider_runtime_mode("auto-accept-edits".clone(), ["approval-required".clone(), "auto".clone(), "full-access".clone()]) == "approval-required"
+    assert resolve_mode("grok".clone(), "auto-accept-edits".clone(), grok_supported.clone()) == "approval-required"
+    assert resolve_mode("grok".clone(), "auto".clone(), grok_supported.clone()) == "auto"
+    assert resolve_mode("grok".clone(), "full-access".clone(), grok_supported.clone()) == "full-access"
+    assert resolve_mode("codex".clone(), "auto-accept-edits".clone(), std.json.Value.Null) == "auto-accept-edits"
+    assert resolve_mode("codex".clone(), "auto-accept-edits".clone(), parse("[]")) == "auto-accept-edits"
+}
+
+test "reaches the task folder's worktrees, never the checkouts they were made from" {
+    let worktree = parse("{\"folders\":[{\"name\":\"api\",\"path\":\"/worktrees/task/tracked/api\",\"isGitRepository\":true}],\"extraRoots\":[\"/worktrees/task/tracked/api\"]}")
+    let policy = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        make_thread(.Some("/worktrees/task/project-root".clone()), "full-access".clone()),
+        "codex".clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        worktree.clone(),
+        std.json.Value.Null,
+        .None,
+        false,
+    ))
+    assert orchestration_v2.support.get_str(policy.clone(), "cwd") == .Some("/worktrees/task/project-root")
+    match orchestration_v2.support.get(policy, "workspace") {
+        .Some(workspace) => assert orchestration_v2.support.json_equal(workspace, worktree),
+        .None => assert false,
+    }
+}
+
+test "refuses to start a turn above the ceiling, such as one resumed after a restart" {
+    let policy = parse("{\"organization\":\"Example Corp\",\"lockedSettings\":[],\"limits\":{\"maxRuntimeMode\":\"auto-accept-edits\"}}")
+    let refused = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        make_thread(.Some("/work".clone()), "full-access".clone()),
+        "codex".clone(),
+        policy.clone(),
+        std.json.Value.Null,
+        std.json.Value.Null,
+        std.json.Value.Null,
+        .None,
+        false,
+    ))
+    assert orchestration_v2.runtime_policy.is_runtime_policy_above_ceiling_error(refused.clone())
+    assert orchestration_v2.support.get_str(refused.clone(), "_tag") == .Some("RuntimePolicyAboveCeilingError")
+    assert orchestration_v2.support.get_str(refused, "message") == .Some("Example Corp limits threads to Auto-accept edits. Switch this thread's mode to continue.")
+    let allowed = orchestration_v2.runtime_policy.resolve_runtime_policy(input(
+        make_thread(.Some("/work".clone()), "auto-accept-edits".clone()),
+        "codex".clone(),
+        policy,
+        std.json.Value.Null,
+        std.json.Value.Null,
+        std.json.Value.Null,
+        .None,
+        false,
+    ))
+    assert orchestration_v2.support.get_str(allowed.clone(), "runtimeMode") == .Some("auto-accept-edits")
+    assert orchestration_v2.support.get_str(allowed.clone(), "maxRuntimeMode") == .Some("auto-accept-edits")
+    assert !orchestration_v2.runtime_policy.is_runtime_policy_above_ceiling_error(allowed)
+}
+
+test "overlays explicit runtime policy overrides and keeps unspecified fields" {
+    let policy = parse("{\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"cwd\":\"/project-root\",\"maxRuntimeMode\":\"full-access\"}")
+    let merged = orchestration_v2.runtime_policy.apply_runtime_policy_override(
+        policy.clone(),
+        parse("{\"cwd\":\"/override\",\"reasoningEffort\":\"high\"}"),
+    )
+    assert orchestration_v2.support.get_str(merged.clone(), "cwd") == .Some("/override")
+    assert orchestration_v2.support.get_str(merged.clone(), "reasoningEffort") == .Some("high")
+    assert orchestration_v2.support.get_str(merged.clone(), "runtimeMode") == .Some("full-access")
+    assert orchestration_v2.support.get_str(merged.clone(), "maxRuntimeMode") == .Some("full-access")
+    assert !orchestration_v2.support.has_key(merged.clone(), "approvalPolicy")
+    let untouched = orchestration_v2.runtime_policy.apply_runtime_policy_override(policy.clone(), parse("{}"))
+    assert orchestration_v2.support.json_equal(untouched, policy)
+}

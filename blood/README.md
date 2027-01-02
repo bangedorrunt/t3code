@@ -12,7 +12,7 @@ This is a pre-alpha compiler: keep the pin and run `blood check && blood test` f
 
 ```
 blood/
-  workspace.blood              Workspace { members: ["packages/*", "apps/web/*", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.28" }
+  workspace.blood              Workspace { members: ["packages/*", "apps/web/client", "apps/web/contract", "apps/web/ui", "apps/web/wasm", "apps/web/server", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.28" }
   packages/
     contracts/                 @t3tools/contracts port (pure: caps: [])
       package.blood            Package { name: "contracts", caps: [], test_caps: [.Fs] }
@@ -36,32 +36,45 @@ blood/
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
+    web/                       t3code web client (C1 slice 1; see apps/web/README.md)
+      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props
+      client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
+      ui/                      t3web.ui: shell, thread list/view, Settings Appearance, diagnostics, /ui-kit demo
+      wasm/                    t3web.wasm: zero-import island cdylib
+      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend
+      public/                  app.css + fonts
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
       fixtures/                generate_migrations.mts (TS oracle -> migrations_data.blood)
-    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–2)
+    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–3)
       package.blood            Package { name: "t3.server.orchestration-v2", caps: [], test_caps: [.Fs], deps: contracts }
       src/                     .blood sources + *_tests.blood (see orchestration-v2 core slice below)
   parity/
+    agent_tools/               agnogad blood-anything parity unit (not a workspace member)
     cli_args/                  agnogad blood-anything parity unit (not a workspace member)
     managed_policy/            agnogad blood-anything parity unit (not a workspace member)
     markdown_frontmatter/      agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2/          agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_core/     agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_notification_mailbox/  agnogad blood-anything parity unit (not a workspace member)
+    orchestration_v2_was_cut_owing_output/  agnogad blood-anything parity unit (not a workspace member)
     persistence_migrations/    agnogad blood-anything parity unit (not a workspace member)
     rpc_definitions/           agnogad blood-anything parity unit (not a workspace member)
+    scheduled_task/            agnogad blood-anything parity unit (not a workspace member)
 ```
 
 `parity/` is intentionally outside the workspace members so the agnogad units' standalone
-packages (`parity/cli_args/blood/cli_args/`, `parity/managed_policy/blood/managed_policy/`,
+packages (`parity/agent_tools/blood/agent_tools/`, `parity/cli_args/blood/cli_args/`,
+`parity/managed_policy/blood/managed_policy/`,
 `parity/markdown_frontmatter/blood/markdown_frontmatter/`,
 `parity/orchestration_v2/blood/orchestration_v2/`,
 `parity/orchestration_v2_core/blood/orchestration_v2_core/`,
 `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/`,
+`parity/orchestration_v2_was_cut_owing_output/blood/orchestration_v2_was_cut_owing_output/`,
 `parity/persistence_migrations/blood/persistence_migrations/`,
-`parity/rpc_definitions/blood/rpc_definitions/`) are not compiled as part of the main workspace.
+`parity/rpc_definitions/blood/rpc_definitions/`,
+`parity/scheduled_task/blood/scheduled_task/`) are not compiled as part of the main workspace.
 `parity/` inside `blood/` is distinct from the repo-root `parity/` golden corpus.
 
 ## Conventions
@@ -179,10 +192,8 @@ pure exports and are covered by schema descriptors/vectors only.
 
 Slice 5 adds **68** contract modules and **1477** kept schema descriptors (80 target modules total,
 1934 kept target schemas, 14 target-module stripped schemas, 1948 exported target schemas in the
-parity catalog). Coverage in this slice is **schema descriptors and wire vectors only**; exported
-pure functions/constants in these modules (e.g. `server` 24, `terminal` 13, `composerContext` 14,
-`guestShare` 18, `relay` 24, `settingsSecretValue` 7 helpers) are not standalone Blood ports yet.
-`settingsSecretValue`'s 3 schemas are covered; its helpers remain under the slice-2 note above.
+parity catalog). Slice 5 itself covers **schema descriptors and wire vectors only**; slice 6 adds
+the exported pure functions and constants for these modules (below).
 
 | Domain | Modules (kept schemas) |
 | --- | --- |
@@ -194,6 +205,50 @@ pure functions/constants in these modules (e.g. `server` 24, `terminal` 13, `com
 The 14 target-module stripped schemas are 3 `settings` schemas (slice 2), 1 `relay` schema
 (`RelayMobileTelemetrySignal`), and 10 `server` schemas (crash reporting / OTLP / telemetry tier).
 The 6 `agentFeedback` schemas stay excluded as additional stripped roots.
+
+
+### Slice 6 pure functions and constants
+
+Slice 6 ports the exported pure functions and constants of the 68 slice-5 modules to standalone
+Blood modules, with TS-generated vectors and byte-exact tests:
+
+- `src/slice6_helpers.blood` holds the shared JS-semantics helpers (`JSON.stringify`, JS number
+  text, `encodeURIComponent`, form encoding, `toLowerCase`, `trim`, ISO-8601 date parsing).
+- 19 constants-only modules are emitted from the fixture by the slice-6 generator
+  (`project`, `filesystem`, `review`, `model`, `assets`, `checkpointDiff`, `composerContext`,
+  `composerContextClipboard`, `workspaceFolders`, `threadSearch`, `secretRequest`, `relay`,
+  `speech`, `desktopAppActivation`, `desktopBootstrap`, `ipc`, `t3ProjectFile`,
+  `previewAutomation`, `browserImport`); the remaining 22 hand-written modules implement the
+  pure functions and constants (`projectClone`, `issue`, `pullRequest`, `guestShare`,
+  `peerLink`, `readAloud`, `workflow`, `agentTools`, `editor`, `settingsSecretValue`,
+  `terminal`, `server`, `environmentHttp`, `device`, `scheduledTask`, `chatAttachment`,
+  `milestones`, `preview`, `orchestratorMcp`, `acpRegistry`, `browserProfile`,
+  `worktreeSetup`).
+- `fixtures/pure_functions_slice6.json` records **41 modules**, **71 functions**, **168
+  constants**, and **987 vectors** (`server` 206, `scheduledTask` 130, `milestones` 120,
+  `editor` 69, `settingsSecretValue` 63, `orchestratorMcp` 57, `agentTools` 56, `acpRegistry`
+  34, `environmentHttp` 30, `chatAttachment` 28, `preview` 25, `terminal` 23, `pullRequest`
+  23, `browserProfile` 22, `workflow` 16, `worktreeSetup` 16, `issue` 13, `device` 13,
+  `projectClone` 12, `guestShare` 12, `readAloud` 10, `peerLink` 9, plus constants-only
+  modules). `src/pure_functions_slice6_tests.blood` asserts module/vector/constant counts and
+  compares every response byte-exact with `canonicalize_json` + `same_json_value`.
+- Coverage against the slice-5 exports: **71 of 85** pure exported functions (84%) and **168 of
+  168** pure constants (100%). Not ported: the 5 `terminal` escape-sequence state-machine
+  helpers (`terminalSequenceStateAfter`, `terminalSequenceEnd`,
+  `skipTerminalSnapshotContinuation`, `retainedTerminalHistory`,
+  `retainTerminalSnapshotHistory`), `server.sendingTelemetryTier` (telemetry-stripped),
+  `server.expandCompactServerConfig` and `server.serverConfigSnapshotDigest` (schema-level
+  helpers), `settingsSecretValue.acceptsSecretReference`,
+  `settingsSecretValue.secretReferencesInSettings`, and
+  `settingsSecretValue.requireSettingsSecretLiteral` (schema-level helpers),
+  `threadMetadataMcp.hasOnlyPairedSurrogates` (covered by the `PairedSurrogates` schema
+  check), `secretRequest.secretRequestPageUrl` (returns `URL | null`), and
+  `orchestratorMcp.clampedPositiveInt` (returns an Effect Schema). Excluded from the pure
+  scope: the 21 Effect `HttpApi`/`Context` classes and endpoint objects exported by `relay`,
+  `environmentHttp`, and `environmentConnectHttp`, plus the 2 schema tables
+  `previewAutomation.PreviewAutomationActInputs` and
+  `environmentConnectHttp.EnvironmentHttpCloudErrors`; `environmentConnectHttp` has no pure
+  exports. The remaining 25 slice-5 modules export only schemas.
 
 ### Slice 4 RPC definitions
 
@@ -214,7 +269,7 @@ tests: definitions/golden parity and vector decode/encode/roundtrip/invalid reje
 
 All fixtures are generated from the real TS implementation by
 `packages/contracts/fixtures/generate.mts`, which imports
-`packages/contracts/fixtures/generate_schemas.mts` for slices 2–5 (Node 26 runs `.mts` directly;
+`packages/contracts/fixtures/generate_schemas.mts` for slices 2–6 (Node 26 runs `.mts` directly;
 `npx tsx` also works). `generate_schemas.mts` can also be run on its own:
 
 ```sh
@@ -225,8 +280,8 @@ node blood/packages/contracts/fixtures/generate.mts
 
 The scripts import the actual TS contracts (`baseSchemas.ts`, `canonicalDigest.ts`,
 `orchestrationV2IdTable.ts`, `orchestrationV2ShellWire.ts`, `rpc.ts` incl. its `Rpc.make`
-definitions and `WsRpcGroup` schemas, `orchestrationV2.ts`, and all 80 target modules with their
-real Effect Schema ASTs) and write:
+definitions and `WsRpcGroup` schemas, `orchestrationV2.ts`, all 80 target modules with their
+real Effect Schema ASTs, and the slice-6 pure-function modules) and write:
 
 | File | Contents |
 | --- | --- |
@@ -242,6 +297,7 @@ real Effect Schema ASTs) and write:
 | `rpc_methods.json` | RPC definition fixture: counts (281 definitions, 258 `wsMethods`, 23 `orchestrationV2Methods`, 35 streaming, 4 stripped, 285 upstream methods, 641 descriptor roots = 400 named + 241 inline), golden cross-check (`namesMatch`/`refsMatch`/`streamMatch`/`strippedMatch` true; 1 known fingerprint mismatch, `server.getWrappedHistory` success), 281 `methods` (key/method/rpc/table/stream + payload/success/error ref, inline flag, descriptor), 281 `goldenMethods`, 4 `stripped` + 4 `goldenStripped` (reason/goldenReason/stream). |
 | `rpc_vectors.json` | RPC payload/success/error vectors: 653 valid (641 synthesized one per descriptor root + 12 curated: `DeviceHostSplit` merge, Option `None`, `terminal.write` abort-empty-data, ISO offset `runAt`, webhook dedupe/filter, MCP app document UUID, 48-color theme, theme invalid-key drop, 16 credentials, 128 env vars, turn range, scratch target) + 666 invalid (641 wrong-type one per root + 25 curated: bad `DeviceHostSplit` easHost, Option `Some` missing value, abort pairing, ISO bad day/no offset, webhook bad dedupe/filter path/list value, MCP app bad variant/not UUID, 49-color theme/bad color, 17 credentials, 129 env vars, 101 attachments/image bytes, inverted turn range, cwd not-string/blank/missing, unknown error tag, bad target tag, empty config); 0 skipped. Every valid vector has literal `input`/`decoded`/`encoded`/`roundtrip` strings and every invalid input is rejected. |
 | `pure_functions.json` | 11 modules, 905 cases + constants. Structure per module: `{constants: {...}, cases: [{fn, args, expected}]}`. `orchestrationV2` adds 305 cases covering its 23 pure helpers and 10 constants. |
+| `pure_functions_slice6.json` | 41 modules, 987 cases + 168 constants. Structure per module: `{constants: {...}, cases: [{fn, args, expected}]}`. Covers 71 pure functions and all 168 pure constants of the slice-5 modules (`server` 206 cases, `scheduledTask` 130, `milestones` 120, `editor` 69, `settingsSecretValue` 63, `orchestratorMcp` 57, `agentTools` 56, `acpRegistry` 34, `environmentHttp` 30, ...); constants-only modules have `cases: []`. |
 
 `generate_schemas.mts` also regenerates `src/schema_registry.blood` (**2216** names / **2216**
 descriptor functions), `src/rpc_definitions.blood`, and the RPC fixtures from the real Effect Schema
@@ -496,8 +552,38 @@ accounting only (no OTLP `Metric.update` export). 73 new tests (20 test files in
 
 - Persistence-backed behavior: `ProjectStore`, `CommandOutputHub` SQL retention, `PendingSettleScripts` SQLite table/triggers, `RunMetrics` EventSink/SQLite lineage-in-transaction test, `CommandReceiptStore` extensions, `TurnItemPositionStore`.
 - Effect fiber/stream machinery: `LiveStreamBudget`'s PubSub replay loop (`replayAndBufferProjectedLiveEvents`), `ThreadLiveEventCoalescer`'s fiber/queue coalescer, `ShellStream`'s snapshot/resume Effect pipelines, `ThreadForkService`/`ThreadDeletion` persistence orchestration.
-- Provider adapter/domain modules: `RuntimePolicy`, `NativeChildWorkQuery`, `RestartBackgroundNote`, `SecretRequestRecord`, `SubagentProjection`, `RunCompletionReads`, `ThreadFind`/`ThreadSearch`/`ThreadTags`, `ThreadManagementService`, `ThreadLaunchService`, `ThreadImportService`, `ThreadMessageIntake`, `StepRetention`/`pruneSteps`, `WireProjection`, `runOutput`, and the remaining Orchestrator/provider-session test suites.
+- Provider adapter/domain modules: `NativeChildWorkQuery`, `SecretRequestRecord`, `RunCompletionReads`, `ThreadFind`/`ThreadSearch`, `ThreadLaunchService`, `ThreadMessageIntake`, `StepRetention`/`pruneSteps`, `WireProjection`, and the remaining Orchestrator/provider-session test suites. (`RuntimePolicy`, `RestartBackgroundNote`, `SubagentProjection`, `ThreadTags`, `ThreadImportService`, `ThreadManagementService` pure helpers, and `runOutput` pure helpers are ported in slice 3.)
 - Telemetry/analytics export paths are stripped per crew policy; no OTLP metrics, fleet sync, or event projection telemetry is ported.
+
+## Orchestration-v2 core slice 3 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive port of the next tier of pure provider-agnostic services from
+`apps/server/src/orchestration-v2/` (plus `packages/contracts/src/threadTags.ts`): subagent
+projection, runtime-policy decisions, run-output schema/command helpers, restart background
+notes, imported-history planning/SHA-256 ids and thread-import commands, thread-management run
+classification/provenance helpers, and thread tags. Effect services, provider adapters, and
+SQLite persistence stay deferred. Telemetry is stripped. **37 new tests** (7 new test files,
+27 test files in the package, **158 tests total** in `apps/server/orchestration-v2`).
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `SubagentProjection.test.ts` (from `packages/provider-core/src/server/subagentProjection.ts`) | `src/subagent_projection.blood` | `subagent_result_turn_item_types`, `subagent_title_detail`, `subagent_thread_title`, `make_subagent_child_thread`, `make_subagent_conversation_artifacts`, `with_executed_model_note`, `run_signal_turn_item_id`, `subagent_stop_notice`, `monitor_update_run_ids`, `delegated_task_report_runs`, `subagent_result_for_run`, `subagent_holds_completion`, `delegated_task_progress`; `endOrphanedNativeSubagent`/`endRunlessRootTurns` deferred |
+| `RuntimePolicy.ts` (pure decision surface) | `src/runtime_policy.blood` | `provider_runtime_mode`, `managed_runtime_mode`, `refuse_above_ceiling`, `is_runtime_policy_above_ceiling_error`, `runtime_policy_resolve_error`, `resolve_runtime_policy`, `apply_runtime_policy_override`, `runtime_policy_environment`; Effect layers/settings schema decoding deferred |
+| `runOutput.ts` | `src/run_output.blood` | `is_provider_command`, `output_schema_problem`, `output_request_problem`, `was_cut_owing_output`, `output_instructions`, `rejection_text`, `splits_surrogate_pair`, `check_output` as a pure JSON Schema subset validator with unguarded `$ref` cycle rejection; Effect `Schema` compilation/decoding deferred |
+| `RestartBackgroundNote.ts` | `src/restart_background_note.blood` | Cancelled/roster work helpers, restart/stopped-task/PR-watch notes, `previous_turn_interrupted_on_failure`, `is_restart_note_source`, `is_awaited_work`, `carries_awaited_work_of`, `other_lost_work_owners`, `restart_continued_run_ids`, `run_outcome`, `latest_started_run`, `never_started`, `cancelled_before_start`, `is_quiet_followup`, `parent_joined_followup`, `delegated_task_runs`/`awaits_work`/`result_run`, continuation failure/retry backoff and delegated delivery retry plans, `latest_restart_continuation`, `answering_restart_continuation`, block reason, continuation note/source checks, `restore_dropped_restart_notes`, `pending_restart_cancelled_background_work`, `merge_restart_cancelled_background_work` |
+| `importedHistory.ts`, `ThreadImportService.ts` (pure planner) | `src/imported_history.blood`, `src/thread_import_service.blood` | SHA-256 (`sha256_hex`), `importable_context`, `imported_message_events`, `imported_thread_id`; `IMPORT_EVENT_PREFIX`, `MAX_KEPT_FAILURES`, error builders, `build_imported_thread`, `import_events`, `validate_import_retry`, `import_continuation_command`, `import_result`; Effect `ThreadImportService` write orchestration deferred |
+| `ThreadManagementService.ts` (pure helpers) | `src/thread_management_service.blood` | `WAIT_RUN_WINDOW` (25), `AFTER_RUN_WAIT_MS` (24 h), `FORCE_STOP_REASON`, `FORCE_STOP_RELEASE_WAIT`, `with_creation_provenance`, `is_active_run`, `is_terminal_run_status`, `latest_active_run`, `latest_steerable_run`, `wait_window_decides`, `reports_background_work`, `with_own_lost_work`; Effect service dispatch/wait/transcript/worktree behavior deferred |
+| `packages/contracts/src/threadTags.ts`, `Orchestrator.ts` `thread.tag.set` | `src/thread_tags.blood` | `MAX_THREAD_TAG_CHARS` (64), `SINGLE_LINE_ERROR`, `thread_tag_error`, `parse_thread_tag` (JS trim, non-empty, max 64 UTF-16 units, reject C0/C1 controls), lenient `decode_stored_thread_tags`, `toggle_thread_tag` (exact spelling/case) |
+| `graphemes.ts` helper | `src/support.blood` (extended) | `grapheme_prefix` rewritten to pre-scan clusters with regional-indicator flag pairs, CRLF, ZWJ/emoji modifiers, and code-point fallback for an oversized first cluster |
+
+### Deferred (not in slice 3)
+
+- `WireProjection` (needs unported shared helpers: `orchestrationV2DedupedBodies`, `mcpApp`, `toolOutput`, `assistantCitations.splitsSurrogatePair`), `ThreadFind`/`ThreadSearch` (SQLite integration tests), `ThreadLaunchService` (git/worktree/project), `ThreadMessageIntake` (Orchestrator/ThreadManagement service), `NativeChildWorkQuery` (provider module loading).
+- Persistence-backed modules: `SecretRequestRecord`, `RunCompletionReads`, `CommandReceiptStore` extensions, `TurnItemPositionStore`, `StepRetention`/`pruneSteps`, SQLite `ThreadFind`/`ThreadSearch` queries.
+- Effect/provider orchestration: `SubagentProjection.endOrphanedNativeSubagent`/`endRunlessRootTurns`, `RuntimePolicy` layers/settings decoding, full Effect `Schema` compilation in `runOutput.checkOutput`, `ThreadImportService` write service, remaining Orchestrator/provider-session suites.
+- Telemetry/analytics export paths are stripped per crew policy.
 
 ## Running checks
 
@@ -508,10 +594,11 @@ blood check
 blood test
 ```
 
-`blood test` runs **380** tests across the workspace (34 in `packages/contracts`, 19 in
+`blood test` runs **504** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 75 in
-`apps/server/persistence`, and 121 in `apps/server/orchestration-v2`). The
+`apps/server/persistence`, 158 in `apps/server/orchestration-v2`, 75 in
+`packages/provider-core`, and 11 in `packages/provider-testing`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell
@@ -520,8 +607,9 @@ decode/encode/roundtrip and invalid rejection, parity catalog/canonical/invalid/
 cross-checks, orchestration-v2 catalog/descriptor/JSON-schema parity, schema-runtime record
 id-table fixtures, RPC definitions/golden parity and RPC vectors (653 valid / 666 invalid across
 641 roots), and pure-function/constants tests for auth, providerInstance, providerRuntime, usage,
-environment, keybindings, providerPolicy, managedPolicy, settings, clientRpcPermissions, and
-orchestrationV2. The `packages/shared` suite adds 12 fixture-driven tests asserting all **5,580**
+environment, keybindings, providerPolicy, managedPolicy, settings, clientRpcPermissions,
+orchestrationV2, and the slice-6 pure functions/constants (41 modules, 987 vectors, 168
+constants). The `packages/shared` suite adds 12 fixture-driven tests asserting all **5,580**
 TS-generated cases (path 894, string 822, array/struct 32, schemaJson 45, feature flags 37,
 semver 1,094, helpers 256, git 700, terminal output 642, markdown/HTML 1,058). The `packages/ws`
 suite adds 11 pure sans-I/O tests and 8 live loopback tests (see the WebSocket section below). The persistence suite (75 tests) covers manifest/L5 parity,
@@ -533,12 +621,14 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (121 tests: 48 from slice 1 + 73 from slice 2) covers the
-effect outbox/worker, event sink/receipts, projection store/settlement, maintenance pruning,
-startup recovery, queued-run ordering, dispatch-mode limits, command policy, project commands,
-guest-share decisions, thread fork/deletion planning, shell change logs/stream filters,
-notification mailbox prompts, live-stream budget sizing, live-event coalescing, pending settle
-scripts, and run outcome accounting.
+The orchestration-v2 suite (158 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3)
+covers the effect outbox/worker, event sink/receipts, projection store/settlement, maintenance
+pruning, startup recovery, queued-run ordering, dispatch-mode limits, command policy, project
+commands, guest-share decisions, thread fork/deletion planning, shell change logs/stream
+filters, notification mailbox prompts, live-stream budget sizing, live-event coalescing,
+pending settle scripts, run outcome accounting, subagent projection, runtime-policy decisions,
+run-output schema/command helpers, restart background notes, imported-history/thread-import
+planning, thread-management run/provenance helpers, and thread tags.
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
@@ -1096,15 +1186,21 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/persistence_migrations`, `parity/rpc_definitions`)
+## agnogad parity harness (`parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
 
-Eight pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Eleven pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
 AG=~/.capy/work/tcod2/agnogad-blood-anything/target/release/blood-anything
+
+cd blood/parity/agent_tools
+$AG gate agent_tools --json  # PASS: 143/143 replay, 16/16 held-out differential
+$AG drift agent_tools        # OK: 143/143 recorded cases unchanged
+$AG canary agent_tools       # 143/143 accepted; altered outputs/exits rejected
+$AG fuzz agent_tools --iterations 30 --seed 42   # 30/30 matched
 
 cd blood/parity/cli_args
 $AG gate cli_args --json     # PASS: 29/29 replay, 16/16 held-out differential
@@ -1142,6 +1238,12 @@ $AG drift orchestration_v2_notification_mailbox       # OK: 66/66 recorded cases
 $AG canary orchestration_v2_notification_mailbox      # 66/66 accepted; altered outputs/exits rejected
 $AG fuzz orchestration_v2_notification_mailbox --iterations 30 --seed 42   # 30/30 matched
 
+cd blood/parity/orchestration_v2_was_cut_owing_output
+$AG gate orchestration_v2_was_cut_owing_output --json # PASS: 73/73 replay, 16/16 held-out differential
+$AG drift orchestration_v2_was_cut_owing_output       # OK: 73/73 recorded cases unchanged
+$AG canary orchestration_v2_was_cut_owing_output      # 73/73 accepted; altered outputs/exits rejected
+$AG fuzz orchestration_v2_was_cut_owing_output --iterations 30 --seed 42   # 30/30 matched
+
 cd blood/parity/rpc_definitions
 $AG gate rpc_definitions --json  # PASS: 335/335 replay, 16/16 held-out differential
 $AG drift rpc_definitions        # OK: 335/335 recorded cases unchanged
@@ -1153,8 +1255,25 @@ $AG gate persistence_migrations --json # PASS: 41/41 replay, 16/16 held-out diff
 $AG drift persistence_migrations       # OK: 41/41 recorded cases unchanged
 $AG canary persistence_migrations      # 41/41 accepted; altered outputs/exits rejected
 $AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/scheduled_task
+$AG gate scheduled_task --json  # PASS: 112/112 replay, 16/16 held-out differential
+$AG drift scheduled_task        # OK: 112/112 recorded cases unchanged
+$AG canary scheduled_task       # 112/112 accepted; altered outputs/exits rejected
+$AG fuzz scheduled_task --iterations 30 --seed 42   # 30/30 matched
 ```
 
+- **`agent_tools`**: the default function is `suggestMcpServerName` from `agentTools.ts`; the
+  port also dispatches `isSuggestedMcpServerName`, `mcpServerTransportSummary`, and
+  `mcpServerVariableRecord` for manual cases (all 4 pure functions covered). 143 cases = 20
+  generated edge cases + 123 manual cases (`manual_cases.jsonl`) covering name normalization
+  (Unicode, Turkish `İ`, leading digits, trailing dashes, 48-char truncation, reserved names,
+  numbered suffixes incl. double-digit and JS `Number` rounding), `Set`/`Map` `taken`
+  membership, V8 `TypeError` envelopes for non-string names and non-Set `taken`, transport
+  summaries (`stdio`/`http`, join coercion, missing args), and variable records (redacted
+  empty values dropped, duplicate keys, key coercion, non-iterable inputs). `recorded-from.json`
+  records the 143-case digest and 2-file source fingerprint (`agent_tools.mts` +
+  `manual_cases.jsonl`).
 - **`cli_args`**: `trimUnescapedCliArgEdges` from `baseSchemas.ts`; 29 cases (12 manual + 17
   generated edge cases). `manual_cases.jsonl` adds whitespace and trailing-backslash edge cases
   on both sides of each branch.
@@ -1205,12 +1324,30 @@ $AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
   errors. `recorded-from.json` records the 66-case digest and 2-file source fingerprint
   (`orchestration_v2_notification_mailbox.mts` + `manual_cases.jsonl`; verified by `gate` and
   `drift`).
+- **`orchestration_v2_was_cut_owing_output`**: `wasCutOwingOutput` from `runOutput.ts`;
+  73 cases = 13 generated edge cases + 60 manual cases (`manual_cases.jsonl`) covering cancelled
+  runs with/without output schema and output, every other run status, `$undefined` markers,
+  `$object` wrappers, protocol-marker args (`$num`, `$bigint`, `$utf16`, `$map`, `$set`, `$date`,
+  `$regexp`, `$bytes`/`$buffer`/`$typed`), and V8 `Cannot read properties of null/undefined
+  (reading 'status')` TypeErrors. `recorded-from.json` records the 73-case digest and 2-file
+  source fingerprint (`orchestration_v2_was_cut_owing_output.mts` + `manual_cases.jsonl`).
 - **`persistence_migrations`**: `reconciledV2PreviewHistory` from
   `reconcileV2PreviewMigration.ts`; 41 cases = 13 generated edge cases + 28 manual cases
   (`manual_cases.jsonl`) covering preview 53/54/cleanup histories, invalid combinations,
   pre-V2 rows with preserved extra fields, string ids, missing/extra arguments, non-array args,
   and JS `TypeError`/marker semantics (`$undefined`, `$bytes`). `recorded-from.json` records the
   case digest and source-tree fingerprint (verified by `gate` and `drift`).
+- **`scheduled_task`**: the default function is `scheduledTaskThreadMode` from
+  `scheduledTask.ts`; the port also dispatches `scheduledTaskEffectiveSendMode`,
+  `reportedScheduledRunStatus`, `isWebhookDedupeTemplate`, and
+  `scheduledTaskEffectiveIntervalMs` for manual cases (all 5 pure functions covered). 112 cases
+  = 17 generated edge cases + 95 manual cases (`manual_cases.jsonl`) covering thread-mode
+  fallbacks and raw `??` values, send-mode gating, reported run status (`queued`/`running`
+  precedence, strict `=== true`), webhook dedupe templates (placeholders, trim/whitespace
+  edges, stray braces, non-string V8 `TypeError`s), and interval clamping with JS `Math.max`
+  coercion (`$num` NaN/Infinity, strings, arrays, null, missing arg). `recorded-from.json`
+  records the 112-case digest and 2-file source fingerprint (`scheduled_task.mts` +
+  `manual_cases.jsonl`).
 - **`rpc_definitions`**: default function `lookupRpcDefinition` from `rpc_definitions.mts`
   (snapshot of the parity golden's 281 parity + 4 stripped RPC rows). Returns parity metadata
   (`status`, `key`, `method`, `rpc`, `table`, `stream`, `payloadRef`, `successRef`, `errorRef`),
@@ -1222,23 +1359,27 @@ $AG fuzz persistence_migrations --iterations 30 --seed 42   # 30/30 matched
   Result fields are named `*Ref` because the json-function comparator rejects any success value
   containing an `"error"` key.
 - Each unit pins `toolchain: "0.0.28"`. See
+  `parity/agent_tools/blood/agent_tools/REPORT.md`,
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
   `parity/markdown_frontmatter/blood/markdown_frontmatter/REPORT.md`,
   `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
   `parity/orchestration_v2_core/blood/orchestration_v2_core/REPORT.md`,
   `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/REPORT.md`,
-  `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`, and
-  `parity/rpc_definitions/blood/rpc_definitions/REPORT.md` for the latest scorecards.
+  `parity/orchestration_v2_was_cut_owing_output/blood/orchestration_v2_was_cut_owing_output/REPORT.md`,
+  `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`,
+  `parity/rpc_definitions/blood/rpc_definitions/REPORT.md`, and
+  `parity/scheduled_task/blood/scheduled_task/REPORT.md` for the latest scorecards.
 
 ## Compiler 0.0.27 → 0.0.28
 
 The workspace was switched to 0.0.28 after the project adopted it for the web client. No Blood
-source changes were needed: `blood check` and the workspace tests pass unchanged, and all eight
-agnogad gates pass on 0.0.28 (`blood 0.0.28 (#43475fb3)`, cli_args 29/29, managed_policy 68/68,
-markdown_frontmatter 38/38, orchestration_v2 172/172, orchestration_v2_core 54/54,
-orchestration_v2_notification_mailbox 66/66, persistence_migrations 41/41, rpc_definitions
-335/335, each + 16/16 held-out differential). APIs used are stable
+source changes were needed: `blood check` and the workspace tests pass unchanged, and all eleven
+agnogad gates pass on 0.0.28 (`blood 0.0.28 (#43475fb3)`, agent_tools 143/143, cli_args 29/29,
+managed_policy 68/68, markdown_frontmatter 38/38, orchestration_v2 172/172,
+orchestration_v2_core 54/54, orchestration_v2_notification_mailbox 66/66,
+orchestration_v2_was_cut_owing_output 73/73, persistence_migrations 41/41, rpc_definitions
+335/335, scheduled_task 112/112, each + 16/16 held-out differential). APIs used are stable
 across 0.0.27/0.0.28: `std.json.Value`/`ObjectBuilder`, `std.text.push_f64_shortest_compact`,
 `std.num.parse_f64`, `@std.Json(transparent)`/`rename`, `std.buf`, `std.Map`, `test_caps: [.Fs]`
 with `provide { std.sys.Host }`.

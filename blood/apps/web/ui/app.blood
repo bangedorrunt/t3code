@@ -1,28 +1,46 @@
-/// Single-root web.App shell prototype for the 49-route client.
-/// State is split into three scoped stores (shell, session, threads) owned by one App
-/// and mounted as one island; route navigation updates the shell without remounting.
+/// Single-root web.App for the 49-route t3code web client shell: sidebar + top bar + main pane.
+/// State is split into scoped stores owned by one App and mounted as one island; route navigation
+/// updates the shell without remounting. Thread list and thread view are driven by the vendored
+/// client-runtime stores (query cache, selectors, subscription multiplexer, command queue) against
+/// the local backend's orchestrationV2 contract payloads.
 namespace t3web.ui
 
-@derive(Eq, Show, web.Wire)
+@derive(web.Wire)
 pub struct State {
     pub shell: t3web.shell.Store,
+    pub appearance: t3web.appearance.Store,
     pub session: t3web.session.Store,
     pub threads: t3web.threads.Store,
+    pub workspace: t3web.workspace.Workspace,
     pub demo: t3web.demo.Store,
 }
 
 pub enum Msg {
-    Inc
     ToggleSidebar
-    ToggleTheme
+    Routed(t3web.api.Route)
+    ThemeSelected(str)
+    ModeSelected(t3web.appearance.Mode)
+    LocaleSelected(str)
+    ResetAppearance
+    SystemDark(bool)
+    StoredTheme(Option<str>)
+    StoredMode(Option<str>)
+    StoredLocale(Option<str>)
+    Clock(i64)
+    FetchReply(t3web.workspace.RpcReply)
+    Live(web.StreamEvent)
+    RetryShell
+    RetryThread
+    SearchChanged(str)
+    NewThreadTitleChanged(str)
+    CreateThread
+    DraftChanged(str)
+    SendMessage
     NameChanged(str)
     EchoJson
     EchoWire
     EchoReply(web.Mutation.Reply)
     EchoWireReply(web.Mutation.Reply)
-    Live(web.StreamEvent)
-    ThreadDraftChanged(str)
-    Routed(t3web.api.Route)
     DemoTheme(str)
     DemoAppearance
     DemoLocale(str)
@@ -38,18 +56,89 @@ pub enum Msg {
 
 pub fn init(move p: t3web.api.Props) -> State {
     State {
-        shell: t3web.shell.Store.from_path(p.path),
+        shell: t3web.shell.Store.from_path(p.path.clone()),
+        appearance: t3web.appearance.Store.new(),
         session: t3web.session.Store.new(move p.greeting),
         threads: t3web.threads.Store.new(),
+        workspace: t3web.workspace.Workspace.new(),
         demo: t3web.demo.Store.new(),
+    }
+}
+
+pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
+    let _ = env;
+    s.appearance.apply_doc(mut c)
+    c.storage_get(t3web.appearance.THEME_KEY)
+    c.storage_get(t3web.appearance.MODE_KEY)
+    c.storage_get(t3web.appearance.LOCALE_KEY)
+    c.clock("clock")
+    s.workspace.load_shell(false, mut c)
+    let tid = route_thread_id(s.shell.route.clone())
+    if !tid.is_empty() {
+        s.workspace.ensure_thread(tid, mut c)
     }
 }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     match move msg {
-        .Inc => t3web.shell.Store.on_inc(mut s.shell),
         .ToggleSidebar => t3web.shell.Store.on_toggle_sidebar(mut s.shell),
-        .ToggleTheme => t3web.shell.Store.on_toggle_theme(mut s.shell),
+        .Routed(route) => {
+            t3web.shell.Store.on_routed(mut s.shell, route.clone())
+            handle_route(mut s, route, mut c)
+        },
+        .ThemeSelected(id) => s.appearance.change_theme(id, mut c),
+        .ModeSelected(mode) => s.appearance.change_mode(mode, mut c),
+        .LocaleSelected(loc) => s.appearance.change_locale(loc, mut c),
+        .ResetAppearance => s.appearance.reset_appearance(mut c),
+        .SystemDark(dark) => {
+            s.appearance.set_system_dark(dark)
+            if s.appearance.mode is .System {
+                s.appearance.apply_doc(mut c)
+            }
+        },
+        .StoredTheme(raw) => {
+            match raw {
+                .Some(value) => s.appearance.set_theme(value),
+                .None => (),
+            }
+            s.appearance.apply_doc(mut c)
+        },
+        .StoredMode(raw) => {
+            match raw {
+                .Some(value) => s.appearance.set_mode(t3web.appearance.parse_mode(value)),
+                .None => (),
+            }
+            s.appearance.apply_doc(mut c)
+        },
+        .StoredLocale(raw) => {
+            match raw {
+                .Some(value) => s.appearance.set_locale(value),
+                .None => (),
+            }
+            s.appearance.apply_doc(mut c)
+        },
+        .Clock(ms) => s.workspace.now_ms = ms,
+        .FetchReply(rep) => handle_fetch_reply(mut s, move rep, mut c),
+        .Live(ev) => handle_live(mut s, move ev, mut c),
+        .RetryShell => s.workspace.retry_shell(mut c),
+        .RetryThread => s.workspace.retry_thread(mut c),
+        .SearchChanged(text) => s.workspace.search = move text,
+        .NewThreadTitleChanged(text) => s.workspace.new_thread_title = move text,
+        .CreateThread => {
+            let title = s.workspace.new_thread_title.clone()
+            let _ = s.workspace.new_thread(title, mut c)
+        },
+        .DraftChanged(text) => {
+            let key = t3web.shell.draft_key(s.shell.route.clone())
+            t3web.threads.Store.set_body(mut s.threads, key, move text)
+        },
+        .SendMessage => {
+            let key = t3web.shell.draft_key(s.shell.route.clone())
+            let text = t3web.threads.Store.body_for(s.threads, key.clone())
+            if s.workspace.send_message(text, mut c) {
+                t3web.threads.Store.clear(mut s.threads, key)
+            }
+        },
         .NameChanged(text) => {
             t3web.session.Store.on_name(mut s.session, move text)
             c.skip_draw()
@@ -66,12 +155,6 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .EchoWireReply(reply) => {
             let _ = s.session.echo_wire.receive_with(move reply) { move res => t3web.api.echo_wire().decode_wire(res) }
         },
-        .Live(ev) => t3web.session.Store.on_live(mut s.session, move ev),
-        .ThreadDraftChanged(text) => {
-            let key = t3web.shell.draft_key(s.shell.route)
-            t3web.threads.Store.set_body(mut s.threads, key, move text)
-        },
-        .Routed(r) => t3web.shell.Store.on_routed(mut s.shell, move r),
         .DemoTheme(id) => t3web.demo.Store.set_theme(mut s.demo, move id),
         .DemoAppearance => t3web.demo.Store.toggle_dark(mut s.demo),
         .DemoLocale(locale) => t3web.demo.Store.set_locale(mut s.demo, move locale),
@@ -86,334 +169,141 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
     }
 }
 
+priv fn route_thread_id(route: t3web.api.Route) -> str {
+    match route {
+        .Thread { thread_id, .. } => thread_id.clone(),
+        .ChatThread { thread_id, .. } => thread_id.clone(),
+        _ => "",
+    }
+}
+
+priv fn handle_route(mut s: State, route: t3web.api.Route, mut c: web.Cmds<Msg>) {
+    let tid = route_thread_id(route.clone())
+    if !tid.is_empty() {
+        s.workspace.ensure_thread(tid, mut c)
+        return
+    }
+    s.workspace.leave_thread()
+    if route is .New {
+        s.workspace.create_error = ""
+    }
+    if !s.workspace.shell_loaded && !s.workspace.shell_loading {
+        s.workspace.load_shell(false, mut c)
+    }
+}
+
+priv fn handle_fetch_reply(mut s: State, move rep: t3web.workspace.RpcReply, mut c: web.Cmds<Msg>) {
+    if s.workspace.handle_shell_reply(rep.clone()) { return }
+    if s.workspace.handle_thread_reply(rep.clone()) { return }
+    let outcome = s.workspace.handle_command_reply(rep, mut c)
+    if outcome.handled && outcome.ok && outcome.kind == "new_thread" {
+        let path = "/threads/local/${outcome.thread_id}"
+        c.navigate(path.clone())
+        c.send(.Routed(t3web.api.parse_path(path)))
+        t3web.threads.Store.clear(mut s.threads, "new")
+        s.workspace.new_thread_title = ""
+    }
+}
+
+priv fn handle_live(mut s: State, move ev: web.StreamEvent, mut c: web.Cmds<Msg>) {
+    match move ev {
+        .Open => {
+            let was_down = s.session.live is .Reconnecting || s.session.live is .Stopped
+            s.session.live = .Live
+            if was_down {
+                s.workspace.load_shell(true, mut c)
+                s.workspace.refresh_thread(mut c)
+            }
+        },
+        .Event { id, name, data } => {
+            match name {
+                "shell" => {
+                    match try { std.json.decode<std.json.Value>(data.clone())? } {
+                        .Ok(item) => {
+                            let needs = s.workspace.apply_shell_item(item)
+                            if needs {
+                                s.workspace.load_shell(true, mut c)
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                "thread" => {
+                    match try { std.json.decode<std.json.Value>(data.clone())? } {
+                        .Ok(item) => {
+                            let _ = s.workspace.apply_thread_item(item)
+                        },
+                        .Err(_) => (),
+                    }
+                },
+                _ => t3web.session.Store.on_live(mut s.session, .Event { id: id, name: name, data: data }),
+            }
+        },
+        .Retrying(ms) => t3web.session.Store.on_live(mut s.session, .Retrying(ms)),
+        .Stopped(code) => t3web.session.Store.on_live(mut s.session, .Stopped(code)),
+    }
+}
+
+priv fn make_reply(raw: u64, move res: Result<web.Response, web.NetError>) -> t3web.workspace.RpcReply {
+    match move res {
+        .Ok(resp) => t3web.workspace.RpcReply {
+            id: raw, ok: true, status: resp.status, body: web.Response.text(resp), error: "",
+        },
+        .Err(.Status(code, body)) => t3web.workspace.RpcReply {
+            id: raw, ok: false, status: code, body: body, error: "",
+        },
+        .Err(.Offline) => t3web.workspace.RpcReply { id: raw, ok: false, status: 0u16, body: "", error: "offline".clone() },
+        .Err(.Timeout) => t3web.workspace.RpcReply { id: raw, ok: false, status: 0u16, body: "", error: "timeout".clone() },
+        .Err(.Aborted) => t3web.workspace.RpcReply { id: raw, ok: false, status: 0u16, body: "", error: "aborted".clone() },
+        .Err(.TooLarge) => t3web.workspace.RpcReply { id: raw, ok: false, status: 0u16, body: "", error: "too_large".clone() },
+        .Err(.NoContent) => t3web.workspace.RpcReply { id: raw, ok: false, status: 0u16, body: "", error: "no_content".clone() },
+        .Err(.Decode(_)) => t3web.workspace.RpcReply { id: raw, ok: false, status: 0u16, body: "", error: "decode_error".clone() },
+    }
+}
+
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     s.session.echo.listen(mut sub) { move r => .EchoReply(move r) }
     s.session.echo_wire.listen(mut sub) { move r => .EchoWireReply(move r) }
-    sub.events("live", "/live", web.StreamOptions { events: ["hello", "update"] }) { move ev => .Live(move ev) }
+    sub.events("live", "/live", web.StreamOptions { events: ["hello", "shell", "thread", "update"] }) { move ev => .Live(move ev) }
     sub.route<t3web.api.Route, Msg> { move r => .Routed(move r) }
-}
-
-priv fn draw_thread_draft(s: State, key: str, heading: str, mut v: web.View<Msg>) {
-    v.p(class: "page-note") { v => v.text(heading) }
-    v.field(
-        "draft-${key}",
-        "Thread draft",
-        t3web.threads.Store.body_for(s.threads, key),
-        name: "draft",
-        class: "input",
-        placeholder: "Draft message for this thread",
-        bare: true,
-    ) { move text => .ThreadDraftChanged(move text) }
-    v.p(class: "draft-saved") { v => v.text("saved draft: ${t3web.threads.Store.body_for(s.threads, key)}") }
-    v.p(class: "draft-count") { v => v.text("cached drafts: ${t3web.threads.Store.len(s.threads)} (${t3web.threads.Store.keys(s.threads)})") }
+    sub.storage(t3web.appearance.THEME_KEY) { move v => .StoredTheme(move v) }
+    sub.storage(t3web.appearance.MODE_KEY) { move v => .StoredMode(move v) }
+    sub.storage(t3web.appearance.LOCALE_KEY) { move v => .StoredLocale(move v) }
+    sub.clock("clock") { ev => .Clock(ev.epoch_ms) }
+    sub.media("(prefers-color-scheme: dark)") { on => .SystemDark(on) }
+    sub.responses { id, move res => .FetchReply(make_reply(web.RequestId.raw(id), move res)) }
 }
 
 priv fn draw_route(s: State, mut v: web.View<Msg>) {
     match s.shell.route.clone() {
-        .Thread { environment_id, thread_id } => {
-            let key = thread_id.clone()
-            draw_thread_draft(s, key, "Thread ${thread_id} in ${environment_id}", mut v)
-        },
-        .ChatThread { environment_id, thread_id } => {
-            let key = thread_id.clone()
-            draw_thread_draft(s, key, "Chat thread ${thread_id} (${environment_id})", mut v)
-        },
-        .Draft { draft_id } => {
-            let key = draft_id.clone()
-            draw_thread_draft(s, key, "Draft ${draft_id}", mut v)
-        },
-        .Settings(sec) => {
-            v.p(class: "page-note") { v => v.text("Settings section: ${t3web.api.settings_title(sec)}") }
-            v.div(class: "settings-links") { v =>
-                let sections = t3web.api.settings_all()
-                for i in 0..sections.len() {
-                    let sec_i = sections[i]
-                    let slug = t3web.api.settings_slug(sec_i)
-                    if !slug.is_empty() {
-                        let href = "/settings/${slug}"
-                        let label = t3web.api.settings_title(sec_i)
-                        v.link(href, class: "settings-link") { v => v.text(label) }
-                    }
-                }
-            }
-            if sec == .Appearance {
-                v.p(class: "page-note") { v => v.text("Theme tokens, fonts, icons and primitives live on the UI kit demo route.") }
-                v.link("/ui-kit", class: "settings-link") { v => v.text("Open UI kit demo") }
-            }
-        },
-        .Home => {
-            v.p(class: "page-note") { v => v.text("49-route shell prototype: pick a route in the sidebar.") }
-        },
-        .UiKit => {
-            draw_uikit_demo(s, mut v)
-        },
-        other => {
-            v.p(class: "page-note") { v => v.text("Route ${t3web.api.route_id(other)} is part of the C1 port; this slice proves the shell.") }
-        },
-    }
-}
-
-priv fn draw_session(s: State, mut v: web.View<Msg>) {
-    v.section(class: "card session", label: "RPC and live subscription") { v =>
-        v.h3 { v => v.text("Typed RPC + live subscription") }
-        v.p(class: "server-greeting") { v => v.text("server: ${s.session.greeting}") }
-        v.button("inc", "Count: ${s.shell.count}", .Inc, class: "btn")
-        v.field("name", "Name", s.session.name, name: "name", class: "input", placeholder: "Your name", bare: true) { move text => .NameChanged(move text) }
-        v.div(class: "row") { v =>
-            v.button("say-json", "Say hi (JSON)", .EchoJson, class: "btn")
-            v.button("say-wire", "Say hi (Wire)", .EchoWire, class: "btn")
-        }
-        v.p(class: "result-json") { v => v.text(t3web.session.result_line(s.session.echo)) }
-        v.p(class: "result-wire") { v => v.text(t3web.session.result_line(s.session.echo_wire)) }
-        v.div(class: "live") { v =>
-            v.span(class: "live-pill", role: "status") { v => v.text("live: ${t3web.session.Store.live_label(s.session)}") }
-            v.span(class: "live-kind") { v => v.text(s.session.live_kind) }
-            v.span(class: "live-message") { v => v.text(s.session.live_message) }
-        }
-    }
-}
-
-
-// ── `/ui-kit` demo route: theme/appearance + locale switchers and primitive showcase ──────────
-
-priv const K_THEME: str = "660d62a2c17be79f"
-priv const K_LANGUAGE: str = "4289aa2fe13992f5"
-priv const K_SAVE: str = "6e7fa052106bdfa7"
-priv const K_CANCEL: str = "d15d4ce9981708e9"
-priv const K_DELETE: str = "f02cb349294e714e"
-priv const K_CLOSE: str = "10da7d087cc8511f"
-priv const K_SEARCH: str = "a0fc44bac27fef26"
-priv const K_ERROR: str = "7ce5c72d71db3d27"
-priv const K_RETRY: str = "6958c12e7c5bf16f"
-priv const K_SIGNOUT: str = "505a2a9deaa8fa0e"
-priv const K_LOADING: str = "3fa8f2db539948b2"
-priv const K_LIGHT: str = "4aba6b8ab9dc0484"
-priv const K_DARK: str = "cfa1cbe98de1978a"
-
-priv fn tk(locale: str, key: str) -> str {
-    i18n.t(locale, key, i18n.Vars.new())
-}
-
-priv fn theme_variant(s: State, id: str) -> ui_kit.ButtonVariant {
-    if s.demo.theme_id == id { .Primary } else { .Outline }
-}
-
-priv fn appearance_icon(s: State) -> str {
-    if s.demo.dark { "moon" } else { "sun" }
-}
-
-priv fn demo_theme_button(mut v: web.View<Msg>, s: State, id: str) {
-    ui_kit.button(mut v, "theme-${id}", id, .DemoTheme(id.clone()), ui_kit.ButtonProps {
-        variant: theme_variant(s, id),
-        size: .Sm,
-    })
-}
-
-priv fn draw_uikit_demo(s: State, mut v: web.View<Msg>) {
-    let demo_cls = if s.demo.dark { "ui-demo dark" } else { "ui-demo" }
-    let demo_dir = if i18n.is_rtl(s.demo.locale) { web.Dir.Rtl } else { web.Dir.Ltr }
-    let name_props = ui_kit.TextFieldProps {
-        label: "Name",
-        placeholder: "Your name",
-        hint: "Visible to teammates",
-    }
-    let email_props = ui_kit.TextFieldProps {
-        label: "Email",
-        placeholder: "you@example.com",
-        error: "Enter a valid email",
-        icon: "search",
-        kind: .Email,
-    }
-    let search_props = ui_kit.TextFieldProps {
-        label: tk(s.demo.locale, K_SEARCH),
-        placeholder: tk(s.demo.locale, K_SEARCH),
-        icon: "search",
-    }
-    let locales = i18n.catalog_data.locales()
-    let locale_items: Vec<ui_kit.TabItem<Msg>> = []
-    for i in 0..locales.len() {
-        let loc = locales[i]
-        locale_items.push(ui_kit.TabItem {
-            id: loc.clone(),
-            label: i18n.native_language_name(loc),
-            selected: loc == s.demo.locale,
-            msg: .DemoLocale(loc.clone()),
-        })
-    }
-    v.div(class: demo_cls, dir: demo_dir) { v =>
-        v.attr("data-theme-id", s.demo.theme_id.clone())
-        v.header(class: "ui-demo-head") { v =>
-            v.h2(class: "ui-demo-title") { v => v.text("t3code UI kit") }
-            v.p(class: "ui-demo-sub") { v => v.text("Blood web primitives · ${s.demo.theme_id} · ${s.demo.locale}") }
-        }
-        v.div(class: "ui-demo-row") { v =>
-            demo_theme_button(mut v, s, "t3-chat")
-            demo_theme_button(mut v, s, "grove")
-            demo_theme_button(mut v, s, "ocean")
-            demo_theme_button(mut v, s, "ember")
-            demo_theme_button(mut v, s, "iris")
-            ui_kit.button(mut v, "demo-appearance", if s.demo.dark { tk(s.demo.locale, K_DARK) } else { tk(s.demo.locale, K_LIGHT) }, .DemoAppearance, ui_kit.ButtonProps {
-                variant: .Outline,
-                size: .Sm,
-                icon: appearance_icon(s),
-            })
-        }
-        v.h3(class: "ui-demo-h") { v => v.text(tk(s.demo.locale, K_LANGUAGE)) }
-        ui_kit.tabs(mut v, "demo-locales", tk(s.demo.locale, K_LANGUAGE), locale_items, s.demo.locale.clone(), { active, mut v =>
-            v.div(class: "ui-tabpanel-body") { v =>
-                v.p(class: "ui-demo-sample") { v =>
-                    v.text("${tk(active, K_SAVE)} · ${tk(active, K_CANCEL)} · ${tk(active, K_DELETE)} · ${tk(active, K_RETRY)} · ${tk(active, K_SIGNOUT)}")
-                }
-            }
-        })
-        v.h3(class: "ui-demo-h") { v => v.text("Buttons") }
-        v.div(class: "ui-demo-row") { v =>
-            ui_kit.button(mut v, "btn-primary", tk(s.demo.locale, K_SAVE), .DemoTab(s.demo.tab.clone()), ui_kit.ButtonProps { variant: .Primary, icon: "check" })
-            ui_kit.button(mut v, "btn-secondary", tk(s.demo.locale, K_CANCEL), .DemoPopover, ui_kit.ButtonProps { variant: .Secondary })
-            ui_kit.button(mut v, "btn-outline", "Outline", .DemoAppearance, ui_kit.ButtonProps { variant: .Outline })
-            ui_kit.button(mut v, "btn-ghost", "Ghost", .DemoDismissToast, ui_kit.ButtonProps { variant: .Ghost })
-            ui_kit.button(mut v, "btn-destructive", tk(s.demo.locale, K_DELETE), .DemoDialog(true), ui_kit.ButtonProps { variant: .Destructive, icon: "trash-2" })
-        }
-        v.div(class: "ui-demo-row") { v =>
-            ui_kit.button(mut v, "btn-sm", "Small", .DemoNotify, ui_kit.ButtonProps { size: .Sm, variant: .Secondary })
-            ui_kit.button(mut v, "btn-lg", "Large", .DemoRemember, ui_kit.ButtonProps { size: .Lg, variant: .Primary, icon: "sparkles" })
-            ui_kit.button(mut v, "btn-loading", tk(s.demo.locale, K_LOADING), .DemoPopover, ui_kit.ButtonProps { loading: true, variant: .Secondary })
-            ui_kit.button(mut v, "btn-disabled", "Disabled", .DemoPopover, ui_kit.ButtonProps { disabled: true, variant: .Outline })
-            ui_kit.button(mut v, "btn-icon-plus", "", .DemoNotify, ui_kit.ButtonProps { size: .Icon, variant: .Outline, icon: "plus", aria_label: "Add" })
-            ui_kit.button(mut v, "btn-icon-copy", "", .DemoRemember, ui_kit.ButtonProps { size: .Icon, variant: .Ghost, icon: "copy", aria_label: "Copy" })
-            ui_kit.button(mut v, "btn-icon-settings", "", .DemoAppearance, ui_kit.ButtonProps { size: .Icon, variant: .Ghost, icon: "settings", aria_label: "Settings" })
-        }
-        v.h3(class: "ui-demo-h") { v => v.text("Text fields") }
-        ui_kit.text_field(mut v, "demo-name", s.demo.name.clone(), name_props, { move text => .DemoName(move text) })
-        ui_kit.text_field(mut v, "demo-email", s.demo.email.clone(), email_props, { move text => .DemoEmail(move text) })
-        ui_kit.text_field(mut v, "demo-search", "", search_props, { move text => .DemoName(move text) })
-        v.h3(class: "ui-demo-h") { v => v.text("Toggles") }
-        v.div(class: "ui-demo-row") { v =>
-            ui_kit.switch_row(mut v, "demo-switch", ui_kit.SwitchProps { label: "Notifications", on: s.demo.notify }, .DemoNotify)
-            ui_kit.checkbox(mut v, "demo-check", ui_kit.CheckboxProps { label: "Remember me", checked: s.demo.remember }, .DemoRemember)
-            ui_kit.checkbox(mut v, "demo-check-disabled", ui_kit.CheckboxProps { label: "Disabled", checked: true, disabled: true }, .DemoRemember)
-        }
-        v.h3(class: "ui-demo-h") { v => v.text("Badges") }
-        v.div(class: "ui-demo-row") { v =>
-            ui_kit.badge(mut v, "Neutral", .Neutral)
-            ui_kit.badge(mut v, "Primary", .Primary)
-            ui_kit.badge(mut v, "Success", .Success)
-            ui_kit.badge(mut v, "Warning", .Warning)
-            ui_kit.badge(mut v, "Error", .Error)
-        }
-        v.h3(class: "ui-demo-h") { v => v.text("Tabs") }
-        let tab_items: Vec<ui_kit.TabItem<Msg>> = [
-            ui_kit.TabItem { id: "overview", label: "Overview", selected: s.demo.tab == "overview", msg: .DemoTab("overview") },
-            ui_kit.TabItem { id: "activity", label: "Activity", selected: s.demo.tab == "activity", msg: .DemoTab("activity") },
-            ui_kit.TabItem { id: "settings", label: tk(s.demo.locale, K_SEARCH), selected: s.demo.tab == "settings", msg: .DemoTab("settings") },
-        ]
-        ui_kit.tabs(mut v, "demo-tabs", "Demo sections", tab_items, s.demo.tab.clone(), { active, mut v =>
-            v.div(class: "ui-tabpanel-body") { v => v.text("Active panel: ${active}") }
-        })
-        v.h3(class: "ui-demo-h") { v => v.text("Dialog and popover") }
-        v.div(class: "ui-demo-row") { v =>
-            ui_kit.button(mut v, "open-dialog", "Open dialog", .DemoDialog(true), ui_kit.ButtonProps { variant: .Outline })
-            ui_kit.popover(mut v, "demo-pop", ui_kit.PopoverProps {
-                trigger_label: "Options",
-                title: "Thread options",
-                open: s.demo.popover_open,
-                trigger_icon: "sliders-horizontal",
-            }, .DemoPopover, { mut v =>
-                v.p(class: "ui-demo-sample") { v => v.text("Popover body content") }
-            })
-        }
-        v.h3(class: "ui-demo-h") { v => v.text("Icons") }
-        v.div(class: "ui-demo-icons") { v =>
-            let names = ui_kit.icon_names()
-            v.each(names, { n => n.clone() }, { n, mut v =>
-                v.span(class: "ui-demo-icon", title: n.clone()) { v =>
-                    v.html(ui_kit.icon_html(n.clone(), 18u64, ""))
-                }
-            })
-        }
-        v.h3(class: "ui-demo-h") { v => v.text("Typography") }
-        v.p(class: "ui-demo-text") { v => v.text("Inter Variable — The quick brown fox jumps over the lazy dog. 0123456789") }
-        v.code(class: "ui-demo-code") { v => v.text("const ui = \"MesloLGS NF\"; // 0123456789 {} [] () => <>") }
-        v.h3(class: "ui-demo-h") { v => v.text("Theme swatches") }
-        v.div(class: "ui-demo-swatches") { v =>
-            v.span(class: "ui-demo-swatch ui-demo-swatch--canvas", title: "canvas") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--surface", title: "surface") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--action", title: "messageAction") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--sidebar", title: "sidebar") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--warning", title: "warning") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--error", title: "error") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--focus", title: "focus") { _v => {} }
-            v.span(class: "ui-demo-swatch ui-demo-swatch--code", title: "codeBackground") { _v => {} }
-        }
-        ui_kit.dialog(mut v, "demo-dialog", s.demo.dialog_open, ui_kit.DialogProps {
-            title: tk(s.demo.locale, K_DELETE),
-            description: "This cannot be undone.",
-            close_label: tk(s.demo.locale, K_CLOSE),
-        }, .DemoDialog(false), { mut v =>
-            v.p { v => v.text("Dialog body content") }
-            v.div(class: "ui-dialog-actions") { v =>
-                ui_kit.button(mut v, "dialog-cancel", tk(s.demo.locale, K_CANCEL), .DemoDialog(false), ui_kit.ButtonProps { variant: .Ghost })
-                ui_kit.button(mut v, "dialog-delete", tk(s.demo.locale, K_DELETE), .DemoDialog(false), ui_kit.ButtonProps { variant: .Destructive })
-            }
-        })
-        let toasts: Vec<ui_kit.ToastItem<Msg>> = []
-        if s.demo.toasts >= 1u64 {
-            toasts.push(ui_kit.ToastItem {
-                id: "toast-saved",
-                title: tk(s.demo.locale, K_SAVE),
-                body: "Changes stored",
-                tone: .Success,
-                dismiss: .DemoDismissToast,
-            })
-        }
-        if s.demo.toasts >= 2u64 {
-            toasts.push(ui_kit.ToastItem {
-                id: "toast-error",
-                title: tk(s.demo.locale, K_ERROR),
-                body: "Retry later",
-                tone: .Error,
-                dismiss: .DemoDismissToast,
-            })
-        }
-        ui_kit.toast_region(mut v, "Notifications", toasts, tk(s.demo.locale, K_CLOSE))
+        .Home => draw_home(s, mut v),
+        .Thread { thread_id, .. } => draw_thread(s, thread_id, mut v),
+        .ChatThread { thread_id, .. } => draw_thread(s, thread_id, mut v),
+        .New => draw_new_thread(s, mut v),
+        .Settings(sec) => draw_settings(s, sec, mut v),
+        .UiKit => draw_uikit_demo(s, mut v),
+        .NotFound => draw_not_found(s, mut v),
+        other => draw_placeholder(s, other, mut v),
     }
 }
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    let shell_cls = t3web.shell.Store.shell_class(s.shell)
-    v.div(class: shell_cls) { v =>
-        v.nav(class: "sidebar", label: "Primary") { v =>
-            v.h1(class: "brand") { v => v.text("t3code · blood") }
-            v.link("/", class: "nav-link") { v => v.text("Threads") }
-            v.link("/issues", class: "nav-link") { v => v.text("Issues") }
-            v.link("/pull-requests", class: "nav-link") { v => v.text("Pull requests") }
-            v.link("/usage", class: "nav-link") { v => v.text("Usage") }
-            v.link("/settings/general", class: "nav-link") { v => v.text("Settings") }
-            v.link("/threads/local/demo", class: "nav-link") { v => v.text("Demo thread") }
-            v.link("/draft/draft-1", class: "nav-link") { v => v.text("Demo draft") }
-            v.div(class: "sidebar-foot") { v =>
-                v.p(class: "meta theme-label") { v => v.text("theme: ${s.shell.theme}") }
-                v.p(class: "meta count-label") { v => v.text("count: ${s.shell.count}") }
-            }
-        }
-        v.main(class: "main") { v =>
-            v.header(class: "topbar") { v =>
-                v.span(class: "route-id") { v => v.text(t3web.api.route_id(s.shell.route.clone())) }
-                v.div(class: "row") { v =>
-                    v.button("toggle-sidebar", "Toggle sidebar", .ToggleSidebar, class: "btn ghost")
-                    v.button("toggle-theme", "Toggle theme", .ToggleTheme, class: "btn ghost")
-                }
-            }
-            v.section(class: "page") { v =>
-                v.h2(class: "route-title") { v => v.text(t3web.api.title(s.shell.route.clone())) }
-                v.p(class: "route-path") { v => v.text("path: ${t3web.api.path_of(s.shell.route.clone())}") }
+    let dark = s.appearance.dark()
+    let base = t3web.shell.Store.shell_class(s.shell)
+    let root_cls = if dark { "${base} dark" } else { base }
+    let dir = s.appearance.dir()
+    v.div(class: root_cls, lang: s.appearance.locale.clone(), dir: dir) { v =>
+        v.attr("data-theme-id", s.appearance.theme_id.clone())
+        draw_sidebar(s, mut v)
+        v.div(class: "main-col") { v =>
+            draw_topbar(s, mut v)
+            v.main(class: "main") { v =>
                 draw_route(s, mut v)
             }
-            draw_session(s, mut v)
         }
     }
 }
 
 pub fn app() -> web.App<State, Msg, t3web.api.Props> {
-    web.App.from("web-app", init, draw, on).listen(listen)
+    web.App.from("web-app", init, draw, on).listen(listen).on_mount(on_mount)
 }

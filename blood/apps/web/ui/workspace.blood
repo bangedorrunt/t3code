@@ -1,0 +1,979 @@
+/// Client-runtime driven workspace store: shell snapshot + thread list (query cache, selectors,
+/// subscription multiplexer, command queue with optimistic patches), thread view, and the local
+/// RPC request slots for `orchestration.subscribeShell`, `subscribeThread`, and `dispatchCommand`.
+namespace t3web.workspace
+
+@derive(Eq, Show, web.Wire)
+pub struct RpcReply {
+    pub id: u64
+    pub ok: bool
+    pub status: u16
+    pub body: str
+    pub error: str
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct ThreadRow {
+    pub id: str
+    pub title: str
+    pub status: str
+    pub updated_at: str
+    pub latest_user_message_at: str
+    pub branch: str
+    pub project_id: str
+    pub project_title: str
+    pub archived: bool
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct ProjectRow {
+    pub id: str
+    pub title: str
+    pub workspace_root: str
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct MessageRow {
+    pub id: str
+    pub role: str
+    pub text: str
+    pub created_at: str
+    pub pending: bool
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct PendingMessage {
+    pub queue_id: u64
+    pub thread_id: str
+    pub message_id: str
+    pub text: str
+    pub created_at: str
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct DispatchJob {
+    pub queue_id: u64
+    pub kind: str
+    pub environment_id: str
+    pub thread_id: str
+    pub command_id: str
+    pub message_id: str
+    pub text: str
+    pub payload: str
+    pub sent: bool
+}
+
+@derive(web.Wire)
+pub struct Runtime {
+    pub query: t3web.client.query_cache.QueryCache
+    pub subs: t3web.client.subscriptions.Multiplexer
+    pub queue: t3web.client.command_queue.CommandQueue
+    pub selectors: t3web.client.selectors.SelectorCache
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct CommandReplyOutcome {
+    pub handled: bool
+    pub ok: bool
+    pub kind: str
+    pub thread_id: str
+    pub error: str
+}
+
+@derive(web.Wire)
+pub struct Workspace {
+    pub runtime: Runtime
+    pub rows: Vec<ThreadRow>
+    pub projects: Vec<ProjectRow>
+    pub archived_count: u64
+    pub shell_loaded: bool
+    pub shell_loading: bool
+    pub shell_error: str
+    pub shell_seq: u64
+    pub shell_req: u64
+    pub search: str
+    pub thread_id: str
+    pub thread_title: str
+    pub thread_status: str
+    pub thread_project: str
+    pub thread_branch: str
+    pub messages: Vec<MessageRow>
+    pub thread_loaded: bool
+    pub thread_loading: bool
+    pub thread_error: str
+    pub thread_req: u64
+    pub thread_req_id: str
+    pub pending_messages: Vec<PendingMessage>
+    pub jobs: Vec<DispatchJob>
+    pub active_job: Option<u64>
+    pub command_req: u64
+    pub send_error: str
+    pub new_thread_title: str
+    pub new_thread_id: str
+    pub create_error: str
+    pub next_local_id: u64
+    pub now_ms: i64
+}
+
+pub const SHELL_KEY: str = "shell"
+pub const ENVIRONMENT_ID: str = "local"
+pub const FALLBACK_MS: i64 = 1_798_761_600_000i64
+
+pub fn Workspace.new() -> Workspace {
+    Workspace {
+        runtime: Runtime {
+            query: t3web.client.query_cache.QueryCache.new(),
+            subs: t3web.client.subscriptions.Multiplexer.new(5_000u64),
+            queue: t3web.client.command_queue.CommandQueue.new(),
+            selectors: t3web.client.selectors.SelectorCache.new(),
+        },
+        rows: [],
+        projects: [],
+        archived_count: 0u64,
+        shell_loaded: false,
+        shell_loading: false,
+        shell_error: "",
+        shell_seq: 0u64,
+        shell_req: 0u64,
+        search: "",
+        thread_id: "",
+        thread_title: "",
+        thread_status: "",
+        thread_project: "",
+        thread_branch: "",
+        messages: [],
+        thread_loaded: false,
+        thread_loading: false,
+        thread_error: "",
+        thread_req: 0u64,
+        thread_req_id: "",
+        pending_messages: [],
+        jobs: [],
+        active_job: .None,
+        command_req: 0u64,
+        send_error: "",
+        new_thread_title: "",
+        new_thread_id: "",
+        create_error: "",
+        next_local_id: 1u64,
+        now_ms: 0i64,
+    }
+}
+
+pub fn thread_key(id: str) -> str {
+    "thread:${id}"
+}
+
+pub fn shell_sub_key() -> str {
+    t3web.client.subscriptions.subscription_key("orchestration.subscribeShell", t3web.api.subscribe_shell_payload())
+}
+
+pub fn thread_sub_key(id: str) -> str {
+    t3web.client.subscriptions.subscription_key("orchestration.subscribeThread", t3web.api.subscribe_thread_payload(id))
+}
+
+pub fn iso_from_ms(ms: i64) -> str {
+    let safe = if ms > 0i64 { ms } else { FALLBACK_MS }
+    std.time.format_rfc3339(std.time.Timestamp { ns: safe * 1_000_000i64 })
+}
+
+pub fn Workspace.now_u64(w: Workspace) -> u64 {
+    if w.now_ms <= 0i64 { 0u64 } else { w.now_ms.to_u64() }
+}
+
+// ── JSON helpers ────────────────────────────────────────────────────────────────────────────
+
+priv fn str_field(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn u64_field(v: std.json.Value, key: str) -> u64 {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => match contracts.json_value.as_i64(x) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn list_field(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.list_items(x) ?? [],
+        .None => [],
+    }
+}
+
+priv fn get_list(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.list_items(x),
+        .None => .None,
+    }
+}
+
+priv fn get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    contracts.json_value.get(v, key)
+}
+
+priv fn set_key(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    contracts.json_value.set_key(v, key, value)
+}
+
+priv fn remove_thread_from_list(items: Vec<std.json.Value>, id: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if str_field(items[i].clone(), "id") != id { out.push(items[i].clone()) }
+    }
+    out
+}
+
+priv fn merge_patch(thread: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    match contracts.json_value.Obj.from_value(thread.clone()) {
+        .Some(o) => match contracts.json_value.Obj.from_value(patch) {
+            .Some(p) => {
+                for i in 0..p.keys.len() {
+                    o.set(p.keys[i].clone(), p.values[i].clone())
+                }
+                o.to_value()
+            },
+            .None => thread.clone(),
+        },
+        .None => thread.clone(),
+    }
+}
+
+priv fn patch_thread_in_list(items: Vec<std.json.Value>, thread_id: str, patch: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        let t = items[i].clone()
+        if str_field(t.clone(), "id") == thread_id {
+            out.push(merge_patch(t, patch.clone()))
+        } else {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn sort_threads_value(v: std.json.Value) -> std.json.Value {
+    let items = contracts.json_value.list_items(v) ?? []
+    contracts.json_value.list_from(t3web.client.selectors.sort_threads(items, "activity"))
+}
+
+// ── shell snapshot cache + rows ─────────────────────────────────────────────────────────────
+
+pub fn Workspace.rebuild_rows(mut w: Workspace) {
+    match w.runtime.query.value(SHELL_KEY) {
+        .None => {
+            w.rows = []
+            w.projects = []
+            w.archived_count = 0u64
+        },
+        .Some(snapshot) => {
+            let pending = w.runtime.queue.pending_for(ENVIRONMENT_ID)
+            let patched = t3web.client.command_queue.apply_pending_thread_updates(snapshot, pending)
+            let projects_list = list_field(patched.clone(), "projects")
+            let projects: Vec<ProjectRow> = []
+            for i in 0..projects_list.len() {
+                let p = projects_list[i].clone()
+                projects.push(ProjectRow {
+                    id: str_field(p.clone(), "id"),
+                    title: str_field(p.clone(), "title"),
+                    workspace_root: str_field(p, "workspaceRoot"),
+                })
+            }
+            w.projects = projects.clone()
+            let threads_list = list_field(patched.clone(), "threads")
+            let sorted = t3web.client.selectors.select(mut w.runtime.selectors, "threads:activity", contracts.json_value.list_from(threads_list), { v => sort_threads_value(v.clone()) })
+            let sorted_items = contracts.json_value.list_items(sorted) ?? []
+            let rows: Vec<ThreadRow> = []
+            for i in 0..sorted_items.len() {
+                rows.push(thread_row_from_json(sorted_items[i].clone(), projects.clone(), false))
+            }
+            w.rows = rows
+            w.archived_count = list_field(patched, "archivedThreads").len()
+            if !w.thread_id.is_empty() {
+                update_thread_header_from_rows(mut w)
+            }
+        },
+    }
+}
+
+priv fn project_title_for(projects: Vec<ProjectRow>, project_id: str) -> str {
+    for i in 0..projects.len() {
+        if projects[i].id == project_id { return projects[i].title.clone() }
+    }
+    project_id.clone()
+}
+
+priv fn thread_row_from_json(t: std.json.Value, projects: Vec<ProjectRow>, archived: bool) -> ThreadRow {
+    let project_id = str_field(t.clone(), "projectId")
+    ThreadRow {
+        id: str_field(t.clone(), "id"),
+        title: str_field(t.clone(), "title"),
+        status: str_field(t.clone(), "status"),
+        updated_at: str_field(t.clone(), "updatedAt"),
+        latest_user_message_at: str_field(t.clone(), "latestUserMessageAt"),
+        branch: str_field(t.clone(), "branch"),
+        project_id: project_id.clone(),
+        project_title: project_title_for(projects, project_id),
+        archived: archived,
+    }
+}
+
+priv fn update_thread_header_from_rows(mut w: Workspace) {
+    for i in 0..w.rows.len() {
+        if w.rows[i].id == w.thread_id {
+            w.thread_title = w.rows[i].title.clone()
+            w.thread_status = w.rows[i].status.clone()
+            w.thread_branch = w.rows[i].branch.clone()
+            w.thread_project = w.rows[i].project_title.clone()
+            return
+        }
+    }
+}
+
+pub fn Workspace.apply_shell_snapshot(mut w: Workspace, snapshot: std.json.Value) -> bool {
+    let new_seq = t3web.client.command_queue.snapshot_sequence_of(snapshot.clone())
+    if w.runtime.query.value(SHELL_KEY) is .Some(existing) {
+        if t3web.client.command_queue.snapshot_sequence_of(existing) > new_seq {
+            return false
+        }
+    }
+    w.runtime.query.finish_fetch(SHELL_KEY, snapshot, true)
+    w.shell_loaded = true
+    w.shell_loading = false
+    w.shell_error = ""
+    w.shell_seq = new_seq
+    let _ = w.runtime.queue.confirm(new_seq)
+    w.rebuild_rows()
+    true
+}
+
+/// Applies one `OrchestrationV2ShellStreamItem`; returns true when the caller must refetch.
+pub fn Workspace.apply_shell_item(mut w: Workspace, item: std.json.Value) -> bool {
+    let kind = str_field(item.clone(), "kind")
+    match kind {
+        "snapshot" => {
+            let snapshot = get_obj(item, "snapshot") ?? std.json.Value.Null
+            let _ = w.apply_shell_snapshot(snapshot)
+            false
+        },
+        "snapshot-required" => {
+            w.runtime.query.invalidate(SHELL_KEY)
+            w.shell_loaded = false
+            w.shell_loading = false
+            true
+        },
+        "thread.updated" => apply_thread_updated(mut w, item),
+        "thread.patched" => apply_thread_patched(mut w, item),
+        "thread.removed" => apply_thread_removed(mut w, item),
+        "project.updated" => apply_project_updated(mut w, item),
+        "project.removed" => apply_project_removed(mut w, item),
+        _ => false,
+    }
+}
+
+priv fn base_snapshot_for_delta(w: Workspace) -> Option<std.json.Value> {
+    w.runtime.query.value(SHELL_KEY)
+}
+
+priv fn delta_seq(item: std.json.Value, snapshot: std.json.Value) -> u64 {
+    let seq = u64_field(item, "sequence")
+    let cur = t3web.client.command_queue.snapshot_sequence_of(snapshot)
+    if seq < cur { cur } else { seq }
+}
+
+priv fn finish_shell_delta(mut w: Workspace, snapshot: std.json.Value, seq: u64) {
+    let updated = set_key(snapshot, "snapshotSequence", std.json.Value.from_i64(seq.to_i64()))
+    w.runtime.query.finish_fetch(SHELL_KEY, updated, true)
+    w.shell_loaded = true
+    w.shell_loading = false
+    w.shell_error = ""
+    w.shell_seq = seq
+    let _ = w.runtime.queue.confirm(seq)
+    w.rebuild_rows()
+}
+
+priv fn apply_thread_updated(mut w: Workspace, item: std.json.Value) -> bool {
+    let snapshot = match base_snapshot_for_delta(w) { .Some(s) => s, .None => return true }
+    let seq = delta_seq(item.clone(), snapshot.clone())
+    let thread = get_obj(item.clone(), "thread") ?? std.json.Value.Null
+    let id = str_field(thread.clone(), "id")
+    if id.is_empty() { return false }
+    let location = str_field(item, "location")
+    let threads = remove_thread_from_list(list_field(snapshot.clone(), "threads"), id.clone())
+    let archived = remove_thread_from_list(list_field(snapshot.clone(), "archivedThreads"), id.clone())
+    let threads2 = if location == "archive" { threads } else {
+        let next = threads
+        next.push(thread.clone())
+        next
+    }
+    let archived2 = if location == "archive" {
+        let next = archived
+        next.push(thread.clone())
+        next
+    } else { archived }
+    let updated = set_key(snapshot, "threads", contracts.json_value.list_from(threads2))
+    let updated2 = set_key(updated, "archivedThreads", contracts.json_value.list_from(archived2))
+    finish_shell_delta(mut w, updated2, seq)
+    false
+}
+
+priv fn apply_thread_patched(mut w: Workspace, item: std.json.Value) -> bool {
+    let snapshot = match base_snapshot_for_delta(w) { .Some(s) => s, .None => return true }
+    let seq = delta_seq(item.clone(), snapshot.clone())
+    let id = str_field(item.clone(), "threadId")
+    let patch = get_obj(item, "patch") ?? std.json.Value.Null
+    let threads = patch_thread_in_list(list_field(snapshot.clone(), "threads"), id.clone(), patch.clone())
+    let archived = patch_thread_in_list(list_field(snapshot.clone(), "archivedThreads"), id, patch)
+    let updated = set_key(snapshot, "threads", contracts.json_value.list_from(threads))
+    let updated2 = set_key(updated, "archivedThreads", contracts.json_value.list_from(archived))
+    finish_shell_delta(mut w, updated2, seq)
+    false
+}
+
+priv fn apply_thread_removed(mut w: Workspace, item: std.json.Value) -> bool {
+    let snapshot = match base_snapshot_for_delta(w) { .Some(s) => s, .None => return true }
+    let seq = delta_seq(item.clone(), snapshot.clone())
+    let id = str_field(item, "threadId")
+    let threads = remove_thread_from_list(list_field(snapshot.clone(), "threads"), id.clone())
+    let archived = remove_thread_from_list(list_field(snapshot.clone(), "archivedThreads"), id)
+    let updated = set_key(snapshot, "threads", contracts.json_value.list_from(threads))
+    let updated2 = set_key(updated, "archivedThreads", contracts.json_value.list_from(archived))
+    finish_shell_delta(mut w, updated2, seq)
+    false
+}
+
+priv fn apply_project_updated(mut w: Workspace, item: std.json.Value) -> bool {
+    let snapshot = match base_snapshot_for_delta(w) { .Some(s) => s, .None => return true }
+    let seq = delta_seq(item.clone(), snapshot.clone())
+    let project = get_obj(item.clone(), "project") ?? std.json.Value.Null
+    let id = str_field(project.clone(), "id")
+    let mut_projects = list_field(snapshot.clone(), "projects")
+    let out: Vec<std.json.Value> = []
+    let replaced = false
+    for i in 0..mut_projects.len() {
+        if str_field(mut_projects[i].clone(), "id") == id {
+            out.push(project.clone())
+            replaced = true
+        } else {
+            out.push(mut_projects[i].clone())
+        }
+    }
+    if !replaced { out.push(project) }
+    let updated = set_key(snapshot, "projects", contracts.json_value.list_from(out))
+    finish_shell_delta(mut w, updated, seq)
+    false
+}
+
+priv fn apply_project_removed(mut w: Workspace, item: std.json.Value) -> bool {
+    let snapshot = match base_snapshot_for_delta(w) { .Some(s) => s, .None => return true }
+    let seq = delta_seq(item.clone(), snapshot.clone())
+    let id = str_field(item, "projectId")
+    let projects = list_field(snapshot.clone(), "projects")
+    let out: Vec<std.json.Value> = []
+    for i in 0..projects.len() {
+        if str_field(projects[i].clone(), "id") != id { out.push(projects[i].clone()) }
+    }
+    let updated = set_key(snapshot, "projects", contracts.json_value.list_from(out))
+    finish_shell_delta(mut w, updated, seq)
+    false
+}
+
+// ── shell fetch ─────────────────────────────────────────────────────────────────────────────
+
+pub fn Workspace.load_shell<M>(mut w: Workspace, force: bool, mut c: web.Cmds<M>) {
+    if !force && w.runtime.query.cached(SHELL_KEY) {
+        if w.runtime.query.value(SHELL_KEY) is .Some(snapshot) {
+            let _ = w.apply_shell_snapshot(snapshot)
+        }
+        return
+    }
+    let opts = t3web.client.query_cache.ReadOptions {
+        has_revision: false,
+        revision: .None,
+        started_under: .None,
+        detail: .None,
+        subscription: true,
+        waiting: true,
+    }
+    let _ = w.runtime.query.read(SHELL_KEY, opts, true)
+    w.runtime.query.begin_fetch(SHELL_KEY)
+    w.shell_loading = true
+    w.shell_error = ""
+    let payload = std.json.encode(t3web.api.subscribe_shell_payload())
+    let req = web.Request.post(t3web.api.subscribe_shell_path(), .Json(payload))
+    let id = c.fetch(req)
+    w.shell_req = web.RequestId.raw(id)
+}
+
+pub fn Workspace.handle_shell_reply(mut w: Workspace, rep: RpcReply) -> bool {
+    if rep.id != w.shell_req || w.shell_req == 0u64 { return false }
+    w.shell_req = 0u64
+    if rep.ok {
+        let parsed = match try { std.json.decode<std.json.Value>(rep.body.clone())? } {
+            .Ok(v) => v,
+            .Err(_) => return finish_shell_error(mut w, "invalid_response"),
+        }
+        let needs = w.apply_shell_item(parsed)
+        if needs {
+            w.runtime.query.invalidate(SHELL_KEY)
+        }
+        w.shell_loading = false
+        true
+    } else {
+        finish_shell_error(mut w, rpc_error(rep))
+    }
+}
+
+priv fn finish_shell_error(mut w: Workspace, message: str) -> bool {
+    w.runtime.query.finish_fetch(SHELL_KEY, std.json.Value.Null, false)
+    w.shell_loading = false
+    w.shell_error = message.clone()
+    true
+}
+
+pub fn Workspace.retry_shell<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    w.runtime.query.invalidate(SHELL_KEY)
+    w.shell_loaded = false
+    w.load_shell(true, mut c)
+}
+
+// ── thread view + subscriptions ─────────────────────────────────────────────────────────────
+
+pub fn Workspace.ensure_thread<M>(mut w: Workspace, id: str, mut c: web.Cmds<M>) {
+    if id.is_empty() { return }
+    if w.thread_id == id && (w.thread_loaded || w.thread_loading) { return }
+    let old = w.thread_id.clone()
+    if !old.is_empty() && old != id {
+        let _ = w.runtime.subs.unsubscribe(thread_sub_key(old), w.now_u64())
+    }
+    w.thread_id = id.clone()
+    w.messages = []
+    w.thread_loaded = false
+    w.thread_loading = true
+    w.thread_error = ""
+    w.thread_req = 0u64
+    w.thread_req_id = ""
+    w.thread_title = ""
+    w.thread_status = ""
+    w.thread_project = ""
+    w.thread_branch = ""
+    update_thread_header_from_rows(mut w)
+    let key = thread_sub_key(id.clone())
+    let _ = w.runtime.subs.subscribe(key, w.now_u64())
+    let cache_key = thread_key(id.clone())
+    if w.runtime.query.value(cache_key.clone()) is .Some(item) {
+        if get_obj(item.clone(), "projection") is .Some(projection) {
+            w.apply_thread_projection(projection)
+            w.runtime.query.rebuild(cache_key)
+            return
+        }
+    }
+    let opts = t3web.client.query_cache.ReadOptions {
+        has_revision: false,
+        revision: .None,
+        started_under: .None,
+        detail: .None,
+        subscription: true,
+        waiting: true,
+    }
+    let _ = w.runtime.query.read(cache_key, opts, true)
+    w.fetch_thread(id, false, mut c)
+}
+
+priv fn Workspace.fetch_thread<M>(mut w: Workspace, id: str, background: bool, mut c: web.Cmds<M>) {
+    let cache_key = thread_key(id.clone())
+    w.runtime.query.begin_fetch(cache_key)
+    if !background { w.thread_loading = true }
+    w.thread_error = ""
+    let payload = std.json.encode(t3web.api.subscribe_thread_payload(id.clone()))
+    let req = web.Request.post(t3web.api.subscribe_thread_path(), .Json(payload))
+    let req_id = c.fetch(req)
+    w.thread_req = web.RequestId.raw(req_id)
+    w.thread_req_id = id.clone()
+}
+
+pub fn Workspace.refresh_thread<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    let id = w.thread_id.clone()
+    if id.is_empty() { return }
+    w.fetch_thread(id, true, mut c)
+}
+
+pub fn Workspace.retry_thread<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    let id = w.thread_id.clone()
+    if id.is_empty() { return }
+    w.runtime.query.invalidate(thread_key(id.clone()))
+    w.thread_loaded = false
+    w.messages = []
+    w.fetch_thread(id, false, mut c)
+}
+
+pub fn Workspace.leave_thread(mut w: Workspace) {
+    let id = w.thread_id.clone()
+    if id.is_empty() { return }
+    let _ = w.runtime.subs.unsubscribe(thread_sub_key(id), w.now_u64())
+    w.thread_id = ""
+    w.messages = []
+    w.thread_loaded = false
+    w.thread_loading = false
+    w.thread_error = ""
+    w.thread_req = 0u64
+    w.thread_req_id = ""
+    w.thread_title = ""
+    w.thread_status = ""
+    w.thread_project = ""
+    w.thread_branch = ""
+}
+
+pub fn Workspace.handle_thread_reply(mut w: Workspace, rep: RpcReply) -> bool {
+    if rep.id != w.thread_req || w.thread_req == 0u64 { return false }
+    w.thread_req = 0u64
+    let tid = w.thread_req_id.clone()
+    if rep.ok {
+        let parsed = match try { std.json.decode<std.json.Value>(rep.body.clone())? } {
+            .Ok(v) => v,
+            .Err(_) => return finish_thread_error(mut w, tid, "invalid_response"),
+        }
+        let kind = str_field(parsed.clone(), "kind")
+        if kind != "snapshot" {
+            w.thread_loading = false
+            return true
+        }
+        let seq = u64_field(parsed.clone(), "snapshotSequence")
+        let cache_key = thread_key(tid.clone())
+        if w.runtime.query.value(cache_key.clone()) is .Some(existing) {
+            if u64_field(existing, "snapshotSequence") > seq {
+                w.thread_loading = false
+                return true
+            }
+        }
+        w.runtime.query.finish_fetch(cache_key, parsed.clone(), true)
+        let _ = w.runtime.subs.publish(thread_sub_key(tid.clone()), parsed.clone())
+        if w.thread_id == tid {
+            if get_obj(parsed, "projection") is .Some(projection) {
+                w.apply_thread_projection(projection)
+            }
+            w.thread_loading = false
+            w.thread_error = ""
+        }
+        true
+    } else {
+        finish_thread_error(mut w, tid, rpc_error(rep))
+    }
+}
+
+priv fn finish_thread_error(mut w: Workspace, tid: str, message: str) -> bool {
+    let cache_key = thread_key(tid.clone())
+    w.runtime.query.finish_fetch(cache_key, std.json.Value.Null, false)
+    if w.thread_id == tid {
+        w.thread_loading = false
+        w.thread_error = message.clone()
+    }
+    true
+}
+
+/// Applies one `OrchestrationV2ThreadStreamItem` from SSE; returns true when it matched a cache entry.
+pub fn Workspace.apply_thread_item(mut w: Workspace, item: std.json.Value) -> bool {
+    let kind = str_field(item.clone(), "kind")
+    if kind != "snapshot" { return false }
+    let projection = match get_obj(item.clone(), "projection") { .Some(p) => p, .None => return false }
+    let thread = get_obj(projection.clone(), "thread") ?? std.json.Value.Null
+    let tid = str_field(thread, "id")
+    if tid.is_empty() { return false }
+    let seq = u64_field(item.clone(), "snapshotSequence")
+    let cache_key = thread_key(tid.clone())
+    if w.runtime.query.value(cache_key.clone()) is .Some(existing) {
+        if u64_field(existing, "snapshotSequence") > seq { return false }
+    }
+    w.runtime.query.finish_fetch(cache_key, item.clone(), true)
+    let _ = w.runtime.subs.publish(thread_sub_key(tid.clone()), item);
+    if w.thread_id == tid {
+        w.apply_thread_projection(projection)
+    }
+    true
+}
+
+pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.Value) {
+    let thread = get_obj(projection.clone(), "thread") ?? std.json.Value.Null
+    let tid = str_field(thread.clone(), "id")
+    let title = str_field(thread.clone(), "title")
+    let status = str_field(thread.clone(), "status")
+    let branch = str_field(thread.clone(), "branch")
+    let project_id = str_field(thread, "projectId")
+    let project = project_title_for(w.projects.clone(), project_id)
+    let server_rows: Vec<MessageRow> = []
+    let messages = list_field(projection, "messages")
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        server_rows.push(MessageRow {
+            id: str_field(m.clone(), "id"),
+            role: str_field(m.clone(), "role"),
+            text: str_field(m.clone(), "text"),
+            created_at: str_field(m, "createdAt"),
+            pending: false,
+        })
+    }
+    let kept_pending: Vec<PendingMessage> = []
+    for i in 0..w.pending_messages.len() {
+        let p = w.pending_messages[i].clone()
+        if p.thread_id != tid {
+            kept_pending.push(p)
+        } else {
+            let in_server = for j in 0..server_rows.len() {
+                if server_rows[j].id == p.message_id { break true }
+            } else { false }
+            if !in_server { kept_pending.push(p) }
+        }
+    }
+    w.pending_messages = kept_pending.clone()
+    if w.thread_id == tid {
+        w.thread_title = title.clone()
+        w.thread_status = status.clone()
+        w.thread_branch = branch.clone()
+        w.thread_project = project.clone()
+        let rows = server_rows.clone()
+        for i in 0..kept_pending.len() {
+            let p = kept_pending[i].clone()
+            if p.thread_id != tid { continue }
+            let seen = for j in 0..rows.len() {
+                if rows[j].id == p.message_id { break true }
+            } else { false }
+            if !seen {
+                rows.push(MessageRow {
+                    id: p.message_id.clone(),
+                    role: "user".clone(),
+                    text: p.text.clone(),
+                    created_at: p.created_at.clone(),
+                    pending: true,
+                })
+            }
+        }
+        w.messages = rows
+        w.thread_loaded = true
+        w.thread_loading = false
+        w.thread_error = ""
+    }
+    for i in 0..w.rows.len() {
+        if w.rows[i].id == tid {
+            w.rows[i].title = title.clone()
+            w.rows[i].status = status.clone()
+            w.rows[i].branch = branch.clone()
+            w.rows[i].project_id = project_id.clone()
+            w.rows[i].project_title = project.clone()
+        }
+    }
+}
+
+// ── commands: send message + new thread ─────────────────────────────────────────────────────
+
+pub fn Workspace.send_message<M>(mut w: Workspace, text: str, mut c: web.Cmds<M>) -> bool {
+    let tid = w.thread_id.clone()
+    if tid.is_empty() { return false }
+    let body = text.trim()
+    if body.is_empty() { return false }
+    let iso = iso_from_ms(w.now_ms)
+    let patch: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    patch.set("latestUserMessageAt", contracts.json_value.str_value(iso.clone()))
+    patch.set("updatedAt", contracts.json_value.str_value(iso.clone()))
+    let queue_id = w.runtime.queue.enqueue(ENVIRONMENT_ID, tid.clone(), patch.to_value())
+    let command_id = "cmd-web-${queue_id}"
+    let message_id = "msg-web-${queue_id}"
+    let payload = t3web.api.message_dispatch_command(command_id.clone(), tid.clone(), message_id.clone(), body.clone())
+    w.jobs.push(DispatchJob {
+        queue_id: queue_id,
+        kind: "message".clone(),
+        environment_id: ENVIRONMENT_ID.clone(),
+        thread_id: tid.clone(),
+        command_id: command_id,
+        message_id: message_id.clone(),
+        text: body.clone(),
+        payload: std.json.encode(payload),
+        sent: false,
+    })
+    w.pending_messages.push(PendingMessage {
+        queue_id: queue_id,
+        thread_id: tid.clone(),
+        message_id: message_id.clone(),
+        text: body.clone(),
+        created_at: iso.clone(),
+    })
+    let seen = for i in 0..w.messages.len() {
+        if w.messages[i].id == message_id { break true }
+    } else { false }
+    if !seen {
+        w.messages.push(MessageRow {
+            id: message_id,
+            role: "user".clone(),
+            text: body,
+            created_at: iso,
+            pending: true,
+        })
+    }
+    w.send_error = ""
+    w.rebuild_rows()
+    w.start_next_command(mut c)
+    true
+}
+
+pub fn Workspace.new_thread<M>(mut w: Workspace, title: str, mut c: web.Cmds<M>) -> bool {
+    let text = title.trim()
+    let final_title = if text.is_empty() { "New thread".clone() } else { text }
+    let project_id = if w.projects.len() > 0u64 { w.projects[0].id.clone() } else { "project-1".clone() }
+    let n = w.next_local_id
+    w.next_local_id += 1u64
+    let thread_id = "thread-local-${n}"
+    let command_id = "cmd-create-${n}"
+    let payload = t3web.api.thread_create_command(command_id.clone(), thread_id.clone(), project_id, final_title)
+    let patch: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    let queue_id = w.runtime.queue.enqueue(ENVIRONMENT_ID, thread_id.clone(), patch.to_value())
+    w.jobs.push(DispatchJob {
+        queue_id: queue_id,
+        kind: "new_thread".clone(),
+        environment_id: ENVIRONMENT_ID.clone(),
+        thread_id: thread_id.clone(),
+        command_id: command_id,
+        message_id: "",
+        text: "",
+        payload: std.json.encode(payload),
+        sent: false,
+    })
+    w.new_thread_id = thread_id
+    w.create_error = ""
+    w.start_next_command(mut c)
+    true
+}
+
+priv fn find_job_index(w: Workspace, queue_id: u64) -> Option<u64> {
+    for i in 0..w.jobs.len() {
+        if w.jobs[i].queue_id == queue_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Workspace.start_next_command<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    if w.active_job is .Some(_) { return }
+    let mut_idx: Option<u64> = .None
+    for i in 0..w.jobs.len() {
+        if !w.jobs[i].sent { mut_idx = .Some(i); break }
+    }
+    match mut_idx {
+        .None => (),
+        .Some(idx) => {
+            let job = w.jobs[idx].clone()
+            match w.runtime.queue.begin_next(job.environment_id.clone(), job.thread_id.clone()) {
+                .None => (),
+                .Some(qid) => {
+                    let mut_job: Option<u64> = .None
+                    for i in 0..w.jobs.len() {
+                        if w.jobs[i].queue_id == qid { mut_job = .Some(i); break }
+                    }
+                    match mut_job {
+                        .None => {
+                            w.runtime.queue.complete(job.environment_id.clone(), job.thread_id.clone())
+                        },
+                        .Some(jidx) => {
+                            w.jobs[jidx].sent = true
+                            w.active_job = .Some(qid)
+                            let req = web.Request.post(t3web.api.dispatch_command_path(), .Json(w.jobs[jidx].payload.clone()))
+                            let req_id = c.fetch(req)
+                            w.command_req = web.RequestId.raw(req_id)
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fn Workspace.handle_command_reply<M>(mut w: Workspace, rep: RpcReply, mut c: web.Cmds<M>) -> CommandReplyOutcome {
+    if rep.id != w.command_req || w.command_req == 0u64 {
+        return CommandReplyOutcome { handled: false, ok: false, kind: "", thread_id: "", error: "" }
+    }
+    w.command_req = 0u64
+    let qid = match w.active_job {
+        .Some(id) => id,
+        .None => return CommandReplyOutcome { handled: false, ok: false, kind: "", thread_id: "", error: "" },
+    }
+    w.active_job = .None
+    let idx = match find_job_index(w, qid) {
+        .Some(i) => i,
+        .None => return CommandReplyOutcome { handled: true, ok: false, kind: "", thread_id: "", error: "missing_job" },
+    }
+    let job = w.jobs[idx].clone()
+    let _removed: Option<DispatchJob> = try { Option.Some(w.jobs.remove(idx)?) } catch { std.NotFound { .. } => Option.None }
+    if rep.ok {
+        let parsed = match try { std.json.decode<std.json.Value>(rep.body.clone())? } {
+            .Ok(v) => v,
+            .Err(_) => std.json.Value.Null,
+        }
+        let seq = u64_field(parsed, "sequence")
+        let _ = w.runtime.queue.accept(qid, seq)
+        w.runtime.queue.complete(job.environment_id.clone(), job.thread_id.clone())
+        if job.kind == "new_thread" {
+            w.new_thread_id = ""
+            w.create_error = ""
+        } else {
+            w.send_error = ""
+        }
+        w.rebuild_rows()
+        w.start_next_command(mut c)
+        CommandReplyOutcome {
+            handled: true, ok: true, kind: job.kind, thread_id: job.thread_id, error: "",
+        }
+    } else {
+        let _ = w.runtime.queue.fail(qid)
+        let message = rpc_error(rep)
+        if job.kind == "new_thread" {
+            w.new_thread_id = ""
+            w.create_error = message.clone()
+        } else {
+            w.send_error = message.clone()
+            let kept_pending: Vec<PendingMessage> = []
+            for i in 0..w.pending_messages.len() {
+                if w.pending_messages[i].queue_id != qid { kept_pending.push(w.pending_messages[i].clone()) }
+            }
+            w.pending_messages = kept_pending
+            let kept_messages: Vec<MessageRow> = []
+            for i in 0..w.messages.len() {
+                if w.messages[i].id != job.message_id { kept_messages.push(w.messages[i].clone()) }
+            }
+            w.messages = kept_messages
+        }
+        w.rebuild_rows()
+        w.start_next_command(mut c)
+        CommandReplyOutcome {
+            handled: true, ok: false, kind: job.kind, thread_id: job.thread_id, error: message,
+        }
+    }
+}
+
+pub fn rpc_error(rep: RpcReply) -> str {
+    if !rep.body.is_empty() {
+        let parsed = match try { std.json.decode<std.json.Value>(rep.body.clone())? } {
+            .Ok(v) => v,
+            .Err(_) => std.json.Value.Null,
+        }
+        let message = contracts.json_value.get_str(parsed.clone(), "message") ?? ""
+        if !message.is_empty() { return message }
+        let code = contracts.json_value.get_str(parsed, "error") ?? ""
+        if !code.is_empty() { return code }
+    }
+    if !rep.error.is_empty() { return rep.error.clone() }
+    if rep.status > 0u16 { return "http_${rep.status}" }
+    "request_failed".clone()
+}
+
+pub fn Workspace.filtered_rows(w: Workspace) -> Vec<ThreadRow> {
+    let needle = std.text.lower(w.search.trim())
+    if needle.is_empty() { return w.rows.clone() }
+    let out: Vec<ThreadRow> = []
+    for i in 0..w.rows.len() {
+        let row = w.rows[i].clone()
+        if std.text.lower(row.title).contains(needle.clone()) || std.text.lower(row.project_title).contains(needle.clone()) {
+            out.push(row)
+        }
+    }
+    out
+}

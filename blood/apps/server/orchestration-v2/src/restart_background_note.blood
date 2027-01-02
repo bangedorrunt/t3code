@@ -1,0 +1,1705 @@
+namespace orchestration_v2.restart_background_note
+
+// Port of apps/server/src/orchestration-v2/RestartBackgroundNote.ts: restart-cancelled
+// background work notes, Stop-interrupted delegated task and pull request watch notes,
+// continuation chains, provider-failure interrupt correction and delegated completion-wake
+// retry backoff. Pure JSON in/out.
+
+const MAX_LABEL_LENGTH: u64 = 160u64
+const MAX_NOTE_ENTRIES: u64 = 10u64
+const CONTINUATION_START_RETRY_DELAYS_MS: Vec<i64> = [60_000i64, 180_000i64]
+const DELEGATED_DELIVERY_START_RETRY_DELAYS_MS: Vec<i64> = [5_000i64, 30_000i64]
+
+pub const SERVER_FAILURE_INTERRUPT_NOTE: str = "Note: T3 Code stopped your previous turn because of a server error, not because of the user. A tool call reported as rejected or interrupted by the user in that turn was cut short by that error; no person asked you to stop."
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.get_bool(v, key) ?? false
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn intv(n: i64) -> std.json.Value {
+    orchestration_v2.support.int_val(n)
+}
+
+fn is_explicit_null(v: std.json.Value, key: str) -> bool {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => orchestration_v2.support.is_null(x),
+        .None => false,
+    }
+}
+
+fn has(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.has_key(v, key)
+}
+
+fn compact_opt(value: Option<str>) -> Option<str> {
+    orchestration_v2.support.compact_label(value, MAX_LABEL_LENGTH)
+}
+
+fn compact_str(value: str) -> Option<str> {
+    orchestration_v2.support.compact_label(.Some(value.clone()), MAX_LABEL_LENGTH)
+}
+
+fn label_with_id(name: Option<str>, fallback: str, suffix: str) -> str {
+    orchestration_v2.support.label_with_id(name, fallback, suffix)
+}
+
+fn work_label_name(item: std.json.Value) -> Option<str> {
+    let title = orchestration_v2.support.get_str(item.clone(), "title")
+    match compact_opt(title.clone()) {
+        .Some(_) => title,
+        .None => orchestration_v2.support.get_str(item, "prompt"),
+    }
+}
+
+/// `cancelledTurnItemWork`: the background-work entry for a turn item cancelled by restart.
+pub fn cancelled_turn_item_work(
+    item: std.json.Value,
+    resume_id: Option<str>,
+) -> Option<std.json.Value> {
+    let run_id = orchestration_v2.support.get_str(item.clone(), "runId")
+    let kind = jstr(item.clone(), "type")
+    if kind == "subagent" {
+        let native_id: Option<str> = if jstr(item.clone(), "origin") == "provider_native" {
+            match resume_id.clone() {
+                .Some(value) => .Some(value),
+                .None => {
+                    let native_ref = jget(item.clone(), "nativeItemRef")
+                    orchestration_v2.support.get_str(native_ref, "nativeId")
+                },
+            }
+        } else {
+            .None
+        }
+        let suffix = match native_id.clone() {
+            .None => "".clone(),
+            .Some(id) => {
+                let native_ref = jget(item.clone(), "nativeItemRef")
+                if jstr(native_ref, "driver") == "claudeAgent" {
+                    " (id ${id}; resume it with SendMessage to '${id}')"
+                } else {
+                    " (id ${id})"
+                }
+            },
+        }
+        let label = label_with_id(work_label_name(item.clone()), "subagent".clone(), suffix)
+        let work_id = if jstr(item.clone(), "origin") == "provider_native" && resume_id.is_some() {
+            let resume = match resume_id {
+                .Some(value) => value,
+                .None => "".clone(),
+            }
+            "resume:${jstr(item.clone(), "driver")}:${resume}"
+        } else {
+            jstr(item.clone(), "id")
+        }
+        let out = orchestration_v2.support.obj_with([
+            ("kind", strv("subagent")),
+            ("label", strv(label)),
+            ("id", strv(work_id)),
+        ])
+        let out = match run_id {
+            .Some(value) => set(out, "runId", strv(value)),
+            .None => out,
+        }
+        return .Some(out)
+    }
+    if kind == "command_execution" {
+        let monitor = jbool(item.clone(), "monitor")
+        let input_label = orchestration_v2.support.get_str(item.clone(), "input")
+        let label = match compact_opt(input_label) {
+            .Some(value) => value,
+            .None => match compact_opt(orchestration_v2.support.get_str(item.clone(), "title")) {
+                .Some(value) => value,
+                .None => "background command".clone(),
+            },
+        }
+        let out = orchestration_v2.support.obj_with([
+            ("kind", strv(if monitor { "monitor" } else { "shell" })),
+            ("label", strv(label)),
+            ("id", strv(jstr(item.clone(), "id"))),
+        ])
+        let out = if jstr(item.clone(), "completionWake") == "always" {
+            set(out, "awaited", orchestration_v2.support.bool_val(true))
+        } else {
+            out
+        }
+        let out = match run_id {
+            .Some(value) => set(out, "runId", strv(value)),
+            .None => out,
+        }
+        return .Some(out)
+    }
+    if kind == "dynamic_tool" {
+        let input = jget(item.clone(), "input")
+        let monitor = orchestration_v2.support.is_object(input.clone())
+            && orchestration_v2.support.get_bool(input, "persistent") == .Some(true)
+        let label = match compact_opt(orchestration_v2.support.get_str(item.clone(), "title")) {
+            .Some(value) => value,
+            .None => match compact_opt(orchestration_v2.support.get_str(item.clone(), "toolName")) {
+                .Some(value) => value,
+                .None => "background tool".clone(),
+            },
+        }
+        let out = orchestration_v2.support.obj_with([
+            ("kind", strv(if monitor { "monitor" } else { "task" })),
+            ("label", strv(label)),
+            ("id", strv(jstr(item.clone(), "id"))),
+        ])
+        let out = match run_id {
+            .Some(value) => set(out, "runId", strv(value)),
+            .None => out,
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// `awaitingProviderThreadId`: the provider thread an item awaits on.
+pub fn awaiting_provider_thread_id(
+    item: std.json.Value,
+    runs: Vec<std.json.Value>,
+) -> Option<str> {
+    let item_run_id = orchestration_v2.support.get_str(item.clone(), "runId")
+    let run_provider_thread: Option<str> = .None
+    match item_run_id {
+        .Some(run_id) => {
+            for i in 0..runs.len() {
+                let run = runs[i].clone()
+                if jstr(run.clone(), "id") == run_id {
+                    run_provider_thread = orchestration_v2.support.get_str(run, "providerThreadId")
+                    break
+                }
+            }
+        },
+        .None => (),
+    }
+    let item_provider_thread = orchestration_v2.support.get_str(item.clone(), "providerThreadId")
+    if jstr(item.clone(), "type") == "subagent" && jstr(item, "origin") == "provider_native" {
+        match run_provider_thread {
+            .Some(value) => .Some(value),
+            .None => item_provider_thread,
+        }
+    } else {
+        match item_provider_thread {
+            .Some(value) => .Some(value),
+            .None => run_provider_thread,
+        }
+    }
+}
+
+fn restart_work_kind(task: std.json.Value) -> str {
+    let kind = jstr(task, "kind")
+    if kind == "command" { "shell".clone() }
+    else if kind == "subagent" { "subagent".clone() }
+    else if kind == "monitor" { "monitor".clone() }
+    else if kind == "background_task" { "task".clone() }
+    else { "task".clone() }
+}
+
+/// `cancelledRosterTaskWork`: the background-work entry for a roster task cancelled by restart.
+pub fn cancelled_roster_task_work(task: std.json.Value) -> std.json.Value {
+    let owner_run = orchestration_v2.support.get_str(task.clone(), "runId")
+    let parent_task_id = orchestration_v2.support.get_str(task.clone(), "parentTaskId")
+    if parent_task_id.is_some() {
+        let parent = match parent_task_id.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+        let label = label_with_id(
+            orchestration_v2.support.get_str(task.clone(), "description"),
+            "background task".clone(),
+            " (subagent ${parent})".clone(),
+        )
+        let out = orchestration_v2.support.obj_with([
+            ("kind", strv("subagent")),
+            ("label", strv(label)),
+            ("id", strv(parent)),
+        ])
+        return match owner_run {
+            .Some(value) => set(out, "runId", strv(value)),
+            .None => out,
+        }
+    }
+    let kind = restart_work_kind(task.clone())
+    let description = compact_opt(orchestration_v2.support.get_str(task.clone(), "description"))
+    let task_id = jstr(task.clone(), "taskId")
+    let label_text = match description {
+        .Some(value) => "${value} (id ${task_id})",
+        .None => task_id.clone(),
+    }
+    let label = match compact_str(label_text) {
+        .Some(value) => value,
+        .None => "background task".clone(),
+    }
+    let out = orchestration_v2.support.obj_with([
+        ("kind", strv(kind)),
+        ("label", strv(label)),
+        ("id", strv(task_id)),
+    ])
+    let out = if jbool(task.clone(), "awaited") {
+        set(out, "awaited", orchestration_v2.support.bool_val(true))
+    } else {
+        out
+    }
+    match owner_run {
+        .Some(value) => set(out, "runId", strv(value)),
+        .None => out,
+    }
+}
+
+/// `rosterTaskOfItem`: the roster entry for work that also has a turn item.
+pub fn roster_task_of_item(
+    item: std.json.Value,
+    tasks: Vec<std.json.Value>,
+) -> Option<std.json.Value> {
+    let native_ref = jget(item, "nativeItemRef")
+    let native_id = match orchestration_v2.support.get_str(native_ref, "nativeId") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    for i in 0..tasks.len() {
+        let task = tasks[i].clone()
+        if jstr(task.clone(), "taskId") == native_id
+            || orchestration_v2.support.get_str(task, "nativeItemId") == .Some(native_id.clone())
+        {
+            return .Some(tasks[i].clone())
+        }
+    }
+    .None
+}
+
+/// `withRosterTask`: one entry for work that has both a turn item and a roster task.
+pub fn with_roster_task(
+    work: std.json.Value,
+    task: Option<std.json.Value>,
+) -> std.json.Value {
+    let out = orchestration_v2.support.empty_obj()
+    let out = match task.clone() {
+        .Some(value) => match orchestration_v2.support.get_str(value, "runId") {
+            .Some(run_id) => set(out, "runId", strv(run_id)),
+            .None => out,
+        },
+        .None => out,
+    }
+    let out = merge_objects(out, work)
+    match task {
+        .Some(value) => if jbool(value, "awaited") {
+            set(out, "awaited", orchestration_v2.support.bool_val(true))
+        } else {
+            out
+        },
+        .None => out,
+    }
+}
+
+fn merge_objects(base: std.json.Value, overlay: std.json.Value) -> std.json.Value {
+    let out = base.clone()
+    match overlay {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out = set(out, keys[i].clone(), values[i].clone())
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// `restartCancelledBackgroundWorkNote`: the restart note for lost background work.
+pub fn restart_cancelled_background_work_note(
+    work: Vec<std.json.Value>,
+    cause: str,
+) -> str {
+    let omitted = work.len().to_i64() - MAX_NOTE_ENTRIES.to_i64()
+    let header = if cause == "provider_exit" {
+        "Note: the agent runtime process exited, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:".clone()
+    } else {
+        "Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:".clone()
+    }
+    let lines: Vec<str> = []
+    lines.push(header)
+    let limit = std.num.min<u64>(work.len(), MAX_NOTE_ENTRIES)
+    for i in 0..limit {
+        let entry = work[i].clone()
+        lines.push("- ${jstr(entry.clone(), "kind")}: ${jstr(entry, "label")}")
+    }
+    if omitted > 0i64 {
+        lines.push("- and ${omitted} more")
+    }
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { std.text.push(mut out, "\n".clone()) }
+        std.text.push(mut out, lines[i].clone())
+    }
+    out
+}
+
+fn cohort_was_stopped(run: std.json.Value) -> bool {
+    let cohort = jget(run, "delegatedCompletion")
+    if !orchestration_v2.support.is_object(cohort.clone()) { return false }
+    jstr(cohort.clone(), "disposition") == "stopped"
+        || jbool(cohort, "reopenedAfterStop")
+}
+
+/// `stoppedRunIdsOnProviderThread`: runs on this provider thread whose Stop may have interrupted
+/// delegated tasks; a rewind erases them.
+pub fn stopped_run_ids_on_provider_thread(
+    runs: Vec<std.json.Value>,
+    provider_thread_id: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if orchestration_v2.support.get_str(run.clone(), "providerThreadId") != provider_thread_id { continue }
+        if jstr(run.clone(), "status") == "rolled_back" { continue }
+        if !cohort_was_stopped(run.clone()) { continue }
+        out.push(jstr(run, "id"))
+    }
+    out
+}
+
+fn last_completed_turn_request_ms(
+    provider_thread_id: Option<str>,
+    runs: Vec<std.json.Value>,
+    provider_turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+    compaction_message_ids: Vec<str>,
+) -> Option<i64> {
+    let completed_attempts: Vec<str> = []
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        if jstr(turn.clone(), "status") != "completed" { continue }
+        match orchestration_v2.support.get_str(turn, "runAttemptId") {
+            .Some(id) => if !completed_attempts.contains(id.clone()) { completed_attempts.push(id) },
+            .None => (),
+        }
+    }
+    let completed_runs: Vec<str> = []
+    for i in 0..attempts.len() {
+        let attempt = attempts[i].clone()
+        let attempt_id = jstr(attempt.clone(), "id")
+        if completed_attempts.contains(attempt_id) {
+            let run_id = jstr(attempt, "runId")
+            if !completed_runs.contains(run_id.clone()) { completed_runs.push(run_id) }
+        }
+    }
+    let last: Option<i64> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if orchestration_v2.support.get_str(run.clone(), "providerThreadId") != provider_thread_id { continue }
+        if jstr(run.clone(), "status") == "rolled_back" { continue }
+        if compaction_message_ids.contains(jstr(run.clone(), "userMessageId")) { continue }
+        if !completed_runs.contains(jstr(run.clone(), "id")) { continue }
+        match orchestration_v2.support.parse_time_field(run, "requestedAt") {
+            .Some(ms) => match last {
+                .Some(current) => if ms > current { last = .Some(ms) },
+                .None => last = .Some(ms),
+            },
+            .None => (),
+        }
+    }
+    last
+}
+
+/// `pendingStoppedDelegatedTasks`: delegated tasks a Stop on this provider thread interrupted,
+/// until a turn requested after they ended completes.
+pub fn pending_stopped_delegated_tasks(input: std.json.Value) -> Vec<std.json.Value> {
+    let provider_thread_id = orchestration_v2.support.get_str(input.clone(), "providerThreadId")
+    let runs = orchestration_v2.support.get_list(input.clone(), "runs")
+    let provider_turns = orchestration_v2.support.get_list(input.clone(), "providerTurns")
+    let attempts = orchestration_v2.support.get_list(input.clone(), "attempts")
+    let subagents = orchestration_v2.support.get_list(input.clone(), "subagents")
+    let compaction = orchestration_v2.support.get_list(input.clone(), "compactionMessageIds")
+    let compaction_ids: Vec<str> = []
+    for i in 0..compaction.len() {
+        match orchestration_v2.support.as_str(compaction[i].clone()) {
+            .Some(value) => compaction_ids.push(value),
+            .None => (),
+        }
+    }
+    let stopped_run_ids = stopped_run_ids_on_provider_thread(runs.clone(), provider_thread_id.clone())
+    if stopped_run_ids.len() == 0u64 { return [] }
+    let last_told = last_completed_turn_request_ms(
+        provider_thread_id,
+        runs,
+        provider_turns,
+        attempts,
+        compaction_ids,
+    )
+    let out: Vec<std.json.Value> = []
+    for i in 0..subagents.len() {
+        let task = subagents[i].clone()
+        if jstr(task.clone(), "origin") != "app_owned" { continue }
+        let run_id = match orchestration_v2.support.get_str(task.clone(), "runId") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        if !stopped_run_ids.contains(run_id) { continue }
+        if jstr(task.clone(), "status") != "interrupted" { continue }
+        if has(task.clone(), "cancelledRunId") { continue }
+        let delivery = jget(task.clone(), "completionDelivery")
+        if jstr(delivery, "state") != "disposed" { continue }
+        let completed_at = match orchestration_v2.support.parse_time_field(task.clone(), "completedAt") {
+            .Some(ms) => ms,
+            .None => continue,
+        }
+        match last_told {
+            .Some(ms) => if ms > completed_at { continue },
+            .None => (),
+        }
+        out.push(task)
+    }
+    out
+}
+
+/// `stoppedDelegatedTasksNote`: the note listing Stop-interrupted delegated tasks.
+pub fn stopped_delegated_tasks_note(tasks: Vec<std.json.Value>) -> str {
+    let omitted = tasks.len().to_i64() - MAX_NOTE_ENTRIES.to_i64()
+    let lines: Vec<str> = []
+    lines.push("Note: Stop on this thread also stopped these delegated tasks before they finished. They will not report back on their own, so check them with task_status and start again what you still need:".clone())
+    let limit = std.num.min<u64>(tasks.len(), MAX_NOTE_ENTRIES)
+    for i in 0..limit {
+        let task = tasks[i].clone()
+        let name = match compact_opt(orchestration_v2.support.get_str(task.clone(), "title")) {
+            .Some(_) => orchestration_v2.support.get_str(task.clone(), "title"),
+            .None => orchestration_v2.support.get_str(task.clone(), "prompt"),
+        }
+        let label = label_with_id(name, "delegated task".clone(), " (task ${jstr(task, "id")})".clone())
+        lines.push("- ${label}")
+    }
+    if omitted > 0i64 { lines.push("- and ${omitted} more") }
+    join_lines(lines)
+}
+
+fn join_lines(lines: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 { std.text.push(mut out, "\n".clone()) }
+        std.text.push(mut out, lines[i].clone())
+    }
+    out
+}
+
+/// `pendingStoppedPullRequestWatches`: pull request watches a Stop on this provider thread ended.
+pub fn pending_stopped_pull_request_watches(input: std.json.Value) -> Vec<std.json.Value> {
+    let provider_thread_id = orchestration_v2.support.get_str(input.clone(), "providerThreadId")
+    let runs = orchestration_v2.support.get_list(input.clone(), "runs")
+    let provider_turns = orchestration_v2.support.get_list(input.clone(), "providerTurns")
+    let attempts = orchestration_v2.support.get_list(input.clone(), "attempts")
+    let pull_requests = orchestration_v2.support.get_list(input.clone(), "pullRequests")
+    let compaction = orchestration_v2.support.get_list(input.clone(), "compactionMessageIds")
+    let compaction_ids: Vec<str> = []
+    for i in 0..compaction.len() {
+        match orchestration_v2.support.as_str(compaction[i].clone()) {
+            .Some(value) => compaction_ids.push(value),
+            .None => (),
+        }
+    }
+    let candidates: Vec<std.json.Value> = []
+    for i in 0..pull_requests.len() {
+        let link = pull_requests[i].clone()
+        if has(link.clone(), "watch") { continue }
+        if jstr(link.clone(), "source") == "stack-dismissed" { continue }
+        let snapshot = jget(link.clone(), "snapshot")
+        let state = jstr(snapshot, "state")
+        if state == "merged" || state == "closed" { continue }
+        let ended_watch = jget(link.clone(), "endedWatch")
+        if !orchestration_v2.support.is_object(ended_watch.clone()) { continue }
+        if !has(ended_watch, "stoppedAt") { continue }
+        candidates.push(link)
+    }
+    if candidates.len() == 0u64 { return [] }
+    let earliest: Option<i64> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if orchestration_v2.support.get_str(run.clone(), "providerThreadId") != provider_thread_id { continue }
+        if jstr(run.clone(), "status") == "rolled_back" { continue }
+        match orchestration_v2.support.parse_time_field(run, "requestedAt") {
+            .Some(ms) => match earliest {
+                .Some(current) => if ms < current { earliest = .Some(ms) },
+                .None => earliest = .Some(ms),
+            },
+            .None => (),
+        }
+    }
+    let earliest_ms = match earliest {
+        .Some(ms) => ms,
+        .None => return [],
+    }
+    let last_told = last_completed_turn_request_ms(
+        provider_thread_id,
+        runs,
+        provider_turns,
+        attempts,
+        compaction_ids,
+    )
+    let out: Vec<std.json.Value> = []
+    for i in 0..candidates.len() {
+        let link = candidates[i].clone()
+        let ended_watch = jget(link.clone(), "endedWatch")
+        let stopped_at_iso = match orchestration_v2.support.get_str(ended_watch, "stoppedAt") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let stopped_at = match orchestration_v2.support.parse_iso(stopped_at_iso) {
+            .Some(ms) => ms,
+            .None => continue,
+        }
+        if earliest_ms > stopped_at { continue }
+        match last_told {
+            .Some(ms) => if ms > stopped_at { continue },
+            .None => (),
+        }
+        out.push(link)
+    }
+    out
+}
+
+/// `stoppedPullRequestWatchesNote`: the note listing Stop-ended pull request watches.
+pub fn stopped_pull_request_watches_note(links: Vec<std.json.Value>) -> str {
+    let omitted = links.len().to_i64() - MAX_NOTE_ENTRIES.to_i64()
+    let lines: Vec<str> = []
+    lines.push("Note: Stop on this thread also stopped watching these pull requests. T3 Code will not wake you on their changes unless you call watch_pull_request again:".clone())
+    let limit = std.num.min<u64>(links.len(), MAX_NOTE_ENTRIES)
+    for i in 0..limit {
+        let link = links[i].clone()
+        let number_text = match orchestration_v2.support.get(link.clone(), "number") {
+            .Some(value) => match value {
+                .Str { value } => value.clone(),
+                .Number { value } => value.text.clone(),
+                _ => "".clone(),
+            },
+            .None => "".clone(),
+        }
+        lines.push("- #${number_text} (${jstr(link, "url")})")
+    }
+    if omitted > 0i64 { lines.push("- and ${omitted} more") }
+    join_lines(lines)
+}
+
+/// `previousTurnInterruptedOnFailure`: whether the run before this one failed and T3 interrupted its turn.
+pub fn previous_turn_interrupted_on_failure(input: std.json.Value) -> bool {
+    let run = jget(input.clone(), "run")
+    let runs = orchestration_v2.support.get_list(input.clone(), "runs")
+    let provider_turns = orchestration_v2.support.get_list(input, "providerTurns")
+    let run_id = jstr(run.clone(), "id")
+    let provider_thread_id = orchestration_v2.support.get_str(run, "providerThreadId")
+    let others: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if jstr(candidate.clone(), "id") == run_id { continue }
+        others.push(candidate)
+    }
+    let previous = match latest_started_run(others, provider_thread_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if jstr(previous.clone(), "status") != "failed" { return false }
+    let attempt_id = jget(previous, "activeAttemptId")
+    let turn = contracts.orchestration_v2_pure.latest_provider_turn_for_attempt(
+        orchestration_v2.support.list_val(provider_turns),
+        attempt_id,
+    )
+    jstr(turn, "status") == "interrupted"
+}
+
+/// `isRestartNoteSource`: whether a run carries restart-cancelled work whose turn was not cancelled.
+pub fn is_restart_note_source(
+    source: std.json.Value,
+    provider_turns: Vec<std.json.Value>,
+) -> bool {
+    let cancelled_attempt = match orchestration_v2.support.as_str(jget(source.clone(), "activeAttemptId")) {
+        .Some(value) => {
+            let found = false
+            for i in 0..provider_turns.len() {
+                let turn = provider_turns[i].clone()
+                if orchestration_v2.support.get_str(turn.clone(), "runAttemptId") == .Some(value.clone())
+                    && jstr(turn, "status") == "cancelled"
+                {
+                    found = true
+                    break
+                }
+            }
+            found
+        },
+        .None => false,
+    }
+    is_note_source(source, cancelled_attempt)
+}
+
+fn is_note_source(source: std.json.Value, attempt_cancelled: bool) -> bool {
+    let status = jstr(source.clone(), "status")
+    let qualifying = status == "completed" || status == "waiting" || status == "cancelled"
+    let has_work = orchestration_v2.support.get_list(source, "restartCancelledBackgroundWork").len() > 0u64
+    qualifying && has_work && !attempt_cancelled
+}
+
+/// `isAwaitedWork`: whether the Working section waits on this work.
+pub fn is_awaited_work(work: std.json.Value) -> bool {
+    if jbool(work.clone(), "awaited") { return true }
+    let kind = jstr(work, "kind")
+    kind != "shell" && kind != "monitor"
+}
+
+pub fn carries_awaited_work_of(
+    source: std.json.Value,
+    owned_run_ids: Vec<str>,
+) -> bool {
+    let work = orchestration_v2.support.get_list(source, "restartCancelledBackgroundWork")
+    for i in 0..work.len() {
+        let entry = work[i].clone()
+        if !is_awaited_work(entry.clone()) { continue }
+        match orchestration_v2.support.get_str(entry, "runId") {
+            .Some(run_id) => if owned_run_ids.contains(run_id) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn awaited_work_owners(source: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let source_id = jstr(source.clone(), "id")
+    let work = orchestration_v2.support.get_list(source, "restartCancelledBackgroundWork")
+    for i in 0..work.len() {
+        let entry = work[i].clone()
+        if !is_awaited_work(entry.clone()) { continue }
+        let owner = match orchestration_v2.support.get_str(entry, "runId") {
+            .Some(value) => value,
+            .None => source_id.clone(),
+        }
+        if !out.contains(owner.clone()) { out.push(owner) }
+    }
+    out
+}
+
+/// `otherLostWorkOwners`: runs whose awaited work a continuation of `source` redoes.
+pub fn other_lost_work_owners(source: std.json.Value) -> Vec<str> {
+    let owners = awaited_work_owners(source.clone())
+    let source_id = jstr(source, "id")
+    if owners.contains(source_id) { return [] }
+    owners
+}
+
+/// `restartContinuedRunIds`: runs whose work the continuation of `source` carries on.
+pub fn restart_continued_run_ids(source: std.json.Value) -> Vec<str> {
+    let owners = awaited_work_owners(source.clone())
+    let source_id = jstr(source.clone(), "id")
+    if jstr(source, "status") == "completed" && owners.len() > 0u64 {
+        return owners
+    }
+    let out: Vec<str> = []
+    out.push(source_id)
+    for i in 0..owners.len() {
+        if !out.contains(owners[i].clone()) { out.push(owners[i].clone()) }
+    }
+    out
+}
+
+/// `runOutcome`: a completed or cancelled run that lost awaited work reads as interrupted.
+pub fn run_outcome(run: std.json.Value) -> str {
+    let status = jstr(run.clone(), "status")
+    if status == "completed" || status == "cancelled" {
+        let work = orchestration_v2.support.get_list(run, "restartCancelledBackgroundWork")
+        for i in 0..work.len() {
+            if is_awaited_work(work[i].clone()) { return "interrupted".clone() }
+        }
+    }
+    status
+}
+
+/// `latestStartedRun`: the run whose continuation carries a provider thread's lost work.
+pub fn latest_started_run(
+    runs: Vec<std.json.Value>,
+    provider_thread_id: Option<str>,
+) -> Option<std.json.Value> {
+    let latest: Option<std.json.Value> = .None
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if orchestration_v2.support.get_str(run.clone(), "providerThreadId") != provider_thread_id { continue }
+        let status = jstr(run.clone(), "status")
+        if status == "queued" || status == "rolled_back" { continue }
+        if never_started(run.clone()) { continue }
+        match latest.clone() {
+            .None => latest = .Some(run),
+            .Some(current) => if orchestration_v2.support.run_ran_after(run, current) { latest = .Some(runs[i].clone()) },
+        }
+    }
+    latest
+}
+
+/// `neverStarted`: unstarted runs have no lost work, except prepared continuations.
+pub fn never_started(run: std.json.Value) -> bool {
+    is_explicit_null(run.clone(), "startedAt")
+        && !has(run, "restartContinuationOfRunId")
+}
+
+/// `cancelledBeforeStart`: restart-cancelled unstarted runs supersede nothing.
+pub fn cancelled_before_start(run: std.json.Value) -> bool {
+    jstr(run.clone(), "status") == "cancelled" && never_started(run)
+}
+
+/// `isQuietFollowup`: a follow-up another agent's message started on a finished child.
+pub fn is_quiet_followup(task: std.json.Value, child: std.json.Value) -> bool {
+    if has(task.clone(), "completionWake") { return false }
+    let forked = jget(child, "forkedFrom")
+    if jstr(forked.clone(), "type") != "node" { return false }
+    jstr(task, "id") != jstr(forked, "nodeId")
+}
+
+/// `parentJoinedFollowup`: the parent or user wrote into a follow-up's runs.
+pub fn parent_joined_followup(
+    messages: Vec<std.json.Value>,
+    parent_thread_id: str,
+) -> bool {
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if jstr(message.clone(), "role") != "user" { continue }
+        if has(message.clone(), "notification") { continue }
+        if has(message.clone(), "delegatedCompletion") { continue }
+        if jstr(message.clone(), "createdBy") == "user"
+            || orchestration_v2.support.get_str(message, "senderThreadId") == .Some(parent_thread_id.clone())
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// `delegatedTaskRuns`: a follow-up task's runs, including untagged wakes for subagents it started.
+pub fn delegated_task_runs(
+    projection: std.json.Value,
+    task_id: str,
+) -> Vec<std.json.Value> {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let messages = orchestration_v2.support.get_list(projection, "messages")
+    let owned: Vec<str> = []
+    let untagged: Vec<str> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let run_id = jstr(run.clone(), "id")
+        match orchestration_v2.support.get_str(run.clone(), "delegatedTaskId") {
+            .Some(value) => if value == task_id {
+                if !owned.contains(run_id.clone()) { owned.push(run_id) }
+            },
+            .None => {
+                if !has(run.clone(), "delegatedTaskId") && !untagged.contains(run_id.clone()) {
+                    untagged.push(run_id)
+                }
+            },
+        }
+    }
+    let grew = owned.len() > 0u64
+    while grew {
+        grew = false
+        for i in 0..messages.len() {
+            let message = messages[i].clone()
+            let run_id = match orchestration_v2.support.get_str(message.clone(), "runId") {
+                .Some(value) => value,
+                .None => continue,
+            }
+            if !untagged.contains(run_id.clone()) { continue }
+            if owned.contains(run_id.clone()) { continue }
+            if !has(message.clone(), "delegatedCompletion") { continue }
+            let completion = jget(message, "delegatedCompletion")
+            if !orchestration_v2.support.is_object(completion.clone()) { continue }
+            let parent_run_id = jstr(completion, "parentRunId")
+            if owned.contains(parent_run_id) {
+                owned.push(run_id)
+                grew = true
+            }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        if owned.contains(jstr(runs[i].clone(), "id")) { out.push(runs[i].clone()) }
+    }
+    out
+}
+
+/// `delegatedTaskAwaitsWork`: a follow-up task's runs still owe a subagent or background work.
+pub fn delegated_task_awaits_work(
+    runs: Vec<std.json.Value>,
+    child: std.json.Value,
+) -> bool {
+    let run_ids: Vec<str> = []
+    for i in 0..runs.len() {
+        let id = jstr(runs[i].clone(), "id")
+        if !run_ids.contains(id.clone()) { run_ids.push(id) }
+    }
+    let subagents = orchestration_v2.support.get_list(child.clone(), "subagents")
+    for i in 0..subagents.len() {
+        let task = subagents[i].clone()
+        match orchestration_v2.support.get_str(task.clone(), "runId") {
+            .Some(run_id) => {
+                if run_ids.contains(run_id) && orchestration_v2.support.subagent_holds_completion(task) {
+                    return true
+                }
+            },
+            .None => (),
+        }
+    }
+    let provider_threads = orchestration_v2.support.get_list(child, "providerThreads")
+    for i in 0..provider_threads.len() {
+        let thread = provider_threads[i].clone()
+        let tasks = orchestration_v2.support.get_list(thread, "pendingBackgroundTasks")
+        let filtered: Vec<std.json.Value> = []
+        for j in 0..tasks.len() {
+            let task = tasks[j].clone()
+            match orchestration_v2.support.get_str(task.clone(), "runId") {
+                .Some(run_id) => if run_ids.contains(run_id) { filtered.push(task) },
+                .None => (),
+            }
+        }
+        if orchestration_v2.projection.background_work_holds_completion(filtered) {
+            return true
+        }
+    }
+    false
+}
+
+/// `delegatedTaskResultRun`: a follow-up task's latest run, passing over queued work it no longer waits on.
+pub fn delegated_task_result_run(
+    runs: Vec<std.json.Value>,
+    messages: Vec<std.json.Value>,
+    limited_run_ids: Vec<str>,
+) -> Option<std.json.Value> {
+    let answer_run_ids: Vec<str> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        let id = jstr(message.clone(), "id")
+        if id.starts_with("async-answer:") {
+            match orchestration_v2.support.get_str(message, "runId") {
+                .Some(run_id) => if !answer_run_ids.contains(run_id.clone()) { answer_run_ids.push(run_id) },
+                .None => (),
+            }
+        }
+    }
+    let task_runs = runs.clone()
+    task_runs.sort_by { a, b => {
+        let ao = orchestration_v2.support.get_i64(a, "ordinal") ?? 0i64
+        let bo = orchestration_v2.support.get_i64(b, "ordinal") ?? 0i64
+        if ao > bo { .Less } else if ao < bo { .Greater } else { .Equal }
+    } }
+    let awaited: Vec<std.json.Value> = []
+    for i in 0..task_runs.len() {
+        let run = task_runs[i].clone()
+        if cancelled_before_start(run.clone()) { continue }
+        let run_id = jstr(run.clone(), "id")
+        let blocked = jstr(run.clone(), "status") == "queued"
+            && (jbool(run.clone(), "queueHeld") || limited_run_ids.contains(run_id.clone()))
+            && !answer_run_ids.contains(run_id)
+        if blocked { continue }
+        awaited.push(run)
+    }
+    for i in 0..awaited.len() {
+        let status = jstr(awaited[i].clone(), "status")
+        if status == "preparing" || status == "starting" || status == "running" || status == "waiting" {
+            return .Some(awaited[i].clone())
+        }
+    }
+    for i in 0..awaited.len() {
+        if jstr(awaited[i].clone(), "status") == "queued" { return .Some(awaited[i].clone()) }
+    }
+    if awaited.len() > 0u64 { return .Some(awaited[0].clone()) }
+    if task_runs.len() > 0u64 { return .Some(task_runs[0].clone()) }
+    .None
+}
+
+/// `continuationFailedBeforePrompt`: the provider never accepted this continuation's prompt.
+pub fn continuation_failed_before_prompt(
+    run: std.json.Value,
+    provider_turns: Vec<std.json.Value>,
+) -> bool {
+    if jstr(run.clone(), "status") != "failed" { return false }
+    if !has(run.clone(), "restartContinuationOfRunId") { return false }
+    let active_attempt = orchestration_v2.support.get_str(run, "activeAttemptId")
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        if orchestration_v2.support.get_str(turn.clone(), "runAttemptId") == active_attempt
+            && contracts.orchestration_v2_pure.is_delivered_provider_turn(turn)
+        {
+            return false
+        }
+    }
+    true
+}
+
+/// `continuationStartRetryDelayMs`: backoff before restarting a continuation that failed to start.
+pub fn continuation_start_retry_delay_ms(
+    run: std.json.Value,
+    projection: std.json.Value,
+) -> Option<i64> {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let provider_turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    let turn_items = orchestration_v2.support.get_list(projection, "turnItems")
+    if !continuation_failed_before_prompt(run.clone(), provider_turns.clone()) { return .None }
+    let failure = orchestration_v2.support.latest_root_provider_failure(.Some(run.clone()), turn_items)
+    let failure_class: Option<str> = match failure {
+        .Some(value) => orchestration_v2.support.get_str(value, "class"),
+        .None => .None,
+    }
+    match failure_class {
+        .Some(value) => if value == "usage_limit" || value == "permission_error" || value == "validation_error" {
+            return .None
+        },
+        .None => (),
+    }
+    let failed_starts: i64 = 0i64
+    let current: Option<std.json.Value> = .Some(run.clone())
+    while true {
+        let candidate = match current.clone() {
+            .Some(value) => value,
+            .None => break,
+        }
+        if !continuation_failed_before_prompt(candidate.clone(), provider_turns.clone()) { break }
+        failed_starts += 1i64
+        let next_id = orchestration_v2.support.get_str(candidate, "restartContinuationOfRunId")
+        let next: Option<std.json.Value> = .None
+        match next_id {
+            .Some(id) => {
+                for i in 0..runs.len() {
+                    if jstr(runs[i].clone(), "id") == id {
+                        next = .Some(runs[i].clone())
+                        break
+                    }
+                }
+            },
+            .None => (),
+        }
+        current = next
+    }
+    if failed_starts <= 0i64 { return .None }
+    let index = failed_starts - 1i64
+    if index < 0i64 || index.to_u64() >= CONTINUATION_START_RETRY_DELAYS_MS.len() { return .None }
+    .Some(CONTINUATION_START_RETRY_DELAYS_MS[index.to_u64()])
+}
+
+/// `delegatedDeliveryFailedBeforePrompt`: the provider never accepted this wake's prompt.
+pub fn delegated_delivery_failed_before_prompt(
+    run: std.json.Value,
+    provider_turns: Vec<std.json.Value>,
+) -> bool {
+    let status = jstr(run.clone(), "status")
+    let active_attempt = orchestration_v2.support.get_str(run, "activeAttemptId")
+    if status == "failed" {
+        for i in 0..provider_turns.len() {
+            let turn = provider_turns[i].clone()
+            if orchestration_v2.support.get_str(turn.clone(), "runAttemptId") == active_attempt
+                && contracts.orchestration_v2_pure.is_delivered_provider_turn(turn)
+            {
+                return false
+            }
+        }
+        return true
+    }
+    if status != "interrupted" { return false }
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        if orchestration_v2.support.get_str(turn.clone(), "runAttemptId") == active_attempt
+            && orchestration_v2.support.get_bool(turn, "promptDropped") == .Some(true)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub struct DelegatedDeliveryStartRetryPlan {
+    pub retry_task_ids: Vec<str>,
+    pub delay_ms: Option<i64>,
+}
+
+/// `delegatedDeliveryStartRetry`: backoff and remaining retryable tasks for a failed wake.
+pub fn delegated_delivery_start_retry(
+    delivery_run: std.json.Value,
+    parent_run_id: str,
+    delivery_task_ids: Vec<str>,
+    projection: std.json.Value,
+) -> Option<DelegatedDeliveryStartRetryPlan> {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let messages = orchestration_v2.support.get_list(projection.clone(), "messages")
+    let provider_turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    let turn_items = orchestration_v2.support.get_list(projection, "turnItems")
+    if !delegated_delivery_failed_before_prompt(delivery_run.clone(), provider_turns.clone()) {
+        return .None
+    }
+    let failure = orchestration_v2.support.latest_root_provider_failure(.Some(delivery_run.clone()), turn_items)
+    let failure_class: Option<str> = match failure.clone() {
+        .Some(value) => orchestration_v2.support.get_str(value.clone(), "class"),
+        .None => .None,
+    }
+    match failure_class {
+        .Some(value) => if value == "usage_limit" || value == "permission_error" || value == "validation_error" {
+            return .None
+        },
+        .None => (),
+    }
+    let blocked_by_background_work = match failure {
+        .Some(value) => orchestration_v2.support.get_str(value, "code")
+            == .Some(contracts.orchestration_v2_pure.background_work_running_code()),
+        .None => false,
+    }
+    let message_task_ids: Vec<(str, Vec<str>)> = []
+    for i in 0..messages.len() {
+        let message = messages[i].clone()
+        if !has(message.clone(), "delegatedCompletion") { continue }
+        let completion = jget(message.clone(), "delegatedCompletion")
+        if !orchestration_v2.support.is_object(completion.clone()) { continue }
+        if jstr(completion.clone(), "parentRunId") != parent_run_id { continue }
+        let message_id = jstr(message.clone(), "id")
+        let task_ids: Vec<str> = []
+        let raw_ids = orchestration_v2.support.get_list(completion, "taskIds")
+        for j in 0..raw_ids.len() {
+            match orchestration_v2.support.as_str(raw_ids[j].clone()) {
+                .Some(value) => task_ids.push(value),
+                .None => (),
+            }
+        }
+        message_task_ids.push((message_id, task_ids))
+    }
+    let failed_starts_by_task: Vec<(str, i64)> = []
+    let delivery_ordinal = orchestration_v2.support.get_i64(delivery_run.clone(), "ordinal") ?? 0i64
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        let candidate_ordinal = orchestration_v2.support.get_i64(candidate.clone(), "ordinal") ?? 0i64
+        if candidate_ordinal > delivery_ordinal { continue }
+        if !delegated_delivery_failed_before_prompt(candidate.clone(), provider_turns.clone()) { continue }
+        let user_message_id = jstr(candidate.clone(), "userMessageId")
+        let task_ids: Option<Vec<str>> = {
+            let found: Option<Vec<str>> = .None
+            for j in 0..message_task_ids.len() {
+                if message_task_ids[j].0 == user_message_id {
+                    found = .Some(message_task_ids[j].1.clone())
+                    break
+                }
+            }
+            found
+        }
+        match task_ids {
+            .None => continue,
+            .Some(ids) => {
+                for j in 0..ids.len() {
+                    let task_id = ids[j].clone()
+                    let existing: Option<u64> = {
+                        let idx: Option<u64> = .None
+                        for k in 0..failed_starts_by_task.len() {
+                            if failed_starts_by_task[k].0 == task_id {
+                                idx = .Some(k)
+                                break
+                            }
+                        }
+                        idx
+                    }
+                    match existing {
+                        .Some(index) => {
+                            let (id, count) = failed_starts_by_task[index].clone()
+                            failed_starts_by_task[index] = (id, count + 1i64)
+                        },
+                        .None => failed_starts_by_task.push((task_id, 1i64)),
+                    }
+                }
+            },
+        }
+    }
+    let retry_task_ids: Vec<str> = []
+    let delay_ms: Option<i64> = .None
+    for i in 0..delivery_task_ids.len() {
+        let task_id = delivery_task_ids[i].clone()
+        let failed_starts: i64 = {
+            let count: i64 = 0i64
+            for k in 0..failed_starts_by_task.len() {
+                if failed_starts_by_task[k].0 == task_id {
+                    count = failed_starts_by_task[k].1
+                    break
+                }
+            }
+            count
+        }
+        let task_delay: Option<i64> = if failed_starts >= 1i64
+            && (failed_starts - 1i64).to_u64() < DELEGATED_DELIVERY_START_RETRY_DELAYS_MS.len()
+        {
+            .Some(DELEGATED_DELIVERY_START_RETRY_DELAYS_MS[(failed_starts - 1i64).to_u64()])
+        } else {
+            .None
+        }
+        if task_delay.is_none() && !blocked_by_background_work { continue }
+        if !retry_task_ids.contains(task_id.clone()) { retry_task_ids.push(task_id) }
+        match task_delay {
+            .Some(value) => match delay_ms {
+                .Some(current) => if value > current { delay_ms = .Some(value) },
+                .None => delay_ms = .Some(value),
+            },
+            .None => (),
+        }
+    }
+    if retry_task_ids.len() == 0u64 { return .None }
+    .Some(DelegatedDeliveryStartRetryPlan { retry_task_ids: retry_task_ids, delay_ms: delay_ms })
+}
+
+/// `latestRestartContinuation`: the end of a restart continuation chain.
+pub fn latest_restart_continuation(
+    runs: Vec<std.json.Value>,
+    run: std.json.Value,
+) -> std.json.Value {
+    let current = run.clone()
+    let hops: u64 = 0u64
+    while hops < runs.len() {
+        let current_id = jstr(current.clone(), "id")
+        let next: Option<std.json.Value> = {
+            let found: Option<std.json.Value> = .None
+            for i in 0..runs.len() {
+                if orchestration_v2.support.get_str(runs[i].clone(), "restartContinuationOfRunId") == .Some(current_id.clone()) {
+                    found = .Some(runs[i].clone())
+                    break
+                }
+            }
+            found
+        }
+        match next {
+            .Some(value) => current = value,
+            .None => break,
+        }
+        hops += 1u64
+    }
+    current
+}
+
+/// `answeringRestartContinuation`: the run that answers for `run`.
+pub fn answering_restart_continuation(
+    runs: Vec<std.json.Value>,
+    run: std.json.Value,
+) -> std.json.Value {
+    let latest = latest_restart_continuation(runs.clone(), run.clone())
+    let latest_status = jstr(latest.clone(), "status")
+    if latest_status != "interrupted" && latest_status != "cancelled" { return latest }
+    let current = run.clone()
+    let latest_id = jstr(latest.clone(), "id")
+    while jstr(current.clone(), "id") != latest_id {
+        if jstr(current.clone(), "status") == "completed"
+            && other_lost_work_owners(current.clone()).len() > 0u64
+        {
+            return current.clone()
+        }
+        let current_id = jstr(current.clone(), "id")
+        let next: Option<std.json.Value> = {
+            let found: Option<std.json.Value> = .None
+            for i in 0..runs.len() {
+                if orchestration_v2.support.get_str(runs[i].clone(), "restartContinuationOfRunId") == .Some(current_id.clone()) {
+                    found = .Some(runs[i].clone())
+                    break
+                }
+            }
+            found
+        }
+        match next {
+            .Some(value) => current = value,
+            .None => break,
+        }
+    }
+    latest
+}
+
+/// `restartContinuationBlockReason`: why a restart continuation cannot continue yet.
+pub fn restart_continuation_block_reason(
+    projection: std.json.Value,
+    source: std.json.Value,
+    now_ms: i64,
+    settled: bool,
+) -> Option<str> {
+    let thread = jget(projection.clone(), "thread")
+    if !is_explicit_null(thread.clone(), "archivedAt") { return .Some("archived".clone()) }
+    if !is_explicit_null(thread.clone(), "deletedAt") { return .Some("deleted".clone()) }
+    if jstr(thread.clone(), "settledOverride") == "settled" { return .Some("settled".clone()) }
+    let snoozed_until = jget(thread, "snoozedUntil")
+    if !orchestration_v2.support.is_null(snoozed_until.clone()) {
+        match orchestration_v2.support.parse_time_ms(snoozed_until) {
+            .Some(ms) => if ms > now_ms { return .Some("snoozed".clone()) },
+            .None => (),
+        }
+    }
+    let provider_turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+    let turn = contracts.orchestration_v2_pure.latest_provider_turn_for_attempt(
+        orchestration_v2.support.list_val(provider_turns),
+        jget(source.clone(), "activeAttemptId"),
+    )
+    if !settled
+        && orchestration_v2.support.is_object(turn.clone())
+        && contracts.orchestration_v2_pure.is_delivered_provider_turn(turn.clone())
+    {
+        let status = jstr(turn.clone(), "status")
+        if status == "completed" || status == "failed" || status == "interrupted" {
+            return .Some("provider-turn-ended".clone())
+        }
+    }
+    let runtime_requests = orchestration_v2.support.get_list(projection.clone(), "runtimeRequests")
+    for i in 0..runtime_requests.len() {
+        let request = runtime_requests[i].clone()
+        let kind = jstr(request.clone(), "kind")
+        if kind == "dynamic_tool_call" || kind == "auth_refresh" { continue }
+        let capability = jget(request.clone(), "responseCapability")
+        let capability_type = jstr(capability.clone(), "type")
+        if capability_type == "message" { continue }
+        let status = jstr(request.clone(), "status")
+        let pending = status == "pending"
+        let terminal_unresumable = (status == "expired" || status == "cancelled")
+            && capability_type == "not_resumable"
+            && orchestration_v2.support.is_object(turn.clone())
+            && jstr(turn.clone(), "id") == jstr(request, "providerTurnId")
+        if pending || terminal_unresumable { return .Some("runtime-request".clone()) }
+    }
+    let turn_items = orchestration_v2.support.get_list(projection.clone(), "turnItems")
+    let source_id = jstr(source.clone(), "id")
+    for i in 0..turn_items.len() {
+        let item = turn_items[i].clone()
+        if jstr(item.clone(), "type") != "secret_request" { continue }
+        if jstr(item.clone(), "runId") != source_id { continue }
+        let secret_status = jstr(item.clone(), "secretStatus")
+        if secret_status == "pending" { return .Some("secret-request".clone()) }
+        if secret_status == "cancelled" {
+            let item_completed = jget(item.clone(), "completedAt")
+            let source_completed = jget(source.clone(), "completedAt")
+            if !orchestration_v2.support.is_null(item_completed.clone())
+                && !orchestration_v2.support.is_null(source_completed.clone())
+            {
+                match orchestration_v2.support.parse_time_ms(item_completed) {
+                    .Some(a) => match orchestration_v2.support.parse_time_ms(source_completed) {
+                        .Some(b) => if a == b { return .Some("secret-request".clone()) },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `isRestartContinuationSource`: whether a run is a source a restart continuation answers.
+pub fn is_restart_continuation_source(
+    source: std.json.Value,
+    provider_turns: Vec<std.json.Value>,
+) -> bool {
+    if is_restart_note_source(source.clone(), provider_turns) {
+        let work = orchestration_v2.support.get_list(source, "restartCancelledBackgroundWork")
+        for i in 0..work.len() {
+            if is_awaited_work(work[i].clone()) { return true }
+        }
+        false
+    } else {
+        jstr(source, "status") == "cancelled"
+    }
+}
+
+pub struct ContinuationNote {
+    pub work: Vec<std.json.Value>,
+    pub settled: bool,
+}
+
+fn first_run_by_id(runs: Vec<std.json.Value>, id: str) -> Option<std.json.Value> {
+    for i in 0..runs.len() {
+        if jstr(runs[i].clone(), "id") == id { return .Some(runs[i].clone()) }
+    }
+    .None
+}
+
+fn continuation_note(
+    source: std.json.Value,
+    runs: Vec<std.json.Value>,
+    provider_turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+) -> ContinuationNote {
+    let completed_attempts: Vec<str> = []
+    let cancelled_attempts: Vec<str> = []
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        let attempt_id = match orchestration_v2.support.get_str(turn.clone(), "runAttemptId") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let status = jstr(turn, "status")
+        if status == "completed" && !completed_attempts.contains(attempt_id.clone()) {
+            completed_attempts.push(attempt_id)
+        } else if status == "cancelled" && !cancelled_attempts.contains(attempt_id.clone()) {
+            cancelled_attempts.push(attempt_id)
+        }
+    }
+    let completed_runs: Vec<str> = []
+    for i in 0..attempts.len() {
+        let attempt = attempts[i].clone()
+        let attempt_id = jstr(attempt.clone(), "id")
+        if completed_attempts.contains(attempt_id) {
+            let run_id = jstr(attempt, "runId")
+            if !completed_runs.contains(run_id.clone()) { completed_runs.push(run_id) }
+        }
+    }
+    let current = source.clone()
+    let groups: Vec<Vec<std.json.Value>> = []
+    groups.push(orchestration_v2.support.get_list(current.clone(), "restartCancelledBackgroundWork"))
+    let visited: Vec<str> = []
+    visited.push(jstr(current.clone(), "id"))
+    while true {
+        let parent_id = match orchestration_v2.support.get_str(current.clone(), "restartContinuationOfRunId") {
+            .Some(value) => value,
+            .None => break,
+        }
+        if jbool(current.clone(), "restartNoteRead") { break }
+        if completed_runs.contains(jstr(current.clone(), "id")) { break }
+        let active_attempt = orchestration_v2.support.get_str(current.clone(), "activeAttemptId")
+        let active_completed = match active_attempt {
+            .Some(value) => completed_attempts.contains(value),
+            .None => false,
+        }
+        if active_completed { break }
+        let previous = match first_run_by_id(runs.clone(), parent_id) {
+            .Some(value) => value,
+            .None => break,
+        }
+        if visited.contains(jstr(previous.clone(), "id")) { break }
+        visited.push(jstr(previous.clone(), "id"))
+        current = previous
+        groups.push(orchestration_v2.support.get_list(current.clone(), "restartCancelledBackgroundWork"))
+    }
+    // Reverse the groups before merging so the earliest lost work wins identity.
+    let reversed: Vec<Vec<std.json.Value>> = []
+    let index = groups.len()
+    while index > 0u64 {
+        index -= 1u64
+        reversed.push(groups[index].clone())
+    }
+    let work = merge_restart_cancelled_background_work(reversed)
+    let active_attempt = orchestration_v2.support.get_str(current.clone(), "activeAttemptId")
+    let attempt_cancelled = match active_attempt {
+        .Some(value) => cancelled_attempts.contains(value),
+        .None => false,
+    }
+    ContinuationNote { work: work, settled: is_note_source(current, attempt_cancelled) }
+}
+
+/// `restartContinuationNote`: the work a continuation note carries and whether its source settled.
+pub fn restart_continuation_note(
+    source: std.json.Value,
+    runs: Vec<std.json.Value>,
+    provider_turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+) -> ContinuationNote {
+    continuation_note(source, runs, provider_turns, attempts)
+}
+
+/// `isRestartNoteContinuation`: whether a run continues a note that still carries work.
+pub fn is_restart_note_continuation(
+    run: std.json.Value,
+    runs: Vec<std.json.Value>,
+    provider_turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+) -> bool {
+    let source_id = match orchestration_v2.support.get_str(run, "restartContinuationOfRunId") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let source = match first_run_by_id(runs.clone(), source_id) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    continuation_note(source, runs, provider_turns, attempts).work.len() > 0u64
+}
+
+fn owed_by(
+    runs: Vec<std.json.Value>,
+    id: Option<str>,
+    provider_turns: Vec<std.json.Value>,
+    attempts: Vec<std.json.Value>,
+) -> Vec<std.json.Value> {
+    let source_id = match id {
+        .Some(value) => value,
+        .None => return [],
+    }
+    let source = match first_run_by_id(runs.clone(), source_id) {
+        .Some(value) => value,
+        .None => return [],
+    }
+    continuation_note(source, runs, provider_turns, attempts).work
+}
+
+/// `restoreDroppedRestartNotes`: restore work a dropped prompt carried and report what was missed.
+pub fn restore_dropped_restart_notes(input: std.json.Value) -> std.json.Value {
+    let run = jget(input.clone(), "run")
+    let runs = orchestration_v2.support.get_list(input.clone(), "runs")
+    let dropped_raw = orchestration_v2.support.get_list(input.clone(), "droppedRunIds")
+    let provider_turns = orchestration_v2.support.get_list(input.clone(), "providerTurns")
+    let attempts = orchestration_v2.support.get_list(input, "attempts")
+    let dropped_run_ids: Vec<str> = []
+    for i in 0..dropped_raw.len() {
+        match orchestration_v2.support.as_str(dropped_raw[i].clone()) {
+            .Some(value) => dropped_run_ids.push(value),
+            .None => (),
+        }
+    }
+    let any_lost = false
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if jbool(candidate.clone(), "restartNoteRead") && dropped_run_ids.contains(jstr(candidate, "id")) {
+            any_lost = true
+            break
+        }
+    }
+    if !any_lost {
+        return orchestration_v2.support.obj_with([
+            ("restored", orchestration_v2.support.list_val([])),
+            ("missing", orchestration_v2.support.list_val([])),
+        ])
+    }
+    let unread_runs: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if jbool(candidate.clone(), "restartNoteRead") && dropped_run_ids.contains(jstr(candidate.clone(), "id")) {
+            unread_runs.push(orchestration_v2.support.remove_key(candidate, "restartNoteRead"))
+        } else {
+            unread_runs.push(candidate)
+        }
+    }
+    let source_id = orchestration_v2.support.get_str(run, "restartContinuationOfRunId")
+    let told = owed_by(runs.clone(), source_id.clone(), provider_turns.clone(), attempts.clone())
+    let restored: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if !(jbool(candidate.clone(), "restartNoteRead") && dropped_run_ids.contains(jstr(candidate.clone(), "id"))) {
+            continue
+        }
+        let work = owed_by(
+            unread_runs.clone(),
+            orchestration_v2.support.get_str(candidate.clone(), "id"),
+            provider_turns.clone(),
+            attempts.clone(),
+        )
+        let original_len = orchestration_v2.support.get_list(candidate.clone(), "restartCancelledBackgroundWork").len()
+        if work.len() == original_len { continue }
+        restored.push(orchestration_v2.support.obj_with([
+            ("run", candidate),
+            ("work", orchestration_v2.support.list_val(work)),
+        ]))
+    }
+    let owed_unread = owed_by(unread_runs, source_id, provider_turns, attempts)
+    let groups: Vec<Vec<std.json.Value>> = []
+    groups.push(told.clone())
+    groups.push(owed_unread)
+    let merged = merge_restart_cancelled_background_work(groups)
+    let missing: Vec<std.json.Value> = []
+    for i in told.len()..merged.len() {
+        missing.push(merged[i].clone())
+    }
+    orchestration_v2.support.obj_with([
+        ("restored", orchestration_v2.support.list_val(restored)),
+        ("missing", orchestration_v2.support.list_val(missing)),
+    ])
+}
+
+/// `mergeRestartCancelledBackgroundWork`: dedupe entries by kind/id identity, keeping the first.
+pub fn merge_restart_cancelled_background_work(groups: Vec<Vec<std.json.Value>>) -> Vec<std.json.Value> {
+    let seen: Vec<str> = []
+    let merged: Vec<std.json.Value> = []
+    for g in 0..groups.len() {
+        let group = groups[g].clone()
+        for i in 0..group.len() {
+            let entry = group[i].clone()
+            let key = work_identity(entry.clone())
+            if seen.contains(key.clone()) { continue }
+            seen.push(key)
+            merged.push(entry)
+        }
+    }
+    merged
+}
+
+fn is_word_char(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32)
+        || (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || cp == 95u32
+        || cp == 45u32
+}
+
+fn normalize_legacy_subagent_id(id: str) -> Option<str> {
+    let prefix = "turn-item:provider:codex:native-item:"
+    if !id.starts_with(prefix.clone()) { return .None }
+    let rest = id[prefix.len()..id.len()].clone()
+    let marker = "%3A"
+    let marker_index: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + 3u64 <= rest.len() {
+        if rest.byte(i) == 37u8 && rest.byte(i + 1u64) == 51u8 && rest.byte(i + 2u64) == 65u8 {
+            marker_index = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let at = match marker_index {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if at == 0u64 { return .None }
+    for j in 0..at {
+        if rest.byte(j) == 58u8 { return .None }
+    }
+    let suffix = rest[(at + 3u64)..rest.len()].clone()
+    if suffix.len() == 0u64 { return .None }
+    let k: u64 = 0u64
+    while k < suffix.len() {
+        let n = contracts.utf8.scalar_len(suffix.clone(), k)
+        if n != 1u64 { return .None }
+        let cp = contracts.utf8.scalar_at(suffix.clone(), k)
+        if !is_word_char(cp) { return .None }
+        k += 1u64
+    }
+    let _ = marker
+    .Some("resume:codex:${suffix}")
+}
+
+fn work_identity(entry: std.json.Value) -> str {
+    let kind = jstr(entry.clone(), "kind")
+    let label = jstr(entry.clone(), "label")
+    let id = orchestration_v2.support.get_str(entry, "id")
+    match id {
+        .None => "label:${kind}:${label}",
+        .Some(value) => {
+            if kind != "subagent" { return "work:${value}" }
+            match normalize_legacy_subagent_id(value.clone()) {
+                .Some(normalized) => "subagent:${normalized}",
+                .None => "subagent:${value}",
+            }
+        },
+    }
+}
+
+/// `pendingRestartCancelledBackgroundWork`: work a restart note still owes a prompted run.
+pub fn pending_restart_cancelled_background_work(input: std.json.Value) -> Vec<std.json.Value> {
+    let run = jget(input.clone(), "run")
+    let runs = orchestration_v2.support.get_list(input.clone(), "runs")
+    let provider_turns = orchestration_v2.support.get_list(input.clone(), "providerTurns")
+    let attempts = orchestration_v2.support.get_list(input.clone(), "attempts")
+    let compaction_raw = orchestration_v2.support.get_list(input, "compactionMessageIds")
+    let compaction_ids: Vec<str> = []
+    for i in 0..compaction_raw.len() {
+        match orchestration_v2.support.as_str(compaction_raw[i].clone()) {
+            .Some(value) => compaction_ids.push(value),
+            .None => (),
+        }
+    }
+    let provider_thread_id = match orchestration_v2.support.get_str(run.clone(), "providerThreadId") {
+        .Some(value) => value,
+        .None => return [],
+    }
+    if has(run.clone(), "restartContinuationOfRunId") { return [] }
+    let same_thread: Vec<std.json.Value> = []
+    for i in 0..runs.len() {
+        let candidate = runs[i].clone()
+        if orchestration_v2.support.get_str(candidate.clone(), "providerThreadId") == .Some(provider_thread_id.clone()) {
+            same_thread.push(candidate)
+        }
+    }
+    let sources: Vec<std.json.Value> = []
+    for i in 0..same_thread.len() {
+        let source = same_thread[i].clone()
+        if orchestration_v2.support.get_list(source.clone(), "restartCancelledBackgroundWork").len() == 0u64 { continue }
+        if orchestration_v2.support.run_ran_after(run.clone(), source.clone()) {
+            sources.push(source)
+        }
+    }
+    if sources.len() == 0u64 { return [] }
+    let run_message_id = jstr(run.clone(), "userMessageId")
+    if compaction_ids.contains(run_message_id.clone()) { return [] }
+    let delivered_attempts: Vec<str> = []
+    for i in 0..provider_turns.len() {
+        let turn = provider_turns[i].clone()
+        if orchestration_v2.support.get_str(turn.clone(), "providerThreadId") != .Some(provider_thread_id.clone()) { continue }
+        if jstr(turn.clone(), "status") != "completed" { continue }
+        match orchestration_v2.support.get_str(turn, "runAttemptId") {
+            .Some(value) => if !delivered_attempts.contains(value.clone()) { delivered_attempts.push(value) },
+            .None => (),
+        }
+    }
+    let run_id = jstr(run.clone(), "id")
+    let active_attempt = orchestration_v2.support.get_str(run.clone(), "activeAttemptId")
+    for i in 0..attempts.len() {
+        let attempt = attempts[i].clone()
+        if jstr(attempt.clone(), "runId") != run_id { continue }
+        let attempt_id = orchestration_v2.support.get_str(attempt.clone(), "id")
+        if attempt_id == active_attempt { continue }
+        match attempt_id {
+            .Some(value) => if delivered_attempts.contains(value) { return [] },
+            .None => (),
+        }
+    }
+    let delivered_runs: Vec<str> = []
+    for i in 0..attempts.len() {
+        let attempt = attempts[i].clone()
+        match orchestration_v2.support.get_str(attempt.clone(), "id") {
+            .Some(value) => if delivered_attempts.contains(value) {
+                let attempt_run = jstr(attempt, "runId")
+                if !delivered_runs.contains(attempt_run.clone()) { delivered_runs.push(attempt_run) }
+            },
+            .None => (),
+        }
+    }
+    let latest_prompted: Option<std.json.Value> = .None
+    for i in 0..same_thread.len() {
+        let candidate = same_thread[i].clone()
+        if jstr(candidate.clone(), "id") == run_id { continue }
+        if is_explicit_null(candidate.clone(), "activeAttemptId") { continue }
+        if jstr(candidate.clone(), "status") == "rolled_back" { continue }
+        let candidate_attempt = orchestration_v2.support.get_str(candidate.clone(), "activeAttemptId")
+        let candidate_delivered = match candidate_attempt.clone() {
+            .Some(value) => delivered_attempts.contains(value),
+            .None => false,
+        }
+        let prompted = jbool(candidate.clone(), "restartNoteRead")
+            || candidate_delivered
+            || delivered_runs.contains(jstr(candidate.clone(), "id"))
+        if !prompted { continue }
+        if compaction_ids.contains(jstr(candidate.clone(), "userMessageId")) { continue }
+        if has(candidate.clone(), "restartContinuationOfRunId")
+            && !is_restart_note_continuation(
+                candidate.clone(),
+                runs.clone(),
+                provider_turns.clone(),
+                attempts.clone(),
+            )
+        {
+            continue
+        }
+        match latest_prompted.clone() {
+            .Some(current) => if orchestration_v2.support.run_ran_after(candidate, current) {
+                latest_prompted = .Some(same_thread[i].clone())
+            },
+            .None => latest_prompted = .Some(candidate),
+        }
+    }
+    let groups: Vec<Vec<std.json.Value>> = []
+    for i in 0..sources.len() {
+        let source = sources[i].clone()
+        match latest_prompted.clone() {
+            .Some(current) => if orchestration_v2.support.run_ran_after(current, source.clone()) { continue },
+            .None => (),
+        }
+        groups.push(orchestration_v2.support.get_list(source, "restartCancelledBackgroundWork"))
+    }
+    merge_restart_cancelled_background_work(groups)
+}

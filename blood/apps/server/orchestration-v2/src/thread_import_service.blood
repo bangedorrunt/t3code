@@ -1,0 +1,277 @@
+namespace orchestration_v2.thread_import_service
+
+// Port of the pure planning surface of apps/server/src/orchestration-v2/ThreadImportService.ts:
+// the imported thread record, its created/history events, retry validation, the continuation
+// command and result/error shapes. Effect fiber coalescing, EventSink writes and ThreadManagement
+// dispatch stay with the service integration slice.
+
+pub const IMPORT_EVENT_PREFIX: str = "thread-import:v1"
+pub const MAX_KEPT_FAILURES: i64 = 100i64
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+fn nullv() -> std.json.Value {
+    std.json.Value.Null
+}
+
+fn boolv(b: bool) -> std.json.Value {
+    orchestration_v2.support.bool_val(b)
+}
+
+fn nullable_field(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(value) => if orchestration_v2.support.is_null(value) { nullv() } else { value },
+        .None => nullv(),
+    }
+}
+
+fn js_truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => value.len() > 0u64,
+        .Number { value } => value.text != "0",
+        _ => true,
+    }
+}
+
+pub fn thread_import_write_error(thread_id: str, cause_message: str) -> std.json.Value {
+    let cause = orchestration_v2.support.obj_with([("message", strv(cause_message))])
+    orchestration_v2.support.obj_with([
+        ("_tag", strv("ThreadImportWriteError")),
+        ("threadId", strv(thread_id)),
+        ("cause", cause),
+        ("message", strv("The thread could not be imported.".clone())),
+    ])
+}
+
+pub fn thread_import_project_mismatch_error(
+    thread_id: str,
+    existing_project_id: str,
+) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("_tag", strv("ThreadImportProjectMismatchError")),
+        ("threadId", strv(thread_id)),
+        ("existingProjectId", strv(existing_project_id.clone())),
+        (
+            "message",
+            strv("This handoff was already imported into another project (${existing_project_id})."),
+        ),
+    ])
+}
+
+pub fn thread_import_other_link_error(thread_id: str) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("_tag", strv("ThreadImportOtherLinkError")),
+        ("threadId", strv(thread_id)),
+        ("message", strv("This handoff was already imported over another link.".clone())),
+    ])
+}
+
+/// The thread record an import creates here. `workspace` (when the import prepared a checkout)
+/// overrides the branch and worktree path.
+pub fn build_imported_thread(
+    input: std.json.Value,
+    thread_id: str,
+    workspace: Option<std.json.Value>,
+    now_iso: str,
+) -> std.json.Value {
+    let source = jget(input.clone(), "source")
+    let model_selection = jget(input.clone(), "modelSelection")
+    let provider_instance_id = jstr(model_selection, "instanceId")
+    let branch = match workspace.clone() {
+        .Some(value) => nullable_field(value, "branch"),
+        .None => nullable_field(input.clone(), "branch"),
+    }
+    let worktree_path = match workspace.clone() {
+        .Some(value) => nullable_field(value, "worktreePath"),
+        .None => nullable_field(input.clone(), "worktreePath"),
+    }
+    let out = orchestration_v2.support.obj_with([
+        ("createdBy", strv("agent")),
+        ("creationSource", strv("mcp")),
+        ("id", strv(thread_id.clone())),
+        ("projectId", jget(input.clone(), "projectId")),
+        ("title", jget(input.clone(), "title")),
+    ])
+    let out = match orchestration_v2.support.get(input.clone(), "group") {
+        .Some(group) => if js_truthy(group.clone()) { set(out, "group", group) } else { out },
+        .None => out,
+    }
+    let out = set(out, "providerInstanceId", strv(provider_instance_id))
+    let out = set(out, "modelSelection", model_selection)
+    let out = set(out, "runtimeMode", jget(input.clone(), "runtimeMode"))
+    let out = set(out, "interactionMode", jget(input.clone(), "interactionMode"))
+    let out = set(out, "branch", branch)
+    let out = set(out, "worktreePath", worktree_path)
+    let out = set(out, "linkedPullRequest", nullv())
+    let out = set(out, "branchPullRequest", nullv())
+    let out = set(out, "activeProviderThreadId", nullv())
+    let out = set(out, "historyOrigin", strv("v1_import"))
+    let moved_from = orchestration_v2.support.obj_with([
+        ("environmentId", jget(source.clone(), "environmentId")),
+        ("threadId", jget(source, "threadId")),
+    ])
+    let out = set(out, "movedFrom", moved_from)
+    let subagent_branches = orchestration_v2.support.get_list(input.clone(), "subagentBranches")
+    let out = if workspace.is_some() && subagent_branches.len() > 0u64 {
+        let branches: Vec<std.json.Value> = []
+        for i in 0..subagent_branches.len() {
+            branches.push(jget(subagent_branches[i].clone(), "branch"))
+        }
+        set(out, "movedSubagentBranches", orchestration_v2.support.list_val(branches))
+    } else {
+        out
+    }
+    let out = match orchestration_v2.support.get(input.clone(), "linkOrigin") {
+        .Some(value) => set(out, "linkOrigin", value),
+        .None => out,
+    }
+    let lineage = orchestration_v2.support.obj_with([
+        ("parentThreadId", nullv()),
+        ("relationshipToParent", nullv()),
+        ("rootThreadId", strv(thread_id)),
+    ])
+    let out = set(out, "lineage", lineage)
+    let out = set(out, "forkedFrom", nullv())
+    let out = set(out, "createdAt", strv(now_iso.clone()))
+    let out = set(out, "updatedAt", strv(now_iso))
+    let out = set(out, "archivedAt", nullv())
+    let out = set(out, "settledOverride", nullv())
+    let out = set(out, "settledAt", nullv())
+    let out = set(out, "unsettledAt", nullv())
+    let out = set(out, "snoozedUntil", nullv())
+    let out = set(out, "snoozedAt", nullv())
+    let pin = jget(input.clone(), "pin")
+    let pinned_at = match orchestration_v2.support.get(pin.clone(), "pinnedAt") {
+        .Some(value) => value,
+        .None => nullv(),
+    }
+    let pin_order_key = match orchestration_v2.support.get(pin, "orderKey") {
+        .Some(value) => value,
+        .None => nullv(),
+    }
+    let out = set(out, "pinnedAt", pinned_at)
+    let out = set(out, "pinOrderKey", pin_order_key)
+    let out = set(out, "activeOrderKey", nullv())
+    let out = set(out, "lastVisitedAt", nullv())
+    set(out, "deletedAt", nullv())
+}
+
+/// The thread.created event plus run-less history events for an import.
+pub fn import_events(thread: std.json.Value, messages: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let thread_id = jstr(thread.clone(), "id")
+    let now = jstr(thread.clone(), "createdAt")
+    let created = orchestration_v2.support.obj_with([
+        ("id", strv("${IMPORT_EVENT_PREFIX}:thread:${thread_id}:created")),
+        ("type", strv("thread.created")),
+        ("threadId", strv(thread_id.clone())),
+        ("providerInstanceId", jget(thread.clone(), "providerInstanceId")),
+        ("occurredAt", strv(now)),
+        ("payload", thread.clone()),
+    ])
+    let out: Vec<std.json.Value> = []
+    out.push(created)
+    for i in 0..messages.len() {
+        let events = orchestration_v2.imported_history.imported_message_events(
+            IMPORT_EVENT_PREFIX.clone(),
+            thread_id.clone(),
+            i.to_i64(),
+            messages[i].clone(),
+        )
+        for j in 0..events.len() {
+            out.push(events[j].clone())
+        }
+    }
+    out
+}
+
+/// A retried import continues the thread only as the import that made it.
+pub fn validate_import_retry(
+    landed: std.json.Value,
+    project_id: str,
+    link_origin: std.json.Value,
+) -> Option<std.json.Value> {
+    let thread_id = jstr(landed.clone(), "id")
+    let landed_project = orchestration_v2.support.get_str(landed.clone(), "projectId")
+    if landed_project != .Some(project_id.clone()) {
+        let existing = landed_project ?? "".clone()
+        return .Some(thread_import_project_mismatch_error(thread_id, existing))
+    }
+    let landed_link = jget(landed, "linkOrigin")
+    let landed_session = orchestration_v2.support.get_str(landed_link, "sessionId")
+    let input_session = orchestration_v2.support.get_str(link_origin, "sessionId")
+    if landed_session != input_session {
+        return .Some(thread_import_other_link_error(thread_id))
+    }
+    .None
+}
+
+/// The continuation `message.dispatch` command sent once the thread exists, or None without a prompt.
+pub fn import_continuation_command(
+    thread_id: str,
+    input: std.json.Value,
+) -> Option<std.json.Value> {
+    let prompt = match orchestration_v2.support.get(input.clone(), "continuationPrompt") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let source = jget(input.clone(), "source")
+    let linked_sender = orchestration_v2.support.obj_with([
+        ("environmentId", jget(source.clone(), "environmentId")),
+        ("threadId", jget(source, "threadId")),
+        ("title", jget(input.clone(), "title")),
+    ])
+    let dispatch_mode = orchestration_v2.support.obj_with([("type", strv("start_immediately"))])
+    let command = orchestration_v2.support.obj_with([
+        ("type", strv("message.dispatch")),
+        ("commandId", strv("command:thread-import:${thread_id}:continue")),
+        ("threadId", strv(thread_id.clone())),
+        ("messageId", strv("${thread_id}:continue")),
+        ("linkedSender", linked_sender),
+        ("text", prompt),
+        ("attachments", orchestration_v2.support.list_val([])),
+        ("modelSelection", jget(input, "modelSelection")),
+        ("dispatchMode", dispatch_mode),
+        ("createdBy", strv("agent")),
+        ("creationSource", strv("mcp")),
+    ])
+    .Some(command)
+}
+
+pub fn import_result(
+    thread_id: str,
+    project_id: str,
+    created: bool,
+    run_id: Option<str>,
+) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("threadId", strv(thread_id)),
+        ("projectId", strv(project_id)),
+        ("created", boolv(created)),
+        (
+            "runId",
+            match run_id {
+                .Some(value) => strv(value),
+                .None => nullv(),
+            },
+        ),
+    ])
+}

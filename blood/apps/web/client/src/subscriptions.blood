@@ -1,0 +1,228 @@
+/// Subscription multiplexer: one live run per subscription key shared by every reader
+/// (port of `state/sharedSubscriptions.ts`), plus canonical subscription keys.
+namespace t3web.client.subscriptions
+
+pub struct SubEntry {
+    pub refcount: u64,
+    pub generation: u64,
+    pub latest: Option<std.json.Value>,
+    pub failed: bool,
+    pub error: Option<std.json.Value>,
+    pub started: bool,
+    pub last_release_ms: Option<u64>,
+}
+
+pub struct SubscribeResult {
+    pub started: bool,
+    pub generation: u64,
+    pub latest: Option<std.json.Value>,
+    pub failed: bool,
+    pub error: Option<std.json.Value>,
+}
+
+pub struct Multiplexer {
+    entries: Map<str, SubEntry>,
+    pub idle_ttl_ms: u64,
+    next_generation: u64,
+}
+
+pub fn Multiplexer.new(idle_ttl_ms: u64) -> Multiplexer {
+    Multiplexer { entries: Map.new<str, SubEntry>(), idle_ttl_ms, next_generation: 0u64 }
+}
+
+/// Canonical key for a subscription method + payload (JSON key order independent).
+pub fn subscription_key(method: str, payload: std.json.Value) -> str {
+    "${method}:${contracts.canonical_digest.canonicalize_json(payload)}"
+}
+
+priv fn expired(entry: SubEntry, now_ms: u64, ttl_ms: u64) -> bool {
+    match entry.last_release_ms {
+        .Some(released) => entry.refcount == 0u64 && now_ms >= released + ttl_ms,
+        .None => false,
+    }
+}
+
+/// Registers a reader for `key`. The first reader starts the run (`started: true`); later
+/// readers join it and receive the latest value. A failed run is invalidated so the next
+/// reader starts a fresh run instead of caching the failure.
+pub fn Multiplexer.subscribe(mut m: Multiplexer, key: str, now_ms: u64) -> SubscribeResult {
+    match m.entries.lookup_str(key) {
+        .Some(entry) => {
+            let e: SubEntry = entry
+            if e.failed {
+                m.next_generation += 1u64
+                let fresh: SubEntry = SubEntry {
+                    refcount: 1u64,
+                    generation: m.next_generation,
+                    latest: Option.None,
+                    failed: false,
+                    error: Option.None,
+                    started: true,
+                    last_release_ms: Option.None,
+                }
+                m.entries.insert(key.clone(), fresh)
+                return SubscribeResult { started: true, generation: m.next_generation, latest: Option.None, failed: false, error: Option.None }
+            }
+            if e.refcount == 0u64 && expired(e, now_ms, m.idle_ttl_ms) {
+                m.entries.remove(key.clone())
+            } else {
+                let joined: SubEntry = e
+                joined.refcount += 1u64
+                joined.last_release_ms = Option.None
+                let gen: u64 = joined.generation
+                let latest: Option<std.json.Value> = joined.latest.clone()
+                m.entries.insert(key.clone(), move joined)
+                return SubscribeResult { started: false, generation: gen, latest, failed: false, error: Option.None }
+            }
+        },
+        .None => (),
+    }
+    m.next_generation += 1u64
+    let fresh: SubEntry = SubEntry {
+        refcount: 1u64,
+        generation: m.next_generation,
+        latest: Option.None,
+        failed: false,
+        error: Option.None,
+        started: true,
+        last_release_ms: Option.None,
+    }
+    m.entries.insert(key.clone(), fresh)
+    SubscribeResult { started: true, generation: m.next_generation, latest: Option.None, failed: false, error: Option.None }
+}
+
+pub struct UnsubscribeResult {
+    pub stopped: bool,
+}
+
+/// Releases one reader. The run stops immediately when the TTL is 0, otherwise it stays alive
+/// until [[Multiplexer.expire]] passes its idle TTL.
+pub fn Multiplexer.unsubscribe(mut m: Multiplexer, key: str, now_ms: u64) -> UnsubscribeResult {
+    match m.entries.lookup_str(key) {
+        .Some(entry) => {
+            let e: SubEntry = entry
+            if e.refcount == 0u64 {
+                return UnsubscribeResult { stopped: false }
+            }
+            let left: SubEntry = e
+            left.refcount -= 1u64
+            if left.refcount == 0u64 {
+                left.last_release_ms = Option.Some(now_ms)
+                if m.idle_ttl_ms == 0u64 {
+                    m.entries.remove(key.clone())
+                    return UnsubscribeResult { stopped: true }
+                }
+            }
+            m.entries.insert(key.clone(), move left)
+            UnsubscribeResult { stopped: false }
+        },
+        .None => UnsubscribeResult { stopped: false },
+    }
+}
+
+/// Stops idle runs whose TTL has elapsed; returns the stopped keys.
+pub fn Multiplexer.expire(mut m: Multiplexer, now_ms: u64) -> Vec<str> {
+    let stopped: Vec<str> = []
+    let keys: Vec<str> = m.entries.keys()
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        match m.entries.lookup_str(key.clone()) {
+            .Some(entry) => if expired(entry, now_ms, m.idle_ttl_ms) {
+                m.entries.remove(key.clone())
+                stopped.push(key)
+            },
+            .None => (),
+        }
+    }
+    stopped
+}
+
+/// Publishes the next value to an active run; returns false when no live run exists.
+pub fn Multiplexer.publish(mut m: Multiplexer, key: str, value: std.json.Value) -> bool {
+    match m.entries.lookup_str(key) {
+        .Some(entry) => {
+            let e: SubEntry = entry
+            if e.failed { return false }
+            let updated: SubEntry = e
+            updated.latest = Option.Some(value.clone())
+            m.entries.insert(key.clone(), move updated)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Fails an active run: readers see the error and the entry is invalidated so the next
+/// reader retries fresh.
+pub fn Multiplexer.fail(mut m: Multiplexer, key: str, error: std.json.Value) -> bool {
+    match m.entries.lookup_str(key) {
+        .Some(entry) => {
+            let e: SubEntry = entry
+            e.failed = true
+            e.error = Option.Some(error.clone())
+            e.latest = Option.None
+            m.entries.insert(key.clone(), move e)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Completes a live run cleanly: the entry is removed so the next reader starts a fresh run.
+pub fn Multiplexer.complete(mut m: Multiplexer, key: str) -> bool {
+    match m.entries.remove(key.clone()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn Multiplexer.refcount(m: Multiplexer, key: str) -> u64 {
+    match m.entries.lookup_str(key) {
+        .Some(e) => e.refcount,
+        .None => 0u64,
+    }
+}
+
+pub fn Multiplexer.is_active(m: Multiplexer, key: str) -> bool {
+    match m.entries.lookup_str(key) {
+        .Some(e) => e.refcount > 0u64 && !e.failed,
+        .None => false,
+    }
+}
+
+pub fn Multiplexer.generation(m: Multiplexer, key: str) -> u64 {
+    match m.entries.lookup_str(key) {
+        .Some(e) => e.generation,
+        .None => 0u64,
+    }
+}
+
+pub fn Multiplexer.latest(m: Multiplexer, key: str) -> Option<std.json.Value> {
+    match m.entries.lookup_str(key) {
+        .Some(e) => e.latest.clone(),
+        .None => Option.None,
+    }
+}
+
+pub fn Multiplexer.error(m: Multiplexer, key: str) -> Option<std.json.Value> {
+    match m.entries.lookup_str(key) {
+        .Some(e) => e.error.clone(),
+        .None => Option.None,
+    }
+}
+
+pub fn Multiplexer.len(m: Multiplexer) -> u64 {
+    m.entries.len()
+}
+
+pub fn Multiplexer.active_runs(m: Multiplexer) -> u64 {
+    let count: u64 = 0u64
+    let keys: Vec<str> = m.entries.keys()
+    for i in 0..keys.len() {
+        match m.entries.lookup_str(keys[i].clone()) {
+            .Some(e) => if e.refcount > 0u64 && !e.failed { count += 1u64 },
+            .None => (),
+        }
+    }
+    count
+}

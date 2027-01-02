@@ -1,0 +1,231 @@
+namespace orchestration_v2.thread_management_service
+
+// Port of the pure helpers exported by apps/server/src/orchestration-v2/ThreadManagementService.ts:
+// creation provenance stamping, run status classification, latest run lookups, the wait-run
+// window, background-work wake classification and own-lost-work filtering. The Effect service
+// (dispatch, waitForThread, stopDelegatedTasks, forceStopThread, transcript reads) stays with
+// the Orchestrator/provider integration slice.
+
+pub const WAIT_RUN_WINDOW: u64 = 25u64
+pub const AFTER_RUN_WAIT_MS: i64 = 86_400_000i64
+pub const FORCE_STOP_REASON: str = "Force stopped by user"
+pub const FORCE_STOP_RELEASE_WAIT: str = "10 seconds"
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    orchestration_v2.support.set_key(v, key, value)
+}
+
+fn strv(s: str) -> std.json.Value {
+    orchestration_v2.support.str_val(s)
+}
+
+pub fn active_run_statuses() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("preparing".clone())
+    out.push("starting".clone())
+    out.push("running".clone())
+    out.push("waiting".clone())
+    out
+}
+
+/// `withCreationProvenance`: only the server supplies provenance on commands that create threads
+/// or messages; a `thread.create` drops every server-only field a client could have forged.
+pub fn with_creation_provenance(
+    command: std.json.Value,
+    created_by: str,
+    creation_source: str,
+) -> std.json.Value {
+    let kind = jstr(command.clone(), "type")
+    if kind == "thread.create" {
+        let out = command.clone()
+        out = orchestration_v2.support.remove_key(out, "linkOrigin")
+        out = orchestration_v2.support.remove_key(out, "delegatedFrom")
+        out = orchestration_v2.support.remove_key(out, "launchedFrom")
+        out = orchestration_v2.support.remove_key(out, "initialMessage")
+        out = orchestration_v2.support.remove_key(out, "reviewPullRequest")
+        out = orchestration_v2.support.remove_key(out, "workflowRun")
+        out = set(out, "createdBy", strv(created_by))
+        return set(out, "creationSource", strv(creation_source))
+    }
+    if kind == "message.dispatch"
+        || kind == "runtime-request.respond"
+        || kind == "thread.fork"
+        || kind == "thread.merge_back"
+        || kind == "delegated_task.request"
+    {
+        let out = set(command, "createdBy", strv(created_by))
+        return set(out, "creationSource", strv(creation_source))
+    }
+    command.clone()
+}
+
+pub fn is_active_run(run: std.json.Value) -> bool {
+    let status = jstr(run, "status")
+    status == "preparing" || status == "starting" || status == "running" || status == "waiting"
+}
+
+pub fn is_terminal_run_status(status: str) -> bool {
+    status == "completed"
+        || status == "failed"
+        || status == "cancelled"
+        || status == "interrupted"
+        || status == "rolled_back"
+}
+
+fn latest_run(projection: std.json.Value) -> Option<std.json.Value> {
+    let runs = orchestration_v2.support.get_list(projection, "runs")
+    let best: Option<std.json.Value> = .None
+    let best_ordinal: i64 = 0i64
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => {
+                best = .Some(run)
+                best_ordinal = ordinal
+            },
+            .Some(_) => if ordinal > best_ordinal {
+                best = .Some(run)
+                best_ordinal = ordinal
+            },
+        }
+    }
+    best
+}
+
+/// `latestActiveRun`: the highest-ordinal run in an active status.
+pub fn latest_active_run(projection: std.json.Value) -> Option<std.json.Value> {
+    let runs = orchestration_v2.support.get_list(projection, "runs")
+    let best: Option<std.json.Value> = .None
+    let best_ordinal: i64 = 0i64
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if !is_active_run(run.clone()) { continue }
+        let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => {
+                best = .Some(run)
+                best_ordinal = ordinal
+            },
+            .Some(_) => if ordinal > best_ordinal {
+                best = .Some(run)
+                best_ordinal = ordinal
+            },
+        }
+    }
+    best
+}
+
+/// `latestSteerableRun`: the highest-ordinal running run with a running provider turn.
+pub fn latest_steerable_run(projection: std.json.Value) -> Option<std.json.Value> {
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs")
+    let provider_turns = orchestration_v2.support.get_list(projection, "providerTurns")
+    let best: Option<std.json.Value> = .None
+    let best_ordinal: i64 = 0i64
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        if jstr(run.clone(), "status") != "running" { continue }
+        let attempt_id = match orchestration_v2.support.get_str(run.clone(), "activeAttemptId") {
+            .Some(value) => value,
+            .None => continue,
+        }
+        let running_turn = false
+        for j in 0..provider_turns.len() {
+            let turn = provider_turns[j].clone()
+            if orchestration_v2.support.get_str(turn.clone(), "runAttemptId") == .Some(attempt_id.clone())
+                && jstr(turn, "status") == "running"
+            {
+                running_turn = true
+                break
+            }
+        }
+        if !running_turn { continue }
+        let ordinal = orchestration_v2.support.get_i64(run.clone(), "ordinal") ?? 0i64
+        match best.clone() {
+            .None => {
+                best = .Some(run)
+                best_ordinal = ordinal
+            },
+            .Some(_) => if ordinal > best_ordinal {
+                best = .Some(run)
+                best_ordinal = ordinal
+            },
+        }
+    }
+    best
+}
+
+/// `waitWindowDecides`: whether a wait may read the whole thread or only the bounded window.
+pub fn wait_window_decides(
+    runs: Vec<std.json.Value>,
+    target_run_id: Option<str>,
+) -> bool {
+    if runs.len() < WAIT_RUN_WINDOW { return true }
+    match target_run_id {
+        .Some(target_id) => {
+            for i in 0..runs.len() {
+                let run = runs[i].clone()
+                if orchestration_v2.support.get_str(run.clone(), "id") == .Some(target_id.clone()) {
+                    return jstr(run, "status") != "cancelled"
+                }
+            }
+            false
+        },
+        .None => {
+            let latest = match orchestration_v2.projection.latest_unheld_run(runs.clone()) {
+                .Some(value) => value,
+                .None => return false,
+            }
+            if jstr(latest.clone(), "status") == "cancelled" { return false }
+            let latest_ordinal = orchestration_v2.support.get_i64(latest, "ordinal") ?? 0i64
+            let newer: u64 = 0u64
+            for i in 0..runs.len() {
+                let ordinal = orchestration_v2.support.get_i64(runs[i].clone(), "ordinal") ?? 0i64
+                if ordinal > latest_ordinal { newer += 1u64 }
+            }
+            newer < WAIT_RUN_WINDOW
+        },
+    }
+}
+
+/// `reportsBackgroundWork`: a wake for the provider's own background work, not one of T3 Code's notices.
+pub fn reports_background_work(message: std.json.Value) -> bool {
+    if jstr(message.clone(), "creationSource") == "provider" { return true }
+    let notification = match orchestration_v2.support.get(message, "notification") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if !orchestration_v2.support.is_object(notification.clone()) { return false }
+    let source = match orchestration_v2.support.get(notification, "source") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let kind = jstr(source, "kind")
+    kind == "command" || kind == "subagent" || kind == "background_task"
+}
+
+/// `withOwnLostWork`: the run without lost work of runs the wait is not for.
+pub fn with_own_lost_work(
+    run: std.json.Value,
+    owned_run_ids: Vec<str>,
+) -> std.json.Value {
+    if !orchestration_v2.support.has_key(run.clone(), "restartCancelledBackgroundWork") {
+        return run.clone()
+    }
+    let run_id = jstr(run.clone(), "id")
+    let lost = orchestration_v2.support.get_list(run.clone(), "restartCancelledBackgroundWork")
+    let kept: Vec<std.json.Value> = []
+    for i in 0..lost.len() {
+        let work = lost[i].clone()
+        let owner = match orchestration_v2.support.get_str(work.clone(), "runId") {
+            .Some(value) => value,
+            .None => run_id.clone(),
+        }
+        if owned_run_ids.contains(owner) { kept.push(work) }
+    }
+    set(run, "restartCancelledBackgroundWork", orchestration_v2.support.list_val(kept))
+}

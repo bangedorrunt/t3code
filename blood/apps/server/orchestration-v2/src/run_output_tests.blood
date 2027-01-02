@@ -1,0 +1,93 @@
+namespace orchestration_v2.run_output_tests
+
+// Ported from apps/server/src/orchestration-v2/runOutput.test.ts.
+
+fn parse(json: str) -> std.json.Value {
+    std.json.Value.parse(json) ?? std.json.Value.Null
+}
+
+const OPEN_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\"}},\"required\":[\"verdict\"]}"
+
+test "a closed schema turns down a key it does not name, and an open one keeps it" {
+    let open = parse(OPEN_SCHEMA)
+    let closed = parse("{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\"}},\"required\":[\"verdict\"],\"additionalProperties\":false}")
+    let extra = "{\"verdict\":\"merge\",\"note\":\"kept\"}"
+    let open_result = orchestration_v2.run_output.check_output(open, extra)
+    assert open_result.ok
+    match open_result.value {
+        .Some(value) => assert orchestration_v2.support.json_equal(value, parse(extra)),
+        .None => assert false,
+    }
+    let rejected = orchestration_v2.run_output.check_output(closed.clone(), extra)
+    assert !rejected.ok
+    assert rejected.problem == .Some("The result does not match the schema.")
+    let accepted = orchestration_v2.run_output.check_output(closed, "{\"verdict\":\"merge\"}")
+    assert accepted.ok
+    let invalid_json = orchestration_v2.run_output.check_output(parse(OPEN_SCHEMA), "{not json")
+    assert !invalid_json.ok
+    assert invalid_json.problem == .Some("`json` is not valid JSON text.")
+    let missing_required = orchestration_v2.run_output.check_output(parse(OPEN_SCHEMA), "{\"note\":\"kept\"}")
+    assert !missing_required.ok
+}
+
+test "treats only bare slash commands as provider commands" {
+    assert orchestration_v2.run_output.is_provider_command(parse("{\"text\":\"  /COMPACT \"}"))
+    assert orchestration_v2.run_output.is_provider_command(parse("{\"text\":\"\\n/goal ship it\"}"))
+    assert orchestration_v2.run_output.is_provider_command(parse("{\"text\":\"/logout\"}"))
+    assert !orchestration_v2.run_output.is_provider_command(parse("{\"text\":\"/compact\",\"attachments\":[{}]}"))
+    assert !orchestration_v2.run_output.is_provider_command(parse("{\"text\":\"please /compact\"}"))
+    assert !orchestration_v2.run_output.is_provider_command(parse("{\"text\":\"/goalx\"}"))
+}
+
+test "rejects unguarded cyclic $ref schemas at admission and validation" {
+    let cycles = parse("[{\"$$defs\":{\"A\":{\"$$ref\":\"#/$$defs/A\"}},\"$$ref\":\"#/$$defs/A\"},{\"$$defs\":{\"A\":{\"$$ref\":\"#/$$defs/B\"},\"B\":{\"$$ref\":\"#/$$defs/A\"}},\"$$ref\":\"#/$$defs/A\"},{\"$$defs\":{\"A\":{\"anyOf\":[{\"type\":\"string\"},{\"$$ref\":\"#/$$defs/A\"}]}},\"$$ref\":\"#/$$defs/A\"},{\"$$defs\":{\"C\":{\"$$ref\":\"#/$$defs/C\"}},\"type\":\"object\",\"properties\":{\"nested\":{\"$$ref\":\"#/$$defs/C\"}}}]")
+    let list = orchestration_v2.support.as_list(cycles)
+    for i in 0..list.len() {
+        let schema = list[i].clone()
+        assert orchestration_v2.run_output.output_request_problem(schema.clone(), parse("{\"text\":\"go\"}")) == .Some("The output schema is not a usable JSON Schema.")
+        let checked = orchestration_v2.run_output.check_output(schema, "{}")
+        assert !checked.ok
+        assert checked.problem == .Some("The output schema is not a usable JSON Schema.")
+    }
+}
+
+test "keeps guarded recursive and diamond $ref schemas usable" {
+    let tree = parse("{\"$$defs\":{\"Node\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"number\"},\"next\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/Node\"},{\"type\":\"null\"}]},\"children\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/$$defs/Node\"}}},\"required\":[\"v\"]}},\"$$ref\":\"#/$$defs/Node\"}")
+    let tree_json = "{\"v\":1,\"next\":{\"v\":2,\"next\":null},\"children\":[{\"v\":3}]}"
+    assert orchestration_v2.run_output.output_request_problem(tree.clone(), parse("{\"text\":\"go\"}")).is_none()
+    let tree_result = orchestration_v2.run_output.check_output(tree, tree_json)
+    assert tree_result.ok
+    match tree_result.value {
+        .Some(value) => assert orchestration_v2.support.json_equal(value, parse(tree_json)),
+        .None => assert false,
+    }
+
+    let diamond = parse("{\"$$defs\":{\"Leaf\":{\"type\":\"string\"},\"Left\":{\"type\":\"object\",\"properties\":{\"v\":{\"$$ref\":\"#/$$defs/Leaf\"}},\"required\":[\"v\"]},\"Right\":{\"type\":\"object\",\"properties\":{\"v\":{\"$$ref\":\"#/$$defs/Leaf\"}},\"required\":[\"v\"]},\"Either\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/Leaf\"},{\"$$ref\":\"#/$$defs/Leaf\"}]}},\"type\":\"object\",\"properties\":{\"l\":{\"$$ref\":\"#/$$defs/Left\"},\"r\":{\"$$ref\":\"#/$$defs/Right\"},\"e\":{\"$$ref\":\"#/$$defs/Either\"}},\"required\":[\"l\",\"r\",\"e\"]}")
+    let diamond_json = "{\"l\":{\"v\":\"a\"},\"r\":{\"v\":\"b\"},\"e\":\"c\"}"
+    assert orchestration_v2.run_output.output_request_problem(diamond.clone(), parse("{\"text\":\"go\"}")).is_none()
+    let diamond_result = orchestration_v2.run_output.check_output(diamond, diamond_json)
+    assert diamond_result.ok
+    match diamond_result.value {
+        .Some(value) => assert orchestration_v2.support.json_equal(value, parse(diamond_json)),
+        .None => assert false,
+    }
+    // A guarded recursion still validates against its shape.
+    let bad_tree = orchestration_v2.run_output.check_output(parse("{\"$$defs\":{\"Node\":{\"type\":\"object\",\"properties\":{\"v\":{\"type\":\"number\"},\"next\":{\"anyOf\":[{\"$$ref\":\"#/$$defs/Node\"},{\"type\":\"null\"}]}},\"required\":[\"v\"]}},\"$$ref\":\"#/$$defs/Node\"}"), "{\"v\":1,\"next\":{\"v\":\"two\"}}")
+    assert !bad_tree.ok
+}
+
+test "builds output instructions, rejection text and cut-owing-output decisions" {
+    let open = parse(OPEN_SCHEMA)
+    let instructions = orchestration_v2.run_output.output_instructions(open.clone())
+    assert std.text.contains(instructions.clone(), "A program reads the result of this turn, not a person.")
+    assert std.text.contains(instructions.clone(), "`t3_submit_output`")
+    assert std.text.contains(instructions, "{\"type\":\"object\",\"properties\":{\"verdict\":{\"type\":\"string\"}},\"required\":[\"verdict\"]}")
+    assert orchestration_v2.run_output.rejection_text(parse("{\"problem\":\"The result does not match the schema.\",\"cause\":{\"message\":\"Missing required key verdict.\"}}")) == "The result does not match the schema.\nMissing required key verdict."
+    assert orchestration_v2.run_output.rejection_text(parse("{\"problem\":\"The result does not match the schema.\"}")) == "The result does not match the schema."
+    assert orchestration_v2.run_output.splits_surrogate_pair("a😀b".clone(), 2u64)
+    assert !orchestration_v2.run_output.splits_surrogate_pair("a😀b".clone(), 1u64)
+    assert orchestration_v2.run_output.was_cut_owing_output(parse("{\"status\":\"cancelled\",\"outputSchema\":{}}"))
+    assert !orchestration_v2.run_output.was_cut_owing_output(parse("{\"status\":\"completed\",\"outputSchema\":{}}"))
+    assert !orchestration_v2.run_output.was_cut_owing_output(parse("{\"status\":\"cancelled\",\"outputSchema\":{},\"output\":{}}"))
+    assert orchestration_v2.run_output.output_request_problem(open, parse("{\"text\":\"/compact\"}")) == .Some("A command cannot be asked for a result. Ask for it in a message.")
+}
