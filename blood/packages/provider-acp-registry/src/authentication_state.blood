@@ -1,0 +1,153 @@
+namespace provider_acp_registry.authentication_state
+
+// Port of packages/provider-acp-registry/src/server/authenticationState.ts: binding hash and
+// persisted explicit sign-in confirmation per instance.
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+
+pub fn authentication_state_hash(value: std.json.Value) -> str {
+    provider_core.support.sha256_hex(provider_acp.support.json_text(value))
+}
+
+fn compare_names(left: str, right: str) -> i64 {
+    let a: str = shared.text.js_lowercase(left.clone())
+    let b: str = shared.text.js_lowercase(right.clone())
+    if a < b { -1i64 } else if a > b { 1i64 } else if left < right { -1i64 } else if left > right { 1i64 } else { 0i64 }
+}
+
+fn sorted_environment(environment: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = environment.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let current = out[i].clone()
+        let current_name: str = provider_acp.support.get_str(current.clone(), "name".clone()) ?? "".clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let prev_name: str = provider_acp.support.get_str(out[j.to_u64()].clone(), "name".clone()) ?? "".clone()
+            if compare_names(prev_name.clone(), current_name.clone()) <= 0i64 { break }
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j = j - 1i64
+        }
+        out[j.to_u64() + 1u64] = current
+        i = i + 1u64
+    }
+    out
+}
+
+fn process_env_value(process_environment: Vec<(str, str)>, name: str) -> std.json.Value {
+    for i in 0..process_environment.len() {
+        if process_environment[i].0 == name { return s(process_environment[i].1.clone()) }
+    }
+    std.json.Value.Null
+}
+
+/// Cosmetic settings and model discovery do not change the account binding.
+pub fn acp_registry_auth_binding(
+    settings: std.json.Value,
+    environment: Vec<std.json.Value>,
+    process_environment: Vec<(str, str)>,
+) -> std.json.Value {
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    let source: str = provider_acp.support.get_str(settings.clone(), "source".clone()) ?? "registry".clone()
+    if source == "local" {
+        out.append("source", s("local".clone()))
+        let args = provider_acp.support.get_list(settings.clone(), "commandArgs".clone())
+        out.append("commandArgs", provider_acp.support.list_from(args))
+    }
+    out.append("agentId", s(provider_acp.support.get_str(settings.clone(), "agentId".clone()) ?? "".clone()))
+    out.append("commandPath", s(provider_acp.support.get_str(settings.clone(), "commandPath".clone()) ?? "".clone()))
+    out.append("distribution", s(provider_acp.support.get_str(settings.clone(), "distribution".clone()) ?? "auto".clone()))
+    out.append("authMethodId", s(provider_acp.support.get_str(settings.clone(), "authMethodId".clone()) ?? "".clone()))
+    out.append("environment", provider_acp.support.list_from(sorted_environment(environment)))
+    let profile_names: Vec<str> = [
+        "HOME".clone(), "XDG_CONFIG_HOME".clone(), "XDG_DATA_HOME".clone(),
+        "XDG_STATE_HOME".clone(), "APPDATA".clone(), "LOCALAPPDATA".clone(),
+    ]
+    let profiles: Vec<std.json.Value> = []
+    for i in 0..profile_names.len() {
+        profiles.push(process_env_value(process_environment.clone(), profile_names[i].clone()))
+    }
+    out.append("profiles", provider_acp.support.list_from(profiles))
+    out.to_value()
+}
+
+@derive(std.Show)
+pub struct AcpRegistryAuthenticationState {
+    pub cache_dir: str,
+    pub file_path: str,
+    pub binding: str,
+    pub confirmed: bool,
+}
+
+pub fn AcpRegistryAuthenticationState.get(this: AcpRegistryAuthenticationState) -> bool {
+    this.confirmed
+}
+
+fn persist_state(cache_dir: str, file_path: str, binding: str, authenticated: bool) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(cache_dir.clone()) ?? ()
+    let payload = obj([
+        ("binding", s(binding.clone())),
+        ("authenticated", provider_acp.support.bool_val(authenticated)),
+    ])
+    let text: str = provider_acp.support.json_text(payload)
+    std.sys.Fs.write(file_path.clone(), std.text.into_bytes(text).into_vec()) ?? ()
+}
+
+pub fn AcpRegistryAuthenticationState.set(mut this: AcpRegistryAuthenticationState, authenticated: bool) needs { std.sys.Fs } {
+    this.confirmed = authenticated
+    persist_state(this.cache_dir.clone(), this.file_path.clone(), this.binding.clone(), authenticated)
+}
+
+pub fn authentication_state_file_path(cache_dir: str, instance_id: str) -> str {
+    let instance_hash: str = authentication_state_hash(s(instance_id.clone()))
+    std.path.join(cache_dir.clone(), "acp-auth-${instance_hash}.json".clone())
+}
+
+pub fn make_acp_registry_authentication_state(
+    cache_dir: str,
+    instance_id: str,
+    settings: std.json.Value,
+    environment: Vec<std.json.Value>,
+    process_environment: Vec<(str, str)>,
+) -> AcpRegistryAuthenticationState needs { std.sys.Fs } {
+    let binding_json = acp_registry_auth_binding(settings, environment, process_environment)
+    let binding: str = authentication_state_hash(binding_json)
+    let file_path: str = authentication_state_file_path(cache_dir.clone(), instance_id.clone())
+    let saved_binding: Option<str> = Option.None
+    let saved_authenticated: bool = false
+    let saved_present: bool = false
+    let existing: Option<str> = try {
+        if std.sys.Fs.exists(file_path.clone())? { .Some(std.sys.Fs.read_text(file_path.clone())?) } else { Option.None }
+    } catch { _ => Option.None }
+    match existing {
+        .Some(text) => {
+            let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(text)?) } catch { _ => Option.None }
+            match parsed {
+                .Some(value) => {
+                    if provider_acp.support.is_object(value.clone()) {
+                        let b = provider_acp.support.get_str(value.clone(), "binding".clone())
+                        let a = provider_acp.support.get_bool(value, "authenticated".clone())
+                        if b.is_some() && a.is_some() {
+                            saved_present = true
+                            saved_binding = b
+                            saved_authenticated = a ?? false
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let confirmed: bool = saved_present && (saved_binding.clone() ?? "".clone()) == binding && saved_authenticated
+    if saved_present && (saved_binding.clone() ?? "".clone()) != binding {
+        persist_state(cache_dir.clone(), file_path.clone(), binding.clone(), false)
+    }
+    AcpRegistryAuthenticationState {
+        cache_dir: cache_dir.clone(),
+        file_path: file_path,
+        binding: binding,
+        confirmed: confirmed,
+    }
+}

@@ -1,0 +1,856 @@
+namespace effect_acp.client_normalize
+
+// Pure v1/v2 normalization helpers from packages/effect-acp/src/client.ts.
+// The Effect AcpClient service is modeled separately; these functions convert the generated
+// v2 wire shapes into the compat (v1-era) shapes consumed by provider-acp.
+
+fn str_val(value: str) -> std.json.Value { contracts.json_value.str_value(value) }
+fn bool_val(value: bool) -> std.json.Value { std.json.Value.Bool { value: value } }
+fn null_val() -> std.json.Value { std.json.Value.Null }
+
+fn obj_new() -> contracts.json_value.Obj { contracts.json_value.Obj.new() }
+fn obj_with(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for i in 0..pairs.len() {
+        o.append(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    o.to_value()
+}
+
+fn opt_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    contracts.json_value.get(v, key)
+}
+
+fn is_object(v: std.json.Value) -> bool { contracts.json_value.is_object(v) }
+fn is_null(v: std.json.Value) -> bool { contracts.json_value.is_null(v) }
+fn get_str(v: std.json.Value, key: str) -> Option<str> { contracts.json_value.get_str(v, key) }
+fn get_bool(v: std.json.Value, key: str) -> Option<bool> { contracts.json_value.get_bool(v, key) }
+fn get_list(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.list_items(x) ?? [],
+        .None => [],
+    }
+}
+fn list_from(move items: Vec<std.json.Value>) -> std.json.Value { contracts.json_value.list_from(move items) }
+
+fn append_if_present(mut o: contracts.json_value.Obj, src: std.json.Value, key: str) -> () {
+    match opt_field(src.clone(), key.clone()) {
+        .Some(x) => o.append(key, x),
+        .None => (),
+    }
+}
+
+fn decode_notice_update(update: std.json.Value) -> Option<std.json.Value> {
+    if !is_object(update.clone()) { return Option.None }
+    if get_str(update.clone(), "sessionUpdate") != Option.Some("notice".clone()) { return Option.None }
+    let severity: str = match get_str(update.clone(), "severity") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let title: str = match get_str(update.clone(), "title") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if title.len == 0u64 { return Option.None }
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("sessionUpdate", str_val("notice".clone()))
+    o.append("severity", str_val(severity))
+    o.append("title", str_val(title))
+    match opt_field(update.clone(), "description".clone()) {
+        .Some(d) => match d.clone() {
+            .Str { .. } => o.append("description", d),
+            .Null => o.append("description", d),
+            _ => return Option.None,
+        },
+        .None => (),
+    }
+    match opt_field(update.clone(), "_meta".clone()) {
+        .Some(m) => {
+            if is_null(m.clone()) {
+                o.append("_meta", m)
+            } else if is_object(m.clone()) {
+                o.append("_meta", m)
+            } else {
+                return Option.None
+            }
+        },
+        .None => (),
+    }
+    .Some(o.to_value())
+}
+
+// ---------------------------------------------------------------------------
+// Content blocks, tool call content, tool call updates
+// ---------------------------------------------------------------------------
+
+pub fn normalize_content_block(content: std.json.Value) -> std.json.Value {
+    let kind: str = get_str(content.clone(), "type") ?? ""
+    if kind == "text" || kind == "image" || kind == "audio" || kind == "resource_link" || kind == "resource" {
+        return content.clone()
+    }
+    obj_with([
+        ("type", str_val("_t3_unknown".clone())),
+        ("originalType", str_val(kind)),
+        ("raw", content.clone()),
+    ])
+}
+
+pub fn normalize_tool_call_content(content: std.json.Value) -> std.json.Value {
+    let kind: str = get_str(content.clone(), "type") ?? ""
+    if kind == "content" {
+        let out: contracts.json_value.Obj = obj_new()
+        let seen_content: bool = false
+        match content.clone() {
+            .Object { keys, values } => {
+                for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                    if keys[i] == "content" {
+                        out.set("content", normalize_content_block(values[i].clone()))
+                        seen_content = true
+                    } else {
+                        out.set(keys[i].clone(), values[i].clone())
+                    }
+                }
+            },
+            _ => (),
+        }
+        if !seen_content {
+            out.set("content", normalize_content_block(opt_field(content.clone(), "content".clone()) ?? null_val()))
+        }
+        return out.to_value()
+    }
+    if kind == "terminal" || kind == "diff" { return content.clone() }
+    obj_with([
+        ("type", str_val("_t3_unknown".clone())),
+        ("originalType", str_val(kind)),
+        ("raw", content.clone()),
+    ])
+}
+
+pub fn normalize_tool_call_update(update: std.json.Value) -> std.json.Value {
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("toolCallId", opt_field(update.clone(), "toolCallId".clone()) ?? null_val())
+    for key in ["name", "title", "kind", "status"] {
+        append_if_present(mut o, update.clone(), key)
+    }
+    match opt_field(update.clone(), "content".clone()) {
+        .Some(content) => {
+            if is_null(content.clone()) {
+                o.append("content", null_val())
+            } else {
+                let items: Vec<std.json.Value> = []
+                for item in get_list(update.clone(), "content") {
+                    items.push(normalize_tool_call_content(item))
+                }
+                o.append("content", list_from(move items))
+            }
+        },
+        .None => (),
+    }
+    for key in ["locations", "rawInput", "rawOutput", "_meta"] {
+        append_if_present(mut o, update.clone(), key)
+    }
+    o.to_value()
+}
+
+// ---------------------------------------------------------------------------
+// Config options
+// ---------------------------------------------------------------------------
+
+pub fn normalize_config_option(option: std.json.Value) -> Option<std.json.Value> {
+    let kind: str = get_str(option.clone(), "type") ?? ""
+    if kind != "boolean" && kind != "select" { return Option.None }
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("type", str_val(kind.clone()))
+    o.append("id", opt_field(option.clone(), "configId".clone()) ?? null_val())
+    o.append("name", opt_field(option.clone(), "name".clone()) ?? null_val())
+    o.append("currentValue", opt_field(option.clone(), "currentValue".clone()) ?? null_val())
+    if kind == "select" {
+        o.append("options", opt_field(option.clone(), "options".clone()) ?? null_val())
+    }
+    for key in ["description", "category", "_meta"] {
+        append_if_present(mut o, option.clone(), key)
+    }
+    .Some(o.to_value())
+}
+
+pub fn normalize_config_options(options: std.json.Value) -> Option<std.json.Value> {
+    if is_null(options.clone()) { return Option.None }
+    let items = match contracts.json_value.list_items(options) {
+        .Some(items) => items,
+        .None => return Option.None,
+    }
+    let out: Vec<std.json.Value> = []
+    for item in items {
+        match normalize_config_option(item) {
+            .Some(v) => out.push(v),
+            .None => (),
+        }
+    }
+    .Some(list_from(move out))
+}
+
+// ---------------------------------------------------------------------------
+// Session updates
+// ---------------------------------------------------------------------------
+
+fn unknown_update(original: str, raw: std.json.Value) -> std.json.Value {
+    obj_with([
+        ("sessionUpdate", str_val("_t3_unknown".clone())),
+        ("originalSessionUpdate", str_val(original)),
+        ("raw", raw.clone()),
+    ])
+}
+
+fn is_prompt_suggestions_update(update: std.json.Value) -> bool {
+    if get_str(update.clone(), "sessionUpdate") != Option.Some("prompt_suggestions_update".clone()) { return false }
+    let suggestions = match opt_field(update.clone(), "suggestions".clone()) {
+        .Some(v) => match contracts.json_value.list_items(v) {
+            .Some(items) => items,
+            .None => return false,
+        },
+        .None => return false,
+    }
+    for suggestion in suggestions {
+        if !is_object(suggestion.clone()) { return false }
+        let prompt = match opt_field(suggestion, "prompt".clone()) {
+            .Some(v) => match contracts.json_value.list_items(v) {
+                .Some(items) => items,
+                .None => return false,
+            },
+            .None => return false,
+        }
+        for block in prompt {
+            if !is_object(block.clone()) { return false }
+            match get_str(block.clone(), "type".clone()) {
+                .Some(_) => (),
+                .None => return false,
+            }
+        }
+    }
+    true
+}
+
+pub fn normalize_session_update(notification: std.json.Value) -> std.json.Value {
+    let update: std.json.Value = opt_field(notification.clone(), "update".clone()) ?? null_val()
+    let session_id: std.json.Value = opt_field(notification.clone(), "sessionId".clone()) ?? null_val()
+    let notification_meta: Option<std.json.Value> = opt_field(notification.clone(), "_meta".clone())
+    let kind: str = get_str(update.clone(), "sessionUpdate") ?? ""
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("sessionId", session_id.clone())
+    match notification_meta.clone() {
+        .Some(m) => o.append("_meta", m),
+        .None => (),
+    }
+
+    if kind == "user_message_chunk" || kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+        let next: contracts.json_value.Obj = obj_new()
+        match update.clone() {
+            .Object { keys, values } => {
+                for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                    if keys[i] == "content" {
+                        next.append("content", normalize_content_block(values[i].clone()))
+                    } else {
+                        next.append(keys[i].clone(), values[i].clone())
+                    }
+                }
+            },
+            _ => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    if kind == "user_message" || kind == "agent_message" || kind == "agent_thought" {
+        let next: contracts.json_value.Obj = obj_new()
+        match update.clone() {
+            .Object { keys, values } => {
+                for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                    if keys[i] == "content" {
+                        let content = values[i].clone()
+                        if is_null(content.clone()) {
+                            next.append("content", null_val())
+                        } else {
+                            let blocks: Vec<std.json.Value> = []
+                            for block in contracts.json_value.list_items(content) ?? [] {
+                                blocks.push(normalize_content_block(block))
+                            }
+                            next.append("content", list_from(move blocks))
+                        }
+                    } else {
+                        next.append(keys[i].clone(), values[i].clone())
+                    }
+                }
+            },
+            _ => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    if kind == "tool_call_update" {
+        let next: contracts.json_value.Obj = obj_new()
+        next.append("sessionUpdate", str_val("tool_call_update".clone()))
+        match normalize_tool_call_update(update.clone()) {
+            .Object { keys, values } => {
+                for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                    next.append(keys[i].clone(), values[i].clone())
+                }
+            },
+            _ => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    if kind == "tool_call_content_chunk" {
+        let next: contracts.json_value.Obj = obj_new()
+        next.append("sessionUpdate", str_val("tool_call_content_chunk".clone()))
+        next.append("toolCallId", opt_field(update.clone(), "toolCallId".clone()) ?? null_val())
+        next.append("content", normalize_tool_call_content(opt_field(update.clone(), "content".clone()) ?? null_val()))
+        match opt_field(update.clone(), "_meta".clone()) {
+            .Some(m) => next.append("_meta", m),
+            .None => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    if kind == "config_option_update" {
+        let next: contracts.json_value.Obj = obj_new()
+        next.append("sessionUpdate", str_val("config_option_update".clone()))
+        let normalized: Vec<std.json.Value> = []
+        for option in get_list(update.clone(), "configOptions".clone()) {
+            match normalize_config_option(option) {
+                .Some(v) => normalized.push(v),
+                .None => (),
+            }
+        }
+        next.append("configOptions", list_from(move normalized))
+        match opt_field(update.clone(), "_meta".clone()) {
+            .Some(m) => next.append("_meta", m),
+            .None => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    if kind == "prompt_suggestions_update" {
+        if !is_prompt_suggestions_update(update.clone()) {
+            o.append("update", unknown_update(kind, update))
+            return o.to_value()
+        }
+        let next: contracts.json_value.Obj = obj_new()
+        next.append("sessionUpdate", str_val("prompt_suggestions_update".clone()))
+        let suggestions: Vec<std.json.Value> = []
+        for suggestion in get_list(update.clone(), "suggestions".clone()) {
+            let prompts: Vec<std.json.Value> = []
+            for block in get_list(suggestion.clone(), "prompt".clone()) {
+                prompts.push(normalize_content_block(block))
+            }
+            suggestions.push(obj_with([("prompt", list_from(move prompts))]))
+        }
+        next.append("suggestions", list_from(move suggestions))
+        match opt_field(update.clone(), "_meta".clone()) {
+            .Some(m) => if !is_null(m.clone()) { next.append("_meta", m) },
+            .None => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    if kind == "state_update" || kind == "terminal_update" || kind == "terminal_output_chunk" || kind == "plan_update" || kind == "plan_removed" || kind == "session_info_update" || kind == "usage_update" || kind == "compaction_update" || kind == "compaction_summary_chunk" {
+        o.append("update", update)
+        return o.to_value()
+    }
+    if kind == "available_commands_update" {
+        let next: contracts.json_value.Obj = obj_new()
+        match update.clone() {
+            .Object { keys, values } => {
+                for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                    if keys[i] == "availableCommands" {
+                        let commands: Vec<std.json.Value> = []
+                        for command in contracts.json_value.list_items(values[i].clone()) ?? [] {
+                            let c: contracts.json_value.Obj = obj_new()
+                            let saved_input: Option<std.json.Value> = Option.None
+                            match command.clone() {
+                                .Object { keys: ck, values: cv } => {
+                                    for j in 0..std.num.min<u64>(ck.len(), cv.len()) {
+                                        if ck[j] == "input" {
+                                            saved_input = .Some(cv[j].clone())
+                                        } else {
+                                            c.append(ck[j].clone(), cv[j].clone())
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                            let input_value: std.json.Value = match saved_input {
+                                .Some(inp) => {
+                                    if get_str(inp.clone(), "type") == Option.Some("text".clone()) {
+                                        inp
+                                    } else {
+                                        null_val()
+                                    }
+                                },
+                                .None => null_val(),
+                            }
+                            c.set("input", input_value)
+                            commands.push(c.to_value())
+                        }
+                        next.append("availableCommands", list_from(move commands))
+                    } else {
+                        next.append(keys[i].clone(), values[i].clone())
+                    }
+                }
+            },
+            _ => (),
+        }
+        o.append("update", next.to_value())
+        return o.to_value()
+    }
+    match decode_notice_update(update.clone()) {
+        .Some(notice) => o.append("update", notice),
+        .None => o.append("update", unknown_update(kind, update)),
+    }
+    o.to_value()
+}
+
+pub fn normalize_v1_session_update(notification: std.json.Value) -> std.json.Value {
+    let update: std.json.Value = opt_field(notification.clone(), "update".clone()) ?? null_val()
+    let kind: str = get_str(update.clone(), "sessionUpdate") ?? ""
+    if kind == "notice" {
+        let replacement: std.json.Value = match decode_notice_update(update.clone()) {
+            .Some(notice) => notice,
+            .None => unknown_update("notice".clone(), update),
+        }
+        return contracts.json_value.set_key(notification, "update", replacement)
+    }
+    if (kind == "tool_call" || kind == "tool_call_update") {
+        match opt_field(update.clone(), "name".clone()) {
+            .Some(name) => {
+                if is_null(name) {
+                    let cleaned = contracts.json_value.remove_key(update.clone(), "name".clone())
+                    return contracts.json_value.set_key(notification, "update", cleaned)
+                }
+            },
+            .None => (),
+        }
+    }
+    if kind != "available_commands_update" { return notification.clone() }
+    let next: contracts.json_value.Obj = obj_new()
+    match update.clone() {
+        .Object { keys, values } => {
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                if keys[i] == "availableCommands" {
+                    let commands: Vec<std.json.Value> = []
+                    for command in contracts.json_value.list_items(values[i].clone()) ?? [] {
+                        let c: contracts.json_value.Obj = obj_new()
+                        let saved_input: Option<std.json.Value> = Option.None
+                        match command.clone() {
+                            .Object { keys: ck, values: cv } => {
+                                for j in 0..std.num.min<u64>(ck.len(), cv.len()) {
+                                    if ck[j] == "input" {
+                                        saved_input = .Some(cv[j].clone())
+                                    } else {
+                                        c.append(ck[j].clone(), cv[j].clone())
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                        match saved_input {
+                            .Some(inp) => {
+                                if !is_null(inp.clone()) {
+                                    let text_input: contracts.json_value.Obj = obj_new()
+                                    text_input.append("type", str_val("text".clone()))
+                                    match opt_field(inp.clone(), "hint".clone()) {
+                                        .Some(hint) => text_input.append("hint", hint),
+                                        .None => (),
+                                    }
+                                    c.set("input", text_input.to_value())
+                                }
+                            },
+                            .None => (),
+                        }
+                        commands.push(c.to_value())
+                    }
+                    next.append("availableCommands", list_from(move commands))
+                } else {
+                    next.append(keys[i].clone(), values[i].clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    contracts.json_value.set_key(notification, "update", next.to_value())
+}
+
+// ---------------------------------------------------------------------------
+// MCP servers, resume/fork requests, initialize, session setup, permission
+// ---------------------------------------------------------------------------
+
+pub fn to_v2_mcp_server(server: std.json.Value) -> std.json.Value {
+    if opt_field(server.clone(), "type".clone()).is_some() { return server.clone() }
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("type", str_val("stdio".clone()))
+    o.append("name", opt_field(server.clone(), "name".clone()) ?? null_val())
+    o.append("command", opt_field(server.clone(), "command".clone()) ?? null_val())
+    for key in ["args", "env", "_meta"] {
+        append_if_present(mut o, server.clone(), key)
+    }
+    o.to_value()
+}
+
+pub fn to_v2_resume_request(request: std.json.Value, replay_from: Option<std.json.Value>) -> std.json.Value {
+    let base: std.json.Value = contracts.json_value.remove_key(request.clone(), "mcpServers".clone())
+    let o: contracts.json_value.Obj = match base.clone() {
+        .Object { keys, values } => {
+            let built: contracts.json_value.Obj = obj_new()
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                built.append(keys[i].clone(), values[i].clone())
+            }
+            built
+        },
+        _ => obj_new(),
+    }
+    match opt_field(request, "mcpServers".clone()) {
+        .Some(servers) => {
+            if !is_null(servers.clone()) {
+                let mapped: Vec<std.json.Value> = []
+                for server in contracts.json_value.list_items(servers) ?? [] {
+                    mapped.push(to_v2_mcp_server(server))
+                }
+                o.append("mcpServers", list_from(move mapped))
+            }
+        },
+        .None => (),
+    }
+    match replay_from {
+        .Some(value) => o.append("replayFrom", value),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn to_v2_fork_request(request: std.json.Value) -> std.json.Value {
+    to_v2_resume_request(request, Option.None)
+}
+
+fn bool_field(v: std.json.Value, key: str) -> bool {
+    get_bool(v, key) ?? false
+}
+
+fn present_non_null(v: Option<std.json.Value>) -> bool {
+    match v {
+        .Some(x) => !is_null(x),
+        .None => false,
+    }
+}
+
+pub fn normalize_initialize_response(response: std.json.Value) -> std.json.Value {
+    let capabilities: Option<std.json.Value> = opt_field(response.clone(), "capabilities".clone())
+    let session: Option<std.json.Value> = match capabilities.clone() {
+        .Some(c) => if is_object(c.clone()) { opt_field(c.clone(), "session".clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let session_present: bool = match session.clone() {
+        .Some(sv) => is_object(sv.clone()),
+        .None => false,
+    }
+    let prompt: Option<std.json.Value> = match session.clone() {
+        .Some(sv) => if is_object(sv.clone()) { opt_field(sv.clone(), "prompt".clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let mcp: Option<std.json.Value> = match session.clone() {
+        .Some(sv) => if is_object(sv.clone()) { opt_field(sv.clone(), "mcp".clone()) } else { Option.None },
+        .None => Option.None,
+    }
+
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("protocolVersion", opt_field(response.clone(), "protocolVersion".clone()) ?? null_val())
+    match opt_field(response.clone(), "info".clone()) {
+        .Some(info) => o.append("agentInfo", info),
+        .None => (),
+    }
+    let caps: contracts.json_value.Obj = obj_new()
+    caps.append("loadSession", bool_val(session_present))
+    let prompt_caps: contracts.json_value.Obj = obj_new()
+    prompt_caps.append("image", bool_val(match prompt.clone() { .Some(p) => present_non_null(opt_field(p.clone(), "image".clone())), .None => false }))
+    prompt_caps.append("audio", bool_val(match prompt.clone() { .Some(p) => present_non_null(opt_field(p.clone(), "audio".clone())), .None => false }))
+    prompt_caps.append("embeddedContext", bool_val(match prompt.clone() { .Some(p) => present_non_null(opt_field(p.clone(), "embeddedContext".clone())), .None => false }))
+    caps.append("promptCapabilities", prompt_caps.to_value())
+    let mcp_caps: contracts.json_value.Obj = obj_new()
+    mcp_caps.append("stdio", bool_val(match mcp.clone() { .Some(m) => present_non_null(opt_field(m.clone(), "stdio".clone())), .None => false }))
+    mcp_caps.append("http", bool_val(match mcp.clone() { .Some(m) => present_non_null(opt_field(m.clone(), "http".clone())), .None => false }))
+    mcp_caps.append("acp", bool_val(match mcp.clone() { .Some(m) => present_non_null(opt_field(m.clone(), "acp".clone())), .None => false }))
+    caps.append("mcpCapabilities", mcp_caps.to_value())
+    match session.clone() {
+        .Some(sv) => {
+            if is_object(sv.clone()) {
+                let sc: contracts.json_value.Obj = obj_new()
+                sc.append("list", obj_with([]))
+                sc.append("resume", obj_with([]))
+                sc.append("close", obj_with([]))
+                if opt_field(sv.clone(), "delete".clone()).is_some() { sc.append("delete", obj_with([])) }
+                if opt_field(sv.clone(), "fork".clone()).is_some() { sc.append("fork", obj_with([])) }
+                if opt_field(sv.clone(), "additionalDirectories".clone()).is_some() { sc.append("additionalDirectories", obj_with([])) }
+                caps.append("sessionCapabilities", sc.to_value())
+            }
+        },
+        .None => (),
+    }
+    match capabilities.clone() {
+        .Some(c) => {
+            if is_object(c.clone()) && opt_field(c, "providers".clone()).is_some() {
+                caps.append("providers", obj_with([]))
+            }
+        },
+        .None => (),
+    }
+    let auth_methods_present: bool = opt_field(response.clone(), "authMethods".clone()).is_some()
+    let auth_methods_len: u64 = get_list(response.clone(), "authMethods".clone()).len()
+    if auth_methods_present && auth_methods_len > 0u64 {
+        caps.append("auth", obj_with([("logout", obj_with([]))]))
+    }
+    o.append("agentCapabilities", caps.to_value())
+
+    if auth_methods_present {
+        let methods: Vec<std.json.Value> = []
+        for method in get_list(response.clone(), "authMethods".clone()) {
+            let kind: str = get_str(method.clone(), "type") ?? ""
+            let base: contracts.json_value.Obj = obj_new()
+            base.append("id", opt_field(method.clone(), "methodId".clone()) ?? null_val())
+            base.append("name", opt_field(method.clone(), "name".clone()) ?? null_val())
+            for key in ["description", "_meta"] {
+                append_if_present(mut base, method.clone(), key)
+            }
+            if kind == "env_var" {
+                let vars_value = opt_field(method.clone(), "vars".clone())
+                let vars_ok: bool = match vars_value.clone() {
+                    .Some(v) => match contracts.json_value.list_items(v) {
+                        .Some(items) => {
+                            let ok_all: bool = true
+                            for item in items {
+                                if !is_object(item.clone()) || get_str(item.clone(), "name".clone()).is_none() { ok_all = false }
+                            }
+                            ok_all
+                        },
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if vars_ok {
+                    base.append("type", str_val("env_var".clone()))
+                    let vars: Vec<std.json.Value> = []
+                    for variable in get_list(method.clone(), "vars".clone()) {
+                        let v: contracts.json_value.Obj = obj_new()
+                        v.append("name", opt_field(variable.clone(), "name".clone()) ?? null_val())
+                        match get_str(variable.clone(), "label".clone()) {
+                            .Some(label) => v.append("label", str_val(label)),
+                            .None => (),
+                        }
+                        vars.push(v.to_value())
+                    }
+                    base.append("vars", list_from(move vars))
+                    match get_str(method.clone(), "link".clone()) {
+                        .Some(link) => base.append("link", str_val(link)),
+                        .None => (),
+                    }
+                    methods.push(base.to_value())
+                }
+            } else if kind == "agent" {
+                base.append("type", str_val("agent".clone()))
+                methods.push(base.to_value())
+            } else if kind == "terminal" {
+                base.append("type", str_val("terminal".clone()))
+                match opt_field(method.clone(), "args".clone()) {
+                    .Some(args) => match contracts.json_value.list_items(args) {
+                        .Some(items) => {
+                            let strings: Vec<std.json.Value> = []
+                            for item in items {
+                                match item.clone() {
+                                    .Str { value } => strings.push(str_val(value)),
+                                    _ => (),
+                                }
+                            }
+                            base.append("args", list_from(move strings))
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                match opt_field(method.clone(), "env".clone()) {
+                    .Some(env) => match contracts.json_value.list_items(env) {
+                        .Some(items) => {
+                            let env_obj: contracts.json_value.Obj = obj_new()
+                            for item in items {
+                                let name = get_str(item.clone(), "name".clone()) ?? ""
+                                let value = opt_field(item, "value".clone()) ?? null_val()
+                                env_obj.set(name, value)
+                            }
+                            base.append("env", env_obj.to_value())
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                methods.push(base.to_value())
+            }
+        }
+        o.append("authMethods", list_from(move methods))
+    }
+    match opt_field(response, "_meta".clone()) {
+        .Some(meta) => o.append("_meta", meta),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn to_v2_initialize_request(request: std.json.Value) -> std.json.Value {
+    let caps: Option<std.json.Value> = opt_field(request.clone(), "clientCapabilities".clone())
+    let caps_obj: std.json.Value = match caps.clone() {
+        .Some(c) => if is_object(c.clone()) { c } else { obj_with([]) },
+        .None => obj_with([]),
+    }
+    let prompt_suggestions: bool = match opt_field(caps_obj.clone(), "session".clone()) {
+        .Some(session) => if is_object(session.clone()) { present_non_null(opt_field(session, "promptSuggestions".clone())) } else { false },
+        .None => false,
+    }
+    let auth_terminal: bool = match opt_field(caps_obj.clone(), "auth".clone()) {
+        .Some(auth) => if is_object(auth.clone()) { get_bool(auth, "terminal".clone()) ?? false } else { false },
+        .None => false,
+    }
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("protocolVersion", std.json.Value.from_i64(2i64))
+    match opt_field(request.clone(), "clientInfo".clone()) {
+        .Some(info) => o.append("info", info),
+        .None => o.append("info", obj_with([("name", str_val("t3-code".clone())), ("version", str_val("unknown".clone()))])),
+    }
+    let out_caps: contracts.json_value.Obj = obj_new()
+    if prompt_suggestions {
+        out_caps.append("session", obj_with([("promptSuggestions", obj_with([]))]))
+    }
+    if auth_terminal {
+        out_caps.append("auth", obj_with([("terminal", obj_with([]))]))
+    }
+    match opt_field(caps_obj.clone(), "elicitation".clone()) {
+        .Some(e) => if !is_null(e.clone()) { out_caps.append("elicitation", e) },
+        .None => (),
+    }
+    match opt_field(caps_obj, "_meta".clone()) {
+        .Some(m) => out_caps.append("_meta", m),
+        .None => (),
+    }
+    o.append("capabilities", out_caps.to_value())
+    match opt_field(request, "_meta".clone()) {
+        .Some(m) => o.append("_meta", m),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn to_negotiating_initialize_request(request: std.json.Value) -> std.json.Value {
+    let v2 = to_v2_initialize_request(request.clone())
+    let o: contracts.json_value.Obj = match v2.clone() {
+        .Object { keys, values } => {
+            let built: contracts.json_value.Obj = obj_new()
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                built.append(keys[i].clone(), values[i].clone())
+            }
+            built
+        },
+        _ => obj_new(),
+    }
+    match opt_field(request.clone(), "clientCapabilities".clone()) {
+        .Some(c) => o.set("clientCapabilities", c),
+        .None => o.set("clientCapabilities", obj_with([])),
+    }
+    match opt_field(request, "clientInfo".clone()) {
+        .Some(info) => o.set("clientInfo", info),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn is_v2_initialize_response(response: std.json.Value) -> bool {
+    opt_field(response, "info".clone()).is_some()
+}
+
+pub fn normalize_v2_session_setup_response(response: std.json.Value) -> std.json.Value {
+    let o: contracts.json_value.Obj = obj_new()
+    match opt_field(response.clone(), "sessionId".clone()) {
+        .Some(session_id) => o.append("sessionId", session_id),
+        .None => (),
+    }
+    match opt_field(response.clone(), "configOptions".clone()) {
+        .Some(config_options) => match normalize_config_options(config_options) {
+            .Some(normalized) => o.append("configOptions", normalized),
+            .None => (),
+        },
+        .None => (),
+    }
+    match opt_field(response, "_meta".clone()) {
+        .Some(meta) => o.append("_meta", meta),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn normalize_permission_request(request: std.json.Value, request_id: str) -> std.json.Value {
+    let subject: Option<std.json.Value> = opt_field(request.clone(), "subject".clone())
+    let title: Option<std.json.Value> = opt_field(request.clone(), "title".clone())
+    let tool_call: std.json.Value = match subject.clone() {
+        .Some(subj) => {
+            if get_str(subj.clone(), "type".clone()) == Option.Some("tool_call".clone()) {
+                match opt_field(subj, "toolCall".clone()) {
+                    .Some(tc) => normalize_tool_call_update(tc),
+                    .None => normalize_permission_tool_call(request.clone(), subject.clone(), title.clone(), request_id.clone()),
+                }
+            } else {
+                normalize_permission_tool_call(request.clone(), subject.clone(), title.clone(), request_id.clone())
+            }
+        },
+        .None => normalize_permission_tool_call(request.clone(), subject.clone(), title.clone(), request_id.clone()),
+    }
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("sessionId", opt_field(request.clone(), "sessionId".clone()) ?? null_val())
+    match title.clone() {
+        .Some(t) => o.append("title", t),
+        .None => (),
+    }
+    match opt_field(request.clone(), "description".clone()) {
+        .Some(d) => o.append("description", d),
+        .None => (),
+    }
+    match subject.clone() {
+        .Some(subj) => o.append("subject", subj),
+        .None => (),
+    }
+    o.append("toolCall", tool_call)
+    o.append("options", opt_field(request.clone(), "options".clone()) ?? list_from([]))
+    match opt_field(request, "_meta".clone()) {
+        .Some(meta) => o.append("_meta", meta),
+        .None => (),
+    }
+    o.to_value()
+}
+
+priv fn normalize_permission_tool_call(request: std.json.Value, subject: Option<std.json.Value>, title: Option<std.json.Value>, request_id: str) -> std.json.Value {
+    let is_command: bool = match subject.clone() {
+        .Some(subj) => get_str(subj.clone(), "type".clone()) == Option.Some("command".clone()),
+        .None => false,
+    }
+    let tool_call_id: str = if is_command {
+        match subject.clone() {
+            .Some(subj) => match get_str(subj, "toolCallId".clone()) {
+                .Some(id) => id,
+                .None => request_id,
+            },
+            .None => request_id,
+        }
+    } else {
+        request_id
+    }
+    let o: contracts.json_value.Obj = obj_new()
+    o.append("toolCallId", str_val(tool_call_id))
+    match title {
+        .Some(t) => o.append("title", t),
+        .None => (),
+    }
+    o.append("kind", str_val(if is_command { "execute".clone() } else { "other".clone() }))
+    o.to_value()
+}

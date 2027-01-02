@@ -1,0 +1,163 @@
+namespace provider_acp.shared_acp_process
+
+// Pure protocol/routing helpers ported from packages/provider-acp/src/server/SharedAcpProcess.ts.
+// The multi-connection process server (Effect queues, scopes, teardown) is tracked separately.
+
+pub const SESSION_CLOSE_TIMEOUT: str = "5 seconds"
+pub const SESSION_RELEASE_TIMEOUT: str = "20 seconds"
+pub const MAX_LINE_LENGTH: u64 = 16 * 1024 * 1024
+pub const INVALID_PARAMS: i64 = -32602
+pub const AUTH_REQUIRED: i64 = -32000
+pub const RESOURCE_NOT_FOUND: i64 = -32002
+
+pub fn session_id_of(value: std.json.Value) -> Option<str> {
+    if !provider_acp.support.is_object(value.clone()) { return Option.None }
+    match provider_acp.support.get(value, "sessionId".clone()) {
+        .Some(v) => provider_acp.support.as_str(v),
+        .None => Option.None,
+    }
+}
+
+pub fn error_code_of(message: std.json.Value) -> Option<i64> {
+    let error = match provider_acp.support.get(message, "error".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if !provider_acp.support.is_object(error.clone()) { return Option.None }
+    match provider_acp.support.get(error, "code".clone()) {
+        .Some(v) => provider_acp.support.as_i64(v),
+        .None => Option.None,
+    }
+}
+
+pub fn parse_message(line: str) -> Option<std.json.Value> {
+    let parsed: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(line.clone())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(value) => if provider_acp.support.is_object(value.clone()) { .Some(value) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+pub fn handshake_key(method: str, params: Option<std.json.Value>) -> str {
+    let params_value: std.json.Value = match params {
+        .Some(value) => value.clone(),
+        .None => std.json.Value.Null,
+    }
+    provider_acp.support.json_text(provider_acp.support.list_from([
+        provider_acp.support.str_val(method.clone()),
+        params_value,
+    ]))
+}
+
+/// JSON.stringify({ jsonrpc: "2.0", ...message }).
+pub fn encode_message(message: std.json.Value) -> str {
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("jsonrpc", provider_acp.support.str_val("2.0".clone()))
+    match message.clone() {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n { out.set(keys[i].clone(), values[i].clone()) }
+        },
+        _ => (),
+    }
+    provider_acp.support.json_text(out.to_value())
+}
+
+fn valid_utf8_prefix_len(bytes: Vec<u8>) -> u64 {
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let need: u64 = if b < 0x80u8 { 1u64 }
+            else if b >= 0xc2u8 && b <= 0xdfu8 { 2u64 }
+            else if b >= 0xe0u8 && b <= 0xefu8 { 3u64 }
+            else if b >= 0xf0u8 && b <= 0xf4u8 { 4u64 }
+            else { 0u64 }
+        if need == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if i + need > bytes.len() { return i }
+        let valid: bool = true
+        let k: u64 = 1u64
+        while k < need {
+            let c: u8 = bytes[i + k]
+            if c < 0x80u8 || c > 0xbfu8 { valid = false }
+            k = k + 1u64
+        }
+        if !valid {
+            i = i + 1u64
+            continue
+        }
+        i = i + need
+    }
+    bytes.len()
+}
+
+@derive(std.Show)
+pub struct AcpLineSplitter {
+    pub pending: Vec<str> = [],
+    pub pending_length: u64 = 0u64,
+    pub decoder_tail: Vec<u8> = [],
+}
+
+pub fn AcpLineSplitter.new() -> AcpLineSplitter {
+    AcpLineSplitter { pending: [], pending_length: 0u64, decoder_tail: [] }
+}
+
+/// Streams UTF-8 chunks into non-empty lines, joining an unfinished line only once.
+pub fn AcpLineSplitter.feed(mut this: AcpLineSplitter, chunk: Vec<u8>) -> Vec<str> {
+    let combined: Vec<u8> = this.decoder_tail.clone()
+    for i in 0..chunk.len() { combined.push(chunk[i]) }
+    let cut: u64 = valid_utf8_prefix_len(combined.clone())
+    let decode_bytes: Vec<u8> = combined[0..cut].to_vec()
+    let tail: Vec<u8> = []
+    let i: u64 = cut
+    while i < combined.len() {
+        tail.push(combined[i])
+        i = i + 1u64
+    }
+    this.decoder_tail = tail
+    let decoded: str = std.text.from_utf8_lossy(decode_bytes)
+    let parts: Vec<str> = []
+    let start: u64 = 0u64
+    let p: u64 = 0u64
+    while p <= decoded.len {
+        let at_end: bool = p == decoded.len
+        let newline: bool = !at_end && decoded.byte(p) == '\n'
+        if at_end || newline {
+            parts.push(decoded[start..p].clone())
+            start = p + 1u64
+        }
+        p = p + 1u64
+    }
+    let out: Vec<str> = []
+    if parts.len() == 1u64 && this.pending_length + provider_acp.support.utf16_len(parts[0].clone()) <= MAX_LINE_LENGTH {
+        this.pending.push(parts[0].clone())
+        this.pending_length = this.pending_length + provider_acp.support.utf16_len(parts[0].clone())
+        return out
+    }
+    let rest: str = if parts.len() == 1u64 { "".clone() } else { parts[parts.len() - 1u64].clone() }
+    let head: str = ""
+    for j in 0..this.pending.len() { std.text.push(mut head, this.pending[j].clone()) }
+    std.text.push(mut head, parts[0].clone())
+    if provider_acp.support.trim(head.clone()).len > 0u64 { out.push(head) }
+    if parts.len() > 2u64 {
+        let j: u64 = 1u64
+        while j + 1u64 < parts.len() {
+            if provider_acp.support.trim(parts[j].clone()).len > 0u64 { out.push(parts[j].clone()) }
+            j = j + 1u64
+        }
+    }
+    this.pending = [rest.clone()]
+    this.pending_length = provider_acp.support.utf16_len(rest)
+    out
+}
+
+pub fn invalid_params_unowned_message() -> str { "No client has this session open".clone() }
+pub fn invalid_params_owned_message() -> str { "Another client has this session open".clone() }
+pub fn session_close_request(session_id: str) -> std.json.Value {
+    provider_acp.support.obj_with([
+        ("method", provider_acp.support.str_val("session/close".clone())),
+        ("params", provider_acp.support.obj_with([("sessionId", provider_acp.support.str_val(session_id))])),
+    ])
+}

@@ -1,0 +1,455 @@
+namespace provider_acp_registry.flavor_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(move items.clone()) }
+
+fn assert_json(label: str, actual: std.json.Value, expected: std.json.Value) needs { std.test.Asserts } {
+    std.test.assert_msg(
+        provider_acp.support.json_equal(actual.clone(), expected.clone()),
+        "${label}: got ${provider_acp.support.json_text(actual)} expected ${provider_acp.support.json_text(expected)}",
+    )
+}
+
+fn form_request(properties: std.json.Value) -> std.json.Value {
+    obj([
+        ("mode", s("form".clone())),
+        ("sessionId", s("session-id".clone())),
+        ("message", s("Questions".clone())),
+        ("requestedSchema", obj([("type", s("object".clone())), ("properties", properties.clone())])),
+    ])
+}
+
+fn opencode_color_question() -> std.json.Value {
+    obj([
+        ("type", s("string".clone())),
+        ("title", s("Color preference".clone())),
+        ("description", s("Which color do you prefer?".clone())),
+        ("oneOf", arr([
+            obj([("const", s("red".clone())), ("title", s("Red".clone())), ("description", s("Choose the color red".clone()))]),
+            obj([("const", s("blue".clone())), ("title", s("Blue".clone()))]),
+        ])),
+        ("default", s("red".clone())),
+    ])
+}
+
+fn opencode_color_companion() -> std.json.Value {
+    obj([
+        ("type", s("string".clone())),
+        ("title", s("Color preference (other)".clone())),
+        ("description", s("Type your own answer".clone())),
+        ("minLength", std.json.Value.from_i64(1i64)),
+    ])
+}
+
+test "OpenCode ACP question form folds custom-answer companions" {
+    let properties = obj([
+        ("q0".clone(), opencode_color_question()),
+        ("q0_custom".clone(), opencode_color_companion()),
+        ("q1".clone(), obj([("type", s("string".clone())), ("title", s("Notes".clone())), ("description", s("Anything else?".clone()))])),
+    ])
+    let form = provider_acp_registry.opencode_acp.extract_opencode_elicitation_form(form_request(properties)).unwrap_or(provider_acp_registry.registry_forms.RegistryElicitationForm { flavor: "".clone(), questions: [], companion_ids: [] })
+    assert_json("questions", provider_acp_registry.registry_forms.RegistryElicitationForm.questions_json(form.clone()), arr([
+        obj([
+            ("id", s("q0".clone())), ("header", s("Color preference".clone())), ("question", s("Which color do you prefer?".clone())),
+            ("options", arr([
+                obj([("label", s("Red".clone())), ("description", s("Choose the color red".clone())), ("value", s("red".clone()))]),
+                obj([("label", s("Blue".clone())), ("description", s("Blue".clone())), ("value", s("blue".clone()))]),
+            ])),
+            ("allowCustomAnswer", provider_acp.support.bool_val(true)),
+        ]),
+        obj([
+            ("id", s("q1".clone())), ("header", s("Notes".clone())), ("question", s("Anything else?".clone())),
+            ("options", arr([])),
+            ("allowCustomAnswer", provider_acp.support.bool_val(true)),
+        ]),
+    ]))
+    assert_json("exact choices", provider_acp_registry.opencode_acp.respond_opencode_form(form.clone(), obj([("q0".clone(), s("blue".clone())), ("q1".clone(), s("Later".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([("q0".clone(), s("blue".clone())), ("q1".clone(), s("Later".clone()))])),
+    ]))
+    assert_json("free-form companion", provider_acp_registry.opencode_acp.respond_opencode_form(form.clone(), obj([("q0".clone(), s("green".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([("q0_custom".clone(), s("green".clone()))])),
+    ]))
+    assert_json("attachment split", provider_acp_registry.opencode_acp.respond_opencode_form(form.clone(), obj([("q0".clone(), s("red\n\nAttached image \"a.png\": \"/tmp/a.png\"".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([
+            ("q0".clone(), s("red".clone())),
+            ("q0_custom".clone(), s("Red\n\nAttached image \"a.png\": \"/tmp/a.png\"".clone())),
+        ])),
+    ]))
+    assert_json("blank custom cancels", provider_acp_registry.opencode_acp.respond_opencode_form(form, obj([("q0".clone(), s("  ".clone()))])), obj([("action", s("cancel".clone()))]))
+
+    let text_only = provider_acp_registry.opencode_acp.extract_opencode_elicitation_form(form_request(obj([
+        ("q0".clone(), obj([("type", s("string".clone())), ("title", s("Name".clone())), ("description", s("Who?".clone()))])),
+    ])))
+    std.test.assert_msg(text_only.is_none(), "text-only form left to generic mapping")
+    let multi = provider_acp_registry.opencode_acp.extract_opencode_elicitation_form(form_request(obj([
+        ("q0".clone(), obj([
+            ("type", s("array".clone())),
+            ("title", s("Colors".clone())),
+            ("description", s("Which colors?".clone())),
+            ("items", obj([("anyOf", arr([obj([("const", s("red".clone())), ("title", s("Red".clone()))])]))])),
+        ])),
+        ("q0_custom".clone(), obj([("type", s("string".clone())), ("description", s("Add your own answer".clone()))])),
+    ])))
+    std.test.assert_msg(multi.is_none(), "multi-select left to generic mapping")
+    let bad_companion = provider_acp_registry.opencode_acp.extract_opencode_elicitation_form(form_request(obj([
+        ("q0".clone(), opencode_color_question()),
+        ("q0_custom".clone(), obj([("type", s("string".clone())), ("description", s("Other".clone()))])),
+    ])))
+    std.test.assert_msg(bad_companion.is_none(), "unknown companion description rejected")
+}
+
+test "Droid question form folds companions and restores them on response" {
+    let properties = obj([
+        ("question_1".clone(), obj([
+            ("type", s("string".clone())),
+            ("title", s("Color".clone())),
+            ("description", s("Pick one".clone())),
+            ("oneOf", arr([
+                obj([("const", s("option_1".clone())), ("title", s("Red".clone()))]),
+                obj([("const", s("option_2".clone())), ("title", s("Blue".clone()))]),
+                obj([("const", s("other".clone())), ("title", s("Other".clone()))]),
+            ])),
+        ])),
+        ("question_1_other".clone(), obj([("type", s("string".clone()))])),
+    ])
+    let request = obj([
+        ("mode", s("form".clone())),
+        ("requestedSchema", obj([("type", s("object".clone())), ("properties", properties.clone()), ("required", arr([s("question_1".clone())]))])),
+    ])
+    let form = provider_acp_registry.droid_acp.extract_droid_elicitation_form(request.clone()).unwrap_or(provider_acp_registry.registry_forms.RegistryElicitationForm { flavor: "".clone(), questions: [], companion_ids: [] })
+    assert_json("droid questions", provider_acp_registry.registry_forms.RegistryElicitationForm.questions_json(form.clone()), arr([
+        obj([
+            ("id", s("question_1".clone())), ("header", s("Color".clone())), ("question", s("Pick one".clone())),
+            ("options", arr([
+                obj([("label", s("Red".clone())), ("description", s("Red".clone())), ("value", s("option_1".clone()))]),
+                obj([("label", s("Blue".clone())), ("description", s("Blue".clone())), ("value", s("option_2".clone()))]),
+            ])),
+        ]),
+    ]))
+    assert_json("droid exact", provider_acp_registry.droid_acp.respond_droid_form(form.clone(), obj([("question_1".clone(), s("option_1".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([("question_1".clone(), s("option_1".clone()))])),
+    ]))
+    assert_json("droid custom", provider_acp_registry.droid_acp.respond_droid_form(form.clone(), obj([("question_1".clone(), s("Green".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([("question_1".clone(), s("other".clone())), ("question_1_other".clone(), s("Green".clone()))])),
+    ]))
+    assert_json("droid attachment", provider_acp_registry.droid_acp.respond_droid_form(form.clone(), obj([("question_1".clone(), s("option_2\n\nAttached file \"f.txt\": \"/tmp/f.txt\"".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([
+            ("question_1".clone(), s("other".clone())),
+            ("question_1_other".clone(), s("Blue\n\nAttached file \"f.txt\": \"/tmp/f.txt\"".clone())),
+        ])),
+    ]))
+    assert_json("droid blank cancels", provider_acp_registry.droid_acp.respond_droid_form(form.clone(), obj([("question_1".clone(), s("  ".clone()))])), obj([("action", s("cancel".clone()))]))
+    assert_json("droid missing answer skipped", provider_acp_registry.droid_acp.respond_droid_form(form.clone(), obj([])), obj([("action", s("accept".clone())), ("content", obj([]))]))
+
+    let missing_required = obj([
+        ("mode", s("form".clone())),
+        ("requestedSchema", obj([("type", s("object".clone())), ("properties", properties.clone()), ("required", arr([]))])),
+    ])
+    std.test.assert_msg(provider_acp_registry.droid_acp.extract_droid_elicitation_form(missing_required).is_none(), "required must list questions")
+    let extra = obj([
+        ("mode", s("form".clone())),
+        ("requestedSchema", obj([("type", s("object".clone())), ("properties", provider_acp.support.set_key(properties.clone(), "extra".clone(), obj([("type", s("string".clone()))]))), ("required", arr([s("question_1".clone())]))])),
+    ])
+    std.test.assert_msg(provider_acp_registry.droid_acp.extract_droid_elicitation_form(extra).is_none(), "extra property rejected")
+    let no_other_option = obj([
+        ("mode", s("form".clone())),
+        ("requestedSchema", obj([("type", s("object".clone())), ("properties", obj([
+            ("question_1".clone(), obj([
+                ("type", s("string".clone())), ("title", s("Color".clone())), ("description", s("Pick one".clone())),
+                ("oneOf", arr([obj([("const", s("option_1".clone())), ("title", s("Red".clone()))])])),
+            ])),
+            ("question_1_other".clone(), obj([("type", s("string".clone()))])),
+        ])), ("required", arr([s("question_1".clone())]))])),
+    ])
+    std.test.assert_msg(provider_acp_registry.droid_acp.extract_droid_elicitation_form(no_other_option).is_none(), "other option required")
+}
+
+test "OMP askDialog form pairs qN choices with qN__other" {
+    let ask = obj([
+        ("type", s("string".clone())),
+        ("title", s("Use Postgres for the new service?".clone())),
+        ("description", s("Database".clone())),
+        ("oneOf", arr([obj([("const", s("Yes".clone())), ("title", s("Yes".clone()))]), obj([("const", s("No".clone())), ("title", s("No".clone()))])])),
+    ])
+    let properties = obj([
+        ("q0".clone(), ask.clone()),
+        ("q0__other".clone(), obj([("type", s("string".clone())), ("title", s("Other (type your own)".clone()))])),
+        ("q1".clone(), obj([
+            ("type", s("string".clone())),
+            ("title", s("Deploy to staging first?".clone())),
+            ("description", s("Deploy".clone())),
+            ("oneOf", arr([obj([("const", s("Yes".clone())), ("title", s("Yes".clone()))]), obj([("const", s("No".clone())), ("title", s("No".clone()))])])),
+        ])),
+        ("q1__other".clone(), obj([("type", s("string".clone())), ("title", s("Other (type your own)".clone()))])),
+    ])
+    let form = provider_acp_registry.omp_acp.extract_omp_elicitation_form(form_request(properties.clone())).unwrap_or(provider_acp_registry.registry_forms.RegistryElicitationForm { flavor: "".clone(), questions: [], companion_ids: [] })
+    let questions = provider_acp_registry.registry_forms.RegistryElicitationForm.questions_json(form.clone())
+    assert_json("omp questions", questions, arr([
+        obj([
+            ("id", s("q0".clone())), ("header", s("Database".clone())), ("question", s("Use Postgres for the new service?".clone())),
+            ("options", arr([
+                obj([("label", s("Yes".clone())), ("description", s("Yes".clone())), ("value", s("Yes".clone()))]),
+                obj([("label", s("No".clone())), ("description", s("No".clone())), ("value", s("No".clone()))]),
+            ])),
+        ]),
+        obj([
+            ("id", s("q1".clone())), ("header", s("Deploy".clone())), ("question", s("Deploy to staging first?".clone())),
+            ("options", arr([
+                obj([("label", s("Yes".clone())), ("description", s("Yes".clone())), ("value", s("Yes".clone()))]),
+                obj([("label", s("No".clone())), ("description", s("No".clone())), ("value", s("No".clone()))]),
+            ])),
+        ]),
+    ]))
+    assert_json("omp answers", provider_acp_registry.omp_acp.respond_omp_form(form.clone(), obj([("q0".clone(), s("Yes".clone())), ("q1".clone(), s("Only on Fridays".clone()))])), obj([
+        ("action", s("accept".clone())),
+        ("content", obj([("q0".clone(), s("Yes".clone())), ("q1__other".clone(), s("Only on Fridays".clone()))])),
+    ]))
+    assert_json("omp blank cancels", provider_acp_registry.omp_acp.respond_omp_form(form.clone(), obj([("q0".clone(), s("  ".clone()))])), obj([("action", s("cancel".clone()))]))
+    assert_json("omp missing skipped", provider_acp_registry.omp_acp.respond_omp_form(form, obj([])), obj([("action", s("accept".clone())), ("content", obj([]))]))
+
+    let no_companion = provider_acp_registry.omp_acp.extract_omp_elicitation_form(form_request(obj([("q0".clone(), ask.clone())])))
+    std.test.assert_msg(no_companion.is_none(), "companion required")
+    let unknown_field = provider_acp_registry.omp_acp.extract_omp_elicitation_form(form_request(provider_acp.support.set_key(properties, "extra".clone(), ask)))
+    std.test.assert_msg(unknown_field.is_none(), "unknown field rejected")
+}
+
+fn tool_state(name: str, raw_input: std.json.Value, meta: std.json.Value, status: Option<str>) -> provider_acp.runtime_model.AcpToolCallState {
+    let data: contracts.json_value.Obj = provider_acp.support.obj_new()
+    data.append("toolCallId", s("tool-1".clone()))
+    data.append("name", s(name))
+    data.append("rawInput", raw_input)
+    if !provider_acp.support.is_null(meta.clone()) { data.append("meta", meta) }
+    provider_acp.runtime_model.AcpToolCallState {
+        tool_call_id: "tool-1".clone(),
+        kind: .Some("other".clone()),
+        title: Option.None,
+        status: status.clone(),
+        command: Option.None,
+        detail: Option.None,
+        data: data.to_value(),
+        changed_paths: Option.None,
+        approval_command: Option.None,
+    }
+}
+
+test "Claude subagent helpers extract background and foreground task updates" {
+    let valid_input = obj([
+        ("prompt", s("Do work".clone())),
+        ("description", s("Task".clone())),
+        ("model", s("sonnet".clone())),
+    ])
+    std.test.assert_msg(provider_acp_registry.claude_acp.is_claude_provisional_subagent_tool(tool_state("Agent".clone(), obj([]), std.json.Value.Null, .Some("in_progress".clone()))), "provisional without prompt")
+    std.test.assert_msg(!provider_acp_registry.claude_acp.is_claude_provisional_subagent_tool(tool_state("Agent".clone(), valid_input.clone(), std.json.Value.Null, .Some("in_progress".clone()))), "decoded prompt is not provisional")
+    std.test.assert_msg(!provider_acp_registry.claude_acp.is_claude_provisional_subagent_tool(tool_state("Agent".clone(), obj([]), std.json.Value.Null, .Some("failed".clone()))), "failed is not provisional")
+    std.test.assert_msg(!provider_acp_registry.claude_acp.is_claude_provisional_subagent_tool(tool_state("Other".clone(), obj([]), std.json.Value.Null, .Some("in_progress".clone()))), "other tool")
+    assert_json("running update", provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Agent".clone(), valid_input.clone(), std.json.Value.Null, .Some("in_progress".clone()))).unwrap_or(obj([])), obj([
+        ("nativeTaskId", s("tool-1".clone())),
+        ("childSessionId", std.json.Value.Null),
+        ("prompt", s("Do work".clone())),
+        ("title", s("Task".clone())),
+        ("model", s("sonnet".clone())),
+        ("status", s("running".clone())),
+        ("result", std.json.Value.Null),
+    ]))
+    let completed = provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Task".clone(), valid_input.clone(), std.json.Value.Null, .Some("completed".clone()))).unwrap_or(obj([]))
+    std.test.assert_eq_str("completed status", provider_acp.support.get_str(completed, "status".clone()) ?? "", "completed")
+    let background_input = obj([("prompt", s("Do work".clone())), ("run_in_background", provider_acp.support.bool_val(true))])
+    let background = provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Agent".clone(), background_input, std.json.Value.Null, .Some("completed".clone()))).unwrap_or(obj([]))
+    std.test.assert_eq_str("background stays running", provider_acp.support.get_str(background, "status".clone()) ?? "", "running")
+    let async_meta = obj([("claudeCode", obj([("toolResponse", obj([("isAsync", provider_acp.support.bool_val(true))]))]))])
+    let async_done = provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Agent".clone(), valid_input.clone(), async_meta, .Some("completed".clone()))).unwrap_or(obj([]))
+    std.test.assert_eq_str("async stays running", provider_acp.support.get_str(async_done, "status".clone()) ?? "", "running")
+    let failed = provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Agent".clone(), valid_input, std.json.Value.Null, .Some("failed".clone()))).unwrap_or(obj([]))
+    std.test.assert_eq_str("failed status", provider_acp.support.get_str(failed, "status".clone()) ?? "", "failed")
+    std.test.assert_msg(provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Agent".clone(), obj([]), std.json.Value.Null, .Some("running".clone()))).is_none(), "invalid input ignored")
+    std.test.assert_msg(provider_acp_registry.claude_acp.extract_claude_subagent_update(tool_state("Bash".clone(), valid_input, std.json.Value.Null, .Some("running".clone()))).is_none(), "non-task tool ignored")
+}
+
+test "Devin flavor helpers normalize metadata and subagent updates" {
+    let notification = obj([
+        ("sessionId", s("child".clone())),
+        ("update", obj([
+            ("sessionUpdate", s("agent_message_chunk".clone())),
+            ("_meta", obj([("cognition.ai/subagent_context", obj([("parentAgentId", s("parent-1".clone()))]))])),
+        ])),
+    ])
+    let normalized = provider_acp_registry.devin_acp.normalize_devin_session_update(notification)
+    std.test.assert_eq_str("parent session", provider_acp.support.get_str(normalized.clone(), "sessionId".clone()) ?? "", "parent-1")
+    let root_notification = obj([
+        ("sessionId", s("root".clone())),
+        ("update", obj([
+            ("sessionUpdate", s("agent_message_chunk".clone())),
+            ("_meta", obj([
+                ("cognition.ai/subagent_context", obj([("parentAgentId", s("root".clone()))])),
+                ("cognition.ai/streamingMessageId", s("msg-1".clone())),
+            ])),
+        ])),
+    ])
+    let root_normalized = provider_acp_registry.devin_acp.normalize_devin_session_update(root_notification)
+    std.test.assert_eq_str("root session kept", provider_acp.support.get_str(root_normalized.clone(), "sessionId".clone()) ?? "", "root")
+    let update = provider_acp.support.get(root_normalized, "update".clone()) ?? obj([])
+    std.test.assert_eq_str("streaming message id", provider_acp.support.get_str(update, "messageId".clone()) ?? "", "msg-1")
+
+    let meta = obj([("cognition.ai/inferenceToolName", s("Write File".clone()))])
+    let renamed = provider_acp_registry.devin_acp.normalize_devin_tool_call(tool_state("x".clone(), obj([]), meta.clone(), Option.None))
+    std.test.assert_eq_str("renamed title", renamed.title.clone().unwrap_or("".clone()), "Write File")
+    let mut_generic = tool_state("x".clone(), obj([]), meta.clone(), Option.None)
+    mut_generic.title = .Some("Tool".clone())
+    let renamed_generic = provider_acp_registry.devin_acp.normalize_devin_tool_call(mut_generic)
+    std.test.assert_eq_str("generic title replaced", renamed_generic.title.clone().unwrap_or("".clone()), "Write File")
+    let mut_custom = tool_state("x".clone(), obj([]), meta, Option.None)
+    mut_custom.title = .Some("Custom".clone())
+    let kept = provider_acp_registry.devin_acp.normalize_devin_tool_call(mut_custom)
+    std.test.assert_eq_str("custom title kept", kept.title.clone().unwrap_or("".clone()), "Custom")
+
+    let started_meta = obj([("cognition.ai/subagent_started", obj([
+        ("agentId", s("agent-1".clone())), ("task", s("Investigate".clone())), ("title", s("Worker".clone())), ("model", s("m".clone())),
+    ]))])
+    assert_json("devin started", provider_acp_registry.devin_acp.extract_devin_subagent_update(tool_state("x".clone(), obj([]), started_meta.clone(), Option.None)).unwrap_or(obj([])), obj([
+        ("nativeTaskId", s("agent-1".clone())),
+        ("childSessionId", s("agent-1".clone())),
+        ("prompt", s("Investigate".clone())),
+        ("title", s("Worker".clone())),
+        ("model", s("m".clone())),
+        ("status", s("running".clone())),
+        ("result", std.json.Value.Null),
+    ]))
+    let completed_meta = provider_acp.support.set_key(started_meta, "cognition.ai/subagent_completed".clone(), obj([
+        ("agentId", s("agent-1".clone())), ("success", provider_acp.support.bool_val(false)), ("summary", s("Could not finish".clone())),
+    ]))
+    let failed = provider_acp_registry.devin_acp.extract_devin_subagent_update(tool_state("x".clone(), obj([]), completed_meta, Option.None)).unwrap_or(obj([]))
+    std.test.assert_eq_str("devin failed", provider_acp.support.get_str(failed.clone(), "status".clone()) ?? "", "failed")
+    std.test.assert_eq_str("devin result", provider_acp.support.get_str(failed, "result".clone()) ?? "", "Could not finish")
+    let success_meta = obj([("cognition.ai/subagent_completed", obj([("agentId", s("agent-2".clone())), ("success", provider_acp.support.bool_val(true))]))])
+    let done = provider_acp_registry.devin_acp.extract_devin_subagent_update(tool_state("x".clone(), obj([]), success_meta, Option.None)).unwrap_or(obj([]))
+    std.test.assert_eq_str("devin completed", provider_acp.support.get_str(done, "status".clone()) ?? "", "completed")
+    std.test.assert_msg(provider_acp_registry.devin_acp.extract_devin_subagent_update(tool_state("x".clone(), obj([]), obj([]), Option.None)).is_none(), "missing agent id")
+
+    let options = provider_acp_registry.devin_acp.devin_answerable_permission_options(obj([("options", arr([
+        obj([("optionId", s("allow_once".clone()))]),
+        obj([("optionId", s(" plan_bypass ".clone()))]),
+        obj([("optionId", s("allow_always".clone()))]),
+    ]))]))
+    std.test.assert_eq("answerable options", options.len(), 2u64)
+    std.test.assert_eq_str("skill mentions", provider_acp_registry.devin_acp.rewrite_devin_skill_mentions("$$review and $$other and $$20".clone(), ["review".clone()]), "/review and $$other and $$20")
+}
+
+fn subagent_notification(raw: std.json.Value) -> std.json.Value {
+    obj([
+        ("sessionId", s("parent".clone())),
+        ("update", obj([
+            ("sessionUpdate", s("_t3_unknown".clone())),
+            ("originalSessionUpdate", s("subagent_update".clone())),
+            ("raw", raw.clone()),
+        ])),
+    ])
+}
+
+fn session_message_notification(session_id: str, raw: std.json.Value) -> std.json.Value {
+    obj([
+        ("sessionId", s(session_id)),
+        ("update", obj([
+            ("sessionUpdate", s("_t3_unknown".clone())),
+            ("originalSessionUpdate", s("session_message".clone())),
+            ("raw", raw.clone()),
+        ])),
+    ])
+}
+
+test "extracts ACP v2 subagent_update and session_message events" {
+    let running = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("title", s("Worker".clone())), ("state", obj([("state", s("running".clone()))])),
+    ]))).unwrap_or(obj([]))
+    assert_json("running child", running, obj([
+        ("type", s("state".clone())),
+        ("childSessionId", s("child".clone())),
+        ("parentSessionId", s("parent".clone())),
+        ("status", s("running".clone())),
+        ("result", std.json.Value.Null),
+        ("title", s("Worker".clone())),
+    ]))
+    let done = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("state", obj([("state", s("completed".clone())), ("stopReason", s("end_turn".clone()))])),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_eq_str("completed status", provider_acp.support.get_str(done.clone(), "status".clone()) ?? "", "completed")
+    std.test.assert_msg(!provider_acp.support.has_key(done, "title".clone()), "omitted title when absent")
+    let failed = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("description", s("Desc".clone())),
+        ("state", obj([("state", s("completed".clone())), ("stopReason", s("error".clone())), ("error", obj([("message", s("boom".clone()))]))])),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_eq_str("error status", provider_acp.support.get_str(failed.clone(), "status".clone()) ?? "", "failed")
+    std.test.assert_eq_str("error result", provider_acp.support.get_str(failed.clone(), "result".clone()) ?? "", "boom")
+    std.test.assert_eq_str("description fallback title", provider_acp.support.get_str(failed, "title".clone()) ?? "", "Desc")
+    let refusal = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("state", obj([("state", s("completed".clone())), ("stopReason", s("refusal".clone()))])),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_eq_str("refusal fails", provider_acp.support.get_str(refusal.clone(), "status".clone()) ?? "", "failed")
+    std.test.assert_msg(provider_acp.support.get_str(refusal, "result".clone()).is_some(), "refusal message result")
+    let cancelled = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("state", obj([("state", s("completed".clone())), ("stopReason", s("cancelled".clone()))])),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_eq_str("cancelled status", provider_acp.support.get_str(cancelled, "status".clone()) ?? "", "cancelled")
+    let unknown_state = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("state", obj([("state", s("unknown".clone()))])),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_eq_str("unknown state cancelled", provider_acp.support.get_str(unknown_state, "status".clone()) ?? "", "cancelled")
+    let no_state = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([
+        ("sessionId", s("child".clone())), ("title", s("".clone())), ("description", s("Desc".clone())), ("state", std.json.Value.Null),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_msg(!provider_acp.support.has_key(no_state.clone(), "status".clone()), "null state omits status")
+    std.test.assert_eq_str("empty title kept", provider_acp.support.get_str(no_state, "title".clone()) ?? "x".clone(), "")
+    std.test.assert_msg(provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([("title", s("x".clone()))]))).is_none(), "missing sessionId")
+    std.test.assert_msg(provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([("sessionId", s("c".clone())), ("title", std.json.Value.from_i64(1i64))]))).is_none(), "invalid title")
+    std.test.assert_msg(provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(subagent_notification(obj([("sessionId", s("c".clone())), ("state", obj([]))]))).is_none(), "invalid state")
+
+    let sent = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(session_message_notification("parent".clone(), obj([
+        ("messageId", s("m1".clone())), ("senderSessionId", s("parent".clone())), ("recipientSessionId", s("child".clone())),
+        ("content", arr([obj([("type", s("text".clone())), ("text", s("hi".clone()))])])),
+    ]))).unwrap_or(obj([]))
+    assert_json("message from parent", sent, obj([
+        ("type", s("message".clone())),
+        ("senderSessionId", s("parent".clone())),
+        ("recipientSessionId", s("child".clone())),
+    ]))
+    let other_recipient = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(session_message_notification("parent".clone(), obj([
+        ("messageId", s("m2".clone())), ("senderSessionId", s("a".clone())), ("recipientSessionId", s("b".clone())),
+        ("content", arr([])),
+    ]))).unwrap_or(obj([]))
+    std.test.assert_eq_str("other recipient message", provider_acp.support.get_str(other_recipient, "type".clone()) ?? "", "message")
+    let delegation = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(session_message_notification("child-1".clone(), obj([
+        ("messageId", s("m3".clone())), ("senderSessionId", s("parent-1".clone())), ("recipientSessionId", s("child-1".clone())),
+        ("content", arr([
+            obj([("type", s("text".clone())), ("text", s("Do work".clone()))]),
+            obj([("type", s("image".clone()))]),
+            obj([("type", s("text".clone())), ("text", s("More".clone()))]),
+        ])),
+    ]))).unwrap_or(obj([]))
+    assert_json("delegation", delegation, obj([
+        ("type", s("delegation".clone())),
+        ("childSessionId", s("child-1".clone())),
+        ("parentSessionId", s("parent-1".clone())),
+        ("delegationId", s("m3".clone())),
+        ("prompt", s("Do work\nMore".clone())),
+    ]))
+    let null_recipient = provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(session_message_notification("child-1".clone(), obj([
+        ("messageId", s("m4".clone())), ("recipientSessionId", std.json.Value.Null),
+        ("content", arr([obj([("type", s("text".clone())), ("text", s("Solo".clone()))])])),
+    ]))).unwrap_or(obj([]))
+    assert_json("delegation null parent and recipient", null_recipient, obj([
+        ("type", s("delegation".clone())),
+        ("childSessionId", s("child-1".clone())),
+        ("parentSessionId", std.json.Value.Null),
+        ("delegationId", s("m4".clone())),
+        ("prompt", s("Solo".clone())),
+    ]))
+    std.test.assert_msg(provider_acp_registry.subagent_sessions.extract_acp_subagent_session_event(session_message_notification("child-1".clone(), obj([
+        ("messageId", s("m5".clone())), ("content", arr([obj([("type", s("text".clone())), ("text", std.json.Value.Null)])])),
+    ]))).is_none(), "null text invalid")
+}
