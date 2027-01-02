@@ -1,0 +1,351 @@
+/// Live WebSocket relay tests: run only when /tmp/t3code-p2p-live-relay-url contains a reachable
+/// p2p-relay URL (for example ws://127.0.0.1:28080/ws). Exercises the real http.WsConn transport.
+namespace p2p.live
+
+priv fn lr_wait_authed(mut ep: p2p.endpoint.Endpoint, timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, crypto.Crypto } {
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), timeout_ns)
+    loop {
+        let _ = p2p.endpoint.ep_step(mut ep, 5u64)
+        if p2p.endpoint.ep_relay_authed(ep) { return true }
+        if p2p.endpoint.ep_relay_fatal(ep) { return false }
+        if std.sys.Clock.now() >= deadline { return false }
+    }
+}
+
+priv fn lr_run(move a_in: p2p.endpoint.Endpoint, move b_in: p2p.endpoint.Endpoint, url: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, std.sys.Fs, crypto.Crypto } {
+    let a = move a_in
+    let b = move b_in
+    let ok = false
+    let auth_deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), 15_000_000_000u64)
+    let authed = false
+    loop {
+        let _ = p2p.endpoint.ep_step(mut a, 5u64)
+        let _ = p2p.endpoint.ep_step(mut b, 5u64)
+        if p2p.endpoint.ep_relay_authed(a) && p2p.endpoint.ep_relay_authed(b) { authed = true; break }
+        if p2p.endpoint.ep_relay_fatal(a) || p2p.endpoint.ep_relay_fatal(b) { break }
+        if std.sys.Clock.now() >= auth_deadline { break }
+    }
+    if authed {
+        let host_pub = p2p.endpoint.ep_public_key(a)
+        let client_pub = p2p.endpoint.ep_public_key(b)
+        let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_WS.clone(), timeout_ms: 10_000u64, idle_timeout_ms: 60_000u64 }
+        let dialed = p2p.endpoint.ep_dial_start(mut b, host_pub, opts, std.sys.Clock.now())
+        let have_conn = dialed is .Ok(_)
+        let ch = match dialed {
+            .Ok(c) => c,
+            .Err(_) => p2p.endpoint.ConnHandle { id: p2p_core.ConnId { slot: 0u32, gen: 0u64 }, remote_key: [0u8; 32], is_initiator: true, protocol: "" },
+        }
+        let connected = false
+        let have_host = false
+        let host_id = p2p_core.ConnId { slot: 0u32, gen: 0u64 }
+        let deadline2 = p2p_core.mc_sat_add(std.sys.Clock.now(), 10_000_000_000u64)
+        if have_conn {
+            loop {
+                let _ = p2p.endpoint.ep_step(mut a, 5u64)
+                let _ = p2p.endpoint.ep_step(mut b, 5u64)
+                match p2p.endpoint.ep_find_conn(a, client_pub) {
+                    .Some(hid) => {
+                        if !have_host { host_id = hid; have_host = true }
+                        if p2p.endpoint.ep_conn_is_connected(a, hid) && p2p.endpoint.ep_conn_is_connected(b, ch.id) {
+                            connected = true
+                            break
+                        }
+                        if p2p.endpoint.ep_conn_is_closed(a, hid) { break }
+                    },
+                    .None => (),
+                }
+                if p2p.endpoint.ep_conn_is_closed(b, ch.id) { break }
+                if std.sys.Clock.now() >= deadline2 { break }
+            }
+        }
+        if connected {
+            let host_conn = host_id
+            let sid_opt = p2p.endpoint.ep_open_stream(mut b, ch.id, std.sys.Clock.now())
+            let sid = match sid_opt {
+                .Ok(s) => s,
+                .Err(_) => 0u16,
+            }
+            let size: u64 = 64_000u64
+            let payload = std.bytes.Bytes.with_capacity(size)
+            for i in 0u64..size { payload.push_byte(((i * 3u64 + 5u64) % 251u64).to_u8()) }
+            let t0 = std.sys.Clock.now()
+            let sent = false
+            let send_deadline = p2p_core.mc_sat_add(t0, 10_000_000_000u64)
+            let chunk: u64 = 16_000u64
+            let off = 0u64
+            while off < size && std.sys.Clock.now() < send_deadline {
+                let n = std.num.min(chunk, size - off)
+                let part: Vec<u8> = []
+                part.push_bytes(payload.view_of()[off..off + n])
+                let res = p2p.endpoint.ep_stream_send(mut b, ch.id, sid, part.view_of(), std.sys.Clock.now())
+                match res {
+                    .Ok(status) => {
+                        if status is .Sent { off += n } else {
+                            let _ = p2p.endpoint.ep_step(mut a, 2u64)
+                            let _ = p2p.endpoint.ep_step(mut b, 2u64)
+                        }
+                    },
+                    .Err(_) => break,
+                }
+            }
+            sent = off >= size
+            let acc = std.bytes.Bytes.with_capacity(size + 64u64)
+            let recv_deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), 10_000_000_000u64)
+            while acc.len() < size && std.sys.Clock.now() < recv_deadline {
+                let _ = p2p.endpoint.ep_step(mut a, 2u64)
+                let _ = p2p.endpoint.ep_step(mut b, 2u64)
+                let guard = 0u64
+                while guard < 64u64 {
+                    let ev = p2p.endpoint.ep_poll_event(mut a)
+                    let .Some(e) = ev else { break }
+                    match move e {
+                        .Frame { conn: c, stream_id: s2, bytes } => {
+                            if c == host_conn && s2 == sid { acc.push_bytes(bytes.view_of()) }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            let t1 = std.sys.Clock.now()
+            if sent && acc.len() == size && acc.view_of() == payload.view_of() {
+                let bb = std.text.Builder.with_capacity(160u64)
+                bb.push_str("live-relay ")
+                bb.push_u64(size)
+                bb.push_str(" bytes in ")
+                bb.push_u64(p2p_core.mc_sat_sub(t1, t0))
+                bb.push_str(" ns url=")
+                bb.push_str(url)
+                p2p.testsupport.write_bench_line(bb.to_str())
+                ok = true
+            }
+        }
+    }
+    let cnow = std.sys.Clock.now()
+    p2p.endpoint.ep_close(move a, .None, cnow)
+    p2p.endpoint.ep_close(move b, .None, cnow)
+    ok
+}
+
+test "live relay websocket authenticates and carries stream frames" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let cfg_path = "/tmp/t3code-p2p-live-relay-url"
+        let has_cfg = std.sys.Fs.exists(cfg_path.clone()) catch { _ => false }
+        if !has_cfg { return }
+        let url = std.sys.Fs.read_text(cfg_path) catch { _ => "" }
+        let url = url.trim()
+        if url.is_empty() { return }
+        let ka = p2p.testsupport.test_secret_key(81u8)
+        let kb = p2p.testsupport.test_secret_key(82u8)
+        let cfg_a = p2p.testsupport.base_config(ka)
+        cfg_a.live_relay = true
+        cfg_a.udp = false
+        cfg_a.stun_addr = ""
+        cfg_a.relay_urls = [url.clone()]
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.live_relay = true
+        cfg_b.udp = false
+        cfg_b.stun_addr = ""
+        cfg_b.relay_urls = [url.clone()]
+        let a = p2p.endpoint.ep_bind(move cfg_a) catch { _ => {
+            assert false
+            return
+        } }
+        let b = match p2p.endpoint.ep_bind(move cfg_b) {
+            .Ok(v) => v,
+            .Err(_) => {
+                p2p.endpoint.ep_close(move a, .None, 0u64)
+                assert false
+                return
+            },
+        }
+        let ok = lr_run(move a, move b, url)
+        assert ok
+    }
+    }
+}
+
+priv fn lws_read_text(mut conn: http.WsConn, timeout_ms: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let dl = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let res: Result<Option<http.WsEvent>, http.WsConnError> = try { .Ok(conn.next_event(dl)?) } catch { e => .Err(e) }
+        match res {
+            .Err(_) => return .None,
+            .Ok(.None) => return .None,
+            .Ok(.Some(ev)) => match move ev {
+                .Message(http.WsMessage.Text(text)) => return .Some(text),
+                .Closed(_) => return .None,
+                _ => (),
+            },
+        }
+    }
+}
+
+priv fn lws_auth(mut conn: http.WsConn, seed: [u8; 32], timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } {
+    let challenge = lws_read_text(mut conn, timeout_ms)
+    let .Some(ch_text) = challenge else { return false }
+    let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(ch_text) catch { _ => return false }
+    if msg.kind != "challenge" { return false }
+    let .Some(nonce_hex) = msg.nonce_hex else { return false }
+    let raw = p2p_core.mc_hex_decode(nonce_hex) catch { _ => return false }
+    if raw.len() != 32u64 { return false }
+    let nonce: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { nonce[i] = raw[i] }
+    let pub_key = p2p_core.mc_ed25519_public(seed)
+    let auth_json = p2p.relay.build_auth_json(seed, pub_key, nonce)
+    let dl = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let sent: Result<(), http.WsConnError> = try { .Ok(conn.send_text(auth_json, dl)?) } catch { e => .Err(e) }
+    if sent is .Err(_) { return false }
+    let authed = lws_read_text(mut conn, timeout_ms)
+    let .Some(a_text) = authed else { return false }
+    let amsg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(a_text) catch { _ => return false }
+    amsg.kind == "authed"
+}
+
+test "live raw ws clients authenticate and relay an offer frame" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let cfg_path = "/tmp/t3code-p2p-live-relay-url"
+        let has_cfg = std.sys.Fs.exists(cfg_path.clone()) catch { _ => false }
+        if !has_cfg { return }
+        let url = std.sys.Fs.read_text(cfg_path) catch { _ => "" }
+        let url = url.trim()
+        if url.is_empty() { return }
+        let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+        let ca: Result<http.WsConn, http.WsConnError> = try { .Ok(http.WsConn.connect(url, [], Option.None, cfg)?) } catch { e => .Err(e) }
+        let .Ok(conn_a) = ca else {
+            assert false
+            return
+        }
+        let cb: Result<http.WsConn, http.WsConnError> = try { .Ok(http.WsConn.connect(url, [], Option.None, cfg)?) } catch { e => .Err(e) }
+        let .Ok(conn_b) = cb else {
+            conn_a.abort()
+            assert false
+            return
+        }
+        let seed_a: [u8; 32] = [0x21u8; 32]
+        let seed_b: [u8; 32] = [0x22u8; 32]
+        let ok_a = lws_auth(mut conn_a, seed_a, 5_000u64)
+        let ok_b = lws_auth(mut conn_b, seed_b, 5_000u64)
+        let pub_a = p2p_core.mc_ed25519_public(seed_a)
+        let pub_b = p2p_core.mc_ed25519_public(seed_b)
+        let delivered = false
+        if ok_a && ok_b {
+            let sb = std.text.Builder.with_capacity(1600u64)
+            sb.push_str("v=0 test-offer ")
+            for i in 0u64..1500u64 { sb.push_byte(97u8) }
+            let offer = p2p.relay.build_offer_json(pub_a, sb.to_str(), p2p.streams.PROTOCOL_WS)
+            let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let sent: Result<(), http.WsConnError> = try { .Ok(conn_b.send_text(offer, dl)?) } catch { e => .Err(e) }
+            if sent is .Ok(_) {
+                let got = lws_read_text(mut conn_a, 3_000u64)
+                match got {
+                    .Some(text) => {
+                        let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(text) catch { _ => p2p_relay.mr_sig_msg("none") }
+                        if msg.kind == "offer" {
+                            let from_hex = p2p_core.mc_hex_encode(pub_b)
+                            if msg.from_peer is .Some(f) && f == from_hex { delivered = true }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        conn_a.abort()
+        conn_b.abort()
+        assert delivered
+    }
+    }
+}
+
+test "live endpoint dials raw ws client and raw client receives offer" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        std.sys.Dns.Live,
+        std.sys.SystemFs,
+        http.LiteralLookup,
+    } {
+        let cfg_path = "/tmp/t3code-p2p-live-relay-url"
+        let has_cfg = std.sys.Fs.exists(cfg_path.clone()) catch { _ => false }
+        if !has_cfg { return }
+        let url = std.sys.Fs.read_text(cfg_path) catch { _ => "" }
+        let url = url.trim()
+        if url.is_empty() { return }
+        let kb = p2p.testsupport.test_secret_key(93u8)
+        let cfg_b = p2p.testsupport.base_config(kb)
+        cfg_b.live_relay = true
+        cfg_b.udp = false
+        cfg_b.stun_addr = ""
+        cfg_b.relay_urls = [url.clone()]
+        let b = p2p.endpoint.ep_bind(move cfg_b) catch { _ => {
+            assert false
+            return
+        } }
+        let authed = lr_wait_authed(mut b, 10_000_000_000u64)
+        let ok = false
+        if authed {
+            let wcfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: 5_000u64 }
+            let ca: Result<http.WsConn, http.WsConnError> = try { .Ok(http.WsConn.connect(url, [], Option.None, wcfg)?) } catch { e => .Err(e) }
+            let .Ok(conn_a) = ca else {
+                p2p.endpoint.ep_close(move b, .None, std.sys.Clock.now())
+                assert false
+                return
+            }
+            let seed_a: [u8; 32] = [0x34u8; 32]
+            let a_authed = lws_auth(mut conn_a, seed_a, 5_000u64)
+            if a_authed {
+                let a_pub = p2p_core.mc_ed25519_public(seed_a)
+                let opts = p2p.endpoint.DialOptions { protocol: p2p.streams.PROTOCOL_WS.clone(), timeout_ms: 5_000u64, idle_timeout_ms: 60_000u64 }
+                let dialed = p2p.endpoint.ep_dial_start(mut b, a_pub, opts, std.sys.Clock.now())
+                let started = dialed is .Ok(_)
+                if started {
+                    let d2 = p2p_core.mc_sat_add(std.sys.Clock.now(), 3_000_000_000u64)
+                    while std.sys.Clock.now() < d2 {
+                        let _ = p2p.endpoint.ep_step(mut b, 5u64)
+                        let got = lws_read_text(mut conn_a, 50u64)
+                        match got {
+                            .Some(text) => {
+                                let msg: p2p_relay.SigMsg = std.json.decode<p2p_relay.SigMsg>(text) catch { _ => p2p_relay.mr_sig_msg("none") }
+                                if msg.kind == "offer" {
+                                    let want = p2p_core.mc_hex_encode(a_pub)
+                                    if msg.to is .Some(t) && t == want { ok = true; break }
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            }
+            conn_a.abort()
+        }
+        p2p.endpoint.ep_close(move b, .None, std.sys.Clock.now())
+        assert ok
+    }
+    }
+}

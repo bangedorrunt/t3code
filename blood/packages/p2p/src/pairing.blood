@@ -1,0 +1,276 @@
+/// Pair-token redemption for T3 Connect on top of `p2p_pair` (`opencode-pair-token/1`).
+/// Host side issues single-use tokens into a `TokenTable`, claims and verifies joiner request
+/// frames, and produces encrypted host-signed response frames; joiner side starts from the token
+/// string and verifies the host's response. Wire frames travel as logical frames over a
+/// `p2p_conn` stream on the `opencode-pair-token/1` protocol.
+namespace p2p.pairing
+
+pub const PAIR_TTL_DEFAULT_NS: u64 = p2p_pair.MP_DEFAULT_TTL_NS
+pub const PAIR_MAX_ACTIVE_DEFAULT: u64 = p2p_pair.MP_DEFAULT_MAX_ACTIVE
+pub const PAIR_TOKEN_LEN: u64 = p2p_pair.MP_TOKEN_LEN
+pub const PAIR_REQ_MAX_BYTES: u64 = p2p_pair.MP_TOKEN_REQ_MAX_LEN
+pub const PAIR_RESP_MAX_BYTES: u64 = p2p_pair.MP_TOKEN_RESP_MAX_LEN
+
+@derive(Copy, Eq, Show)
+pub enum PairingError {
+    Pair(p2p_pair.PairErr)
+    RandomUnavailable
+    FrameTooLarge
+}
+
+pub fn pairing_error_code(err: PairingError) -> str {
+    match err {
+        .RandomUnavailable => "random_unavailable",
+        .FrameTooLarge => "frame_too_large",
+        .Pair(pe) => match pe {
+            .NonAscii => "non_ascii",
+            .InvalidToken => "invalid_token",
+            .InvalidParams => "invalid_params",
+            .InvalidPoint => "invalid_point",
+            .UnknownLookup => "unknown_lookup",
+            .AlreadyClaimed => "already_claimed",
+            .Expired => "expired",
+            .BadState => "bad_state",
+            .BadMac => "bad_mac",
+            .BadSignature => "bad_signature",
+            .IdentityMismatch => "identity_mismatch",
+            .InvalidFrame => "invalid_frame",
+            .TooLarge => "too_large",
+            .Full => "full",
+        },
+    }
+}
+
+priv fn pair_rand_bytes(n: u64) -> Result<Vec<u8>, PairingError> needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(n) catch { std.os.Errno { .. } => return .Err(.RandomUnavailable) }
+    if raw.len() < n { return .Err(.RandomUnavailable) }
+    .Ok(raw)
+}
+
+/// Fills a 64-byte joiner/host nonce+ephemeral seed from the OS CSPRNG.
+pub fn pair_rand64() -> Result<[u8; 64], PairingError> needs { std.sys.Random } {
+    let raw = pair_rand_bytes(64u64)?
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = raw[i] }
+    .Ok(out)
+}
+
+/// Generates a fresh 16-byte token and encodes it as a canonical 22-char token string.
+pub fn pair_token_generate() -> Result<(str, [u8; 16]), PairingError> needs { std.sys.Random } {
+    let raw = pair_rand_bytes(16u64)?
+    let tok: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { tok[i] = raw[i] }
+    let encoded = p2p_pair.mp_encode_token(tok)
+    .Ok((encoded, tok))
+}
+
+/// Host-side pairing state: pending token table plus enrollment identity/config.
+pub struct PairHost {
+    table: p2p_pair.TokenTable
+    secret_key: [u8; 32]
+    pub server_pub: [u8; 32]
+    pub device_id: str
+    pub server_name: str
+    pub relay_urls: Vec<str>
+    pub ext: Vec<u8>
+}
+
+pub fn pair_host_new(
+    secret_key: [u8; 32],
+    device_id: str,
+    server_name: str,
+    relay_urls: Vec<str>,
+    max_active: u64,
+) -> PairHost needs { crypto.Crypto } {
+    let cap = if max_active == 0u64 { PAIR_MAX_ACTIVE_DEFAULT } else { max_active }
+    let pub_key = p2p_core.mc_ed25519_public(secret_key)
+    PairHost {
+        table: p2p_pair.mp_token_table_new(cap),
+        secret_key,
+        server_pub: pub_key,
+        device_id: device_id.clone(),
+        server_name: server_name.clone(),
+        relay_urls: relay_urls.clone(),
+        ext: [],
+    }
+}
+
+pub fn pair_host_active(host: PairHost) -> u64 {
+    p2p_pair.mp_token_table_active_count(host.table)
+}
+
+pub fn pair_host_prune(mut host: PairHost, now_ns: u64) -> u64 {
+    p2p_pair.mp_token_table_prune(mut host.table, now_ns)
+}
+
+/// Inserts an already-generated token string into the host table.
+pub fn pair_host_issue(
+    mut host: PairHost,
+    token: str,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> Result<(p2p_pair.TokenPairId, p2p_pair.TokenKeys), PairingError> needs { crypto.Crypto } {
+    let inserted = try { p2p_pair.mp_token_table_insert(mut host.table, token, ttl_ns, now_ns)? } catch {
+        pe => return .Err(.Pair(pe)),
+    }
+    .Ok(inserted)
+}
+
+/// Generates a fresh token string and inserts it into the host table.
+pub fn pair_host_issue_fresh(
+    mut host: PairHost,
+    ttl_ns: u64,
+    now_ns: u64,
+) -> Result<(str, p2p_pair.TokenPairId, p2p_pair.TokenKeys), PairingError> needs { std.sys.Random, crypto.Crypto } {
+    let gen = pair_token_generate()?
+    let (token, _raw) = gen
+    let issued = pair_host_issue(mut host, token.clone(), ttl_ns, now_ns)?
+    let (id, keys) = issued
+    .Ok((token, id, keys))
+}
+
+pub fn pair_host_state(host: PairHost, id: p2p_pair.TokenPairId) -> Option<p2p_pair.TokenHostState> {
+    p2p_pair.mp_token_table_state(host.table, id)
+}
+
+pub fn pair_host_cancel(mut host: PairHost, id: p2p_pair.TokenPairId) -> bool {
+    p2p_pair.mp_token_table_cancel(mut host.table, id)
+}
+
+pub fn pair_host_wipe(mut host: PairHost) {
+    host.table.wipe()
+    std.mem.volatile_zero(mut host.secret_key)
+}
+
+/// Verifies and claims a joiner `TokenReq` frame (single-use), returning its id and payload.
+pub fn pair_host_claim(
+    mut host: PairHost,
+    req_frame: [u8],
+    now_ns: u64,
+) -> Result<(p2p_pair.TokenPairId, p2p_pair.EnrollReq), PairingError> needs { crypto.Crypto } {
+    let claimed = try { p2p_pair.mp_token_table_claim_and_verify(mut host.table, req_frame, now_ns)? } catch {
+        pe => return .Err(.Pair(pe)),
+    }
+    .Ok(claimed)
+}
+
+/// Builds the host enrollment reply for a claimed token and returns the encrypted `TokenResp`.
+pub fn pair_host_respond(
+    mut host: PairHost,
+    id: p2p_pair.TokenPairId,
+    req: p2p_pair.EnrollReq,
+    rand64: [u8; 64],
+    now_ns: u64,
+) -> Result<Vec<u8>, PairingError> needs { crypto.Crypto } {
+    let resp = p2p_pair.EnrollResp {
+        server_pub: host.server_pub,
+        device_id: host.device_id.clone(),
+        assigned_name: req.name.clone(),
+        relay_urls: host.relay_urls.clone(),
+        server_name: host.server_name.clone(),
+        ext: host.ext.clone(),
+    }
+    let frame = try {
+        p2p_pair.mp_token_table_finish_resp(mut host.table, id, host.secret_key, resp, rand64, now_ns)?
+    } catch {
+        pe => return .Err(.Pair(pe)),
+    }
+    .Ok(frame)
+}
+
+/// Claims a request and immediately produces the response frame (the common host path).
+pub fn pair_host_accept(
+    mut host: PairHost,
+    req_frame: [u8],
+    rand64: [u8; 64],
+    now_ns: u64,
+) -> Result<(p2p_pair.EnrollReq, Vec<u8>), PairingError> needs { crypto.Crypto } {
+    let claimed = pair_host_claim(mut host, req_frame, now_ns)?
+    let (id, req) = claimed
+    let req_copy = p2p_pair.EnrollReq {
+        ed25519_pub: req.ed25519_pub,
+        role: req.role.clone(),
+        name: req.name.clone(),
+        platform: req.platform.clone(),
+    }
+    let frame = pair_host_respond(mut host, id, req, rand64, now_ns)?
+    .Ok((req_copy, frame))
+}
+
+/// Starts a joiner session from a pairing token string, returning `(joiner, req_frame)`.
+pub fn pair_joiner_start(
+    token: str,
+    joiner_sk: [u8; 32],
+    role: str,
+    name: str,
+    platform: str,
+    rand64: [u8; 64],
+) -> Result<(p2p_pair.TokenJoiner, Vec<u8>), PairingError> needs { crypto.Crypto } {
+    let joiner_pub = p2p_core.mc_ed25519_public(joiner_sk)
+    let req = p2p_pair.EnrollReq {
+        ed25519_pub: joiner_pub,
+        role: role.clone(),
+        name: name.clone(),
+        platform: platform.clone(),
+    }
+    let started = try { p2p_pair.mp_token_joiner_start(token, joiner_sk, req, rand64)? } catch {
+        pe => return .Err(.Pair(pe)),
+    }
+    .Ok(started)
+}
+
+/// Verifies and decrypts the host response frame, completing the joiner session.
+pub fn pair_joiner_finish(
+    mut joiner: p2p_pair.TokenJoiner,
+    resp_frame: [u8],
+) -> Result<p2p_pair.EnrollResp, PairingError> needs { crypto.Crypto } {
+    let resp = try { p2p_pair.mp_token_joiner_finish(mut joiner, resp_frame)? } catch {
+        pe => return .Err(.Pair(pe)),
+    }
+    .Ok(resp)
+}
+
+pub fn pair_joiner_state(joiner: p2p_pair.TokenJoiner) -> p2p_pair.TokenJoinerState {
+    joiner.state()
+}
+
+/// Reassembles token frames from stream messages and queues response frames.
+pub struct PairStream {
+    reassembler: p2p.streams.FrameReassembler
+    out: p2p.streams.OutboundQueue
+    pub finished: bool
+}
+
+pub fn PairStream.new() -> PairStream {
+    PairStream {
+        reassembler: p2p.streams.FrameReassembler.new(),
+        out: p2p.streams.OutboundQueue.new(PAIR_REQ_MAX_BYTES + 4096u64),
+        finished: false,
+    }
+}
+
+/// Feeds one stream message; returns any completed pairing wire frames (raw bytes).
+pub fn PairStream.feed(mut s: PairStream, msg: [u8]) -> Result<Vec<Vec<u8>>, PairingError> {
+    let frames = try { s.reassembler.feed(msg)? } catch {
+        _ => return .Err(.Pair(.InvalidFrame)),
+    }
+    .Ok(frames)
+}
+
+/// Queues one pairing wire frame for sending over the stream.
+pub fn PairStream.send_frame(mut s: PairStream, frame: [u8]) -> Result<(), PairingError> {
+    let queued = try { s.out.push_frame(frame)? } catch {
+        _ => return .Err(.FrameTooLarge),
+    }
+    let _ = queued
+    .Ok(())
+}
+
+/// Pops the next chunked stream message to hand to `ep_stream_send`.
+pub fn PairStream.pop_message(mut s: PairStream) -> Option<Vec<u8>> {
+    s.out.pop_front()
+}
+
+pub fn PairStream.pending(s: PairStream) -> u64 {
+    s.out.pending_bytes()
+}

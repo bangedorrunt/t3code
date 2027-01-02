@@ -25,6 +25,10 @@ blood/
     client-runtime/            Client runtime core (C0 slice 3): state, query cache, selectors, subscription multiplexer, outbox/command queue, RPC client bridge, connection supervisor
       package.blood            Package { name: "client_runtime", deps: contracts, http, tls; test_deps: ws }
       src/                     state, query_cache, selectors, subscriptions, errors, outbox, command_queue, rpc_codec, rpc_client, connection, live_connection, demo_client + tests
+    p2p/                       Remote R1 transport adapter: T3 Connect identity, relay signaling, p2p_conn endpoint runtime, stream bridge, pairing, client supervisor
+      package.blood            Package { name: "p2p", deps: crypto, http, tls + pinned blood-p2p @86eaf735 pure packages }
+      src/                     identity, close, session, streams, relay, endpoint, pairing, bridge, supervisor, interop_peer + *_tests.blood
+      interop/                 ts_sdk_peer.ts + README (Bun FFI SDK <-> Blood endpoint live relay ping/pong)
     provider-core/             @t3tools/provider-core (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_core", caps: [], test_caps: [.Fs], deps: contracts, shared, regex }
       src/                     slice 1 provider framework/pure surface + slice 2 Effect-service state machines, handoff/subagent/text-generation/usage logic, MCP sessions, snapshot/auth/maintenance + *_tests.blood
@@ -585,6 +589,59 @@ SQLite persistence stay deferred. Telemetry is stripped. **37 new tests** (7 new
 - Effect/provider orchestration: `SubagentProjection.endOrphanedNativeSubagent`/`endRunlessRootTurns`, `RuntimePolicy` layers/settings decoding, full Effect `Schema` compilation in `runOutput.checkOutput`, `ThreadImportService` write service, remaining Orchestrator/provider-session suites.
 - Telemetry/analytics export paths are stripped per crew policy.
 
+## P2P transport adapter (`packages/p2p`, Remote R1)
+
+Additive adapter for t3code's remote/network layer on the pure pinned `anomalyco/blood-p2p`
+packages (`p2p_core`, `p2p_stun`, `p2p_ice`, `p2p_relay`, `p2p_conn`, `p2p_pair` at
+`86eaf73502f3d351ded9b5ffea060f25c247b1b5`). `p2p_endpoint` is intentionally not used (it does
+not compile on the pinned toolchain). Telemetry/analytics is not ported: no event projection,
+fleet sync, OTLP export, relay tracing, crash reporting, install-identity hashing, or
+agent-feedback telemetry.
+
+| Source | Symbols / behavior |
+| --- | --- |
+| `src/identity.blood` | 32-byte Ed25519 seed identity behind an `IdentitySecretStore` seam (`MemoryIdentityStore`, `FileIdentityStore`), `load_or_create`, peer hex parse/encode, random seed |
+| `src/close.blood` | `p2p_conn.CloseReason` → `CloseInfo` mapping (repair class, retryable, identity-untrusted, label) |
+| `src/session.blood` | Scoped session registry (`orchestration:read`, `orchestration:operate`, `access:write`), pairing scopes, stream auth envelope `T3StreamAuth` v1, per-peer revocation |
+| `src/streams.blood` | Stream protocols `t3code/ws/1`, `t3code/http/1`, reserved `t3code/peer/1`, `t3code/guest/1`, `opencode-pair-token/1`; 60 KB chunk framing/reassembly, bounded outbound queue, accept config |
+| `src/relay.blood` | Sans-I/O relay signaling core (challenge/auth, authed limits, offer/answer/ice_restart/candidate/reject, relay_data, relay_bp, pair_publish/lookup/found, keepalive ping, jittered backoff, relay failover/update) |
+| `src/endpoint.blood` | Host endpoint runtime: UDP socket + STUN srflx, live `http.WsConn` relay transport, `P2pConn` table, `AcceptPool`/authorize admission, dial/accept, streams, pairing rendezvous, event queue |
+| `src/pairing.blood` | `p2p_pair` 128-bit token pairing host/joiner state machines, token issue/claim/respond/accept, `PairStream` message framing |
+| `src/bridge.blood` | Authenticated stream codec (auth as first stream message), typed text/binary/close frames, HTTP/1.1 over stream (`HttpStream`, request/response builders, frame splitter) |
+| `src/supervisor.blood` | Client peer supervisor: connect/connected/path change/close/dial-failure transitions, backoff ladder, direct-upgrade state, relay failover, retry/stop |
+| `src/interop_peer.blood` | Runnable live-relay peer (`blood run p2p.interop_peer.main`) used by the TS SDK interop script |
+
+### Tests and live relay
+
+`blood test packages/p2p` runs 23 tests: 20 pure/in-memory tests (identity, close mapping,
+session registry, stream auth, framing/reassembly, relay core against the in-memory `SigServer`,
+pairing, bridge codec/HTTP, supervisor, relay-core pair rendezvous, in-memory relay-only and
+direct-upgrade loopback paths, WS and HTTP stream bridges over a real p2p stream, pair-token
+redemption over a p2p stream) and 3 live WebSocket relay tests. Live tests run only when
+`/tmp/t3code-p2p-live-relay-url` contains a reachable relay URL (for example
+`ws://127.0.0.1:28080/ws`); otherwise they return early. They exercise the real `p2p-relay`
+binary: endpoint-to-endpoint stream transfer, raw WS client signaling relay, and endpoint dial
+to a raw WS client.
+
+Loopback throughput recorded on 0.0.30 (Mikasa, loopback, DTLS/SCTP inside):
+
+| Path | Bytes | Time | Throughput |
+| --- | --- | --- | --- |
+| direct UDP upgrade | 262,144 | 12.2 ms | ~21.5 MB/s |
+| in-memory relay-only | 64,000 | 7.7 ms | ~8.3 MB/s |
+| live WS relay (`p2p-relay`) | 64,000 | 13.0 ms | ~4.9 MB/s |
+
+### Interop and R1 scope
+
+- `interop/ts_sdk_peer.ts` spawns the Blood endpoint peer and dials it with the pinned
+  `@anomaly/p2p` Bun FFI SDK over the live relay (`t3code/ws/1`, stream `ping` → `pong`).
+  Verified on 0.0.30 (`mode=relay reply=pong`). Upstream SDK suite: 42 pass / 4 skip / 1 fail
+  (`test/sdk.test.ts:554`, a TS SDK close-reason reporting mismatch for malformed `authed`);
+  see `interop/README.md`.
+- R1 ships identity, relay signaling, `p2p_conn` transport, stream bridge, pairing to scoped
+  sessions, and the client supervisor. Deferred to R2+: self-hosted relay deployment, cloud/tunnel
+  replacement, peer/guest services, routes/identity UI integration, and TS server wiring.
+
 
 ## Orchestration-v2 persistence integration slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
 
@@ -655,8 +712,8 @@ blood check
 blood test
 ```
 
-`blood test` runs **684** tests across the workspace (35 in `packages/contracts`, 19 in
-`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
+`blood test` runs **707** tests across the workspace (35 in `packages/contracts`, 19 in
+`packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 21 in `apps/web/ui`, 6 in `apps/web/server`
 (mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 185 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, and 26 in
