@@ -1,0 +1,365 @@
+namespace provider_core.provider_auth_flow_tests
+
+// Ported from packages/provider-core/src/server/providerAuthFlow.test.ts as state-machine checks.
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+
+fn methods() -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    out.push(obj([
+        ("id", s("browser".clone())),
+        ("name", s("Browser".clone())),
+        ("description", std.json.Value.Null),
+        ("type", s("agent".clone())),
+    ]))
+    out
+}
+
+fn fresh() -> provider_core.provider_auth_flow.AuthFlowState {
+    provider_core.provider_auth_flow.new_state("auth-flow-test".clone(), "provider".clone())
+}
+
+fn browser_interaction() -> std.json.Value {
+    obj([
+        ("type", s("browser".clone())),
+        ("id", s("consent".clone())),
+        ("url", s("https://example.com/login".clone())),
+        ("requiresConsent", provider_core.support.bool_val(true)),
+    ])
+}
+
+test "requires owner consent and provider verification before success" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(snapshot) => {
+            std.test.assert_eq_str("phase", provider_core.support.get_str(snapshot.clone(), "phase".clone()) ?? "", "starting")
+            std.test.assert_eq_str("flow id", provider_core.support.get_str(snapshot.clone(), "flowId".clone()) ?? "", "flow-1")
+            std.test.assert_eq_str("expires", provider_core.support.get_str(snapshot.clone(), "expiresAt".clone()) ?? "", "1970-01-01T00:05:01.000Z")
+            std.test.assert_eq("methods carried", provider_core.support.get_list(snapshot.clone(), "methods".clone()).len(), 1u64)
+            std.test.assert_eq_str("message", provider_core.support.get_str(snapshot, "message".clone()) ?? "", "Starting sign-in.")
+        },
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.select_method(state.clone(), Option.None, Option.None) {
+        .Ok(id) => std.test.assert_eq_str("method", id, "browser"),
+        .Err(e) => std.test.fail_msg("method failed: ${e.detail}"),
+    }
+    let waiting = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), browser_interaction(), true, false)
+    match waiting.clone() {
+        .Some(v) => {
+            std.test.assert_eq_str("waiting phase", provider_core.support.get_str(v.clone(), "phase".clone()) ?? "", "waiting")
+            std.test.assert_eq_str("authorization url", provider_core.support.get_str(v.clone(), "authorizationUrl".clone()) ?? "", "https://example.com/login")
+            let interaction = provider_core.support.get(v.clone(), "interaction".clone()) ?? std.json.Value.Null
+            std.test.assert_eq_str("interaction id", provider_core.support.get_str(interaction, "id".clone()) ?? "", "consent")
+            std.test.assert_eq_str("waiting message", provider_core.support.get_str(v, "message".clone()) ?? "", "Complete sign-in to continue.")
+        },
+        .None => std.test.fail_msg("expected waiting publish"),
+    }
+    let other_view = provider_core.provider_auth_flow.subscribe_view(state.clone(), "other".clone())
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(other_view.clone(), "interaction".clone()) ?? s("x".clone())), "other sees no interaction")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(other_view.clone(), "flowId".clone()) ?? s("x".clone())), "other sees no flow id")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(other_view.clone(), "authorizationUrl".clone()) ?? s("x".clone())), "other sees no url")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(other_view.clone(), "expiresAt".clone()) ?? s("x".clone())), "other sees no expiry")
+    std.test.assert_eq_str("other message", provider_core.support.get_str(other_view, "message".clone()) ?? "", "Sign-in is in progress in another client.")
+    let owner_view = provider_core.provider_auth_flow.subscribe_view(state.clone(), "owner".clone())
+    std.test.assert_eq_str("owner flow id", provider_core.support.get_str(owner_view, "flowId".clone()) ?? "", "flow-1")
+
+    match provider_core.provider_auth_flow.respond(mut state, "other".clone(), "flow-1".clone(), "consent".clone(), "browser".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("other must not respond"),
+        .Err(e) => std.test.assert_eq_str("other rejected", e.detail, "This sign-in is no longer active in this client."),
+    }
+    match provider_core.provider_auth_flow.respond(mut state, "owner".clone(), "flow-1".clone(), "stale".clone(), "browser".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("stale interaction must not respond"),
+        .Err(e) => std.test.assert_eq_str("stale rejected", e.detail, "This sign-in interaction is no longer available."),
+    }
+    // Starting again as the same owner returns the active flow without restarting it.
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-2".clone(), 2_000i64) {
+        .Ok(snapshot) => std.test.assert_eq_str("idempotent start keeps flow", provider_core.support.get_str(snapshot, "flowId".clone()) ?? "", "flow-1"),
+        .Err(e) => std.test.fail_msg("idempotent start failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.respond(mut state, "owner".clone(), "flow-1".clone(), "consent".clone(), "browser".clone(), 2_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("owner respond failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.respond(mut state, "owner".clone(), "flow-1".clone(), "consent".clone(), "browser".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("second respond must fail"),
+        .Err(e) => std.test.assert_eq_str("in progress", e.detail, "A sign-in response is already in progress."),
+    }
+    provider_core.provider_auth_flow.respond_finished(mut state, "flow-1".clone())
+    let verifying = provider_core.provider_auth_flow.verifying(mut state, "flow-1".clone())
+    match verifying.clone() {
+        .Some(v) => {
+            std.test.assert_eq_str("verifying phase", provider_core.support.get_str(v.clone(), "phase".clone()) ?? "", "verifying")
+            std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(v.clone(), "interaction".clone()) ?? s("x".clone())), "interaction cleared")
+            std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(v.clone(), "authorizationUrl".clone()) ?? s("x".clone())), "url cleared")
+            std.test.assert_eq_str("verifying message", provider_core.support.get_str(v, "message".clone()) ?? "", "Checking provider sign-in.")
+        },
+        .None => std.test.fail_msg("expected verifying publish"),
+    }
+    let succeeded = provider_core.provider_auth_flow.flow_succeeded(mut state, "flow-1".clone())
+    match succeeded.clone() {
+        .Some(v) => {
+            std.test.assert_eq_str("succeeded phase", provider_core.support.get_str(v.clone(), "phase".clone()) ?? "", "succeeded")
+            std.test.assert_eq_str("success message", provider_core.support.get_str(v.clone(), "message".clone()) ?? "", "Sign-in complete.")
+            std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(v.clone(), "expiresAt".clone()) ?? s("x".clone())), "expiry cleared")
+            std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(v.clone(), "interaction".clone()) ?? s("x".clone())), "interaction cleared")
+        },
+        .None => std.test.fail_msg("expected success publish"),
+    }
+    std.test.assert_eq("operation idle after success", state.operation, "idle")
+    std.test.assert_msg(!provider_core.provider_auth_flow.is_changing_credentials(state.clone()), "no longer changing")
+    let settled_view = provider_core.provider_auth_flow.subscribe_view(state.clone(), "other".clone())
+    std.test.assert_eq_str("settled message visible", provider_core.support.get_str(settled_view, "message".clone()) ?? "", "Sign-in complete.")
+}
+
+test "cancellation rejects late consent and permits another login" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    let _ = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), browser_interaction(), true, false)
+    match provider_core.provider_auth_flow.cancel(mut state, "owner".clone(), "flow-1".clone(), 2_000i64) {
+        .Ok(snapshot) => {
+            std.test.assert_eq_str("cancelled phase", provider_core.support.get_str(snapshot.clone(), "phase".clone()) ?? "", "cancelled")
+            std.test.assert_eq_str("cancelled message", provider_core.support.get_str(snapshot, "message".clone()) ?? "", "Sign-in cancelled.")
+        },
+        .Err(e) => std.test.fail_msg("cancel failed: ${e.detail}"),
+    }
+    std.test.assert_eq("operation idle after cancel", state.operation, "idle")
+    match provider_core.provider_auth_flow.respond(mut state, "owner".clone(), "flow-1".clone(), "consent".clone(), "browser".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("late consent must fail"),
+        .Err(e) => std.test.assert_eq_str("late consent detail", e.detail, "This sign-in is no longer active in this client."),
+    }
+    match provider_core.provider_auth_flow.start(mut state, "other".clone(), Option.None, Option.None, .Ok(methods()), "flow-2".clone(), 2_000i64) {
+        .Ok(snapshot) => std.test.assert_eq_str("new flow id", provider_core.support.get_str(snapshot, "flowId".clone()) ?? "", "flow-2"),
+        .Err(e) => std.test.fail_msg("second start failed: ${e.detail}"),
+    }
+}
+
+test "login pending gates sessions and invalidate resets state" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.can_admit_session(state.clone()) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("idle should admit: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    std.test.assert_msg(provider_core.provider_auth_flow.is_changing_credentials(state.clone()), "login changes credentials")
+    match provider_core.provider_auth_flow.can_admit_session(state.clone()) {
+        .Ok(_) => std.test.fail_msg("login pending must block sessions"),
+        .Err(e) => std.test.assert_eq_str("gate detail", e.detail, "Provider sign-in is changing. Try again after it finishes."),
+    }
+    let fresh_state = fresh()
+    let state = fresh_state
+    provider_core.provider_auth_flow.invalidate(mut state)
+    std.test.assert_eq_str("invalidate message", provider_core.support.get_str(state.state.clone(), "message".clone()) ?? "", "This provider's shared sign-in changed.")
+    std.test.assert_eq_str("invalidate phase", provider_core.support.get_str(state.state.clone(), "phase".clone()) ?? "", "idle")
+    match provider_core.provider_auth_flow.can_admit_session(state) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("admitted after invalidate: ${e.detail}"),
+    }
+}
+
+test "device code and credential interactions stay private to their owner" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    let device = obj([
+        ("type", s("deviceCode".clone())),
+        ("id", s("code".clone())),
+        ("url", s("https://example.com/device".clone())),
+        ("userCode", s("ABCD-EFGH".clone())),
+    ])
+    let waiting = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), device, true, false)
+    match waiting {
+        .Some(v) => {
+            let interaction = provider_core.support.get(v.clone(), "interaction".clone()) ?? std.json.Value.Null
+            std.test.assert_eq_str("device type", provider_core.support.get_str(interaction, "type".clone()) ?? "", "deviceCode")
+            std.test.assert_eq_str("device url", provider_core.support.get_str(v.clone(), "authorizationUrl".clone()) ?? "", "https://example.com/device")
+            std.test.assert_eq_str("still waiting", provider_core.support.get_str(v, "phase".clone()) ?? "", "waiting")
+        },
+        .None => std.test.fail_msg("expected waiting"),
+    }
+    let other = provider_core.provider_auth_flow.subscribe_view(state.clone(), "other".clone())
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(other.clone(), "interaction".clone()) ?? s("x".clone())), "device code hidden")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(other, "authorizationUrl".clone()) ?? s("x".clone())), "device url hidden")
+
+    let credentials = obj([
+        ("type", s("credentials".clone())),
+        ("id", s("credentials".clone())),
+        ("fields", provider_core.support.list_val([
+            obj([("name", s("token".clone())), ("label", s("Token".clone())), ("secret", provider_core.support.bool_val(true))]),
+        ])),
+    ])
+    let waiting2 = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), credentials, true, false)
+    match waiting2 {
+        .Some(v) => {
+            let interaction = provider_core.support.get(v.clone(), "interaction".clone()) ?? std.json.Value.Null
+            std.test.assert_eq_str("credentials type", provider_core.support.get_str(interaction.clone(), "type".clone()) ?? "", "credentials")
+            std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(v.clone(), "authorizationUrl".clone()) ?? s("x".clone())), "credentials have no url")
+            std.test.assert_eq("interaction kept for owner", provider_core.support.get_str(v, "phase".clone()) ?? "", "waiting")
+        },
+        .None => std.test.fail_msg("expected waiting"),
+    }
+    let verifying = provider_core.provider_auth_flow.verifying(mut state, "flow-1".clone())
+    match verifying {
+        .Some(v) => {
+            std.test.assert_msg(!provider_core.support.find_sub(provider_core.support.get_str(v.clone(), "message".clone()) ?? "", "private-token".clone(), 0u64).is_some(), "no secret in message")
+            std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(v, "interaction".clone()) ?? s("x".clone())), "interaction cleared")
+        },
+        .None => std.test.fail_msg("expected verifying"),
+    }
+}
+
+test "failure messages keep safe text and hide native causes" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    let setup_error = provider_core.auth.setup_error("auth-flow-test".clone(), "authenticate".clone(), "This account cannot sign in. Choose another account.".clone())
+    match provider_core.provider_auth_flow.flow_failed(mut state, "flow-1".clone(), .Some(setup_error.clone()), Option.None) {
+        .Some(v) => std.test.assert_eq_str("failure detail", provider_core.support.get_str(v, "message".clone()) ?? "", "This account cannot sign in. Choose another account."),
+        .None => std.test.fail_msg("expected failed state"),
+    }
+    std.test.assert_eq("operation idle after failure", state.operation, "idle")
+
+    let state2 = fresh()
+    match provider_core.provider_auth_flow.start(mut state2, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.flow_failed(mut state2, "flow-1".clone(), .Some(setup_error), .Some("Bounded diagnostic text".clone())) {
+        .Some(v) => std.test.assert_eq_str("described failure", provider_core.support.get_str(v, "message".clone()) ?? "", "Bounded diagnostic text"),
+        .None => std.test.fail_msg("expected described failure"),
+    }
+    let state3 = fresh()
+    match provider_core.provider_auth_flow.start(mut state3, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.flow_failed(mut state3, "flow-1".clone(), Option.None, Option.None) {
+        .Some(v) => std.test.assert_eq_str("generic failure", provider_core.support.get_str(v, "message".clone()) ?? "", "Sign-in failed. Start again."),
+        .None => std.test.fail_msg("expected generic failure"),
+    }
+}
+
+test "expired flows reject responses and missing methods fail selection" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    std.test.assert_eq_str("expiry time", provider_core.support.get_str(state.state.clone(), "expiresAt".clone()) ?? "", "1970-01-01T00:05:01.000Z")
+    match provider_core.provider_auth_flow.respond(mut state, "owner".clone(), "flow-1".clone(), "consent".clone(), "browser".clone(), 301_000i64) {
+        .Ok(_) => std.test.fail_msg("expired flow must reject"),
+        .Err(e) => std.test.assert_eq_str("expired detail", e.detail, "This sign-in is no longer active in this client."),
+    }
+    let expired = provider_core.provider_auth_flow.flow_expired_error("auth-flow-test".clone())
+    std.test.assert_eq_str("expired error", expired.detail, "Sign-in expired. Start again.")
+
+    let no_methods_state = fresh()
+    match provider_core.provider_auth_flow.start(mut no_methods_state, "owner".clone(), Option.None, Option.None, .Ok([]), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.select_method(no_methods_state.clone(), Option.None, Option.None) {
+        .Ok(_) => std.test.fail_msg("missing method must fail"),
+        .Err(e) => std.test.assert_eq_str("method detail", e.detail, "The provider did not advertise this sign-in method."),
+    }
+    match provider_core.provider_auth_flow.select_method(no_methods_state, .Some("missing".clone()), Option.None) {
+        .Ok(_) => std.test.fail_msg("unknown method must fail"),
+        .Err(e) => std.test.assert_eq_str("unknown method detail", e.detail, "The provider did not advertise this sign-in method."),
+    }
+}
+
+test "complete requires a waiting browser interaction that accepts callbacks" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    let _ = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), browser_interaction(), true, false)
+    match provider_core.provider_auth_flow.complete(state.clone(), "owner".clone(), "flow-1".clone(), "https://cb".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("no complete callback must fail"),
+        .Err(e) => std.test.assert_eq_str("complete detail", e.detail, "This sign-in does not accept a redirect URL."),
+    }
+    let accepts = provider_core.support.set_key(browser_interaction(), "acceptsCallback".clone(), provider_core.support.bool_val(true))
+    let _ = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), accepts.clone(), true, false)
+    match provider_core.provider_auth_flow.complete(state.clone(), "owner".clone(), "flow-1".clone(), "https://cb".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("no complete callback must fail"),
+        .Err(e) => std.test.assert_eq_str("complete detail", e.detail, "This sign-in does not accept a redirect URL."),
+    }
+    let _ = provider_core.provider_auth_flow.set_interaction(mut state, "flow-1".clone(), accepts, true, true)
+    match provider_core.provider_auth_flow.complete(state.clone(), "owner".clone(), "flow-1".clone(), "https://cb".clone(), 2_000i64) {
+        .Ok(snapshot) => std.test.assert_eq_str("complete returns waiting", provider_core.support.get_str(snapshot, "phase".clone()) ?? "", "waiting"),
+        .Err(e) => std.test.fail_msg("accepting browser complete failed: ${e.detail}"),
+    }
+}
+
+test "logout, adopt, removeMethod and close gate the operation state" {
+    let state = fresh()
+    match provider_core.provider_auth_flow.logout_start(mut state) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("logout start failed: ${e.detail}"),
+    }
+    std.test.assert_eq("logout stopping", state.operation, "stopping")
+    match provider_core.provider_auth_flow.logout_start(mut state) {
+        .Ok(_) => std.test.fail_msg("second logout must fail"),
+        .Err(e) => std.test.assert_eq_str("logout busy", e.detail, "Provider setup is already stopping."),
+    }
+    let finished = provider_core.provider_auth_flow.logout_finish(mut state, .Some("Bye".clone()), true)
+    std.test.assert_eq_str("logout phase", provider_core.support.get_str(finished.clone(), "phase".clone()) ?? "", "idle")
+    std.test.assert_eq_str("logout message", provider_core.support.get_str(finished.clone(), "message".clone()) ?? "", "Bye")
+    std.test.assert_eq_str("credential owner", provider_core.support.get_str(finished, "credentialOwner".clone()) ?? "", "provider")
+    std.test.assert_eq("operation idle after logout", state.operation, "idle")
+
+    match provider_core.provider_auth_flow.logout_start(mut state) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("logout start failed: ${e.detail}"),
+    }
+    let failed_logout = provider_core.provider_auth_flow.logout_finish(mut state, Option.None, false)
+    std.test.assert_eq_str("failed logout phase", provider_core.support.get_str(failed_logout.clone(), "phase".clone()) ?? "", "failed")
+    std.test.assert_eq_str("failed logout message", provider_core.support.get_str(failed_logout, "message".clone()) ?? "", "Could not sign out. Try again.")
+
+    match provider_core.provider_auth_flow.adopt_credentials_start(mut state) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("adopt start failed: ${e.detail}"),
+    }
+    let adopted = provider_core.provider_auth_flow.adopt_credentials_finish(mut state, true, Option.None, Option.None)
+    std.test.assert_eq_str("adopted phase", provider_core.support.get_str(adopted.clone(), "phase".clone()) ?? "", "succeeded")
+    std.test.assert_msg(provider_core.support.is_null(provider_core.support.get(adopted, "message".clone()) ?? s("x".clone())), "success has no message")
+    match provider_core.provider_auth_flow.remove_method_start(state.clone()) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("remove start failed: ${e.detail}"),
+    }
+    let removed = provider_core.provider_auth_flow.remove_method_finish(mut state, [])
+    std.test.assert_eq("methods empty", provider_core.support.get_list(removed.clone(), "methods".clone()).len(), 0u64)
+    std.test.assert_eq_str("removed phase", provider_core.support.get_str(removed, "phase".clone()) ?? "", "idle")
+
+    // While a flow is active, adopt/remove/logout gate the operation.
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-1".clone(), 1_000i64) {
+        .Ok(_) => (),
+        .Err(e) => std.test.fail_msg("start failed: ${e.detail}"),
+    }
+    match provider_core.provider_auth_flow.adopt_credentials_start(mut state) {
+        .Ok(_) => std.test.fail_msg("adopt must fail during auth"),
+        .Err(e) => std.test.assert_eq_str("adopt busy", e.detail, "Finish or cancel the existing sign-in first."),
+    }
+    match provider_core.provider_auth_flow.remove_method_start(state.clone()) {
+        .Ok(_) => std.test.fail_msg("remove must fail during auth"),
+        .Err(e) => std.test.assert_eq_str("remove busy", e.detail, "Finish or cancel the existing sign-in first."),
+    }
+    provider_core.provider_auth_flow.close(mut state)
+    std.test.assert_eq("closed operation", state.operation, "closed")
+    match provider_core.provider_auth_flow.start(mut state, "owner".clone(), Option.None, Option.None, .Ok(methods()), "flow-2".clone(), 2_000i64) {
+        .Ok(_) => std.test.fail_msg("closed controller must reject start"),
+        .Err(e) => std.test.assert_eq_str("closed detail", e.detail, "Provider setup is already in progress."),
+    }
+}

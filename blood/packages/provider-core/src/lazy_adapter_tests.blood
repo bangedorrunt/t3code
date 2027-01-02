@@ -1,0 +1,250 @@
+namespace provider_core.lazy_adapter_tests
+
+// Ported from packages/provider-core/src/server/lazyAdapter.test.ts as synchronous state transitions.
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+
+fn capabilities(marker: str) -> std.json.Value {
+    obj([("marker", s(marker.clone()))])
+}
+
+test "preload shares the import, retries failed loads and never constructs the adapter" {
+    let state = provider_core.lazy_adapter.new_state()
+    let static_caps = capabilities("static".clone())
+    let loaded_caps = capabilities("loaded".clone())
+    let (after_static, resolved, error) = provider_core.lazy_adapter.resolve_capabilities(
+        state,
+        "codex".clone(),
+        .Some(static_caps.clone()),
+        .Err("module should not load".clone()),
+        .Err("adapter should not load".clone()),
+        loaded_caps.clone(),
+    )
+    std.test.assert_msg(error.is_none(), "static capabilities resolve without error")
+    match resolved {
+        .Some(caps) => std.test.assert_eq_str("static capabilities", provider_core.support.get_str(caps, "marker".clone()) ?? "", "static"),
+        .None => std.test.fail_msg("expected static capabilities"),
+    }
+    std.test.assert_eq("no module load", after_static.module_loads, 0u64)
+    std.test.assert_eq("no adapter load", after_static.adapter_loads, 0u64)
+    std.test.assert_msg(!provider_core.lazy_adapter.needs_own_turn(after_static.clone(), true), "not loaded yet")
+
+    // A preload imports the module once; a second preload shares the finished import.
+    let state = provider_core.lazy_adapter.preload(after_static.clone(), .Ok(()))
+    std.test.assert_eq("one import", state.module_loads, 1u64)
+    std.test.assert_eq("no failures", state.module_failures, 0u64)
+    std.test.assert_eq("module loaded", state.module_loaded, true)
+    std.test.assert_eq("preload does not construct", state.adapter_loads, 0u64)
+    let state = provider_core.lazy_adapter.preload(state, .Err("ignored".clone()))
+    std.test.assert_eq("second preload shared", state.module_loads, 1u64)
+    std.test.assert_eq("second preload ignored", state.module_failures, 0u64)
+
+    // A failed construction is retried on the next open and leaves the adapter unloaded.
+    let failed = provider_core.lazy_adapter.open_session(
+        state,
+        "codex".clone(),
+        "session-1".clone(),
+        .Err("module already loaded, ignored".clone()),
+        .Err("construction failed".clone()),
+    )
+    match failed.error.clone() {
+        .Some(err) => std.test.assert_eq_str("open session error tag", err.tag, "ProviderAdapterOpenSessionError"),
+        .None => std.test.fail_msg("expected open session error"),
+    }
+    std.test.assert_eq("module not reloaded", failed.state.module_loads, 1u64)
+    std.test.assert_eq("construction attempted", failed.state.adapter_loads, 1u64)
+    std.test.assert_eq("construction failed", failed.state.adapter_failures, 1u64)
+    std.test.assert_msg(!failed.state.adapter_loaded, "adapter still unloaded")
+
+    let opened = provider_core.lazy_adapter.open_session(
+        failed.state,
+        "codex".clone(),
+        "session-1".clone(),
+        .Err("module already loaded, ignored".clone()),
+        .Ok(()),
+    )
+    std.test.assert_msg(opened.error.is_none(), "second construction succeeds")
+    std.test.assert_eq("module loaded once", opened.state.module_loads, 1u64)
+    std.test.assert_eq("two constructions", opened.state.adapter_loads, 2u64)
+    std.test.assert_eq("one failure", opened.state.adapter_failures, 1u64)
+    std.test.assert_eq("adapter loaded", opened.state.adapter_loaded, true)
+    std.test.assert_eq("loaded adapter reported", opened.loaded_adapter, true)
+    std.test.assert_msg(provider_core.lazy_adapter.needs_own_turn(opened.state.clone(), true), "loaded adapter answers")
+
+    // Once loaded, the cached adapter is reused and never reconstructed.
+    let cached = provider_core.lazy_adapter.open_session(
+        opened.state.clone(),
+        "codex".clone(),
+        "session-1".clone(),
+        .Err("ignored".clone()),
+        .Err("ignored".clone()),
+    )
+    std.test.assert_msg(cached.error.is_none(), "cached adapter reused")
+    std.test.assert_eq("no extra construction", cached.state.adapter_loads, 2u64)
+    std.test.assert_eq("no extra failure", cached.state.adapter_failures, 1u64)
+
+    // The loaded adapter is authoritative over static capabilities.
+    let (_, loaded_resolved, _) = provider_core.lazy_adapter.resolve_capabilities(
+        opened.state,
+        "codex".clone(),
+        .Some(static_caps),
+        .Err("ignored".clone()),
+        .Err("ignored".clone()),
+        loaded_caps,
+    )
+    match loaded_resolved {
+        .Some(caps) => std.test.assert_eq_str("adapter capabilities", provider_core.support.get_str(caps, "marker".clone()) ?? "", "loaded"),
+        .None => std.test.fail_msg("expected loaded capabilities"),
+    }
+}
+
+test "failed module imports leave the cache empty so the next open retries" {
+    let state = provider_core.lazy_adapter.new_state()
+    let failed = provider_core.lazy_adapter.open_session(
+        state,
+        "codex".clone(),
+        "session-1".clone(),
+        .Err("Cannot load module".clone()),
+        .Ok(()),
+    )
+    match failed.error.clone() {
+        .Some(err) => std.test.assert_eq_str("error tag", err.tag, "ProviderAdapterOpenSessionError"),
+        .None => std.test.fail_msg("expected module load failure"),
+    }
+    std.test.assert_eq("module attempts", failed.state.module_loads, 1u64)
+    std.test.assert_eq("module failures", failed.state.module_failures, 1u64)
+    std.test.assert_eq("module not cached", failed.state.module_loaded, false)
+    std.test.assert_eq("no construction", failed.state.adapter_loads, 0u64)
+
+    let retried = provider_core.lazy_adapter.open_session(
+        failed.state,
+        "codex".clone(),
+        "session-1".clone(),
+        .Ok(()),
+        .Ok(()),
+    )
+    std.test.assert_msg(retried.error.is_none(), "retry succeeds")
+    std.test.assert_eq("module attempts", retried.state.module_loads, 2u64)
+    std.test.assert_eq("module failures", retried.state.module_failures, 1u64)
+    std.test.assert_eq("module loaded", retried.state.module_loaded, true)
+    std.test.assert_eq("one construction", retried.state.adapter_loads, 1u64)
+
+    // Preload failure also retries on the next preload.
+    let preload_state = provider_core.lazy_adapter.preload(provider_core.lazy_adapter.new_state(), .Err("boom".clone()))
+    std.test.assert_eq("preload failed", preload_state.module_loaded, false)
+    std.test.assert_eq("preload attempt", preload_state.module_loads, 1u64)
+    std.test.assert_eq("preload failure", preload_state.module_failures, 1u64)
+    let preload_retry = provider_core.lazy_adapter.preload(preload_state, .Ok(()))
+    std.test.assert_eq("preload retry loaded", preload_retry.module_loaded, true)
+    std.test.assert_eq("preload retry attempts", preload_retry.module_loads, 2u64)
+}
+
+test "capabilities prefer loaded adapter over static answer and readSteers tolerates failures" {
+    let state = provider_core.lazy_adapter.new_state()
+    let static_caps = capabilities("static".clone())
+    let (state, first, _) = provider_core.lazy_adapter.resolve_capabilities(
+        state,
+        "codex".clone(),
+        .Some(static_caps.clone()),
+        .Ok(()),
+        .Ok(()),
+        capabilities("loaded".clone()),
+    )
+    match first {
+        .Some(caps) => std.test.assert_eq_str("static first", provider_core.support.get_str(caps, "marker".clone()) ?? "", "static"),
+        .None => std.test.fail_msg("expected static"),
+    }
+    std.test.assert_eq("no load for static", state.adapter_loads, 0u64)
+    let (state, second, _) = provider_core.lazy_adapter.resolve_capabilities(
+        state,
+        "codex".clone(),
+        .Some(static_caps),
+        .Ok(()),
+        .Ok(()),
+        capabilities("loaded".clone()),
+    )
+    match second {
+        .Some(caps) => std.test.assert_eq_str("static again", provider_core.support.get_str(caps, "marker".clone()) ?? "", "static"),
+        .None => std.test.fail_msg("expected static again"),
+    }
+    let opened = provider_core.lazy_adapter.open_session(state, "codex".clone(), "session-1".clone(), .Ok(()), .Ok(()))
+    let (loaded_state, third, _) = provider_core.lazy_adapter.resolve_capabilities(
+        opened.state,
+        "codex".clone(),
+        .Some(capabilities("static".clone())),
+        .Ok(()),
+        .Ok(()),
+        capabilities("loaded".clone()),
+    )
+    match third {
+        .Some(caps) => std.test.assert_eq_str("loaded wins", provider_core.support.get_str(caps, "marker".clone()) ?? "", "loaded"),
+        .None => std.test.fail_msg("expected loaded capabilities"),
+    }
+    let (_, fourth, _) = provider_core.lazy_adapter.resolve_capabilities(
+        loaded_state.clone(),
+        "codex".clone(),
+        Option.None,
+        .Ok(()),
+        .Ok(()),
+        capabilities("loaded".clone()),
+    )
+    std.test.assert_msg(fourth.is_some(), "no static answer uses loaded adapter")
+
+    // readSteers: a failed load or missing hook yields no steers.
+    std.test.assert_eq("failed load yields none", provider_core.lazy_adapter.read_steers(provider_core.lazy_adapter.new_state(), false, ["steer-1".clone()]).len(), 0u64)
+    let steers = provider_core.lazy_adapter.read_steers(loaded_state, true, ["steer-1".clone(), "steer-2".clone()])
+    std.test.assert_eq("steers returned", steers.len(), 2u64)
+    std.test.assert_eq_str("first steer", steers[0].clone(), "steer-1")
+}
+
+test "lazy text generation loads once, retries failed loads and maps causes" {
+    let state = provider_core.lazy_adapter.new_text_generation_state()
+    let (state, failed) = provider_core.lazy_adapter.resolve_text_generation(
+        state,
+        "codex".clone(),
+        "generateThreadTitle".clone(),
+        .Err(Option.None),
+    )
+    match failed {
+        .Ok(_) => std.test.fail_msg("expected load failure"),
+        .Err(err) => {
+            std.test.assert_eq_str("operation", err.operation, "generateThreadTitle")
+            std.test.assert_eq_str("detail", err.detail, "Failed to load codex text generation.")
+        },
+    }
+    std.test.assert_eq("first attempt", state.loads, 1u64)
+    std.test.assert_eq("one failure", state.failures, 1u64)
+    std.test.assert_eq("not loaded", state.loaded, false)
+
+    let (state, retried) = provider_core.lazy_adapter.resolve_text_generation(
+        state,
+        "codex".clone(),
+        "generateThreadTitle".clone(),
+        .Ok(()),
+    )
+    std.test.assert_msg(retried.is_ok(), "retry succeeds")
+    std.test.assert_eq("second attempt", state.loads, 2u64)
+    std.test.assert_eq("loaded", state.loaded, true)
+
+    let (state, cached) = provider_core.lazy_adapter.resolve_text_generation(
+        state,
+        "codex".clone(),
+        "generateCommitMessage".clone(),
+        .Err(Option.None),
+    )
+    std.test.assert_msg(cached.is_ok(), "cached service reused")
+    std.test.assert_eq("no extra load", state.loads, 2u64)
+
+    // An existing TextGenerationError passes through unchanged.
+    let (_, existing) = provider_core.lazy_adapter.resolve_text_generation(
+        provider_core.lazy_adapter.new_text_generation_state(),
+        "codex".clone(),
+        "generateCommitMessage".clone(),
+        .Err(.Some(provider_core.text_generation_utils.text_generation_error("generateCommitMessage".clone(), "unused".clone()))),
+    )
+    match existing {
+        .Ok(_) => std.test.fail_msg("expected error passthrough"),
+        .Err(err) => std.test.assert_eq_str("existing error preserved", err.detail, "unused"),
+    }
+}

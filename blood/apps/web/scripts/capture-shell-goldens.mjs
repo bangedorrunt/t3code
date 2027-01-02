@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Captures the C1 shell goldens (appearance page, settings index, thread view, diagnostics) into
-// parity/ui/goldens/web/ and merges them into manifest.json alongside the C0 home/ui-kit goldens.
+// Captures the C1 shell + timeline goldens (appearance page, settings index, thread view,
+// diagnostics, timeline light/dark/code/tool states) into parity/ui/goldens/web/ and merges them
+// into manifest.json alongside the C0 home/ui-kit goldens.
 // Run parity/ui/scripts/capture-goldens.mjs first when home/ui-kit change, then this script.
 //   node apps/web/scripts/capture-shell-goldens.mjs          capture + merge manifest entries
 //   node apps/web/scripts/capture-shell-goldens.mjs --check  re-capture and compare to manifest
@@ -56,7 +57,74 @@ const GOLDENS = [
       await page.waitForFunction(() => document.querySelector(".live-message")?.textContent === "connected", null, { timeout: 10000 });
     },
   },
+  {
+    id: "web/timeline-light",
+    route: "/threads/local/thread-showcase",
+    state: "hydrated · live-subscription connected · timeline showcase (light) · markdown, math, mermaid, attachments, activity rows",
+    screenshot: "timeline-light.png",
+    a11y: "timeline-light.a11y.json",
+    wait: showcaseWait,
+    prepare: async (page) => {
+      await page.emulateMedia({ colorScheme: "light" });
+      await page.waitForFunction(() => !document.querySelector(".app-shell")?.classList.contains("dark"), null, { timeout: 5000 });
+      await page.evaluate(() => window.scrollTo(0, 0));
+    },
+  },
+  {
+    id: "web/timeline-dark",
+    route: "/threads/local/thread-showcase",
+    state: "hydrated · live-subscription connected · timeline showcase (dark) · markdown, math, mermaid, attachments, activity rows",
+    screenshot: "timeline-dark.png",
+    a11y: "timeline-dark.a11y.json",
+    wait: showcaseWait,
+    prepare: async (page) => {
+      await page.evaluate(() => window.scrollTo(0, 0));
+    },
+  },
+  {
+    id: "web/timeline-code",
+    route: "/threads/local/thread-showcase",
+    state: "hydrated · live-subscription connected · timeline showcase · highlighted Blood code, table, display math, mermaid diagram",
+    screenshot: "timeline-code.png",
+    a11y: "timeline-code.a11y.json",
+    viewport: { width: 1280, height: 1500 },
+    wait: showcaseWait,
+    prepare: async (page) => {
+      await page.evaluate(() => {
+        const el = document.querySelector(".msg--assistant");
+        if (el) window.scrollTo(0, Math.max(0, el.getBoundingClientRect().top + window.scrollY - 72));
+      });
+      await page.waitForFunction(() => document.querySelectorAll(".md-mermaid svg").length === 1, null, { timeout: 5000 });
+    },
+  },
+  {
+    id: "web/timeline-tools",
+    route: "/threads/local/thread-showcase",
+    state: "hydrated · live-subscription connected · timeline showcase · expanded command, diff, search, subagent and tool activity rows",
+    screenshot: "timeline-tools.png",
+    a11y: "timeline-tools.a11y.json",
+    viewport: { width: 1280, height: 1200 },
+    wait: showcaseWait,
+    prepare: async (page) => {
+      const fileChange = page.locator(".activity--file_change").first();
+      if ((await fileChange.getAttribute("open")) === null) await fileChange.locator("summary").click();
+      await page.locator(".activity--command").first().scrollIntoViewIfNeeded();
+      await page.evaluate(() => window.scrollBy(0, -80));
+    },
+  },
 ];
+
+async function showcaseWait(page) {
+  await page.waitForFunction(
+    () => document.querySelector(".thread-title")?.textContent === "Timeline rendering showcase" &&
+      document.querySelectorAll(".msg").length === 2 &&
+      document.querySelectorAll("details.activity").length === 15 &&
+      document.querySelectorAll(".md-mermaid svg").length === 1 &&
+      document.querySelectorAll(".md-math svg").length >= 2,
+    null,
+    { timeout: 10000 },
+  );
+}
 
 const viewport = { width: 1280, height: 900 };
 const checkMode = process.argv.includes("--check");
@@ -64,10 +132,17 @@ const manifestPath = join(goldenDir, "manifest.json");
 let host = null;
 
 async function capture(browser, golden) {
-  const { context, page } = await openSettledPage(browser, host.base, golden.route, viewport);
+  const { context, page } = await openSettledPage(browser, host.base, golden.route, golden.viewport ?? viewport);
   try {
     if (golden.wait) await golden.wait(page);
     await page.waitForFunction(() => document.querySelector(".conn-pill")?.textContent === "Connected", null, { timeout: 10000 });
+    if (golden.prepare) await golden.prepare(page);
+    await page.evaluate(async () => {
+      const images = Array.from(document.images);
+      await Promise.all(images.map((img) => (img.complete ? Promise.resolve() : new Promise((resolve) => { img.onload = resolve; img.onerror = resolve; }))));
+      if (document.fonts?.ready) await document.fonts.ready;
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    });
     const png = await page.screenshot();
     const tree = await captureA11yTree(page);
     return { png, tree, a11yJson: `${JSON.stringify(tree, null, 2)}\n` };

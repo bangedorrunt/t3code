@@ -1,0 +1,455 @@
+namespace provider_core.instance_environment
+
+// Port of packages/provider-core/src/server/instanceEnvironment.ts plus the pure helpers it reads
+// from packages/shared (appImageRuntimeEnv.ts, vendorCliInstall.ts).
+//
+// Host platform/home are parameters instead of Effect context services; env values are
+// `Option<str>` so a scrubbed key keeps the TS `undefined` distinction, and `MergedProviderEnvironment`
+// records the Windows live-PATH spelling that follows the host's current PATH at spawn time.
+
+pub const APPIMAGE_RUNTIME_ENV_KEYS: Vec<str> = ["APPIMAGE".clone(), "APPDIR".clone(), "ARGV0".clone(), "OWD".clone()]
+
+pub const VENDOR_CLI_DRIVERS: Vec<str> = ["claudeAgent".clone(), "codex".clone(), "antigravity".clone()]
+
+fn env_lookup(env: Vec<(str, Option<str>)>, key: str) -> Option<str> {
+    for i in 0..env.len() {
+        if env[i].0 == key {
+            return match env[i].1.clone() {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        }
+    }
+    .None
+}
+
+fn env_key_present(env: Vec<(str, Option<str>)>, key: str) -> bool {
+    for i in 0..env.len() {
+        if env[i].0 == key { return true }
+    }
+    false
+}
+
+/// Replaces (in place) or appends `key`, matching JS object assignment order.
+fn env_put(env: Vec<(str, Option<str>)>, key: str, value: Option<str>) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let found: bool = false
+    for i in 0..env.len() {
+        if env[i].0 == key {
+            out.push((key.clone(), value.clone()))
+            found = true
+        } else {
+            out.push((env[i].0.clone(), env[i].1.clone()))
+        }
+    }
+    if !found { out.push((key.clone(), value.clone())) }
+    out
+}
+
+fn env_put_str(env: Vec<(str, Option<str>)>, key: str, value: str) -> Vec<(str, Option<str>)> {
+    env_put(env, key, .Some(value.clone()))
+}
+
+fn env_delete_all_spellings(env: Vec<(str, Option<str>)>, upper_name: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    for i in 0..env.len() {
+        if provider_core.support.ascii_lower(env[i].0.clone()) != provider_core.support.ascii_lower(upper_name.clone()) {
+            out.push((env[i].0.clone(), env[i].1.clone()))
+        }
+    }
+    out
+}
+
+fn env_delete_key(env: Vec<(str, Option<str>)>, key: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    for i in 0..env.len() {
+        if env[i].0 != key {
+            out.push((env[i].0.clone(), env[i].1.clone()))
+        }
+    }
+    out
+}
+
+/// Drops `None` (undefined) entries and returns ordered `(key, value)` pairs.
+pub fn defined_env(env: Vec<(str, Option<str>)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..env.len() {
+        match env[i].1.clone() {
+            .Some(v) => out.push((env[i].0.clone(), v)),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn env_from_pairs(env: Vec<(str, str)>) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    for i in 0..env.len() {
+        out.push((env[i].0.clone(), .Some(env[i].1.clone())))
+    }
+    out
+}
+
+fn split_on_chars(s: str, chars: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let ch: str = s[i..i + 1u64].clone()
+        if provider_core.support.find_sub(chars.clone(), ch.clone(), 0u64).is_some() {
+            out.push(current.clone())
+            current = ""
+        } else {
+            std.text.push(mut current, ch.clone())
+        }
+        i = i + 1u64
+    }
+    out.push(current.clone())
+    out
+}
+
+fn trim_trailing_slashes(entry: str) -> str {
+    let end: u64 = entry.len
+    while end > 0u64 {
+        let ch: str = entry[end - 1u64..end].clone()
+        if ch == "/" || ch == "\\" {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    provider_core.support.str_slice(entry, 0u64, end)
+}
+
+fn normalize_path_entry(entry: str, windows: bool) -> str {
+    let trimmed = trim_trailing_slashes(entry)
+    if windows { provider_core.support.js_lowercase(trimmed) } else { trimmed }
+}
+
+// ---------------------------------------------------------------------------
+// appImageRuntimeEnv.ts
+// ---------------------------------------------------------------------------
+
+fn normalize_posix_path(value: str) -> (bool, Vec<str>) {
+    let absolute: bool = value.starts_with("/")
+    let parts: Vec<str> = []
+    let segments = split_on_chars(value, "/".clone())
+    for i in 0..segments.len() {
+        if segments[i].len > 0u64 && segments[i] != "." {
+            parts.push(segments[i].clone())
+        }
+    }
+    (absolute, parts)
+}
+
+fn is_path_segment_under_app_dir(segment: str, app_absolute: bool, app_parts: Vec<str>) -> bool {
+    let (absolute, parts) = normalize_posix_path(segment)
+    if absolute != app_absolute || parts.len() < app_parts.len() {
+        return false
+    }
+    for i in 0..parts.len() {
+        if parts[i] == ".." { return false }
+    }
+    for i in 0..app_parts.len() {
+        if parts[i] != app_parts[i] { return false }
+    }
+    true
+}
+
+fn scrub_path_like(env: Vec<(str, Option<str>)>, key: str, separators: str, app_absolute: bool, app_parts: Vec<str>) -> Vec<(str, Option<str>)> {
+    let value: str = match env_lookup(env.clone(), key.clone()) {
+        .Some(v) => v.clone(),
+        .None => return env.clone(),
+    }
+    let segments = split_on_chars(value.clone(), separators.clone())
+    let kept: Vec<str> = []
+    for i in 0..segments.len() {
+        if !is_path_segment_under_app_dir(segments[i].clone(), app_absolute, app_parts.clone()) {
+            kept.push(segments[i].clone())
+        }
+    }
+    if kept.len() == segments.len() { return env.clone() }
+    if kept.len() == 0u64 {
+        return env_put(env, key.clone(), .None)
+    }
+    let joined: str = if kept.len() == 1u64 && kept[0].len == 0u64 {
+        ":".clone()
+    } else {
+        let out: str = ""
+        for i in 0..kept.len() {
+            if i > 0u64 { std.text.push(mut out, ":") }
+            std.text.push(mut out, kept[i].clone())
+        }
+        out
+    }
+    env_put_str(env, key.clone(), joined)
+}
+
+/// AppImage mount paths would make child commands resolve against the mount instead of the
+/// user's system. Removed keys stay as `None` (TS `undefined`).
+pub fn strip_app_image_runtime_env(env: Vec<(str, Option<str>)>) -> Vec<(str, Option<str>)> {
+    if env_lookup(env.clone(), "APPIMAGE".clone()).is_none() && env_lookup(env.clone(), "APPDIR".clone()).is_none() {
+        return env.clone()
+    }
+    let scrubbed = env.clone()
+    for i in 0..APPIMAGE_RUNTIME_ENV_KEYS.len() {
+        scrubbed = env_put(scrubbed, APPIMAGE_RUNTIME_ENV_KEYS[i].clone(), .None)
+    }
+    match env_lookup(env.clone(), "APPDIR".clone()) {
+        .Some(app_dir_value) => {
+            let (absolute, parts) = normalize_posix_path(app_dir_value.clone())
+            if parts.len() > 0u64 {
+                scrubbed = scrub_path_like(scrubbed, "PATH".clone(), ":".clone(), absolute, parts.clone())
+                scrubbed = scrub_path_like(scrubbed, "LD_LIBRARY_PATH".clone(), ":;".clone(), absolute, parts.clone())
+                scrubbed = scrub_path_like(scrubbed, "XDG_DATA_DIRS".clone(), ":".clone(), absolute, parts.clone())
+                scrubbed = scrub_path_like(scrubbed, "GSETTINGS_SCHEMA_DIR".clone(), ":".clone(), absolute, parts.clone())
+            }
+        },
+        .None => (),
+    }
+    scrubbed
+}
+
+// ---------------------------------------------------------------------------
+// vendorCliInstall.ts
+// ---------------------------------------------------------------------------
+
+fn vendor_cli_read_env(env: Vec<(str, str)>, name: str, windows: bool) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..env.len() {
+        let matches = if windows {
+            provider_core.support.ascii_lower(env[i].0.clone()) == provider_core.support.ascii_lower(name.clone())
+        } else {
+            env[i].0 == name
+        }
+        if matches {
+            found = .Some(env[i].1.clone())
+        }
+    }
+    match found {
+        .Some(raw) => {
+            let trimmed = provider_core.support.js_trim(raw.clone())
+            if trimmed.len > 0u64 { .Some(trimmed) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+pub fn vendor_cli_binary(driver: str) -> str {
+    match driver {
+        "claudeAgent" => "claude".clone(),
+        "codex" => "codex".clone(),
+        "antigravity" => "agy".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn vendor_cli_install_command(driver: str, platform: str) -> str {
+    let windows: bool = platform == "win32" || platform == "windows"
+    match driver {
+        "claudeAgent" => if windows { "irm https://claude.ai/install.ps1 | iex".clone() } else { "curl -fsSL https://claude.ai/install.sh | bash".clone() },
+        "codex" => if windows { "$$env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex".clone() } else { "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh".clone() },
+        "antigravity" => if windows { "irm https://antigravity.google/cli/install.ps1 | iex".clone() } else { "curl -fsSL https://antigravity.google/cli/install.sh | bash".clone() },
+        _ => "".clone(),
+    }
+}
+
+fn vendor_cli_install_directory(driver: str, platform: str, home: str, env: Vec<(str, str)>) -> str {
+    let windows: bool = platform == "win32"
+    if !windows {
+        let base = match vendor_cli_read_env(env.clone(), "HOME".clone(), false) {
+            .Some(v) => v,
+            .None => home.clone(),
+        }
+        return "${base}/.local/bin"
+    }
+    let profile = match vendor_cli_read_env(env.clone(), "USERPROFILE".clone(), true) {
+        .Some(v) => v,
+        .None => home.clone(),
+    }
+    let local_app_data = match vendor_cli_read_env(env.clone(), "LOCALAPPDATA".clone(), true) {
+        .Some(v) => v,
+        .None => "${profile}\\AppData\\Local",
+    }
+    match driver {
+        "claudeAgent" => "${profile}\\.local\\bin",
+        "codex" => "${local_app_data}\\Programs\\OpenAI\\Codex\\bin",
+        "antigravity" => "${local_app_data}\\agy\\bin",
+        _ => "".clone(),
+    }
+}
+
+/// Where each vendor script puts its CLI, deduplicated in driver order.
+pub fn vendor_cli_install_directories(platform: str, home: str, env: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..VENDOR_CLI_DRIVERS.len() {
+        let directory = vendor_cli_install_directory(VENDOR_CLI_DRIVERS[i].clone(), platform.clone(), home.clone(), env.clone())
+        if !provider_core.support.contains_str(out.clone(), directory.clone()) {
+            out.push(directory)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// instanceEnvironment.ts
+// ---------------------------------------------------------------------------
+
+/// Appends the vendor CLI install folders after PATH's own entries; a PATH-less env stays so.
+pub fn with_vendor_cli_install_path(
+    env: Vec<(str, Option<str>)>,
+    install_env: Vec<(str, str)>,
+    platform: str,
+    home: str,
+) -> Vec<(str, Option<str>)> {
+    let windows: bool = platform == "win32"
+    let key: Option<str> = if windows {
+        let found: Option<str> = .None
+        for i in 0..env.len() {
+            if provider_core.support.ascii_lower(env[i].0.clone()) == "path".clone() {
+                found = .Some(env[i].0.clone())
+            }
+        }
+        found
+    } else if env_key_present(env.clone(), "PATH".clone()) {
+        .Some("PATH".clone())
+    } else {
+        .None
+    }
+    let resolved_key: str = match key.clone() {
+        .Some(k) => k.clone(),
+        .None => return env.clone(),
+    }
+    let current: str = match env_lookup(env.clone(), resolved_key.clone()) {
+        .Some(v) => v.clone(),
+        .None => return env.clone(),
+    }
+    let delimiter: str = if windows { ";".clone() } else { ":".clone() }
+    let current_entries = split_on_chars(current.clone(), delimiter.clone())
+    let present: Vec<str> = []
+    for i in 0..current_entries.len() {
+        present.push(normalize_path_entry(current_entries[i].clone(), windows))
+    }
+    let install_dirs = vendor_cli_install_directories(platform.clone(), home.clone(), install_env.clone())
+    let missing: Vec<str> = []
+    for i in 0..install_dirs.len() {
+        let normalized = normalize_path_entry(install_dirs[i].clone(), windows)
+        if !provider_core.support.contains_str(present.clone(), normalized) {
+            missing.push(install_dirs[i].clone())
+        }
+    }
+    if missing.len() == 0u64 { return env.clone() }
+    let joined: str = current.clone()
+    for i in 0..missing.len() {
+        std.text.push(mut joined, delimiter.clone())
+        std.text.push(mut joined, missing[i].clone())
+    }
+    env_put_str(env, resolved_key.clone(), joined)
+}
+
+/// Result of `mergeProviderInstanceEnvironment`: ordered env plus the Windows live-PATH key that
+/// follows the host's current PATH (TS installs a getter on the merged object).
+pub struct MergedProviderEnvironment {
+    pub env: Vec<(str, Option<str>)>,
+    pub live_host_path_key: Option<str> = Option.None,
+}
+
+fn host_path_for(host_env: Vec<(str, str)>, key: str) -> Option<str> {
+    match provider_core.support.env_get(host_env.clone(), "PATH".clone()) {
+        .Some(v) => .Some(v),
+        .None => provider_core.support.env_get(host_env, key),
+    }
+}
+
+/// Final environment a spawn sees: drops scrubbed keys and resolves the Windows live PATH.
+pub fn resolved_environment(merged: MergedProviderEnvironment, host_env: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..merged.env.len() {
+        match merged.env[i].1.clone() {
+            .Some(value) => {
+                let live = match merged.live_host_path_key.clone() {
+                    .Some(key) => key == merged.env[i].0,
+                    .None => false,
+                }
+                if live {
+                    match host_path_for(host_env.clone(), merged.env[i].0.clone()) {
+                        .Some(v) => out.push((merged.env[i].0.clone(), v)),
+                        .None => out.push((merged.env[i].0.clone(), value.clone())),
+                    }
+                } else {
+                    out.push((merged.env[i].0.clone(), value.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Merges configured provider instance variables over the host env, stripping the AppImage runtime.
+pub fn merge_provider_instance_environment(
+    environment: Vec<(str, Option<str>)>,
+    base_env: Vec<(str, str)>,
+    platform: str,
+    home: str,
+) -> MergedProviderEnvironment {
+    let host_env = strip_app_image_runtime_env(env_from_pairs(base_env.clone()))
+    if environment.len() == 0u64 {
+        return MergedProviderEnvironment { env: host_env, live_host_path_key: .None }
+    }
+    let windows: bool = platform == "win32"
+    let next: Vec<(str, Option<str>)> = host_env.clone()
+    let configured_path: bool = false
+    for i in 0..environment.len() {
+        let raw_name = environment[i].0.clone()
+        let name: str = if windows { ascii_upper(raw_name.clone()) } else { raw_name.clone() }
+        if windows {
+            next = env_delete_all_spellings(next, name.clone())
+        }
+        if windows && name == "PATH".clone() {
+            configured_path = true
+        }
+        match environment[i].1.clone() {
+            .Some(value) => {
+                next = env_put_str(next, name.clone(), provider_core.path_expansion.expand_home_variable(name.clone(), value.clone(), home.clone()))
+            },
+            // An unresolved secret reference carries no value; an inherited value must not stand in.
+            .None => {
+                next = env_delete_key(next, name.clone())
+            },
+        }
+    }
+    let live_key: Option<str> = .None
+    if windows && !configured_path {
+        let found: Option<str> = .None
+        for i in 0..next.len() {
+            if provider_core.support.ascii_lower(next[i].0.clone()) == "path".clone() {
+                found = .Some(next[i].0.clone())
+            }
+        }
+        match found {
+            .Some(k) => {
+                if env_lookup(next.clone(), k.clone()).is_some() {
+                    live_key = .Some(k.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    MergedProviderEnvironment { env: next, live_host_path_key: live_key }
+}
+
+fn ascii_upper(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            std.text.push(mut out, shared.text.scalar_str((b - 32u8).to_u32()))
+        } else {
+            std.text.push(mut out, s[i..i + 1u64].clone())
+        }
+        i = i + 1u64
+    }
+    out
+}
