@@ -13,6 +13,7 @@ pub enum DirectoryError {
     PeerMismatch
     InvalidRequest { msg: str }
     Unlinked
+    Store { msg: str }
 }
 
 /// HTTP exchange serving the directory API. Mount it with
@@ -44,6 +45,7 @@ pub layer DirectoryExchange.Live(state: Shared<Mutex<DirectoryState>>): http.Exc
                 .Ok(ack) => json_response(200u16, std.json.encode(ack)),
                 .Err(.PeerMismatch) => error_response(409u16, ERR_PEER_MISMATCH, "environment id is registered to another peer key"),
                 .Err(.InvalidRequest { msg }) => error_response(400u16, ERR_INVALID_REQUEST, msg),
+                .Err(.Store { msg }) => error_response(500u16, ERR_STORE, msg),
                 .Err(_) => error_response(400u16, ERR_INVALID_REQUEST, "invalid registration"),
             })
         }
@@ -59,6 +61,7 @@ pub layer DirectoryExchange.Live(state: Shared<Mutex<DirectoryState>>): http.Exc
                 .Err(.PeerMismatch) => error_response(409u16, ERR_PEER_MISMATCH, "peer key does not own this registration"),
                 .Err(.Unlinked) => error_response(410u16, ERR_REVOKED, "environment was unlinked"),
                 .Err(.InvalidRequest { msg }) => error_response(400u16, ERR_INVALID_REQUEST, msg),
+                .Err(.Store { msg }) => error_response(500u16, ERR_STORE, msg),
             })
         }
         if rid == R_UNLINK {
@@ -142,6 +145,8 @@ pub const ERR_PEER_MISMATCH: str = "peer_mismatch"
 
 pub const ERR_REVOKED: str = "revoked"
 
+pub const ERR_STORE: str = "store_error"
+
 @derive(Eq, Show, std.Json)
 pub struct EnvironmentList {
     pub ok: bool
@@ -213,17 +218,17 @@ pub const PATH_REGISTER: str = "/v1/environments/register"
 
 pub const PATH_UNLINK: str = "/v1/environments/unlink"
 
-priv const R_HEALTH: u32 = 1u32
+pub const R_HEALTH: u32 = 1u32
 
-priv const R_HEARTBEAT: u32 = 3u32
+pub const R_HEARTBEAT: u32 = 3u32
 
-priv const R_LIST: u32 = 5u32
+pub const R_LIST: u32 = 5u32
 
-priv const R_LOOKUP: u32 = 6u32
+pub const R_LOOKUP: u32 = 6u32
 
-priv const R_REGISTER: u32 = 2u32
+pub const R_REGISTER: u32 = 2u32
 
-priv const R_UNLINK: u32 = 4u32
+pub const R_UNLINK: u32 = 4u32
 
 @derive(Eq, Show, std.Json)
 pub struct RegisterAck {
@@ -317,7 +322,7 @@ pub fn count_online(state: DirectoryState, now_ms: u64) -> u64 {
     n
 }
 
-fn error_response(status: u16, code: str, message: str) -> http.Response {
+pub fn error_response(status: u16, code: str, message: str) -> http.Response {
     let body = ErrorBody { ok: false, code: code.clone(), message: message.clone() }
     json_response(status, std.json.encode(body))
 }
@@ -365,7 +370,7 @@ fn is_online(rec: RegistrationRecord, now_ms: u64) -> bool {
     now_ms < rec.expires_at_ms
 }
 
-fn json_response(status: u16, move body: str) -> http.Response {
+pub fn json_response(status: u16, move body: str) -> http.Response {
     let res: http.Response = http.Response.text(status, move body)
     res.content_type = "application/json"
     res
@@ -431,7 +436,7 @@ fn post_json(url: str, body: str) -> Result<http.ClientResponse, DirectoryClient
     }
 }
 
-priv fn query_param(query: [u8], key: str) -> Option<str> {
+pub fn query_param(query: [u8], key: str) -> Option<str> {
     let q: str = std.bytes.to_str(query) ?? ""
     let n: u64 = q.len()
     let at: u64 = 0u64
@@ -554,10 +559,28 @@ pub fn unlink_remote(base_url: str, req: UnlinkRequest) -> Result<UnlinkAck, Dir
     .Ok(ack)
 }
 
-fn valid_registration(reg: EnvironmentRegistration) -> bool {
+pub fn valid_registration(reg: EnvironmentRegistration) -> bool {
     if reg.environment_id.trim().len() == 0u64 { return false }
     if reg.peer_key.len() != 64u64 { return false }
     if reg.relay_urls.len() == 0u64 { return false }
     if reg.ttl_ms == 0u64 { return false }
     true
+}
+
+/// SQL-backed directory exchange: each request opens the shared `statev2.sqlite` database and
+/// serves from the durable `connect_environments` table (survives restarts).
+pub layer DirectoryExchange.Sql(db_path: str): http.Exchange needs { std.sys.Clock, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, PATH_HEALTH, R_HEALTH)?
+        b.add(.Post, PATH_REGISTER, R_REGISTER)?
+        b.add(.Post, PATH_HEARTBEAT, R_HEARTBEAT)?
+        b.add(.Post, PATH_UNLINK, R_UNLINK)?
+        b.add(.Get, PATH_ENVIRONMENTS, R_LIST)?
+        b.add(.Get, "/v1/environments/{id}", R_LOOKUP)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(move r) }
+        connect.directory_sql.serve_request(db_path.clone(), meta, mut req)
+    }
 }

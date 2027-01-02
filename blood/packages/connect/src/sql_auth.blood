@@ -19,6 +19,12 @@ pub enum SqlClaimOutcome {
     Enrolled { session_id: str, pairing_link_id: str, scopes: Vec<str>, peer_key_hex: str }
 }
 
+@derive(Eq, Show)
+pub enum SqlSessionClaimOutcome {
+    Pending { pairing_link_id: str, verification_code: str }
+    Enrolled { session: p2p.session.ScopedSession, pairing_link_id: str }
+}
+
 pub fn client_from_json(value: std.json.Value) -> connect.devices.ClientInfo {
     let label = json_field_str(value.clone(), "label")
     let dt = json_field_str(value.clone(), "deviceType")
@@ -114,7 +120,11 @@ pub fn sql_approve_by_code(mut db: bsqlite.Database, code: str, now_ms: u64) -> 
         if l.requires_connect_approval != 1i64 { continue }
         let .Some(proof_key) = l.proof_key_thumbprint else { continue }
         if connect.devices.normalize_verification_code(connect.devices.verification_code(proof_key)) == wanted {
-            return sql_approve_by_link_id(mut db, l.id.clone(), now_ms)
+            let ok = sql_approve_by_link_id(mut db, l.id.clone(), now_ms)?
+            if ok {
+                let _ = connect.schema.revoked_peer_remove(mut db, proof_key)
+            }
+            return .Ok(ok)
         }
     }
     .Ok(false)
@@ -128,8 +138,30 @@ pub fn sql_approve_by_link_id(mut db: bsqlite.Database, pairing_link_id: str, no
         })?)
     } catch { e => .Err(e) }
     match res {
-        .Ok(v) => .Ok(v),
+        .Ok(true) => {
+            match sql_link_proof_key(mut db, pairing_link_id) {
+                .Ok(.Some(proof_key)) => {
+                    let _ = connect.schema.revoked_peer_remove(mut db, proof_key)
+                },
+                _ => (),
+            }
+            .Ok(true)
+        },
+        .Ok(false) => .Ok(false),
         .Err(e) => .Err(store_error(e)),
+    }
+}
+
+/// Reads the proof-key thumbprint bound to a pairing link id.
+pub fn sql_link_proof_key(mut db: bsqlite.Database, pairing_link_id: str) -> Result<Option<str>, SqlAuthError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("SELECT proof_key_thumbprint FROM auth_pairing_links WHERE id = ?", [persistence.db_util.text(pairing_link_id.clone())])?
+    } catch { e => return .Err(.Store { msg: "${e}" }) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    if persistence.db_util.row_is_null(rows, 0u64, 0u64) { return .Ok(.None) }
+    match persistence.db_util.row_text(rows, 0u64, 0u64) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Ok(.None),
     }
 }
 
@@ -154,6 +186,28 @@ pub fn sql_claim_pairing(
     now_ms: u64,
     session_ttl_ms: u64,
 ) -> Result<SqlClaimOutcome, SqlAuthError> needs { std.sys.Fs, std.sys.Random } {
+    match sql_claim_pairing_session(mut db, credential, peer_key_hex, client, now_ms, session_ttl_ms) {
+        .Ok(.Pending { pairing_link_id, verification_code }) => .Ok(.Pending { pairing_link_id, verification_code }),
+        .Ok(.Enrolled { session, pairing_link_id }) => .Ok(.Enrolled {
+            session_id: session.session_id.clone(),
+            pairing_link_id,
+            scopes: session.scopes.clone(),
+            peer_key_hex: session.peer_key_hex.clone(),
+        }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Claims a pairing token into the persistence auth stores, creating a token-hash-bound session
+/// row (the raw token is returned once to the device; SQL stores only its SHA-256 hash).
+pub fn sql_claim_pairing_session(
+    mut db: bsqlite.Database,
+    credential: str,
+    peer_key_hex: str,
+    client: Option<connect.devices.ClientInfo>,
+    now_ms: u64,
+    session_ttl_ms: u64,
+) -> Result<SqlSessionClaimOutcome, SqlAuthError> needs { std.sys.Fs, std.sys.Random } {
     if peer_key_hex.len() != 64u64 {
         return .Err(.InvalidRequest { msg: "peer key must be 64 hex characters".clone() })
     }
@@ -228,8 +282,13 @@ pub fn sql_claim_pairing(
         .Ok(_) => (),
         .Err(e) => return .Err(store_error(e)),
     }
-    let suffix = random_hex(16u64)?
-    let session_id = "ses_${suffix}"
+    let _ = connect.schema.revoked_peer_remove(mut db, peer_key_hex.clone())
+    let token = match p2p.session.new_session_token() {
+        .Ok(t) => t,
+        .Err(_) => return .Err(.RandomUnavailable),
+    }
+    let token_hash = p2p.session.session_token_hash(token.clone())
+    let session_id = "ses_${token_hash[0..16u64]}"
     let ttl = if session_ttl_ms == 0u64 { SESSION_DEFAULT_TTL_MS } else { session_ttl_ms }
     let meta = match client {
         .Some(c) => client_to_metadata(c),
@@ -254,7 +313,47 @@ pub fn sql_claim_pairing(
         .Ok(_) => (),
         .Err(e) => return .Err(store_error(e)),
     }
-    .Ok(.Enrolled { session_id, pairing_link_id: consumed.id.clone(), scopes: consumed.scopes.clone(), peer_key_hex: peer_key_hex.clone() })
+    match (try db.exec_params(
+        "INSERT INTO connect_session_tokens (session_id, token_hash, peer_key) VALUES (?, ?, ?)",
+        [
+            persistence.db_util.text(session_id.clone()),
+            persistence.db_util.text(token_hash.clone()),
+            persistence.db_util.text(peer_key_hex.clone()),
+        ],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(.Store { msg: "connect_session_tokens: ${e}" }),
+    }
+    let repair_now = match connect.schema.kv_get(mut db, connect.store.KV_REPAIR.clone()) {
+        .Ok(.Some(label)) => repair_from_label(label),
+        _ => connect.devices.RepairState.Healthy,
+    }
+    let repaired = connect.devices.repair_after_pair(repair_now)
+    let _ = connect.schema.kv_set(mut db, connect.store.KV_REPAIR.clone(), connect.devices.repair_label(repaired))
+    let expires_at_ns = p2p_core.mc_sat_add(now_ms, ttl).saturating_mul(1_000_000u64)
+    .Ok(.Enrolled {
+        session: p2p.session.ScopedSession {
+            session_id,
+            token,
+            token_hash,
+            peer_key_hex: peer_key_hex.clone(),
+            scopes: consumed.scopes.clone(),
+            created_at_ns: now_ms.saturating_mul(1_000_000u64),
+            last_connected_at_ns: now_ms.saturating_mul(1_000_000u64),
+            expires_at_ns,
+            revoked: false,
+        },
+        pairing_link_id: consumed.id.clone(),
+    })
+}
+
+pub fn repair_from_label(label: str) -> connect.devices.RepairState {
+    if label == "retry" { return .Retry }
+    if label == "identity_repair" { return .IdentityRepair }
+    if label == "revoked" { return .Revoked }
+    if label == "policy_denied" { return .PolicyDenied }
+    if label == "protocol" { return .Protocol }
+    .Healthy
 }
 
 /// SQL mirror of `connect.devices.issue_connect_credential`: untrusted devices requesting
@@ -477,6 +576,9 @@ pub fn sql_revoke_device(mut db: bsqlite.Database, proof_key: str, now_ms: u64) 
         .Ok(v) => v,
         .Err(e) => return .Err(store_error(e)),
     }
+    if removed || session_ids.len() > 0u64 || link_ids.len() > 0u64 {
+        let _ = connect.schema.revoked_peer_add(mut db, proof_key.clone(), now_ms)
+    }
     .Ok(connect.devices.RevokedSummary { device_removed: removed, sessions_revoked: session_ids.len(), links_revoked: link_ids.len() })
 }
 
@@ -495,12 +597,28 @@ pub fn sql_revoke_other_devices(mut db: bsqlite.Database, keep_proof_key: str, n
         .Ok(v) => v,
         .Err(e) => return .Err(store_error(e)),
     }
+    let before_res: Result<Vec<persistence.auth_connect_devices.AuthConnectDeviceRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.list(mut db)?)
+    } catch { e => .Err(e) }
+    let before = match before_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
     let removed_res: Result<u64, persistence.errors.StoreError> = try {
         .Ok(persistence.auth_connect_devices.remove_all_except(mut db, keep.clone())?)
     } catch { e => .Err(e) }
     let removed = match removed_res {
         .Ok(v) => v,
         .Err(e) => return .Err(store_error(e)),
+    }
+    for d in before {
+        let is_keep = match keep {
+            .Some(k) => d.proof_key_thumbprint == k,
+            .None => false,
+        }
+        if !is_keep {
+            let _ = connect.schema.revoked_peer_add(mut db, d.proof_key_thumbprint.clone(), now_ms)
+        }
     }
     let active_res: Result<Vec<persistence.auth_sessions.AuthSessionRecord>, persistence.errors.StoreError> = try {
         .Ok(persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput { now: revoked_at.clone(), connected_session_ids: [] })?)
@@ -532,15 +650,27 @@ pub fn sql_revoke_other_devices(mut db: bsqlite.Database, keep_proof_key: str, n
 }
 
 pub fn sql_revoke_pairing_link(mut db: bsqlite.Database, id: str, now_ms: u64) -> Result<bool, SqlAuthError> needs { std.sys.Fs } {
+    let revoked_at = iso_from_ms(now_ms)
     let res: Result<bool, persistence.errors.StoreError> = try {
         .Ok(persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput {
             id: id.clone(),
-            revoked_at: iso_from_ms(now_ms),
+            revoked_at: revoked_at.clone(),
         })?)
     } catch { e => .Err(e) }
     match res {
-        .Ok(v) => .Ok(v),
+        .Ok(true) => .Ok(true),
         .Err(e) => .Err(store_error(e)),
+        .Ok(false) => {
+            // Approved pending links are refused by the persistence revoke (the device is
+            // already trusted); revoke the link row directly so it can no longer be claimed.
+            let fallback = try {
+                db.returning_params(
+                    "UPDATE auth_pairing_links SET revoked_at = ?, connect_denied = requires_connect_approval WHERE id = ? AND revoked_at IS NULL AND consumed_at IS NULL RETURNING id",
+                    [persistence.db_util.text(revoked_at), persistence.db_util.text(id.clone())],
+                )?
+            } catch { e => return .Err(.Store { msg: "revoke pairing link: ${e}" }) }
+            .Ok(fallback.len() > 0u64)
+        },
     }
 }
 
@@ -594,7 +724,10 @@ pub fn sql_trust_device(mut db: bsqlite.Database, proof_key: str, client: Option
         })?)
     } catch { e => .Err(e) }
     match res {
-        .Ok(_) => .Ok(()),
+        .Ok(_) => {
+            let _ = connect.schema.revoked_peer_remove(mut db, proof_key)
+            .Ok(())
+        },
         .Err(e) => .Err(store_error(e)),
     }
 }
