@@ -158,11 +158,11 @@ try {
   await page.evaluate(() => { window.__marker = "alive"; });
 
   // Shell loads threads + projects through orchestration.subscribeShell and renders the sidebar.
-  await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 3, null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 4, null, { timeout: 10000 });
   const rowTitles = await page.locator(".thread-row-title").allTextContents();
   ok(
-    "sidebar renders 3 threads sorted by latest user message",
-    JSON.stringify(rowTitles) === JSON.stringify(["Porting the 49-route table", "Theme and locale settings", "Welcome to t3code"]),
+    "sidebar renders 4 threads sorted by latest user message",
+    JSON.stringify(rowTitles) === JSON.stringify(["Porting the 49-route table", "Timeline rendering showcase", "Theme and locale settings", "Welcome to t3code"]),
     JSON.stringify(rowTitles),
   );
   ok("sidebar groups threads under project", (await page.locator(".sidebar-project-name").textContent()) === "t3code");
@@ -170,7 +170,7 @@ try {
   ok("sidebar shows appearance meta", (await page.locator(".sidebar-theme-meta").textContent()) === "T3 Chat · System");
   await page.waitForFunction(() => document.querySelector(".conn-pill")?.textContent === "Connected", null, { timeout: 10000 });
   ok("live SSE connects and topbar shows Connected", true);
-  ok("home renders thread cards", (await page.locator(".thread-card").count()) === 3);
+  ok("home renders thread cards", (await page.locator(".thread-card").count()) === 4);
 
   // Client-side route navigation to a thread; no reload, shell state preserved.
   await page.locator('.thread-row[data-thread-id="thread-welcome"]').click();
@@ -189,6 +189,40 @@ try {
     texts[0] === "How does the Blood web client work?" &&
       texts[1] === "It hydrates one zero-import island, then streams shell and thread snapshots from the local backend.",
   );
+
+  // Rich timeline: markdown, code, math, mermaid, attachments, tool rows, streaming, stick-to-bottom.
+  await page.locator('.thread-row[data-thread-id="thread-showcase"]').click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Timeline rendering showcase" && document.querySelectorAll(".msg").length === 2, null, { timeout: 10000 });
+  ok("showcase thread renders two messages", (await page.locator(".msg").count()) === 2);
+  ok("showcase thread header keeps running status from shell snapshot", (await page.locator(".thread-status").textContent()) === "Running", await page.locator(".thread-status").textContent());
+  ok("markdown renders headings, emphasis, tables and task lists", (await page.locator(".md-body h2").first().textContent()) === "Timeline rendering" && (await page.locator(".md-body strong").first().textContent()) === "markdown" && (await page.locator(".md-body table").count()) === 1 && (await page.locator('.md-body input[type="checkbox"]').count()) === 2);
+  ok("markdown renders highlighted code blocks", (await page.locator('.msg--assistant .md-code[data-lang="blood"] .tok-keyword').count()) >= 1 && (await page.locator('.msg--assistant .md-code[data-lang="python"] .tok-keyword').count()) >= 1 && (await page.locator(".msg--assistant .md-code-lang").count()) === 2);
+  ok("markdown renders inline and display math SVG", (await page.locator(".md-math--inline svg").count()) >= 1 && (await page.locator(".md-math--display svg").count()) === 1);
+  ok("markdown renders mermaid SVG", (await page.locator(".md-mermaid svg").count()) === 1 && (await page.locator(".md-mermaid svg text").count()) >= 2);
+  const previewLoaded = await page.locator('img[src="/assets/timeline-preview.svg"]').evaluate((img) => img.complete && img.naturalWidth > 0);
+  ok("markdown renders inline image from local asset", previewLoaded);
+  ok("message attachments render image and file chips", (await page.locator(".attachment--image").count()) === 1 && (await page.locator(".attachment--file").count()) === 1 && (await page.locator(".attachment-name").allTextContents()).join(",").includes("timeline-sketch.png"));
+  ok("tool and activity rows render as collapsible details", (await page.locator("details.activity").count()) === 15 && (await page.locator("details.activity[open]").count()) >= 5);
+  ok("activity rows cover command, diff, search, subagent, tool, notice, error, approval, plan, todo, checkpoint, compaction", (await page.locator(".activity--command").count()) === 1 && (await page.locator(".activity--file_change").count()) === 1 && (await page.locator(".activity--file_search").count()) === 1 && (await page.locator(".activity--web_search").count()) === 1 && (await page.locator(".activity--subagent").count()) === 1 && (await page.locator(".activity--dynamic_tool").count()) === 1 && (await page.locator(".activity--notice").count()) === 1 && (await page.locator(".activity--error").count()) === 1 && (await page.locator(".activity--approval").count()) === 1 && (await page.locator(".activity--plan").count()) === 1 && (await page.locator(".activity--todo_list").count()) === 1 && (await page.locator(".activity--checkpoint").count()) === 1 && (await page.locator(".activity--compaction").count()) === 1 && (await page.locator(".activity--other").count()) === 1);
+  ok("command row shows command line and output", (await page.locator(".activity--command .activity-cmdline").textContent()).includes("blood test 't3web.ui' --engine native") && (await page.locator(".activity--command .activity-code .md-code").count()) === 1);
+  ok("file change row highlights diff additions and deletions", (await page.locator(".activity--file_change .tok-addition").count()) >= 1 && (await page.locator(".activity--file_change .tok-deletion").count()) >= 1 && (await page.locator(".activity--file_change .activity-diffstat").textContent()).includes("+142"));
+  ok("streaming indicator shown for streaming assistant message", (await page.locator(".msg--assistant.msg--streaming").count()) === 1 && (await page.locator(".msg-streaming").textContent()).includes("Working") && (await page.locator(".timeline-streaming").count()) === 1);
+  ok("timeline shows timestamps", (await page.locator(".msg-time").count()) === 2 && (await page.locator(".activity-time").count()) === 15);
+  const reasoning = page.locator(".activity--reasoning").first();
+  ok("completed activity row starts collapsed", (await reasoning.getAttribute("open")) === null);
+  await reasoning.locator("summary").click();
+  ok("activity row expands on summary click", (await reasoning.getAttribute("open")) !== null && (await reasoning.locator(".activity-text").textContent()).includes("draft the timeline renderer"));
+  const scrollInfo = await page.evaluate(() => ({ scrollH: document.documentElement.scrollHeight, clientH: document.documentElement.clientHeight }));
+  ok("showcase timeline is taller than the viewport", scrollInfo.scrollH > scrollInfo.clientH + 100, JSON.stringify(scrollInfo));
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.waitForSelector(".timeline-jump", { timeout: 5000 });
+  ok("scrolling away from bottom shows jump-to-latest", (await page.locator(".timeline-jump button").count()) === 1);
+  await page.locator(".timeline-jump button").click();
+  await page.waitForFunction(() => !document.querySelector(".timeline-jump"), null, { timeout: 5000 });
+  ok("jump-to-latest returns to the bottom and hides the button", true);
+
+  await page.locator('.thread-row[data-thread-id="thread-welcome"]').click();
+  await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Welcome to t3code" && document.querySelectorAll(".msg").length === 2, null, { timeout: 10000 });
 
   // Draft survives client-side navigation away and back (scoped threads store inside the island).
   await page.locator('textarea[name="message"]').fill("draft survives");
@@ -216,7 +250,7 @@ try {
   await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 1, null, { timeout: 5000 });
   ok("sidebar search filters thread rows", (await page.locator(".thread-row-title").textContent()) === "Porting the 49-route table");
   await page.locator('input[name="search"]').fill("");
-  await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 3, null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 4, null, { timeout: 5000 });
 
   // Sidebar toggle.
   await page.locator('.topbar button[aria-label="Toggle main sidebar"]').click();
@@ -235,7 +269,7 @@ try {
   await page.waitForFunction(() => document.querySelector(".thread-title")?.textContent === "Smoke thread", null, { timeout: 10000 });
   ok("thread.create navigates to created thread", (await page.locator(".route-id").textContent()) === "thread");
   ok("created thread renders empty state", (await page.locator(".empty-thread").textContent()) === "Send a message to start the conversation.");
-  await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 4, null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".thread-row").length === 5, null, { timeout: 10000 });
   ok("created thread appears in sidebar", (await page.locator('.thread-row[data-thread-id="thread-local-1"] .thread-row-title').textContent()) === "Smoke thread");
 
   // Settings index + 29-route settings layout.
