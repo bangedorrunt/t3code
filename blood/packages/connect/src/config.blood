@@ -1,0 +1,290 @@
+namespace connect.config;
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    MissingRelay
+    InvalidRelayUrl { url: str }
+    InvalidDirectoryUrl { url: str }
+    InvalidNumber { name: str, value: str }
+    InvalidTtl
+}
+
+pub const DEFAULT_BACKOFF_MAX_MS: u64 = 16_000u64
+
+pub const DEFAULT_BACKOFF_MIN_MS: u64 = 250u64
+
+pub const DEFAULT_CONNECT_TTL_SECS: u64 = 600u64
+
+pub const DEFAULT_HEARTBEAT_MS: u64 = 15_000u64
+
+pub const DEFAULT_PAIR_TTL_SECS: u64 = 300u64
+
+pub const DEFAULT_REGISTRATION_TTL_MS: u64 = 45_000u64
+
+pub const DEFAULT_RELAY_KEEPALIVE_MS: u64 = 15_000u64
+
+pub const DEFAULT_STATE_DIR_NAME: str = ".t3code/connect"
+
+@derive(Eq, Show, std.Json)
+pub struct RelayConfig {
+    pub relay_urls: Vec<str>
+    pub directory_url: str
+    pub environment_id: str
+    pub label: str
+    pub home_dir: str
+    pub heartbeat_ms: u64
+    pub registration_ttl_ms: u64
+    pub relay_keepalive_ms: u64
+    pub backoff_min_ms: u64
+    pub backoff_max_ms: u64
+    pub pair_ttl_secs: u64
+    pub connect_ttl_secs: u64
+    pub require_approval: bool
+}
+
+pub fn RelayConfig.primary_relay(cfg: RelayConfig) -> str {
+    if cfg.relay_urls.len() > 0u64 { cfg.relay_urls[0].clone() } else { "" }
+}
+
+pub fn default_home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(home) => "${home}/${DEFAULT_STATE_DIR_NAME}",
+        .None => "/tmp/t3code-connect",
+    }
+}
+
+/// Derives a stable environment id from the peer key when none is configured.
+pub fn derived_environment_id(peer_hex: str) -> str {
+    if peer_hex.len() >= 12u64 {
+        "env_${peer_hex[0..12u64]}"
+    } else {
+        "env_${peer_hex}"
+    }
+}
+
+/// Builds an endpoint config for a live relay connection using this relay config.
+pub fn endpoint_config(cfg: RelayConfig, secret_key: [u8; 32], udp: bool, stun_addr: str) -> p2p.endpoint.EndpointConfig {
+    p2p.endpoint.EndpointConfig {
+        secret_key,
+        relay_urls: cfg.relay_urls.clone(),
+        live_relay: true,
+        udp,
+        stun_addr: stun_addr.clone(),
+        keepalive_ms: cfg.relay_keepalive_ms,
+        min_backoff_ms: cfg.backoff_min_ms,
+        max_backoff_ms: cfg.backoff_max_ms,
+        reconnect: true,
+    }
+}
+
+fn env_flag(raw: Option<str>) -> bool {
+    match raw {
+        .Some(v) => {
+            let t = v.trim()
+            t == "1" || t == "true" || t == "TRUE" || t == "yes" || t == "on"
+        },
+        .None => false,
+    }
+}
+
+/// Reads the relay/directory configuration from process environment variables.
+/// `peer_hex` seeds the derived environment id when `T3_CONNECT_ENVIRONMENT_ID` is unset.
+pub fn from_env(peer_hex: str) -> Result<RelayConfig, ConfigError> needs { std.sys.Env } {
+    let multi = std.sys.Env.var("T3_CONNECT_RELAY_URLS") ?? ""
+    let single = std.sys.Env.var("T3_CONNECT_RELAY_URL") ?? ""
+    let legacy = std.sys.Env.var("P2P_RELAY_URL") ?? ""
+    let mut_urls: Vec<str> = []
+    if !multi.trim().is_empty() {
+        mut_urls = parse_relay_urls(multi)
+    } else if !single.trim().is_empty() {
+        mut_urls = parse_relay_urls(single)
+    } else if !legacy.trim().is_empty() {
+        mut_urls = parse_relay_urls(legacy)
+    }
+    validate_relay_urls(mut_urls.view_of())?
+    let directory_raw = std.sys.Env.var("T3_CONNECT_DIRECTORY_URL") ?? ""
+    let directory = normalize_directory_url(directory_raw)
+    if !directory.is_empty() && !validate_directory_url(directory.clone()) {
+        return .Err(.InvalidDirectoryUrl { url: directory.clone() })
+    }
+    let env_id_raw = std.sys.Env.var("T3_CONNECT_ENVIRONMENT_ID") ?? ""
+    let environment_id = if env_id_raw.trim().is_empty() {
+        derived_environment_id(peer_hex)
+    } else {
+        env_id_raw.trim().clone()
+    }
+    let label_raw = std.sys.Env.var("T3_CONNECT_LABEL") ?? ""
+    let label = if label_raw.trim().is_empty() { "t3code".clone() } else { label_raw.trim().clone() }
+    let home_raw = std.sys.Env.var("T3_CONNECT_HOME") ?? ""
+    let home_dir = if home_raw.trim().is_empty() { default_home_dir() } else { home_raw.trim().clone() }
+    let heartbeat_ms = parse_env_u64("T3_CONNECT_HEARTBEAT_MS", std.sys.Env.var("T3_CONNECT_HEARTBEAT_MS"), DEFAULT_HEARTBEAT_MS)?
+    let ttl_ms = parse_env_u64("T3_CONNECT_REGISTRATION_TTL_MS", std.sys.Env.var("T3_CONNECT_REGISTRATION_TTL_MS"), DEFAULT_REGISTRATION_TTL_MS)?
+    let keepalive_ms = parse_env_u64("T3_CONNECT_RELAY_KEEPALIVE_MS", std.sys.Env.var("T3_CONNECT_RELAY_KEEPALIVE_MS"), DEFAULT_RELAY_KEEPALIVE_MS)?
+    let backoff_min = parse_env_u64("T3_CONNECT_BACKOFF_MIN_MS", std.sys.Env.var("T3_CONNECT_BACKOFF_MIN_MS"), DEFAULT_BACKOFF_MIN_MS)?
+    let backoff_max = parse_env_u64("T3_CONNECT_BACKOFF_MAX_MS", std.sys.Env.var("T3_CONNECT_BACKOFF_MAX_MS"), DEFAULT_BACKOFF_MAX_MS)?
+    let pair_ttl = parse_env_u64("T3_CONNECT_PAIR_TTL_SECS", std.sys.Env.var("T3_CONNECT_PAIR_TTL_SECS"), DEFAULT_PAIR_TTL_SECS)?
+    let connect_ttl = parse_env_u64("T3_CONNECT_CONNECT_TTL_SECS", std.sys.Env.var("T3_CONNECT_CONNECT_TTL_SECS"), DEFAULT_CONNECT_TTL_SECS)?
+    if heartbeat_ms == 0u64 || ttl_ms <= heartbeat_ms || backoff_min == 0u64 || backoff_max < backoff_min
+        || pair_ttl == 0u64 || connect_ttl == 0u64 {
+        return .Err(.InvalidTtl)
+    }
+    .Ok(RelayConfig {
+        relay_urls: mut_urls,
+        directory_url: directory,
+        environment_id,
+        label,
+        home_dir,
+        heartbeat_ms,
+        registration_ttl_ms: ttl_ms,
+        relay_keepalive_ms: keepalive_ms,
+        backoff_min_ms: backoff_min,
+        backoff_max_ms: backoff_max,
+        pair_ttl_secs: pair_ttl,
+        connect_ttl_secs: connect_ttl,
+        require_approval: env_flag(std.sys.Env.var("T3_CONNECT_REQUIRE_APPROVAL")),
+    })
+}
+
+/// Lenient environment load for CLI/status paths: never fails; missing or invalid numeric
+/// values fall back to defaults and an unset relay list stays empty (validated by callers
+/// that need to dial).
+pub fn from_env_lenient(peer_hex: str) -> RelayConfig needs { std.sys.Env } {
+    match from_env(peer_hex.clone()) {
+        .Ok(c) => c,
+        .Err(_) => {
+            let multi = std.sys.Env.var("T3_CONNECT_RELAY_URLS") ?? ""
+            let single = std.sys.Env.var("T3_CONNECT_RELAY_URL") ?? ""
+            let legacy = std.sys.Env.var("P2P_RELAY_URL") ?? ""
+            let mut_urls: Vec<str> = []
+            if !multi.trim().is_empty() {
+                mut_urls = parse_relay_urls(multi)
+            } else if !single.trim().is_empty() {
+                mut_urls = parse_relay_urls(single)
+            } else if !legacy.trim().is_empty() {
+                mut_urls = parse_relay_urls(legacy)
+            }
+            let directory_raw = std.sys.Env.var("T3_CONNECT_DIRECTORY_URL") ?? ""
+            let directory = normalize_directory_url(directory_raw)
+            let env_id_raw = std.sys.Env.var("T3_CONNECT_ENVIRONMENT_ID") ?? ""
+            let environment_id = if env_id_raw.trim().is_empty() { derived_environment_id(peer_hex.clone()) } else { env_id_raw.trim().clone() }
+            let label_raw = std.sys.Env.var("T3_CONNECT_LABEL") ?? ""
+            let label = if label_raw.trim().is_empty() { "t3code".clone() } else { label_raw.trim().clone() }
+            let home_raw = std.sys.Env.var("T3_CONNECT_HOME") ?? ""
+            let home_dir = if home_raw.trim().is_empty() { default_home_dir() } else { home_raw.trim().clone() }
+            RelayConfig {
+                relay_urls: mut_urls,
+                directory_url: directory,
+                environment_id,
+                label,
+                home_dir,
+                heartbeat_ms: DEFAULT_HEARTBEAT_MS,
+                registration_ttl_ms: DEFAULT_REGISTRATION_TTL_MS,
+                relay_keepalive_ms: DEFAULT_RELAY_KEEPALIVE_MS,
+                backoff_min_ms: DEFAULT_BACKOFF_MIN_MS,
+                backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
+                pair_ttl_secs: DEFAULT_PAIR_TTL_SECS,
+                connect_ttl_secs: DEFAULT_CONNECT_TTL_SECS,
+                require_approval: env_flag(std.sys.Env.var("T3_CONNECT_REQUIRE_APPROVAL")),
+            }
+        },
+    }
+}
+
+priv fn host_end(rest: str) -> u64 {
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { return i }
+    }
+    rest.len()
+}
+
+pub fn normalize_directory_url(url: str) -> str {
+    let u = url.trim()
+    if u.is_empty() { return "" }
+    if u.ends_with("/") { u[0..u.len() - 1u64].clone() } else { u.clone() }
+}
+
+/// Parses a human duration (`30s`, `5m`, `1h`, `7d`) into milliseconds; `None` on bad input.
+pub fn parse_duration_ms(text: str) -> Option<u64> {
+    let t = text.trim()
+    if t.len() < 2u64 { return .None }
+    let unit = t.byte(t.len() - 1u64)
+    let num_text = t[0..t.len() - 1u64].clone()
+    let parsed: Option<u64> = try { Option.Some(std.text.parse_u64(num_text)?) } catch { _ => Option.None }
+    let n = match parsed {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n == 0u64 { return .None }
+    if unit == 's' { .Some(n.saturating_mul(1_000u64)) }
+    else if unit == 'm' { .Some(n.saturating_mul(60_000u64)) }
+    else if unit == 'h' { .Some(n.saturating_mul(3_600_000u64)) }
+    else if unit == 'd' { .Some(n.saturating_mul(86_400_000u64)) }
+    else { .None }
+}
+
+fn parse_env_u64(name: str, raw: Option<str>, fallback: u64) -> Result<u64, ConfigError> {
+    match raw {
+        .None => .Ok(fallback),
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { return .Ok(fallback) }
+            let parsed: Option<u64> = try { Option.Some(std.text.parse_u64(t.clone())?) } catch { _ => Option.None }
+            match parsed {
+                .Some(n) => .Ok(n),
+                .None => .Err(.InvalidNumber { name: name.clone(), value: t.clone() }),
+            }
+        },
+    }
+}
+
+/// Splits a comma-separated relay URL list, trimming and dropping empty entries.
+pub fn parse_relay_urls(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in csv.split(",") {
+        let item = part.trim()
+        if item.len() > 0u64 { out.push(item.clone()) }
+    }
+    out
+}
+
+/// Validates a directory base URL: `http://` or `https://` with a non-empty host.
+pub fn validate_directory_url(url: str) -> bool {
+    let u = url.trim()
+    if u.is_empty() { return false }
+    let rest = if u.starts_with("https://") {
+        u[8..u.len()]
+    } else if u.starts_with("http://") {
+        u[7..u.len()]
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    host_end(rest) > 0u64
+}
+
+/// Validates a relay URL: `ws://` or `wss://` with a non-empty host and an optional path.
+pub fn validate_relay_url(url: str) -> bool {
+    let u = url.trim()
+    if u.is_empty() { return false }
+    let rest = if u.starts_with("wss://") {
+        u[6..u.len()]
+    } else if u.starts_with("ws://") {
+        u[5..u.len()]
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    let end = host_end(rest)
+    end > 0u64
+}
+
+pub fn validate_relay_urls(urls: [str]) -> Result<(), ConfigError> {
+    if urls.len() == 0u64 { return .Err(.MissingRelay) }
+    for i in 0u64..urls.len() {
+        if !validate_relay_url(urls[i].clone()) {
+            return .Err(.InvalidRelayUrl { url: urls[i].clone() })
+        }
+    }
+    .Ok(())
+}
