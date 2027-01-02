@@ -1,0 +1,446 @@
+/// Pure thread-stream reducer for live orchestrationV2 deltas: applies `event` and `text-delta`
+/// items to a thread projection by id with sequence ordering (duplicates ignored, stale items
+/// ignored), reports mismatches so the caller can resync from a snapshot, and folds snapshots.
+namespace t3web.live
+
+pub struct LiveResult {
+    pub status: str
+    pub projection: std.json.Value
+    pub sequence: u64
+    pub changed: str
+    pub id: str
+    pub offset: u64
+    pub chunk: str
+    pub done: bool
+    pub updated_at: str
+    pub item: std.json.Value
+    pub payload: std.json.Value
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> str {
+    contracts.json_value.get_str(v, key) ?? ""
+}
+
+priv fn jbool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    contracts.json_value.get_bool(v, key) ?? fallback
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> u64 {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => match contracts.json_value.as_i64(x) {
+            .Some(n) => if n < 0i64 { 0u64 } else { n.to_u64() },
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match contracts.json_value.get(v, key) {
+        .Some(x) => contracts.json_value.list_items(x) ?? [],
+        .None => [],
+    }
+}
+
+priv fn jnull() -> std.json.Value { std.json.Value.Null }
+
+priv fn set(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    contracts.json_value.set_key(v, key, value)
+}
+
+fn result(status: str, projection: std.json.Value, sequence: u64) -> LiveResult {
+    LiveResult {
+        status: status.clone(),
+        projection: projection.clone(),
+        sequence: sequence,
+        changed: "".clone(),
+        id: "".clone(),
+        offset: 0u64,
+        chunk: "".clone(),
+        done: false,
+        updated_at: "".clone(),
+        item: jnull(),
+        payload: jnull(),
+    }
+}
+
+pub fn find_index(items: Vec<std.json.Value>, id: str) -> Option<u64> {
+    let mut_idx: Option<u64> = .None
+    for i in 0..items.len() {
+        if jstr(items[i].clone(), "id") == id { mut_idx = .Some(i) }
+    }
+    mut_idx
+}
+
+pub fn upsert_record(items: Vec<std.json.Value>, record: std.json.Value, id: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    match find_index(out.clone(), id) {
+        .Some(idx) => {
+            out[idx] = record.clone()
+        },
+        .None => out.push(record.clone()),
+    }
+    out
+}
+
+fn visible_id(wrapper: std.json.Value) -> str {
+    jstr(wrapper.clone(), "sourceItemId")
+}
+
+fn upsert_visible(visible: Vec<std.json.Value>, item: std.json.Value, thread_id: str) -> Vec<std.json.Value> {
+    let id = jstr(item.clone(), "id")
+    let out: Vec<std.json.Value> = []
+    let mut_idx: Option<u64> = .None
+    for i in 0..visible.len() {
+        let w = visible[i].clone()
+        if visible_id(w.clone()) == id && mut_idx is .None { mut_idx = .Some(i) }
+        out.push(w)
+    }
+    match mut_idx {
+        .Some(idx) => {
+            out[idx] = set(out[idx].clone(), "item", item)
+        },
+        .None => {
+            let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+            o.set("position", std.json.Value.from_i64(out.len().to_i64()))
+            o.set("visibility", contracts.json_value.str_value("local"))
+            o.set("sourceThreadId", contracts.json_value.str_value(thread_id))
+            o.set("sourceItemId", contracts.json_value.str_value(id))
+            o.set("item", item)
+            out.push(o.to_value())
+        },
+    }
+    sort_visible(out)
+}
+
+fn visible_ordinal(wrapper: std.json.Value) -> u64 {
+    match contracts.json_value.get(wrapper.clone(), "item") {
+        .Some(item) => ju64(item, "ordinal"),
+        .None => 0u64,
+    }
+}
+
+fn visible_before(a: std.json.Value, b: std.json.Value) -> bool {
+    let oa = visible_ordinal(a.clone())
+    let ob = visible_ordinal(b.clone())
+    if oa < ob { return true }
+    if oa > ob { return false }
+    visible_id(a) <= visible_id(b)
+}
+
+fn sort_visible(visible: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..visible.len() { out.push(visible[i].clone()) }
+    let n = out.len()
+    if n >= 2u64 {
+        let i: u64 = 1u64
+        while i < n {
+            let current = out[i].clone()
+            let mut_j: i64 = i.to_i64() - 1i64
+            while mut_j >= 0i64 {
+                let j = mut_j.to_u64()
+                if visible_before(out[j].clone(), current.clone()) { break }
+                out[j + 1u64] = out[j].clone()
+                mut_j -= 1i64
+            }
+            out[(mut_j + 1i64).to_u64()] = current
+            i += 1u64
+        }
+    }
+    let res: Vec<std.json.Value> = []
+    for i in 0..out.len() {
+        res.push(set(out[i].clone(), "position", std.json.Value.from_i64(i.to_i64())))
+    }
+    res
+}
+
+fn thread_id_of(projection: std.json.Value) -> str {
+    match contracts.json_value.get(projection.clone(), "thread") {
+        .Some(t) => jstr(t, "id"),
+        .None => "".clone(),
+    }
+}
+
+fn mismatch(projection: std.json.Value, sequence: u64) -> LiveResult {
+    result("mismatch", projection, sequence)
+}
+
+fn apply_turn_item_delta(
+    projection: std.json.Value,
+    id: str,
+    offset: u64,
+    chunk: str,
+    done: bool,
+    updated_at: str,
+    occurred_at: str,
+) -> LiveResult {
+    let items = jlist(projection.clone(), "turnItems")
+    let idx = match find_index(items.clone(), id.clone()) {
+        .Some(i) => i,
+        .None => return mismatch(projection, 0u64),
+    }
+    let existing = items[idx].clone()
+    let ty = jstr(existing.clone(), "type")
+    if ty != "reasoning" && ty != "assistant_message" && ty != "proposed_plan" {
+        return mismatch(projection, 0u64)
+    }
+    let field = if ty == "proposed_plan" { "markdown".clone() } else { "text".clone() }
+    let streaming = jbool(existing.clone(), "streaming", false)
+    if !streaming || jstr(existing.clone(), "status") != "running" {
+        return mismatch(projection, 0u64)
+    }
+    let current = jstr(existing.clone(), field.clone())
+    if current.len() != offset {
+        return mismatch(projection, 0u64)
+    }
+    let mut_item = set(existing.clone(), field.clone(), contracts.json_value.str_value("${current}${chunk}"))
+    mut_item = set(mut_item, "updatedAt", contracts.json_value.str_value(updated_at.clone()))
+    if done {
+        mut_item = set(mut_item, "status", contracts.json_value.str_value("completed"))
+        mut_item = set(mut_item, "streaming", std.json.Value.Bool { value: false })
+        mut_item = set(mut_item, "completedAt", contracts.json_value.str_value(updated_at.clone()))
+    }
+    let next_items = upsert_record(items, mut_item.clone(), id.clone())
+    let tid = thread_id_of(projection.clone())
+    let next_visible = upsert_visible(jlist(projection.clone(), "visibleTurnItems"), mut_item.clone(), tid)
+    let next_proj = set(projection.clone(), "turnItems", contracts.json_value.list_from(next_items))
+    let next_proj = set(next_proj, "visibleTurnItems", contracts.json_value.list_from(next_visible))
+    let next_proj = if occurred_at.is_empty() { next_proj } else { set(next_proj, "updatedAt", contracts.json_value.str_value(occurred_at)) }
+    LiveResult {
+        status: "applied".clone(),
+        projection: next_proj,
+        sequence: 0u64,
+        changed: "text_delta_turn_item".clone(),
+        id: id.clone(),
+        offset: offset,
+        chunk: chunk.clone(),
+        done: done,
+        updated_at: updated_at.clone(),
+        item: mut_item.clone(),
+        payload: mut_item,
+    }
+}
+
+fn apply_message_delta(
+    projection: std.json.Value,
+    id: str,
+    offset: u64,
+    chunk: str,
+    done: bool,
+    updated_at: str,
+    occurred_at: str,
+) -> LiveResult {
+    let messages = jlist(projection.clone(), "messages")
+    let idx = match find_index(messages.clone(), id.clone()) {
+        .Some(i) => i,
+        .None => return mismatch(projection, 0u64),
+    }
+    let existing = messages[idx].clone()
+    if !jbool(existing.clone(), "streaming", false) {
+        return mismatch(projection, 0u64)
+    }
+    let current = jstr(existing.clone(), "text")
+    if current.len() != offset {
+        return mismatch(projection, 0u64)
+    }
+    let mut_msg = set(existing.clone(), "text", contracts.json_value.str_value("${current}${chunk}"))
+    mut_msg = set(mut_msg, "updatedAt", contracts.json_value.str_value(updated_at.clone()))
+    if done {
+        mut_msg = set(mut_msg, "streaming", std.json.Value.Bool { value: false })
+    }
+    let next_messages = upsert_record(messages, mut_msg.clone(), id.clone())
+    let next_proj = set(projection.clone(), "messages", contracts.json_value.list_from(next_messages))
+    let next_proj = if occurred_at.is_empty() { next_proj } else { set(next_proj, "updatedAt", contracts.json_value.str_value(occurred_at)) }
+    LiveResult {
+        status: "applied".clone(),
+        projection: next_proj,
+        sequence: 0u64,
+        changed: "text_delta_message".clone(),
+        id: id.clone(),
+        offset: offset,
+        chunk: chunk.clone(),
+        done: done,
+        updated_at: updated_at.clone(),
+        item: mut_msg.clone(),
+        payload: mut_msg,
+    }
+}
+
+fn apply_plan_delta(
+    projection: std.json.Value,
+    id: str,
+    offset: u64,
+    chunk: str,
+    occurred_at: str,
+) -> LiveResult {
+    let plans = jlist(projection.clone(), "plans")
+    let idx = match find_index(plans.clone(), id.clone()) {
+        .Some(i) => i,
+        .None => return mismatch(projection, 0u64),
+    }
+    let existing = plans[idx].clone()
+    let status = jstr(existing.clone(), "status")
+    if jstr(existing.clone(), "kind") != "proposed_plan" || (status != "draft" && status != "active") {
+        return mismatch(projection, 0u64)
+    }
+    let current = jstr(existing.clone(), "markdown")
+    if current.len() != offset {
+        return mismatch(projection, 0u64)
+    }
+    let mut_plan = set(existing.clone(), "markdown", contracts.json_value.str_value("${current}${chunk}"))
+    let next_plans = upsert_record(plans, mut_plan.clone(), id.clone())
+    let next_proj = set(projection.clone(), "plans", contracts.json_value.list_from(next_plans))
+    let next_proj = if occurred_at.is_empty() { next_proj } else { set(next_proj, "updatedAt", contracts.json_value.str_value(occurred_at)) }
+    LiveResult {
+        status: "applied".clone(),
+        projection: next_proj,
+        sequence: 0u64,
+        changed: "text_delta_plan".clone(),
+        id: id.clone(),
+        offset: offset,
+        chunk: chunk.clone(),
+        done: false,
+        updated_at: occurred_at.clone(),
+        item: mut_plan.clone(),
+        payload: mut_plan,
+    }
+}
+
+fn is_thread_event(etype: str) -> bool {
+    if !etype.starts_with("thread.") { return false }
+    if etype == "thread.pull-request-link-updated" || etype == "thread.visit-recorded" { return false }
+    true
+}
+
+fn apply_event(projection: std.json.Value, sequence: u64, event: std.json.Value) -> LiveResult {
+    let etype = jstr(event.clone(), "type")
+    let e_tid = jstr(event.clone(), "threadId")
+    let p_tid = thread_id_of(projection.clone())
+    if e_tid.is_empty() || p_tid.is_empty() || e_tid != p_tid {
+        let mut_r = result("ignored", projection, sequence)
+        mut_r.changed = "foreign_event".clone()
+        return mut_r
+    }
+    let payload = match contracts.json_value.get(event.clone(), "payload") {
+        .Some(p) => p,
+        .None => jnull(),
+    }
+    let occurred_at = jstr(event, "occurredAt")
+    let mut_next = projection.clone()
+    let mut_changed: str = "".clone()
+    let mut_id: str = "".clone()
+    if etype == "turn-item.updated" {
+        mut_id = jstr(payload.clone(), "id")
+        let items = upsert_record(jlist(projection.clone(), "turnItems"), payload.clone(), mut_id.clone())
+        let visible = upsert_visible(jlist(projection.clone(), "visibleTurnItems"), payload.clone(), p_tid.clone())
+        mut_next = set(mut_next, "turnItems", contracts.json_value.list_from(items))
+        mut_next = set(mut_next, "visibleTurnItems", contracts.json_value.list_from(visible))
+        mut_changed = "turn_item".clone()
+    } else if etype == "message.updated" {
+        mut_id = jstr(payload.clone(), "id")
+        let messages = upsert_record(jlist(projection.clone(), "messages"), payload.clone(), mut_id.clone())
+        mut_next = set(mut_next, "messages", contracts.json_value.list_from(messages))
+        mut_changed = "message".clone()
+    } else if etype == "run.created" || etype == "run.updated" {
+        mut_id = jstr(payload.clone(), "id")
+        let runs = upsert_record(jlist(projection.clone(), "runs"), payload.clone(), mut_id.clone())
+        mut_next = set(mut_next, "runs", contracts.json_value.list_from(runs))
+        mut_changed = "run".clone()
+    } else if etype == "runtime-request.updated" {
+        mut_id = jstr(payload.clone(), "id")
+        let reqs = upsert_record(jlist(projection.clone(), "runtimeRequests"), payload.clone(), mut_id.clone())
+        mut_next = set(mut_next, "runtimeRequests", contracts.json_value.list_from(reqs))
+        mut_changed = "runtime_request".clone()
+    } else if etype == "plan.updated" {
+        mut_id = jstr(payload.clone(), "id")
+        let plans = upsert_record(jlist(projection.clone(), "plans"), payload.clone(), mut_id.clone())
+        mut_next = set(mut_next, "plans", contracts.json_value.list_from(plans))
+        mut_changed = "plan".clone()
+    } else if is_thread_event(etype.clone()) {
+        mut_id = jstr(payload.clone(), "id")
+        mut_next = set(mut_next, "thread", payload.clone())
+        mut_changed = "thread".clone()
+    } else {
+        let mut_r = result("ignored", projection, sequence)
+        mut_r.changed = "unknown_event".clone()
+        return mut_r
+    }
+    if !occurred_at.is_empty() && mut_changed != "thread" {
+        mut_next = set(mut_next, "updatedAt", contracts.json_value.str_value(occurred_at))
+    }
+    LiveResult {
+        status: "applied".clone(),
+        projection: mut_next,
+        sequence: sequence,
+        changed: mut_changed,
+        id: mut_id,
+        offset: 0u64,
+        chunk: "".clone(),
+        done: false,
+        updated_at: occurred_at,
+        item: if etype == "turn-item.updated" { payload.clone() } else { jnull() },
+        payload: payload,
+    }
+}
+
+/// Applies one `OrchestrationV2ThreadStreamItem` to `projection` at the client's last applied
+/// `sequence`. Returns status `applied`, `duplicate` (sequence <= applied), `ignored` (foreign or
+/// unknown event), `mismatch` (delta base/offset does not match; resync), `snapshot`, or
+/// `ignored` for `synchronized`/unknown kinds.
+pub fn apply_thread_item(projection: std.json.Value, sequence: u64, item: std.json.Value) -> LiveResult {
+    let kind = jstr(item.clone(), "kind")
+    if kind == "snapshot" {
+        let proj = match contracts.json_value.get(item.clone(), "projection") {
+            .Some(p) => p,
+            .None => jnull(),
+        }
+        let seq = ju64(item, "snapshotSequence")
+        let mut_r = result("snapshot", proj, seq)
+        mut_r.changed = "snapshot".clone()
+        return mut_r
+    }
+    if kind == "synchronized" {
+        return result("ignored", projection, sequence)
+    }
+    if kind != "event" && kind != "text-delta" {
+        return result("ignored", projection, sequence)
+    }
+    let seq = ju64(item.clone(), "sequence")
+    if seq <= sequence {
+        return result("duplicate", projection, sequence)
+    }
+    if kind == "event" {
+        let event = match contracts.json_value.get(item, "event") {
+            .Some(e) => e,
+            .None => return result("ignored", projection, seq),
+        }
+        let mut_r = apply_event(projection, seq, event)
+        return mut_r
+    }
+    let target = jstr(item.clone(), "target")
+    let id = jstr(item.clone(), "id")
+    let offset = ju64(item.clone(), "offset")
+    let chunk = jstr(item.clone(), "chunk")
+    let done = jbool(item.clone(), "done", false)
+    let occurred_at = jstr(item.clone(), "occurredAt")
+    let updated_at = {
+        let u = jstr(item.clone(), "updatedAt")
+        if u.is_empty() { occurred_at.clone() } else { u }
+    }
+    let mut_r = if target == "message" {
+        apply_message_delta(projection, id, offset, chunk, done, updated_at, occurred_at)
+    } else if target == "turn-item" {
+        apply_turn_item_delta(projection, id, offset, chunk, done, updated_at, occurred_at)
+    } else if target == "plan" {
+        apply_plan_delta(projection, id, offset, chunk, occurred_at)
+    } else {
+        mismatch(projection, 0u64)
+    }
+    if mut_r.status == "applied" {
+        mut_r.sequence = seq
+    } else {
+        mut_r.sequence = sequence
+    }
+    mut_r
+}
