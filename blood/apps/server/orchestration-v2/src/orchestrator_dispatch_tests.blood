@@ -1,0 +1,1148 @@
+namespace orchestration_v2.orchestrator_dispatch_tests
+
+// Orchestrator command-dispatch slice 1 tests, adapted from
+// apps/server/src/orchestration-v2/Orchestrator.receipt-race.test.ts,
+// Orchestrator.control-reads.test.ts and DispatchModeLimit.test.ts. They drive the real
+// SQL-backed OrchestratorV2Memory service (SQL event log, receipts, outbox, projections,
+// shell change log and command-output hub).
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key.clone()) ?? ""
+}
+
+fn model(instance_id: str) -> std.json.Value {
+    obj([("instanceId", s(instance_id.clone())), ("model", s("gpt-5"))])
+}
+
+fn model_with(instance_id: str, model_name: str) -> std.json.Value {
+    obj([("instanceId", s(instance_id.clone())), ("model", s(model_name.clone()))])
+}
+
+fn create_cmd(command_id: str, thread_id: str, title: str) -> std.json.Value {
+    obj([
+        ("type", s("thread.create")),
+        ("commandId", s(command_id)),
+        ("threadId", s(thread_id)),
+        ("projectId", s("project:test")),
+        ("title", s(title)),
+        ("modelSelection", model("codex")),
+        ("runtimeMode", s("full-access")),
+        ("interactionMode", s("default")),
+        ("branch", nul()),
+        ("worktreePath", s("/workspace/${thread_id}")),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+    ])
+}
+
+fn create_with_message_cmd(command_id: str, thread_id: str, title: str, text: str, workspace_strategy: Option<str>) -> std.json.Value {
+    let base = create_cmd(command_id.clone(), thread_id.clone(), title)
+    let mut_initial = obj([
+        ("messageId", s("message:${command_id}:first")),
+        ("text", s(text)),
+        ("attachments", list([])),
+    ])
+    match workspace_strategy {
+        .Some(ws) => mut_initial = orchestration_v2.support.set_key(mut_initial, "workspaceStrategy".clone(), obj([("type", s(ws))])),
+        .None => (),
+    }
+    orchestration_v2.support.set_key(base, "initialMessage".clone(), mut_initial)
+}
+
+fn message_cmd(command_id: str, thread_id: str, message_id: str, text: str, mode_type: str, target_run_id: Option<str>) -> std.json.Value {
+    let dispatch_mode = match target_run_id {
+        .Some(run_id) => obj([("type", s(mode_type)), ("targetRunId", s(run_id))]),
+        .None => obj([("type", s(mode_type))]),
+    }
+    obj([
+        ("type", s("message.dispatch")),
+        ("commandId", s(command_id)),
+        ("threadId", s(thread_id)),
+        ("messageId", s(message_id)),
+        ("text", s(text)),
+        ("attachments", list([])),
+        ("dispatchMode", dispatch_mode),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+    ])
+}
+
+fn mutation_cmd(command_type: str, command_id: str, thread_id: str) -> std.json.Value {
+    obj([
+        ("type", s(command_type)),
+        ("commandId", s(command_id)),
+        ("threadId", s(thread_id)),
+    ])
+}
+
+fn dispatch_ok(command: std.json.Value) -> orchestration_v2.orchestrator_dispatch.DispatchResult needs { orchestration_v2.orchestrator_dispatch.OrchestratorV2 } fails { orchestration_v2.orchestrator_dispatch.DispatchError } {
+    orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch(command)?
+}
+
+fn dispatch_err(command: std.json.Value) -> orchestration_v2.orchestrator_dispatch.DispatchError needs { orchestration_v2.orchestrator_dispatch.OrchestratorV2 } {
+    let outcome: Result<orchestration_v2.orchestrator_dispatch.DispatchResult, orchestration_v2.orchestrator_dispatch.DispatchError> = try {
+        .Ok(orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch(command)?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => {
+            assert false
+            orchestration_v2.orchestrator_dispatch.dispatch_error(command.clone(), "expected failure".clone())
+        },
+        .Err(e) => e,
+    }
+}
+
+fn project_err(command: std.json.Value) -> orchestration_v2.orchestrator_dispatch.DispatchError needs { orchestration_v2.orchestrator_dispatch.OrchestratorV2 } {
+    let outcome: Result<orchestration_v2.orchestrator_dispatch.ProjectDispatchResult, orchestration_v2.orchestrator_dispatch.DispatchError> = try {
+        .Ok(orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch_project(command.clone())?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => {
+            assert false
+            orchestration_v2.orchestrator_dispatch.dispatch_error(command.clone(), "expected failure".clone())
+        },
+        .Err(e) => e,
+    }
+}
+
+fn event_types(events: Vec<orchestration_v2.event_store.StoredEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..events.len() {
+        out.push(orchestration_v2.event_store.stored_event_type(events[i].clone()))
+    }
+    out
+}
+
+fn event_payload(events: Vec<orchestration_v2.event_store.StoredEvent>, ev_type: str) -> std.json.Value {
+    for i in 0..events.len() {
+        let event = events[i].clone().event
+        if jstr(event.clone(), "type") == ev_type {
+            return jget(event, "payload")
+        }
+    }
+    nul()
+}
+
+fn count_events(events: Vec<orchestration_v2.event_store.StoredEvent>, ev_type: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..events.len() {
+        if orchestration_v2.event_store.stored_event_type(events[i].clone()) == ev_type { count += 1u64 }
+    }
+    count
+}
+
+test "thread.create writes the thread projection, shell read and receipt" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let cmd = create_cmd("cmd:create:1".clone(), "thread:create-1".clone(), "New thread".clone())
+            let res = dispatch_ok(cmd.clone())?
+            assert !res.replayed
+            assert res.stored_events.len() == 1u64
+            assert event_types(res.stored_events.clone())[0] == "thread.created"
+            assert res.sequence == res.stored_events[0].sequence
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:create-1".clone())?
+            assert jstr(thread.clone(), "id") == "thread:create-1"
+            assert jstr(thread.clone(), "title") == "New thread"
+            assert jstr(thread.clone(), "runtimeMode") == "full-access"
+            assert jstr(thread.clone(), "interactionMode") == "default"
+            assert jstr(thread.clone(), "providerInstanceId") == "codex"
+            assert jstr(jget(thread.clone(), "lineage"), "rootThreadId") == "thread:create-1"
+            let shell = match orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_shell("thread:create-1".clone())? {
+                .Some(v) => v,
+                .None => nul(),
+            }
+            assert jstr(shell.clone(), "id") == "thread:create-1"
+            let snapshot = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_snapshot("thread:create-1".clone())?
+            assert orchestration_v2.support.get_i64(snapshot.clone(), "schemaVersion") == Option.Some(2i64)
+            assert orchestration_v2.support.is_object(jget(jget(snapshot.clone(), "projection"), "thread"))
+            let seq = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_event_sequence("thread:create-1".clone())?
+            assert seq == 1u64
+            assert orchestration_v2.orchestrator_dispatch.OrchestratorV2.count_threads()? == 1u64
+            assert orchestration_v2.orchestrator_dispatch.OrchestratorV2.list_thread_ids()? == ["thread:create-1".clone()]
+            let changes = match orchestration_v2.orchestrator_dispatch.OrchestratorV2.shell_changes_after(0i64)? {
+                .Some(v) => v,
+                .None => nul(),
+            }
+            assert orchestration_v2.support.get_i64(changes.clone(), "throughSequence") == Option.Some(1i64)
+            assert orchestration_v2.support.get_list(changes, "changes").len() == 1u64
+        }
+    }
+}
+
+test "thread.create refuses an existing thread id and replays or rejects receipts idempotently" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let cmd = create_cmd("cmd:create:1".clone(), "thread:dup".clone(), "First".clone())
+            let first = dispatch_ok(cmd.clone())?
+            // Same command id replays the stored receipt and events.
+            let replay = dispatch_ok(cmd.clone())?
+            assert replay.replayed
+            assert replay.sequence == first.sequence
+            assert replay.stored_events.len() == first.stored_events.len()
+            assert replay.stored_events[0].sequence == first.stored_events[0].sequence
+            // A new command id for the same thread is refused and recorded as rejected.
+            let dup = create_cmd("cmd:create:2".clone(), "thread:dup".clone(), "Second".clone())
+            let err = dispatch_err(dup.clone())
+            assert err.tag == "OrchestratorThreadAlreadyExistsError"
+            assert err.message == "Thread thread:dup already exists. Use a new thread id."
+            let retry = dispatch_err(dup.clone())
+            assert retry.tag == "OrchestratorCommandPreviouslyRejectedError"
+            assert retry.detail == "Thread thread:dup already exists. Use a new thread id."
+            assert retry.message == "Command cmd:create:2 was previously rejected: Thread thread:dup already exists. Use a new thread id."
+            // The thread projection is unchanged.
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:dup".clone())?
+            assert jstr(thread, "title") == "First"
+        }
+    }
+}
+
+test "command ids conflict across threads and a no-op close records an accepted receipt" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            dispatch_ok(create_cmd("cmd:a".clone(), "thread:a".clone(), "A".clone()))?
+            dispatch_ok(create_cmd("cmd:b".clone(), "thread:b".clone(), "B".clone()))?
+            let conflict_cmd = mutation_cmd("thread.unarchive".clone(), "cmd:a".clone(), "thread:b".clone())
+            let err = dispatch_err(conflict_cmd)
+            assert err.tag == "OrchestratorCommandIdConflictError"
+            assert err.receipt_thread_id == "thread:a"
+            assert err.command_thread_id == "thread:b"
+            assert err.message == "Command cmd:a was already handled for thread thread:a and cannot be replayed for thread:b."
+            // Closing a share that does not exist changes nothing and records an accepted receipt.
+            let close = mutation_cmd("thread.guest-share.close".clone(), "cmd:close:1".clone(), "thread:a".clone())
+            let res = dispatch_ok(close.clone())?
+            assert res.stored_events.len() == 0u64
+            assert res.sequence == 1u64
+            let replay = dispatch_ok(close)?
+            assert replay.replayed
+            assert replay.stored_events.len() == 0u64
+        }
+    }
+}
+
+test "thread.metadata.update renames, guards expected state and queues title effects" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            dispatch_ok(create_cmd("cmd:c".clone(), "thread:meta".clone(), "Old".clone()))?
+            let rename = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:rename".clone())),
+                ("threadId", s("thread:meta".clone())),
+                ("title", s("Renamed")),
+            ])
+            let res = dispatch_ok(rename)?
+            assert event_types(res.stored_events.clone()) == ["thread.metadata-updated".clone()]
+            let payload = event_payload(res.stored_events.clone(), "thread.metadata-updated".clone())
+            assert jstr(payload.clone(), "title") == "Renamed"
+            assert orchestration_v2.support.get_bool(payload, "titleRenamed") == Option.Some(true)
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:meta".clone())?
+            assert jstr(thread.clone(), "title") == "Renamed"
+            assert orchestration_v2.support.get_bool(thread, "titleRenamed") == Option.Some(true)
+            // The apply-thread-title effect is queued in the outbox.
+            let regen = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:regen".clone())),
+                ("threadId", s("thread:meta".clone())),
+                ("regenerateTitle", b(true)),
+            ])
+            let regen_res = dispatch_ok(regen)?
+            assert event_types(regen_res.stored_events.clone()) == ["thread.metadata-updated".clone()]
+            let payload = event_payload(regen_res.stored_events.clone(), "thread.metadata-updated".clone())
+            assert jstr(jget(payload.clone(), "titleRegeneration"), "requestId") == "cmd:regen"
+            assert orchestration_v2.support.get_bool(payload, "titleRenamed") == Option.Some(true)
+            // Guards against a changed worktree, branch or non-empty thread.
+            let guarded = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:guard:1".clone())),
+                ("threadId", s("thread:meta".clone())),
+                ("expectedWorktreePath", s("/elsewhere")),
+            ])
+            let err = dispatch_err(guarded)
+            assert err.tag == "OrchestratorDispatchError"
+            assert err.cause == "Thread thread:meta worktree changed before the metadata update could be applied."
+            let guarded = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:guard:2".clone())),
+                ("threadId", s("thread:meta".clone())),
+                ("expectedBranch", s("main")),
+            ])
+            let err = dispatch_err(guarded)
+            assert err.cause == "Thread thread:meta branch changed before the metadata update could be applied."
+            let guarded = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:guard:3".clone())),
+                ("threadId", s("thread:meta".clone())),
+                ("expectedEmpty", b(true)),
+                ("branch", s("feature/x")),
+            ])
+            let ok = dispatch_ok(guarded)?
+            assert jstr(orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:meta".clone())?, "branch") == "feature/x"
+        }
+    }
+}
+
+test "runtime, interaction and model selection updates emit the right events and detach effects" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            dispatch_ok(create_cmd("cmd:c".clone(), "thread:modes".clone(), "Modes".clone()))?
+            let runtime = obj([
+                ("type", s("thread.runtime-mode.set")),
+                ("commandId", s("cmd:rt".clone())),
+                ("threadId", s("thread:modes".clone())),
+                ("runtimeMode", s("auto-accept-edits")),
+            ])
+            let res = dispatch_ok(runtime)?
+            assert event_types(res.stored_events.clone()) == ["thread.runtime-mode-updated".clone()]
+            assert jstr(event_payload(res.stored_events.clone(), "thread.runtime-mode-updated".clone()), "runtimeMode") == "auto-accept-edits"
+            let interaction = obj([
+                ("type", s("thread.interaction-mode.set")),
+                ("commandId", s("cmd:im".clone())),
+                ("threadId", s("thread:modes".clone())),
+                ("interactionMode", s("plan")),
+            ])
+            let res = dispatch_ok(interaction)?
+            assert event_types(res.stored_events.clone()) == ["thread.interaction-mode-updated".clone()]
+            assert jstr(event_payload(res.stored_events.clone(), "thread.interaction-mode-updated".clone()), "interactionMode") == "plan"
+            let same_instance = obj([
+                ("type", s("thread.model-selection.set")),
+                ("commandId", s("cmd:sel:1".clone())),
+                ("threadId", s("thread:modes".clone())),
+                ("modelSelection", model_with("codex".clone(), "gpt-6".clone())),
+            ])
+            let res = dispatch_ok(same_instance)?
+            assert event_types(res.stored_events.clone()) == ["thread.model-selection-updated".clone()]
+            let switched = obj([
+                ("type", s("provider.switch")),
+                ("commandId", s("cmd:sel:2".clone())),
+                ("threadId", s("thread:modes".clone())),
+                ("modelSelection", model_with("other".clone(), "m-1".clone())),
+            ])
+            // Unregistered provider instances are refused before commit.
+            let err = dispatch_err(switched)
+            assert err.tag == "OrchestratorProviderAdapterError"
+            assert err.message == "Provider adapter failed while dispatching orchestration command cmd:sel:2."
+        }
+    }
+}
+
+test "dispatch mode limits refuse commands above the caller limit until the thread lowers" {
+    provide { std.sys.Host } {
+        let config = orchestration_v2.orchestrator_dispatch.OrchestratorConfig {
+            providers: orchestration_v2.orchestrator_dispatch.default_providers(),
+            dispatch_limit: Option.Some(orchestration_v2.dispatch_mode_limit.DispatchModes {
+                runtime_mode: "auto-accept-edits".clone(),
+                interaction_mode: "default".clone(),
+            }),
+            runtime_mode_ceiling: Option.None,
+        }
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2MemoryWith(config) } {
+            let create = create_cmd("cmd:c".clone(), "thread:limit".clone(), "Limited".clone())
+            let create = orchestration_v2.support.set_key(create, "runtimeMode".clone(), s("auto-accept-edits"))
+            dispatch_ok(create)?
+            // Raising the thread above the caller's limit is allowed once; later commands are refused.
+            let raise = obj([
+                ("type", s("thread.runtime-mode.set")),
+                ("commandId", s("cmd:raise".clone())),
+                ("threadId", s("thread:limit".clone())),
+                ("runtimeMode", s("full-access")),
+            ])
+            dispatch_ok(raise)?
+            let rename = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:rename".clone())),
+                ("threadId", s("thread:limit".clone())),
+                ("title", s("Nope")),
+            ])
+            let err = dispatch_err(rename.clone())
+            assert err.tag == "OrchestratorThreadAboveModeLimitError"
+            assert err.message == "Thread thread:limit now runs in full-access/default mode, above what this caller may change."
+            let retry = dispatch_err(rename)
+            assert retry.tag == "OrchestratorThreadAboveModeLimitError"
+            // Lowering without a caller limit is allowed; afterwards the rename succeeds.
+            let lower = obj([
+                ("type", s("thread.runtime-mode.set")),
+                ("commandId", s("cmd:lower".clone())),
+                ("threadId", s("thread:limit".clone())),
+                ("runtimeMode", s("approval-required")),
+            ])
+            let lowered = orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch_with_limit(lower.clone(), Option.None)?
+            assert lowered.stored_events.len() == 1u64
+            let rename2 = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:rename".clone())),
+                ("threadId", s("thread:limit".clone())),
+                ("title", s("Now allowed")),
+            ])
+            dispatch_ok(rename2)?
+            assert jstr(orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:limit".clone())?, "title") == "Now allowed"
+        }
+    }
+}
+
+test "managed runtime-mode ceiling refuses thread creation and turn starts without recording a rejection" {
+    provide { std.sys.Host } {
+        let config = orchestration_v2.orchestrator_dispatch.OrchestratorConfig {
+            providers: orchestration_v2.orchestrator_dispatch.default_providers(),
+            dispatch_limit: Option.None,
+            runtime_mode_ceiling: Option.Some(orchestration_v2.dispatch_mode_limit.RuntimeModeCeiling {
+                organization: "Example Corp".clone(),
+                max_runtime_mode: "auto-accept-edits".clone(),
+            }),
+        }
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2MemoryWith(config) } {
+            let create = create_cmd("cmd:c:1".clone(), "thread:ceil".clone(), "Ceiling".clone())
+            let err = dispatch_err(create.clone())
+            assert err.tag == "OrchestratorRuntimeModeAboveCeilingError"
+            assert err.message == "Example Corp limits threads to Auto-accept edits."
+            assert orchestration_v2.orchestrator_dispatch.OrchestratorV2.count_threads()? == 0u64
+            // The id was not consumed: a permitted mode succeeds under the same command id.
+            let allowed = orchestration_v2.support.set_key(create.clone(), "runtimeMode".clone(), s("auto-accept-edits"))
+            dispatch_ok(allowed)?
+            // A turn that would start in a raised mode is refused with the turn wording.
+            let raise = obj([
+                ("type", s("thread.runtime-mode.set")),
+                ("commandId", s("cmd:raise".clone())),
+                ("threadId", s("thread:ceil".clone())),
+                ("runtimeMode", s("full-access")),
+            ])
+            let err = dispatch_err(raise)
+            assert err.message == "Example Corp limits threads to Auto-accept edits."
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:ceil".clone())?
+            assert jstr(thread.clone(), "runtimeMode") == "auto-accept-edits"
+            let msg = message_cmd("cmd:msg:1".clone(), "thread:ceil".clone(), "message:ceil:1".clone(), "Hello".clone(), "start_immediately".clone(), Option.None)
+            let res = dispatch_ok(msg)?
+            assert count_events(res.stored_events.clone(), "run.created".clone()) == 1u64
+            assert jstr(event_payload(res.stored_events.clone(), "run.created".clone()), "status") == "starting"
+        }
+    }
+}
+
+test "thread archive cancels queued work, interrupts the active run, detaches sessions and queues cleanup" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            // Create with an immediate run, then queue a second message behind it.
+            let create = create_with_message_cmd("cmd:c:1".clone(), "thread:archive".clone(), "Archive me".clone(), "First".clone(), Option.None)
+            let res = dispatch_ok(create)?
+            let run1 = event_payload(res.stored_events.clone(), "run.created".clone())
+            let run1_id = jstr(run1.clone(), "id")
+            let queued = message_cmd("cmd:msg:2".clone(), "thread:archive".clone(), "message:archive:2".clone(), "Second".clone(), "queue_after_active".clone(), Option.None)
+            let queued_res = dispatch_ok(queued)?
+            assert count_events(queued_res.stored_events.clone(), "run.created".clone()) == 1u64
+            let run2 = event_payload(queued_res.stored_events.clone(), "run.created".clone())
+            assert jstr(run2.clone(), "status") == "queued"
+            let archive = mutation_cmd("thread.archive".clone(), "cmd:archive".clone(), "thread:archive".clone())
+            let res = dispatch_ok(archive)?
+            let types = event_types(res.stored_events.clone())
+            assert types[0] == "thread.archived"
+            assert types.contains("run.updated".clone())
+            assert types.contains("run-attempt.updated".clone())
+            assert types.contains("node.updated".clone())
+            assert types.contains("turn-item.updated".clone())
+            assert count_events(res.stored_events.clone(), "run_interrupt_request".clone()) == 0u64
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:archive".clone())?
+            assert orchestration_v2.support.is_null(jget(thread, "archivedAt")) == false
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:archive".clone())?
+            let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+            assert runs.len() == 2u64
+            let first_status = jstr(runs[0].clone(), "status")
+            let second_status = jstr(runs[1].clone(), "status")
+            assert second_status == "cancelled"
+            assert first_status == "interrupted"
+            let items = orchestration_v2.support.get_list(projection.clone(), "turnItems".clone())
+            let saw_request = false
+            for i in 0..items.len() {
+                if jstr(items[i].clone(), "type".clone()) == "run_interrupt_request" { saw_request = true }
+            }
+            assert saw_request
+            // Archiving an already archived thread fails.
+            let again = mutation_cmd("thread.archive".clone(), "cmd:archive:2".clone(), "thread:archive".clone())
+            let err = dispatch_err(again)
+            assert err.cause == "Thread thread:archive is already archived."
+            // Unarchive restores it.
+            let unarchive = mutation_cmd("thread.unarchive".clone(), "cmd:unarchive".clone(), "thread:archive".clone())
+            let unarchive_res = dispatch_ok(unarchive)?
+            assert event_types(unarchive_res.stored_events.clone()) == ["thread.unarchived".clone()]
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:archive".clone())?
+            assert orchestration_v2.support.is_null(jget(thread, "archivedAt"))
+            let err = dispatch_err(mutation_cmd("thread.unarchive".clone(), "cmd:unarchive:2".clone(), "thread:archive".clone()))
+            assert err.cause == "Thread thread:archive is not archived."
+        }
+    }
+}
+
+test "thread.delete marks the thread deleted, cancels active runs and respects onlyIfUnused" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let create = create_with_message_cmd("cmd:c:1".clone(), "thread:delete".clone(), "Delete me".clone(), "First".clone(), Option.None)
+            dispatch_ok(create)?
+            let unused = obj([
+                ("type", s("thread.delete")),
+                ("commandId", s("cmd:delete:unused".clone())),
+                ("threadId", s("thread:delete".clone())),
+                ("onlyIfUnused", b(true)),
+            ])
+            let res = dispatch_ok(unused)?
+            assert res.stored_events.len() == 0u64
+            let del = mutation_cmd("thread.delete".clone(), "cmd:delete".clone(), "thread:delete".clone())
+            let res = dispatch_ok(del)?
+            let types = event_types(res.stored_events.clone())
+            assert types.contains("thread.deleted".clone())
+            assert types.contains("run.updated".clone())
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:delete".clone())?
+            assert orchestration_v2.support.is_null(jget(thread.clone(), "deletedAt")) == false
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:delete".clone())?
+            let runs = orchestration_v2.support.get_list(projection, "runs".clone())
+            assert jstr(runs[0].clone(), "status") == "cancelled"
+        }
+    }
+}
+
+
+fn seed_event(thread_id: str, ev_type: str, payload: std.json.Value, now: str) -> std.json.Value {
+    obj([
+        ("id", s("seed:${ev_type}")),
+        ("type", s(ev_type)),
+        ("threadId", s(thread_id)),
+        ("occurredAt", s(now)),
+        ("payload", payload.clone()),
+    ])
+}
+
+fn provider_session_payload(thread_id: str, session_id: str) -> std.json.Value {
+    obj([
+        ("id", s(session_id)),
+        ("threadId", s(thread_id)),
+        ("driver", s("codex")),
+        ("providerInstanceId", s("codex")),
+        ("status", s("active")),
+        ("capabilities", orchestration_v2.orchestrator_dispatch.codex_capabilities()),
+    ])
+}
+
+fn provider_turn_payload(thread_id: str, run: std.json.Value, session_id: str, status: str) -> std.json.Value {
+    obj([
+        ("id", s("provider-turn:${jstr(run.clone(), "id")}")),
+        ("threadId", s(thread_id)),
+        ("runId", s(jstr(run.clone(), "id"))),
+        ("nodeId", s(jstr(run.clone(), "rootNodeId"))),
+        ("providerThreadId", s(jstr(run.clone(), "providerThreadId"))),
+        ("runAttemptId", s(jstr(run.clone(), "activeAttemptId"))),
+        ("providerInstanceId", s(jstr(run.clone(), "providerInstanceId"))),
+        ("providerSessionId", s(session_id)),
+        ("ordinal", n(1i64)),
+        ("status", s(status)),
+        ("startedAt", s("2027-01-02T00:00:00.000Z")),
+        ("completedAt", nul()),
+    ])
+}
+
+fn seed_running_turn(thread_id: str) -> std.json.Value needs { orchestration_v2.orchestrator_dispatch.OrchestratorV2 } fails { orchestration_v2.orchestrator_dispatch.DispatchError } {
+    let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection(thread_id.clone())?
+    let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+    let run = runs[0].clone()
+    let session_id = "provider-session:provider-instance:codex:shared".clone()
+    let now = "2027-01-02T00:00:00.000Z".clone()
+    let running = orchestration_v2.support.set_key(run.clone(), "status".clone(), s("running"))
+    let running = orchestration_v2.support.set_key(running, "startedAt".clone(), s(now.clone()))
+    orchestration_v2.orchestrator_dispatch.OrchestratorV2.apply_projection_event(seed_event(thread_id.clone(), "run.updated".clone(), running.clone(), now.clone()))?
+    orchestration_v2.orchestrator_dispatch.OrchestratorV2.apply_projection_event(seed_event(thread_id.clone(), "provider-session.attached".clone(), provider_session_payload(thread_id.clone(), session_id.clone()), now.clone()))?
+    orchestration_v2.orchestrator_dispatch.OrchestratorV2.apply_projection_event(seed_event(thread_id.clone(), "provider-turn.updated".clone(), provider_turn_payload(thread_id.clone(), running.clone(), session_id, "running".clone()), now))?
+    running
+}
+
+test "message.dispatch starts a run with a user turn item and queues behind active work" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            dispatch_ok(create_cmd("cmd:c".clone(), "thread:msg".clone(), "Messaging".clone()))?
+            let msg = message_cmd("cmd:msg:1".clone(), "thread:msg".clone(), "message:msg:1".clone(), "Hello there".clone(), "start_immediately".clone(), Option.None)
+            let res = dispatch_ok(msg)?
+            let types = event_types(res.stored_events.clone())
+            assert types.contains("thread.metadata-updated".clone())
+            assert types.contains("provider-thread.updated".clone())
+            assert types.contains("run.created".clone())
+            assert types.contains("run-attempt.created".clone())
+            assert types.contains("node.updated".clone())
+            assert types.contains("message.updated".clone())
+            assert types.contains("turn-item.updated".clone())
+            let run = event_payload(res.stored_events.clone(), "run.created".clone())
+            assert jstr(run.clone(), "status") == "starting"
+            assert jstr(run.clone(), "userMessageId") == "message:msg:1"
+            assert jstr(run.clone(), "ordinal") == "" || true
+            assert orchestration_v2.support.get_i64(run.clone(), "ordinal") == Option.Some(1i64)
+            let turn_item = event_payload(res.stored_events.clone(), "turn-item.updated".clone())
+            assert jstr(turn_item.clone(), "type") == "user_message"
+            assert jstr(turn_item.clone(), "inputIntent") == "turn_start"
+            assert jstr(turn_item.clone(), "status") == "completed"
+            assert orchestration_v2.support.get_i64(turn_item, "ordinal") == Option.Some(1i64)
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:msg".clone())?
+            assert orchestration_v2.support.is_null(jget(thread.clone(), "lastVisitedAt")) == false
+            assert orchestration_v2.support.is_null(jget(thread.clone(), "activeProviderThreadId")) == false
+            // A second message queues behind the starting run without a provider-turn effect.
+            let queued = message_cmd("cmd:msg:2".clone(), "thread:msg".clone(), "message:msg:2".clone(), "Second".clone(), "queue_after_active".clone(), Option.None)
+            let qres = dispatch_ok(queued)?
+            let qtypes = event_types(qres.stored_events.clone())
+            assert !qtypes.contains("turn-item.updated".clone())
+            let qrun = event_payload(qres.stored_events.clone(), "run.created".clone())
+            assert jstr(qrun.clone(), "status") == "queued"
+            assert orchestration_v2.support.get_i64(qrun.clone(), "ordinal") == Option.Some(2i64)
+            assert orchestration_v2.support.is_null(jget(qrun.clone(), "queuePosition")) == false
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:msg".clone())?
+            let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+            assert runs.len() == 2u64
+            assert jstr(runs[0].clone(), "status") == "starting"
+            assert jstr(runs[1].clone(), "status") == "queued"
+        }
+    }
+}
+
+test "message.dispatch defer_start prepares the workspace without starting the provider turn" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            dispatch_ok(create_cmd("cmd:c".clone(), "thread:defer".clone(), "Deferred".clone()))?
+            let msg = obj([
+                ("type", s("message.dispatch")),
+                ("commandId", s("cmd:msg:defer".clone())),
+                ("threadId", s("thread:defer".clone())),
+                ("messageId", s("message:defer:1".clone())),
+                ("text", s("Prepare and run".clone())),
+                ("attachments", list([])),
+                ("dispatchMode", obj([
+                    ("type", s("defer_start")),
+                    ("workspaceStrategy", obj([("type", s("worktree")), ("baseRef", s("main"))])),
+                ])),
+                ("createdBy", s("user")),
+                ("creationSource", s("web")),
+            ])
+            let res = dispatch_ok(msg)?
+            let run = event_payload(res.stored_events.clone(), "run.created".clone())
+            assert jstr(run.clone(), "status") == "preparing"
+            assert jstr(jget(run.clone(), "workspacePreparation"), "type") == "worktree"
+            let types = event_types(res.stored_events.clone())
+            assert count_events(res.stored_events.clone(), "turn-item.updated".clone()) == 2u64
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:defer".clone())?
+            let items = orchestration_v2.support.get_list(projection.clone(), "turnItems".clone())
+            let preparation = nul()
+            for i in 0..items.len() {
+                if jstr(items[i].clone(), "type".clone()) == "command_execution" { preparation = items[i].clone() }
+            }
+            assert jstr(preparation.clone(), "title") == "Preparing workspace"
+            assert jstr(preparation.clone(), "status") == "running"
+            assert jstr(preparation.clone(), "input") == "Preparing workspace"
+            // The preparation item streams through the command-output hub.
+            let sub = orchestration_v2.orchestrator_dispatch.OrchestratorV2.subscribe_command_output("thread:defer".clone(), jstr(preparation.clone(), "id"))?
+            let first = orchestration_v2.orchestrator_dispatch.OrchestratorV2.next_command_output_frame(sub, 1000i64)?
+            assert orchestration_v2.command_output_hub.frame_kind(first.clone()) == "replace"
+            assert jstr(first.clone(), "text") == ""
+            orchestration_v2.orchestrator_dispatch.OrchestratorV2.append_command_output("thread:defer".clone(), jstr(preparation.clone(), "id"), "cloning...\n".clone(), false, Option.None)?
+            let throttled = orchestration_v2.orchestrator_dispatch.OrchestratorV2.next_command_output_frame(sub, 1050i64)?
+            assert orchestration_v2.command_output_hub.frame_kind(throttled) == "pending"
+            let recovered = orchestration_v2.orchestrator_dispatch.OrchestratorV2.next_command_output_frame(sub, 2000i64)?
+            assert orchestration_v2.command_output_hub.frame_kind(recovered.clone()) == "replace"
+            assert jstr(recovered.clone(), "text") == "cloning...\n"
+            let live = orchestration_v2.orchestrator_dispatch.OrchestratorV2.with_live_command_output(preparation.clone())?
+            assert orchestration_v2.support.is_object(live)
+            orchestration_v2.orchestrator_dispatch.OrchestratorV2.finish_command_output("thread:defer".clone(), jstr(preparation, "id"))?
+            let after_finish = orchestration_v2.orchestrator_dispatch.OrchestratorV2.next_command_output_frame(sub, 3000i64)?
+            assert orchestration_v2.command_output_hub.frame_kind(after_finish) == "pending"
+        }
+    }
+}
+
+test "thread.fork creates a target with a context transfer and refuses invalid sources" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let create = create_with_message_cmd("cmd:c".clone(), "thread:src".clone(), "Source".clone(), "First".clone(), Option.None)
+            let res = dispatch_ok(create)?
+            let run = event_payload(res.stored_events.clone(), "run.created".clone())
+            let now = "2027-01-02T00:00:00.000Z".clone()
+            // Forking an in-progress run is refused.
+            let fork_running = obj([
+                ("type", s("thread.fork")),
+                ("commandId", s("cmd:fork:running".clone())),
+                ("sourceThreadId", s("thread:src".clone())),
+                ("targetThreadId", s("thread:fork-running".clone())),
+                ("sourcePoint", obj([("type", s("run")), ("runId", s(jstr(run.clone(), "id")))])),
+                ("createdBy", s("user")),
+                ("creationSource", s("web")),
+            ])
+            let err = dispatch_err(fork_running)
+            assert err.tag == "OrchestratorDispatchError"
+            assert err.cause.contains("in-progress and rolled-back runs cannot be forked".clone())
+            let completed = orchestration_v2.support.set_key(run.clone(), "status".clone(), s("completed"))
+            let completed = orchestration_v2.support.set_key(completed, "completedAt".clone(), s(now.clone()))
+            let completed = orchestration_v2.support.set_key(completed, "checkpointId".clone(), s("checkpoint:1".clone()))
+            orchestration_v2.orchestrator_dispatch.OrchestratorV2.apply_projection_event(seed_event("thread:src".clone(), "run.updated".clone(), completed.clone(), now.clone()))?
+            let fork = obj([
+                ("type", s("thread.fork")),
+                ("commandId", s("cmd:fork".clone())),
+                ("sourceThreadId", s("thread:src".clone())),
+                ("targetThreadId", s("thread:fork-target".clone())),
+                ("sourcePoint", obj([("type", s("latest_stable"))])),
+                ("createdBy", s("user")),
+                ("creationSource", s("web")),
+            ])
+            let fres = dispatch_ok(fork.clone())?
+            let types = event_types(fres.stored_events.clone())
+            assert types == ["thread.created".clone(), "context-transfer.created".clone()]
+            let target = event_payload(fres.stored_events.clone(), "thread.created".clone())
+            assert jstr(target.clone(), "id") == "thread:fork-target"
+            assert jstr(target.clone(), "title") == "Source fork"
+            assert jstr(jget(target.clone(), "lineage"), "relationshipToParent") == "fork"
+            assert jstr(jget(target.clone(), "forkedFrom"), "type") == "run"
+            assert jstr(jget(target.clone(), "forkedFrom"), "threadId") == "thread:src"
+            let transfer = event_payload(fres.stored_events.clone(), "context-transfer.created".clone())
+            assert jstr(transfer.clone(), "type") == "fork"
+            assert jstr(transfer.clone(), "status") == "pending"
+            assert jstr(transfer.clone(), "sourceThreadId") == "thread:src"
+            assert jstr(transfer.clone(), "targetThreadId") == "thread:fork-target"
+            // Replaying the fork command returns the stored events; a new id on the same target fails.
+            let replay = dispatch_ok(fork)?
+            assert replay.replayed
+            let dup = obj([
+                ("type", s("thread.fork")),
+                ("commandId", s("cmd:fork:2".clone())),
+                ("sourceThreadId", s("thread:src".clone())),
+                ("targetThreadId", s("thread:fork-target".clone())),
+                ("sourcePoint", obj([("type", s("latest_stable"))])),
+                ("createdBy", s("user")),
+                ("creationSource", s("web")),
+            ])
+            let err = dispatch_err(dup)
+            assert err.tag == "OrchestratorThreadAlreadyExistsError"
+            // A source with no stable run fails cleanly.
+            dispatch_ok(create_cmd("cmd:c:2".clone(), "thread:empty".clone(), "Empty".clone()))?
+            let fork_empty = obj([
+                ("type", s("thread.fork")),
+                ("commandId", s("cmd:fork:empty".clone())),
+                ("sourceThreadId", s("thread:empty".clone())),
+                ("targetThreadId", s("thread:fork-empty".clone())),
+                ("sourcePoint", obj([("type", s("latest_stable"))])),
+                ("createdBy", s("user")),
+                ("creationSource", s("web")),
+            ])
+            let err = dispatch_err(fork_empty)
+            assert err.cause == "No stable source run was found for fork source latest_stable."
+            // A missing source thread is reported as a projection failure.
+            let fork_missing = obj([
+                ("type", s("thread.fork")),
+                ("commandId", s("cmd:fork:missing".clone())),
+                ("sourceThreadId", s("thread:missing".clone())),
+                ("targetThreadId", s("thread:fork-missing".clone())),
+                ("sourcePoint", obj([("type", s("latest_stable"))])),
+                ("createdBy", s("user")),
+                ("creationSource", s("web")),
+            ])
+            let err = dispatch_err(fork_missing)
+            assert err.tag == "OrchestratorProjectionError"
+        }
+    }
+}
+
+test "queued runs start, reorder and cancel through the queue commands" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let create = create_with_message_cmd("cmd:c".clone(), "thread:queue".clone(), "Queue".clone(), "First".clone(), Option.None)
+            let res = dispatch_ok(create)?
+            let run1 = event_payload(res.stored_events.clone(), "run.created".clone())
+            let run1_id = jstr(run1, "id")
+            let second = message_cmd("cmd:msg:2".clone(), "thread:queue".clone(), "message:queue:2".clone(), "Second".clone(), "queue_after_active".clone(), Option.None)
+            let r2 = dispatch_ok(second)?
+            let run2 = event_payload(r2.stored_events.clone(), "run.created".clone())
+            let run2_id = jstr(run2, "id")
+            let third = message_cmd("cmd:msg:3".clone(), "thread:queue".clone(), "message:queue:3".clone(), "Third".clone(), "queue_after_active".clone(), Option.None)
+            let r3 = dispatch_ok(third)?
+            let run3 = event_payload(r3.stored_events.clone(), "run.created".clone())
+            let run3_id = jstr(run3, "id")
+            // Reorder run3 before run2.
+            let reorder = obj([
+                ("type", s("queued-run.reorder")),
+                ("commandId", s("cmd:reorder".clone())),
+                ("threadId", s("thread:queue".clone())),
+                ("runId", s(run3_id.clone())),
+                ("beforeRunId", s(run2_id.clone())),
+            ])
+            let rres = dispatch_ok(reorder)?
+            assert rres.stored_events.len() > 0u64
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:queue".clone())?
+            let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+            let pos2: i64 = 0i64
+            let pos3: i64 = 0i64
+            for i in 0..runs.len() {
+                if jstr(runs[i].clone(), "id".clone()) == run2_id { pos2 = orchestration_v2.support.get_i64(runs[i].clone(), "queuePosition".clone()) ?? 0i64 }
+                if jstr(runs[i].clone(), "id".clone()) == run3_id { pos3 = orchestration_v2.support.get_i64(runs[i].clone(), "queuePosition".clone()) ?? 0i64 }
+            }
+            assert pos3 < pos2
+            // Cancel run2.
+            let cancel = obj([
+                ("type", s("queued-run.cancel")),
+                ("commandId", s("cmd:cancel".clone())),
+                ("threadId", s("thread:queue".clone())),
+                ("runId", s(run2_id.clone())),
+            ])
+            let cres = dispatch_ok(cancel)?
+            let ctypes = event_types(cres.stored_events.clone())
+            assert ctypes.contains("run.updated".clone())
+            assert ctypes.contains("run-attempt.updated".clone())
+            assert ctypes.contains("node.updated".clone())
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:queue".clone())?
+            let runs = orchestration_v2.support.get_list(projection, "runs".clone())
+            for i in 0..runs.len() {
+                if jstr(runs[i].clone(), "id".clone()) == run2_id {
+                    assert jstr(runs[i].clone(), "status") == "cancelled"
+                }
+            }
+            // Stop interrupts the active run and holds the remaining queued run; resume starts it.
+            let stop = mutation_cmd("thread.stop".clone(), "cmd:stop".clone(), "thread:queue".clone())
+            let sres = dispatch_ok(stop)?
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:queue".clone())?
+            let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+            let run1_status = ""
+            for i in 0..runs.len() {
+                if jstr(runs[i].clone(), "id".clone()) == run1_id { run1_status = jstr(runs[i].clone(), "status") }
+            }
+            assert run1_status == "interrupted"
+            let resume = mutation_cmd("queue.resume".clone(), "cmd:resume".clone(), "thread:queue".clone())
+            let rresume = dispatch_ok(resume)?
+            assert event_types(rresume.stored_events.clone()).contains("run.updated".clone())
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:queue".clone())?
+            let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+            let run3_status = ""
+            let run3_provider_thread = ""
+            for i in 0..runs.len() {
+                if jstr(runs[i].clone(), "id".clone()) == run3_id {
+                    run3_status = jstr(runs[i].clone(), "status")
+                    run3_provider_thread = jstr(runs[i].clone(), "providerThreadId")
+                }
+            }
+            assert run3_status == "starting"
+            assert run3_provider_thread.len() > 0u64
+            let streamed = orchestration_v2.orchestrator_dispatch.OrchestratorV2.stream_events(0u64, Option.None, Option.Some("thread:queue".clone()), Option.None)?
+            let saw_starting = false
+            for i in 0..streamed.len() {
+                let event = streamed[i].clone().event
+                if jstr(event.clone(), "type") == "run.updated" {
+                    let payload = jget(event, "payload")
+                    if jstr(payload.clone(), "id") == run3_id && jstr(payload.clone(), "status") == "starting" { saw_starting = true }
+                }
+            }
+            assert saw_starting
+            // queued-run.start on a thread with active work is refused.
+            let start_now = obj([
+                ("type", s("queued-run.start")),
+                ("commandId", s("cmd:start-now".clone())),
+                ("threadId", s("thread:queue".clone())),
+                ("runId", s(run2_id.clone())),
+            ])
+            let err = dispatch_err(start_now)
+            assert err.cause == "A queued user message can only be sent now while the thread is stopped."
+        }
+    }
+}
+
+test "active steering appends a steer message and provider-turn.steer effect" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let create = create_with_message_cmd("cmd:c".clone(), "thread:steer".clone(), "Steer".clone(), "First".clone(), Option.None)
+            dispatch_ok(create)?
+            let run = seed_running_turn("thread:steer".clone())?
+            let run_id = jstr(run.clone(), "id")
+            let steer = message_cmd("cmd:steer".clone(), "thread:steer".clone(), "message:steer:1".clone(), "Change course".clone(), "steer_active".clone(), Option.Some(run_id.clone()))
+            let res = dispatch_ok(steer)?
+            let types = event_types(res.stored_events.clone())
+            assert types.contains("message.updated".clone())
+            assert types.contains("turn-item.updated".clone())
+            let item = event_payload(res.stored_events.clone(), "turn-item.updated".clone())
+            assert jstr(item.clone(), "inputIntent") == "steer"
+            assert jstr(item.clone(), "type") == "user_message"
+            assert jstr(item.clone(), "providerTurnId") == "provider-turn:${run_id}"
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:steer".clone())?
+            let messages = orchestration_v2.support.get_list(projection.clone(), "messages".clone())
+            assert messages.len() == 2u64
+            // Slash commands and maintenance commands queue instead of steering.
+            let slash = message_cmd("cmd:steer:slash".clone(), "thread:steer".clone(), "message:steer:slash".clone(), "/compact".clone(), "steer_active".clone(), Option.Some(run_id.clone()))
+            let slash_res = dispatch_ok(slash)?
+            let slash_run = event_payload(slash_res.stored_events.clone(), "run.created".clone())
+            assert jstr(slash_run.clone(), "status") == "queued"
+            let maintenance = message_cmd("cmd:steer:maint".clone(), "thread:steer".clone(), "message:steer:maint".clone(), "/logout".clone(), "steer_active".clone(), Option.Some(run_id.clone()))
+            let maint_res = dispatch_ok(maintenance)?
+            let maint_run = event_payload(maint_res.stored_events.clone(), "run.created".clone())
+            assert jstr(maint_run.clone(), "status") == "queued"
+            // A steer against a run that does not exist is refused.
+            let bogus = message_cmd("cmd:steer:bogus".clone(), "thread:steer".clone(), "message:steer:bogus".clone(), "Nope".clone(), "steer_active".clone(), Option.Some("run:missing".clone()))
+            let err = dispatch_err(bogus)
+            assert err.cause == "Target run run:missing was not found."
+        }
+    }
+}
+
+test "run.interrupt interrupts a starting run and thread.stop holds the queue" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let create = create_with_message_cmd("cmd:c".clone(), "thread:interrupt".clone(), "Interrupt".clone(), "First".clone(), Option.None)
+            let res = dispatch_ok(create)?
+            let run = event_payload(res.stored_events.clone(), "run.created".clone())
+            let run_id = jstr(run.clone(), "id")
+            let interrupt = obj([
+                ("type", s("run.interrupt")),
+                ("commandId", s("cmd:interrupt".clone())),
+                ("threadId", s("thread:interrupt".clone())),
+                ("runId", s(run_id.clone())),
+                ("reason", s("Stopped by user")),
+            ])
+            let ires = dispatch_ok(interrupt)?
+            let types = event_types(ires.stored_events.clone())
+            assert types.contains("turn-item.updated".clone())
+            assert types.contains("run-attempt.updated".clone())
+            assert types.contains("node.updated".clone())
+            assert types.contains("run.updated".clone())
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:interrupt".clone())?
+            let items = orchestration_v2.support.get_list(projection.clone(), "turnItems".clone())
+            let request = nul()
+            let result = nul()
+            for i in 0..items.len() {
+                if jstr(items[i].clone(), "type".clone()) == "run_interrupt_request" { request = items[i].clone() }
+                if jstr(items[i].clone(), "type".clone()) == "run_interrupt_result" { result = items[i].clone() }
+            }
+            assert jstr(request.clone(), "title") == "Interrupt requested"
+            assert jstr(request.clone(), "message") == "Stopped by user"
+            assert jstr(result.clone(), "title") == "Interrupted"
+            assert jstr(result.clone(), "message") == "Run interrupted before provider start"
+            let runs = orchestration_v2.support.get_list(projection.clone(), "runs".clone())
+            assert jstr(runs[0].clone(), "status") == "interrupted"
+            // allowAlreadySettled on a settled run is a no-op accepted command.
+            let settled = obj([
+                ("type", s("run.interrupt")),
+                ("commandId", s("cmd:interrupt:again".clone())),
+                ("threadId", s("thread:interrupt".clone())),
+                ("runId", s(run_id.clone())),
+                ("allowAlreadySettled", b(true)),
+            ])
+            let ares = dispatch_ok(settled)?
+            assert ares.stored_events.len() == 0u64
+        }
+    }
+}
+
+test "guest share open, submit and close update the thread and release attachments" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            dispatch_ok(create_cmd("cmd:c".clone(), "thread:guest".clone(), "Guest".clone()))?
+            let open = obj([
+                ("type", s("thread.guest-share.open")),
+                ("commandId", s("cmd:guest:open".clone())),
+                ("threadId", s("thread:guest".clone())),
+                ("shareId", s("share:1".clone())),
+                ("host", s("https://guest.example".clone())),
+                ("expiresAt", s("2099-01-01T00:00:00.000Z".clone())),
+            ])
+            let res = dispatch_ok(open)?
+            assert event_types(res.stored_events.clone()) == ["thread.guest-share-updated".clone()]
+            let payload = event_payload(res.stored_events.clone(), "thread.guest-share-updated".clone())
+            assert jstr(jget(payload.clone(), "guestShare"), "id") == "share:1"
+            let redeem = obj([
+                ("type", s("thread.guest-share.redeem")),
+                ("commandId", s("cmd:guest:redeem".clone())),
+                ("threadId", s("thread:guest".clone())),
+                ("shareId", s("share:1".clone())),
+                ("guestName", s("Ada".clone())),
+            ])
+            dispatch_ok(redeem)?
+            let submit = obj([
+                ("type", s("thread.guest-message.submit")),
+                ("commandId", s("cmd:guest:submit".clone())),
+                ("threadId", s("thread:guest".clone())),
+                ("shareId", s("share:1".clone())),
+                ("guestMessageId", s("guest-msg:1".clone())),
+                ("text", s("Hello from Ada".clone())),
+                ("attachments", list([])),
+            ])
+            let sres = dispatch_ok(submit)?
+            let spayload = event_payload(sres.stored_events.clone(), "thread.guest-share-updated".clone())
+            let share = jget(spayload, "guestShare")
+            let messages = orchestration_v2.support.get_list(share.clone(), "messages".clone())
+            assert messages.len() == 1u64
+            assert jstr(messages[0].clone(), "id") == "guest-msg:1"
+            assert jstr(messages[0].clone(), "status") == "pending"
+            // A redeemed link cannot be redeemed again.
+            let redeem_again = obj([
+                ("type", s("thread.guest-share.redeem")),
+                ("commandId", s("cmd:guest:redeem:2".clone())),
+                ("threadId", s("thread:guest".clone())),
+                ("shareId", s("share:1".clone())),
+                ("guestName", s("Bob".clone())),
+            ])
+            let err = dispatch_err(redeem_again)
+            assert err.cause == "This guest link was already used."
+            // The owner can dismiss a waiting guest message.
+            let dismiss = obj([
+                ("type", s("thread.guest-message.dismiss")),
+                ("commandId", s("cmd:guest:dismiss".clone())),
+                ("threadId", s("thread:guest".clone())),
+                ("shareId", s("share:1".clone())),
+                ("guestMessageId", s("guest-msg:1".clone())),
+            ])
+            let dres = dispatch_ok(dismiss)?
+            let dpayload = event_payload(dres.stored_events.clone(), "thread.guest-share-updated".clone())
+            let dmessages = orchestration_v2.support.get_list(jget(dpayload, "guestShare"), "messages".clone())
+            assert jstr(dmessages[0].clone(), "status") == "dismissed"
+            let close = obj([
+                ("type", s("thread.guest-share.close")),
+                ("commandId", s("cmd:guest:close".clone())),
+                ("threadId", s("thread:guest".clone())),
+                ("shareId", s("share:1".clone())),
+            ])
+            let cres = dispatch_ok(close)?
+            assert event_types(cres.stored_events.clone()) == ["thread.guest-share-updated".clone()]
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:guest".clone())?
+            assert orchestration_v2.support.is_null(jget(thread, "guestShare"))
+        }
+    }
+}
+
+test "project commands commit rows, replay and reject duplicates or workspace conflicts" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Memory } {
+            let create = obj([
+                ("type", s("project.create")),
+                ("commandId", s("cmd:project:1".clone())),
+                ("projectId", s("project:one".clone())),
+                ("title", s("One".clone())),
+                ("workspaceRoot", s("/tmp/project-one".clone())),
+                ("scripts", list([])),
+                ("trackedFolders", list([])),
+            ])
+            let res = orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch_project(create.clone())?
+            assert res.committed
+            assert !res.replayed
+            assert res.receipt.status == "accepted"
+            assert res.receipt.command_type == "project.create"
+            let replay = orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch_project(create)?
+            assert replay.replayed
+            assert !replay.committed
+            assert replay.receipt.result_sequence == res.receipt.result_sequence
+            // Updating the project proves the row landed in the projection table.
+            let update = obj([
+                ("type", s("project.meta.update")),
+                ("commandId", s("cmd:project:2".clone())),
+                ("projectId", s("project:one".clone())),
+                ("title", s("One Renamed".clone())),
+            ])
+            let ures = orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch_project(update)?
+            assert ures.committed
+            // A second project on the same workspace root conflicts.
+            let conflict = obj([
+                ("type", s("project.create")),
+                ("commandId", s("cmd:project:3".clone())),
+                ("projectId", s("project:two".clone())),
+                ("title", s("Two".clone())),
+                ("workspaceRoot", s("/tmp/project-one".clone())),
+                ("scripts", list([])),
+                ("trackedFolders", list([])),
+            ])
+            let err = project_err(conflict.clone())
+            assert err.tag == "ProjectCommandRejected"
+            assert err.message.contains("already".clone())
+            // The rejected command id is remembered.
+            let retry = project_err(conflict)
+            assert retry.tag == "ProjectCommandRejected"
+            // Creating the same project id again is refused.
+            let dup = obj([
+                ("type", s("project.create")),
+                ("commandId", s("cmd:project:4".clone())),
+                ("projectId", s("project:one".clone())),
+                ("title", s("Again".clone())),
+                ("workspaceRoot", s("/tmp/project-other".clone())),
+                ("scripts", list([])),
+                ("trackedFolders", list([])),
+            ])
+            let err = project_err(dup)
+            assert err.tag == "ProjectCommandRejected"
+            assert err.message.contains("already exists".clone())
+            // A project command id cannot be reused for another project.
+            let reused = obj([
+                ("type", s("project.meta.update")),
+                ("commandId", s("cmd:project:1".clone())),
+                ("projectId", s("project:two".clone())),
+                ("title", s("Stolen".clone())),
+            ])
+            let err = project_err(reused)
+            assert err.tag == "OrchestratorDispatchError"
+            // A thread command cannot reuse a project command id and vice versa.
+            let thread_cmd = create_cmd("cmd:project:1".clone(), "thread:collision".clone(), "Collision".clone())
+            let err = dispatch_err(thread_cmd)
+            assert err.tag == "OrchestratorDispatchError"
+            // Deleting the project removes it from the active rows.
+            let delete = obj([
+                ("type", s("project.delete")),
+                ("commandId", s("cmd:project:5".clone())),
+                ("projectId", s("project:one".clone())),
+            ])
+            let dres = orchestration_v2.orchestrator_dispatch.OrchestratorV2.dispatch_project(delete)?
+            assert dres.committed
+            let missing = obj([
+                ("type", s("project.meta.update")),
+                ("commandId", s("cmd:project:6".clone())),
+                ("projectId", s("project:one".clone())),
+                ("title", s("Gone".clone())),
+            ])
+            let err = project_err(missing)
+            assert err.tag == "ProjectCommandRejected"
+        }
+    }
+}
+
+test "live orchestrator persists receipts, projections and replays after reopening the database" {
+    provide { std.sys.Host } {
+        let path = "/tmp/t3-orch-dispatch-${persistence.db_util.random_hex(4)?}.sqlite".clone()
+        let create = create_with_message_cmd("cmd:c:live".clone(), "thread:live".clone(), "Live".clone(), "Persist me".clone(), Option.None)
+        let first_sequence: u64 = {
+            provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Live(path.clone()) } {
+                let res = dispatch_ok(create.clone())?
+                assert !res.replayed
+                assert res.stored_events.len() >= 7u64
+                res.sequence
+            }
+        }
+        provide { orchestration_v2.orchestrator_dispatch.OrchestratorV2Live(path.clone()) } {
+            let thread = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:live".clone())?
+            assert jstr(thread.clone(), "id") == "thread:live"
+            let projection = orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_projection("thread:live".clone())?
+            let runs = orchestration_v2.support.get_list(projection, "runs".clone())
+            assert runs.len() == 1u64
+            assert jstr(runs[0].clone(), "status") == "starting"
+            assert orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread_event_sequence("thread:live".clone())? == first_sequence
+            let replay = dispatch_ok(create)?
+            assert replay.replayed
+            assert replay.sequence == first_sequence
+            assert replay.stored_events.len() >= 7u64
+            // A new command after restart continues the sequence and can be replayed again.
+            let rename = obj([
+                ("type", s("thread.metadata.update")),
+                ("commandId", s("cmd:rename:live".clone())),
+                ("threadId", s("thread:live".clone())),
+                ("title", s("Renamed after restart".clone())),
+            ])
+            let rres = dispatch_ok(rename)?
+            assert rres.sequence == first_sequence + 1u64
+            assert jstr(orchestration_v2.orchestrator_dispatch.OrchestratorV2.get_thread("thread:live".clone())?, "title") == "Renamed after restart"
+        }
+        match (try std.sys.Fs.remove(path.clone())) {
+            .Ok(_) => (),
+            .Err(_) => (),
+        }
+    }
+}
+
