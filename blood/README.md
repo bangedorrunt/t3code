@@ -3,8 +3,8 @@
 Blood-language port of t3code. The workspace mirrors the TypeScript monorepo package by package
 and is validated against fixtures generated from the real TypeScript implementation.
 
-**Compiler pin: Blood 0.0.28** (`workspace.blood` sets `toolchain: "0.0.28"`; install with
-`blood toolchain install 0.0.28`, or put `~/.blood/toolchains/v0.0.28` on `PATH`).
+**Compiler pin: Blood 0.0.30** (`workspace.blood` sets `toolchain: "0.0.30"`; install with
+`blood toolchain install 0.0.30`, or put `~/.blood/toolchains/v0.0.30` on `PATH`).
 
 This is a pre-alpha compiler: keep the pin and run `blood check && blood test` from this directory.
 
@@ -12,7 +12,7 @@ This is a pre-alpha compiler: keep the pin and run `blood check && blood test` f
 
 ```
 blood/
-  workspace.blood              Workspace { members: ["packages/*", "apps/web/client", "apps/web/contract", "apps/web/ui", "apps/web/wasm", "apps/web/server", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.28" }
+  workspace.blood              Workspace { members: ["packages/*", "apps/web/client", "apps/web/contract", "apps/web/ui", "apps/web/wasm", "apps/web/server", "apps/server/persistence", "apps/server/orchestration-v2"], toolchain: "0.0.30" }
   packages/
     contracts/                 @t3tools/contracts port (pure: caps: [])
       package.blood            Package { name: "contracts", caps: [], test_caps: [.Fs] }
@@ -649,7 +649,7 @@ expose services + layers instead because Blood trait `impl` ops cannot declare `
 ## Running checks
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd blood
 blood check
 blood test
@@ -700,7 +700,7 @@ lineage, and persisted command output.
 shared slice 1: path/string helpers, git env/branch helpers, terminal-output state, schema/JSON
 helpers, feature flags, semver, CLI-arg/pin-order/diff-cut helpers, and the pure markdown/HTML
 helpers. Package manifest: `name: "shared"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts`
-(local), `md`, `html`, `regex` (Blood 0.0.28 official packages).
+(local), `md`, `html`, `regex` (Blood 0.0.30 official packages).
 
 ### Shared source map
 
@@ -731,7 +731,7 @@ generator).
 ### Shared fixtures
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd t3code
 # effect must resolve from repo root (workspace install or node_modules/effect symlink)
 node blood/packages/shared/fixtures/generate.mts
@@ -796,7 +796,7 @@ are later slices.
 Run the demo server and Node interop harness:
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd blood
 blood check
 blood test packages/ws
@@ -898,7 +898,7 @@ Tests (94 in `packages/client-runtime`, all green in `blood test`):
 Run checks:
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 cd blood
 blood check
 blood test packages/client-runtime
@@ -1257,7 +1257,7 @@ original TS oracle. Each unit is a scoped directory (agnogad's recording provena
 cwd, so keep each isolated):
 
 ```sh
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
 AG=~/.capy/work/tcod2/agnogad-blood-anything/target/release/blood-anything
 
 cd blood/parity/agent_tools
@@ -1451,6 +1451,63 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
   `parity/persistence_migrations/blood/persistence_migrations/REPORT.md`,
   `parity/rpc_definitions/blood/rpc_definitions/REPORT.md`, and
   `parity/scheduled_task/blood/scheduled_task/REPORT.md` for the latest scorecards.
+
+## Compiler 0.0.28 → 0.0.30
+
+The workspace moved from 0.0.28 to 0.0.30 (forward pin: zrowui needs 0.0.29+, blood-native needs
+0.0.30, blood-web `dev` pins 0.0.30). 0.0.30 is a point release with zero public `std`/`pkg` API
+changes versus 0.0.29; the 0.0.29 changes apply.
+
+- **Pin + lock**: `workspace.blood` sets `toolchain: "0.0.30"`; `blood pkg update` refreshed 18
+  lock entries — the `.Blood` deps (`ansi`, `brotli`, `bsqlite`, `cbor` new, `crypto`, `html`,
+  `http`, `md`, `motion`, `regex`, `schedule`, `tls`, `tls.io`) moved to `refs/tags/v0.0.30`
+  (`c28f09053cb2`), and the `.Git` blood-web deps (`sync`, `web`, `web.auth`, `web.http`,
+  `web.runtime`) moved from `9c1cdb0d2d75` to `902671ab369f` (the blood-web commit that bumps its
+  toolchain to 0.0.30; it includes the `web.auth.verify_password` `crypto.Error.InvalidKey` match
+  arm from #157 and the new `cbor` dep).
+- **Rewrites**: `blood rewrite --to 0.0.30 --from 0.0.28` previewed 0 file edits and 12 advisory
+  notes (the 103 `.Rename` / 262 `.Note` rules in `to-0.0.29.blood` target std/pkg symbols not used
+  by the port; `to-0.0.30.blood` has no rules).
+- **Code fixes**: `packages/ws/src/live.blood` `WsExchange.on_upgrade` now matches
+  `http.Duplex.from_detached`'s `Result<Duplex, DetachedConn>` and returns the detached connection
+  (`Option.Some(back)`) on `.Err` so the dispatcher closes it. `client-runtime`
+  `live_connection.blood`'s `http.FetchError` match already had a wildcard (the removed
+  `UnsupportedAddress` arm was not referenced). `std.sys.Poller` is move-only in 0.0.29 but the
+  `ws` event loop already borrows it through `mut` parameters. No `crypto.awslc` dependency exists
+  in this workspace, so the new `caps: [.Random]` requirement does not apply here. In
+  `apps/web/ui/thread_view.blood`, each home thread-card metadata segment is wrapped in its own
+  inline `span` because blood-web 0.0.30 coalesces adjacent `View.text` calls into one DOM text
+  node; this keeps the rendered DOM/a11y tree and `web/home` golden byte-identical without
+  touching `parity/`.
+- **blood-web dev patch**: `patches/blood-web-dev.patch` rebased onto `902671ab369f`
+  (`Config.contract_files: Vec<str> = []` with fullstack-todo fallback, generic `/__bw_dev/wasm`
+  route, `examples/t3web-dev` member) and `tools/apply-blood-web-patch.mjs` updated; the patch
+  applies cleanly and `t3web.dev.main` builds on 0.0.30.
+- **0.0.30 compiler requirements**: non-Windows AArch64 needs Clang 18+ / Apple Clang 17+; stricter
+  lent-local ownership rule; `OLDEST_CHECKOUT_PIN` raised to 0.0.30 (older manifests need
+  `BLOOD_TOOLCHAIN=local`).
+- **Verification**: `blood check --all-errors` ok; `blood lint` reports only pre-existing
+  warnings/advice across the workspace (0 errors; lint is not a gate); `blood test` **521/521**
+  on the bump branch before merging in-flight work
+  (0.0.28 baseline 521/521) and **657/657** after merging `origin/blood` (TCOD-26 provider-core
+  slice 2, TCOD-30 C1 web slice 2); web `build.sh` ok; `apps/web/scripts/smoke.mjs` 100/100;
+  `parity/ui/scripts/capture-goldens.mjs --check` (web/home, web/ui-kit),
+  `apps/web/scripts/capture-shell-goldens.mjs --check` (8 shell/timeline goldens),
+  `parity/ui/scripts/validate-ui-ledgers.mjs` (12,909 checks, 10 goldens),
+  `apps/web/scripts/check-client-sync.mjs`, and `parity/scripts/verify-goldens.mjs` (8,152 checks)
+  all pass with the new pin.
+- **blood-p2p on 0.0.30 (scratch check, not a workspace member)**: with `.Random` added to
+  `crypto.awslc` `Dep` caps and the package caps ceiling in 5 packages (`p2p_verify`, `p2p_probe`,
+  `p2p_io`, `p2p_relay_srv`, `p2p_ffi`), blood-p2p @ `86eaf735` checks on 0.0.30 and
+  `blood build p2p_ffi.main --staticlib --release` succeeds (`libblood_p2p.a` 7.16 MB, 42 `bp_*`
+  symbols). Upstream blood-p2p's pinned `package.blood` files still declare `caps: []` for
+  `crypto.awslc`, so TCOD-29's `blood/packages/p2p` will need that caps update when it moves to
+  0.0.30.
+- **Left as-is**: the ten standalone agnogad units under `blood/parity/*/blood/*/package.blood`
+  still pin `toolchain: "0.0.28"` (outside the workspace members; run on their own 0.0.28
+  toolchain), and `parity/ui/goldens/web/manifest.json` + `parity/ui/scripts/lib/web-golden.mjs`
+  still record the 0.0.28 / `9c1cdb0d` capture provenance (goldens were not recaptured; rendered
+  bytes unchanged).
 
 ## Compiler 0.0.27 → 0.0.28
 

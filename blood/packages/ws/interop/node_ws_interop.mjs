@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Node 26 interop + benchmark harness for the Blood WebSocket server session layer.
 //
-// Usage (from anywhere; needs the Blood 0.0.28 toolchain on PATH or BLOOD_BIN):
+// Usage (from anywhere; needs the Blood 0.0.30 toolchain on PATH or BLOOD_BIN):
 //   node blood/packages/ws/interop/node_ws_interop.mjs
 //
 // The script spawns `blood run ws.main` on an ephemeral loopback port (default limits), drives
@@ -23,7 +23,7 @@ const WS_OPCODE = { CONT: 0, TEXT: 1, BINARY: 2, CLOSE: 8, PING: 9, PONG: 10 };
 
 function bloodBinary() {
   if (process.env.BLOOD_BIN) return process.env.BLOOD_BIN;
-  const pinned = path.join(os.homedir(), '.blood/toolchains/v0.0.28/blood');
+  const pinned = path.join(os.homedir(), '.blood/toolchains/v0.0.30/blood');
   if (fs.existsSync(pinned)) return pinned;
   return 'blood';
 }
