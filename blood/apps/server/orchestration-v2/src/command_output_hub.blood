@@ -1,0 +1,183 @@
+namespace orchestration_v2.command_output_hub
+
+// Persisted-output half of apps/server/src/orchestration-v2/CommandOutputHub.ts (+ the
+// `commandItemOutput` helper from @t3tools/shared/commandOutput):
+//   - `persisted_command_output`: bounds a settled command's stored output to the 4x tail source
+//     window, cuts at a newline when the remainder still covers the 64K tail, normalizes SGR
+//     escapes through `shared.terminal_output.normalize_terminal_output`, and reports truncation.
+//   - `command_item_output`: early Claude Agent rows stored the raw Bash result envelope; rows
+//     started before the 2026-10-08 cutoff unwrap `{stdout,stderr,interrupted}` instead.
+//   - `read_persisted_command_output`: reads a settled row's output from
+//     `orchestration_v2_projection_turn_items`.
+// The live tail ring (TerminalOutputBuffer per item), subscriber queues, frame throttling and
+// stream plumbing stay with the Effect-stream slice; see blood/README.md.
+
+pub const MAX_LIVE_COMMANDS: u64 = 64u64
+pub const MAX_FINISHED_COMMANDS: u64 = 16u64
+pub const COMMAND_OUTPUT_FRAME_INTERVAL_MS: i64 = 100i64
+pub const COMMAND_OUTPUT_REPLACE_INTERVAL_MS: i64 = 500i64
+pub const COMMAND_OUTPUT_MAX_APPEND_CHARS: u64 = 16u64 * 1024u64
+pub const MAX_FINAL_SOURCE_CHARS: u64 = 262144u64
+pub const CLAUDE_RAW_BASH_RESULT_CUTOFF_MS: i64 = 1791417600000i64
+
+pub struct PersistedCommandOutput {
+    pub text: str
+    pub truncated: bool
+}
+
+fn first_newline_utf16(source: str) -> Option<u64> {
+    for i in 0..source.len {
+        if source.byte(i) == 10u8 {
+            return .Some(shared.text.utf16_len(source[0u64..i].clone()))
+        }
+    }
+    .None
+}
+
+pub fn persisted_command_output(output: Option<str>) -> PersistedCommandOutput {
+    let raw = match output {
+        .None => return PersistedCommandOutput { text: "".clone(), truncated: false },
+        .Some(v) => v,
+    }
+    let raw_len = shared.text.utf16_len(raw.clone())
+    let source: str = if raw_len > orchestration_v2.command_output_hub.MAX_FINAL_SOURCE_CHARS {
+        shared.text.js_slice_utf16(raw.clone(), raw_len - orchestration_v2.command_output_hub.MAX_FINAL_SOURCE_CHARS, raw_len)
+    } else {
+        raw.clone()
+    }
+    let source_len = shared.text.utf16_len(source.clone())
+    let source = match orchestration_v2.command_output_hub.first_newline_utf16(source.clone()) {
+        .Some(newline) => {
+            let after = newline + 1u64
+            if source_len - after >= shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS {
+                shared.text.js_slice_utf16(source.clone(), after, source_len)
+            } else {
+                source.clone()
+            }
+        },
+        .None => source.clone(),
+    }
+    let normalized = shared.terminal_output.normalize_terminal_output(source.clone(), shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS)
+    let truncated = normalized.truncated || shared.text.utf16_len(source.clone()) != raw_len
+    PersistedCommandOutput { text: normalized.text.clone(), truncated }
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    orchestration_v2.support.get(v, key)
+}
+
+fn raw_claude_bash_cutoff(item: std.json.Value) -> bool {
+    let native_ref = match orchestration_v2.command_output_hub.json_field(item.clone(), "nativeItemRef".clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if orchestration_v2.support.get_str(native_ref, "driver".clone()) != .Some("claudeAgent") {
+        return false
+    }
+    let started: Option<str> = match orchestration_v2.command_output_hub.json_field(item.clone(), "startedAt".clone()) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let stamp: Option<str> = match started {
+        .Some(s) => .Some(s),
+        .None => match orchestration_v2.command_output_hub.json_field(item.clone(), "updatedAt".clone()) {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        },
+    }
+    match stamp {
+        .Some(iso) => match orchestration_v2.support.parse_iso(iso) {
+            .Some(ms) => ms < orchestration_v2.command_output_hub.CLAUDE_RAW_BASH_RESULT_CUTOFF_MS,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn decode_raw_claude_bash(output: str) -> Option<(str, str)> {
+    let parsed = match (try std.json.Value.parse(output)) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    if !orchestration_v2.support.is_object(parsed.clone()) {
+        return .None
+    }
+    let stdout = match orchestration_v2.support.get(parsed.clone(), "stdout".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let stderr = match orchestration_v2.support.get(parsed.clone(), "stderr".clone()) {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    match orchestration_v2.support.get(parsed.clone(), "interrupted".clone()) {
+        .Some(v) => if v.as_bool() is .None { return .None },
+        .None => return .None,
+    }
+    .Some((stdout, stderr))
+}
+
+pub fn command_item_output(item: std.json.Value) -> Option<str> {
+    let output: Option<str> = match orchestration_v2.command_output_hub.json_field(item.clone(), "output".clone()) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    match output {
+        .None => return .None,
+        .Some(raw) => {
+            if !orchestration_v2.command_output_hub.raw_claude_bash_cutoff(item.clone()) {
+                return .Some(raw)
+            }
+            let trimmed = shared.text.js_trim(raw.clone())
+            if !std.text.starts_with(trimmed.clone(), "{\"stdout\"".clone()) {
+                return .Some(raw)
+            }
+            match orchestration_v2.command_output_hub.decode_raw_claude_bash(raw.clone()) {
+                .None => .Some(raw),
+                .Some(pair) => {
+                    let stdout = pair.0.clone()
+                    let stderr = pair.1.clone()
+                    let out: str = if shared.text.js_trim(stdout.clone()).len > 0u64 { stdout.clone() } else { "".clone() }
+                    let err: str = if shared.text.js_trim(stderr.clone()).len > 0u64 { stderr.clone() } else { "".clone() }
+                    if out.len > 0u64 && err.len > 0u64 && !std.text.ends_with(out.clone(), "\n".clone()) {
+                        return .Some("${out}\n${err}".clone())
+                    }
+                    .Some("${out}${err}".clone())
+                },
+            }
+        },
+    }
+}
+
+pub fn read_persisted_command_output(
+    mut db: bsqlite.Database,
+    thread_id: str,
+    item_id: str,
+) -> Option<orchestration_v2.command_output_hub.PersistedCommandOutput> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = match (try db.query_params(
+        "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND turn_item_id = ?",
+        [persistence.db_util.text(thread_id.clone()), persistence.db_util.text(item_id.clone())],
+    )) {
+        .Ok(v) => v,
+        .Err(e) => fail orchestration_v2.sql_support.sql_error("CommandOutputHub.readPersistedOutput:query", e, db),
+    }
+    if rows.len() == 0u64 {
+        return .None
+    }
+    let raw = persistence.db_util.row_text(rows, 0u64, 0u64) ?? ""
+    let payload = match persistence.db_util.parse_json(raw.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if orchestration_v2.support.get_str(payload.clone(), "type".clone()) != .Some("command_execution") {
+        return .None
+    }
+    let output = orchestration_v2.command_output_hub.command_item_output(payload.clone())
+    .Some(orchestration_v2.command_output_hub.persisted_command_output(output))
+}

@@ -1,0 +1,200 @@
+namespace orchestration_v2.sql_command_receipt_store_tests
+
+const ACCEPTED_ISO: str = "2026-09-03T00:00:00.000Z"
+
+fn accepted_ms() -> i64 { orchestration_v2.support.parse_iso(ACCEPTED_ISO.clone()) ?? 0i64 }
+
+fn thread_receipt(command_id: str, thread_id: str, command_type: str, status: str, result_sequence: u64, error: Option<str>) -> orchestration_v2.command_receipt_store.CommandReceipt {
+    orchestration_v2.command_receipt_store.CommandReceipt {
+        command_id: command_id.clone(),
+        thread_id: thread_id.clone(),
+        command_type: command_type.clone(),
+        accepted_at: orchestration_v2.sql_command_receipt_store_tests.accepted_ms(),
+        result_sequence: result_sequence,
+        status: status.clone(),
+        error: error.clone(),
+    }
+}
+
+fn project_receipt(command_id: str, project_id: str, command_type: str, status: str, result_sequence: u64, error: Option<str>) -> orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+    orchestration_v2.command_receipt_store.ProjectCommandReceipt {
+        command_id: command_id.clone(),
+        project_id: project_id.clone(),
+        command_type: command_type.clone(),
+        accepted_at: orchestration_v2.sql_command_receipt_store_tests.accepted_ms(),
+        result_sequence: result_sequence,
+        status: status.clone(),
+        error: error.clone(),
+    }
+}
+
+fn detached_event(id: str, thread_id: str) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("id".clone(), orchestration_v2.support.str_val(id.clone())),
+        ("type".clone(), orchestration_v2.support.str_val("provider-session.detached".clone())),
+        ("threadId".clone(), orchestration_v2.support.str_val(thread_id.clone())),
+        ("occurredAt".clone(), orchestration_v2.support.str_val(ACCEPTED_ISO.clone())),
+        ("payload".clone(), orchestration_v2.support.obj_with([
+            ("providerSessionId".clone(), orchestration_v2.support.str_val("session:1".clone())),
+            ("detachedAt".clone(), orchestration_v2.support.str_val(ACCEPTED_ISO.clone())),
+        ])),
+    ])
+}
+
+test "persistence command receipt store deduplicates thread and project receipts across aggregate kinds" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        assert orchestration_v2.sql_command_receipt_store.insert_if_absent_thread(mut db, orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-t1", "thread-1", "thread.create", "accepted", 0u64, .None))?
+        // A retry of the same command id keeps the original receipt.
+        assert !orchestration_v2.sql_command_receipt_store.insert_if_absent_thread(mut db, orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-t1", "thread-other", "thread.create", "accepted", 0u64, .None))?
+        let stored = orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, "cmd-t1".clone())?
+        assert stored is .Some
+        match stored {
+            .Some(r) => {
+                assert r.thread_id == "thread-1"
+                assert r.command_type == "thread.create"
+                assert r.status == "accepted"
+                assert r.result_sequence == 0u64
+                assert r.error is .None
+                assert r.accepted_at == orchestration_v2.sql_command_receipt_store_tests.accepted_ms()
+            },
+            .None => (),
+        }
+        // Upsert replaces status/result/error for the command id.
+        orchestration_v2.sql_command_receipt_store.upsert_thread(mut db, orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-t1", "thread-1", "thread.create", "rejected", 7u64, .Some("boom".clone())))?
+        match orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, "cmd-t1".clone())? {
+            .Some(r) => {
+                assert r.status == "rejected"
+                assert r.result_sequence == 7u64
+                assert r.error == .Some("boom".clone())
+            },
+            .None => assert false,
+        }
+        assert orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, "missing".clone())? is .None
+        // Project receipts live in the same table, split by aggregate_kind on reads.
+        assert orchestration_v2.sql_command_receipt_store.insert_if_absent_project(mut db, orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-p1", "project-1", "project.create", "accepted", 0u64, .None))?
+        assert !orchestration_v2.sql_command_receipt_store.insert_if_absent_project(mut db, orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-p1", "project-2", "project.create", "accepted", 0u64, .None))?
+        match orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut db, "cmd-p1".clone())? {
+            .Some(r) => {
+                assert r.project_id == "project-1"
+                assert r.command_type == "project.create"
+            },
+            .None => assert false,
+        }
+        orchestration_v2.sql_command_receipt_store.upsert_project(mut db, orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-p1", "project-1", "project.create", "rejected", 3u64, .Some("nope".clone())))?
+        match orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut db, "cmd-p1".clone())? {
+            .Some(r) => {
+                assert r.status == "rejected" && r.result_sequence == 3u64 && r.error == .Some("nope".clone())
+            },
+            .None => (),
+        }
+        assert orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, "cmd-p1".clone())? is .None
+        assert orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut db, "cmd-t1".clone())? is .None
+    }
+}
+
+test "reserve rejects a reused command id and settle records the committed event sequence" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_command_receipt_store.reserve_thread(mut db, orchestration_v2.sql_command_receipt_store_tests.thread_receipt("command:shared", "thread:race-a", "thread.model-selection.set", "accepted", 0u64, .None))?
+        // A concurrent command with the same id for another thread loses at the primary key.
+        let loser: Result<(), persistence.errors.StoreError> = try {
+            .Ok(orchestration_v2.sql_command_receipt_store.reserve_thread(mut db, orchestration_v2.sql_command_receipt_store_tests.thread_receipt("command:shared", "thread:race-b", "thread.model-selection.set", "accepted", 0u64, .None))?)
+        } catch { e => .Err(e) }
+        assert loser is .Err
+        match orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, "command:shared".clone())? {
+            .Some(r) => assert r.thread_id == "thread:race-a",
+            .None => (),
+        }
+        // A project receipt for the same id also conflicts with the reserved thread command.
+        let project_loser: Result<(), persistence.errors.StoreError> = try {
+            .Ok(orchestration_v2.sql_command_receipt_store.reserve_project(mut db, orchestration_v2.sql_command_receipt_store_tests.project_receipt("command:shared", "project:race", "project.meta.update", "accepted", 0u64, .None))?)
+        } catch { e => .Err(e) }
+        assert project_loser is .Err
+        orchestration_v2.sql_command_receipt_store.reserve_project(mut db, orchestration_v2.sql_command_receipt_store_tests.project_receipt("command:project", "project:race", "project.meta.update", "accepted", 0u64, .None))?
+        assert orchestration_v2.sql_command_receipt_store.get_project_by_command_id(mut db, "command:project".clone())? is .Some
+        // Settle stores MAX(sequence) of the committed events, not a caller-supplied sequence.
+        let state = persistence.orchestration_event_store.open_state(mut db)?
+        let appended = persistence.orchestration_event_store.append_agent_events(
+            mut db,
+            mut state,
+            .Some("command:shared".clone()),
+            [
+                orchestration_v2.sql_command_receipt_store_tests.detached_event("event:r1", "thread:race-a"),
+                orchestration_v2.sql_command_receipt_store_tests.detached_event("event:r2", "thread:race-a"),
+            ],
+        )?
+        assert appended.len() == 2u64
+        orchestration_v2.sql_command_receipt_store.settle(mut db, "command:shared".clone())?
+        match orchestration_v2.sql_command_receipt_store.get_by_command_id(mut db, "command:shared".clone())? {
+            .Some(r) => assert r.result_sequence == 2u64,
+            .None => (),
+        }
+    }
+}
+
+test "service layer exposes the persistence command receipt store over its own database" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2Memory } {
+            assert orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.get_by_command_id("cmd-s1".clone())? is .None
+            assert orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.insert_if_absent_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-s1", "thread-s", "thread.create", "accepted", 0u64, .None))?
+            assert !orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.insert_if_absent_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-s1", "thread-s", "thread.create", "accepted", 0u64, .None))?
+            orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.upsert_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-s1", "thread-s", "thread.create", "rejected", 4u64, .Some("bad".clone())))?
+            match orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.get_by_command_id("cmd-s1".clone())? {
+                .Some(r) => {
+                    assert r.thread_id == "thread-s"
+                    assert r.status == "rejected" && r.result_sequence == 4u64 && r.error == .Some("bad".clone())
+                },
+                .None => (),
+            }
+            assert orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.insert_if_absent_project(orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-sp", "project-s", "project.create", "accepted", 0u64, .None))?
+            assert !orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.insert_if_absent_project(orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-sp", "project-s", "project.create", "accepted", 0u64, .None))?
+            orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.upsert_project(orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-sp", "project-s", "project.create", "rejected", 5u64, .Some("nope".clone())))?
+            match orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.get_project_by_command_id("cmd-sp".clone())? {
+                .Some(r) => assert r.status == "rejected" && r.result_sequence == 5u64,
+                .None => (),
+            }
+            orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.reserve_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-race", "thread-s", "thread.model-selection.set", "accepted", 0u64, .None))?
+            let conflict: Result<(), orchestration_v2.command_receipt_store.ReceiptStoreError> = try {
+                .Ok(orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.reserve_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-race", "thread-other", "thread.model-selection.set", "accepted", 0u64, .None))?)
+            } catch { e => .Err(e) }
+            assert conflict is .Err
+            match conflict {
+                .Err(e) => assert e.operation == "write" && e.command_id == "cmd-race",
+                .Ok(_) => (),
+            }
+            orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.reserve_project(orchestration_v2.sql_command_receipt_store_tests.project_receipt("cmd-race-p", "project-s", "project.meta.update", "accepted", 0u64, .None))?
+            match orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.get_project_by_command_id("cmd-race-p".clone())? {
+                .Some(r) => assert r.project_id == "project-s",
+                .None => (),
+            }
+        }
+    }
+}
+
+test "live command receipt layer persists receipts across restarts" {
+    provide { std.sys.Host } {
+        let dir = orchestration_v2.sql_event_store_tests.temp_dir("receipts".clone())?
+        defer orchestration_v2.sql_event_store_tests.remove_dir_quiet(dir.clone())
+        let path = "${dir}/statev2.sqlite"
+        provide { orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2Live(path.clone()) } {
+            orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.reserve_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-live", "thread-live", "thread.create", "accepted", 0u64, .None))?
+            orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.upsert_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-live", "thread-live", "thread.create", "rejected", 9u64, .Some("stale".clone())))?
+        }
+        provide { orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2Live(path.clone()) } {
+            match orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.get_by_command_id("cmd-live".clone())? {
+                .Some(r) => {
+                    assert r.thread_id == "thread-live"
+                    assert r.status == "rejected" && r.result_sequence == 9u64 && r.error == .Some("stale".clone())
+                },
+                .None => (),
+            }
+            let conflict: Result<(), orchestration_v2.command_receipt_store.ReceiptStoreError> = try {
+                .Ok(orchestration_v2.sql_command_receipt_store.SqlCommandReceiptStoreV2.reserve_thread(orchestration_v2.sql_command_receipt_store_tests.thread_receipt("cmd-live", "thread-other", "thread.create", "accepted", 0u64, .None))?)
+            } catch { e => .Err(e) }
+            assert conflict is .Err
+        }
+    }
+}
