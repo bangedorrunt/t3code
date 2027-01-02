@@ -1,0 +1,661 @@
+namespace provider_core.snapshot_probe
+
+// Port of packages/provider-core/src/server/snapshotProbe.ts (pure parts). Process spawning and
+// stream collection stay in the runtime layer; `spawnAndCollect`'s outcome is modeled by the
+// error constructors and `command_result` below.
+
+pub const DEFAULT_TIMEOUT_MS: i64 = 4_000i64
+pub const AUTH_PROBE_TIMEOUT_MS: i64 = 10_000i64
+pub const MAX_PROBE_OUTPUT_BYTES: i64 = 8i64 * 1024i64 * 1024i64
+
+const WINDOWS_COMMAND_NOT_FOUND_PATTERNS: Vec<str> = [
+    r"is not recognized as an internal or external command",
+    r"n.o . reconhecido como um comando interno",
+    r"non . riconosciuto come comando interno o esterno",
+    r"n.est pas reconnu en tant que commande interne",
+    r"no se reconoce como un comando interno o externo",
+    r"wird nicht als interner oder externer befehl",
+]
+
+fn matches_ci(pattern: str, text: str) -> bool {
+    let re = try { regex.compile_pcre("(?i)${pattern}".clone())? } catch { regex.Refused { .. } => return false }
+    match re.find(text) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn is_windows_command_not_found(platform: str, code: Option<i64>, stderr: str) -> bool {
+    if platform != "win32".clone() { return false }
+    match code {
+        .Some(c) => {
+            if c == 9009i64 { return true }
+        },
+        .None => (),
+    }
+    for i in 0..WINDOWS_COMMAND_NOT_FOUND_PATTERNS.len() {
+        if matches_ci(WINDOWS_COMMAND_NOT_FOUND_PATTERNS[i].clone(), stderr.clone()) { return true }
+    }
+    false
+}
+
+fn env_lookup(environment: Vec<(str, str)>, key: str) -> Option<str> {
+    provider_core.support.env_get(environment, key)
+}
+
+/// JS `Number(value)` for an environment string; returns None for NaN.
+fn js_number(value: str) -> Option<f64> {
+    let trimmed = provider_core.support.js_trim(value)
+    if trimmed.len == 0u64 { return .Some(0.0) }
+    let parsed = try { std.num.parse_f64(trimmed.clone())? } catch { _ => return .None }
+    .Some(parsed)
+}
+
+pub fn resolve_provider_probe_timeout_ms(
+    provider: str,
+    default_timeout_ms: i64,
+    environment: Vec<(str, str)>,
+) -> i64 {
+    let key = "T3CODE_${std.text.upper(provider.clone())}_PROBE_TIMEOUT_MS"
+    let raw: Option<str> = env_lookup(environment, key)
+    let number: Option<f64> = match raw {
+        .Some(v) => js_number(v),
+        .None => .None,
+    }
+    match number {
+        .Some(value) => {
+            let is_integer: bool = value == value.trunc() && value.abs() < 9_007_199_254_740_992.0
+            if is_integer && value > default_timeout_ms.to_f64() && value <= 2_147_483_647.0 {
+                return value.to_i64()
+            }
+            default_timeout_ms
+        },
+        .None => default_timeout_ms,
+    }
+}
+
+pub fn compact_slash_command() -> std.json.Value {
+    provider_core.support.obj_with([
+        ("name", provider_core.support.str_val("compact".clone())),
+        ("description", provider_core.support.str_val("Summarize the conversation and reduce context usage".clone())),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Command result and probe errors
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct CommandResult {
+    pub stdout: str,
+    pub stderr: str,
+    pub code: i64,
+}
+
+pub fn command_result(stdout: str, stderr: str, code: i64) -> CommandResult {
+    CommandResult { stdout: stdout.clone(), stderr: stderr.clone(), code: code }
+}
+
+@derive(std.Show)
+pub struct ProviderCommandNotFoundError {
+    pub binary_path: str,
+    pub exit_code: i64,
+    pub stdout_length: i64,
+    pub stderr_length: i64,
+}
+
+pub fn provider_command_not_found_error(
+    binary_path: str,
+    exit_code: i64,
+    stdout_length: i64,
+    stderr_length: i64,
+) -> ProviderCommandNotFoundError {
+    ProviderCommandNotFoundError {
+        binary_path: binary_path.clone(),
+        exit_code: exit_code,
+        stdout_length: stdout_length,
+        stderr_length: stderr_length,
+    }
+}
+
+/// Safe message: never includes captured stdout/stderr.
+pub fn command_not_found_error_message(error: ProviderCommandNotFoundError) -> str {
+    "Provider command ${error.binary_path} was not found (exit code ${error.exit_code})."
+}
+
+@derive(std.Show)
+pub struct ProviderProbeOutputLimitError {
+    pub stream: str,
+    pub max_bytes: i64,
+}
+
+pub fn provider_probe_output_limit_error(stream: str, max_bytes: i64) -> ProviderProbeOutputLimitError {
+    ProviderProbeOutputLimitError { stream: stream.clone(), max_bytes: max_bytes }
+}
+
+pub fn probe_output_limit_error_message(error: ProviderProbeOutputLimitError) -> str {
+    "Provider status check produced too much ${error.stream} (limit ${error.max_bytes} bytes). Check the configured executable or wrapper in this environment's terminal."
+}
+
+pub enum ProbeFailure {
+    CommandNotFound(ProviderCommandNotFoundError),
+    OutputLimit(ProviderProbeOutputLimitError),
+    PlatformNotFound,
+    Other(str),
+}
+
+/// Mirrors `isCommandMissingCause`: a not-found command error or a platform `NotFound` cause.
+pub fn is_command_missing_cause(failure: ProbeFailure) -> bool {
+    match failure {
+        .CommandNotFound(_) => true,
+        .PlatformNotFound => true,
+        .OutputLimit(_) => false,
+        .Other(_) => false,
+    }
+}
+
+pub fn non_empty_trimmed(value: Option<str>) -> Option<str> {
+    match value {
+        .None => .None,
+        .Some(raw) => {
+            if raw.len == 0u64 { return .None }
+            let trimmed = provider_core.support.js_trim(raw)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { .None }
+        },
+    }
+}
+
+/// A mise shim for a missing tool would otherwise download it on every refresh.
+pub fn provider_probe_environment(environment: Vec<(str, str)>) -> Vec<(str, str)> {
+    provider_core.support.env_set(environment, "MISE_OFFLINE".clone(), "1".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Version parsing
+// ---------------------------------------------------------------------------
+
+pub fn parse_generic_cli_version(output: str) -> Option<str> {
+    let re = try { regex.compile_pcre(r"\bv?(\d+\.\d+\.\d+)\b")? } catch { regex.Refused { .. } => return .None }
+    match re.captures_at(output, 0u64) {
+        .Some(caps) => {
+            match caps[1] {
+                .Some(span) => .Some(output[span.lo..span.hi].clone()),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// A failed `--version` run reports no version: its output can be a wrapper's, such as mise's.
+pub fn parse_cli_version_result(result: CommandResult) -> Option<str> {
+    if result.code != 0i64 { return .None }
+    parse_generic_cli_version("${result.stdout}\n${result.stderr}")
+}
+
+pub fn parse_cli_version_result_with(
+    result: CommandResult,
+    parse: fn(str) -> Option<str>,
+) -> Option<str> {
+    if result.code != 0i64 { return .None }
+    parse("${result.stdout}\n${result.stderr}")
+}
+
+// ---------------------------------------------------------------------------
+// Custom models and provider models from settings
+// ---------------------------------------------------------------------------
+
+pub fn normalize_custom_model_slug(model: Option<str>) -> Option<str> {
+    match model {
+        .None => .None,
+        .Some(raw) => {
+            let trimmed = provider_core.support.js_trim(raw)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { .None }
+        },
+    }
+}
+
+fn trimmed_non_empty(v: std.json.Value) -> Option<str> {
+    match provider_core.support.as_str(v) {
+        .Some(raw) => {
+            let trimmed = provider_core.support.js_trim(raw)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+fn decode_option_choice(raw: std.json.Value) -> Option<std.json.Value> {
+    if !provider_core.support.is_object(raw.clone()) { return .None }
+    let id = trimmed_non_empty(provider_core.support.get(raw.clone(), "id".clone()) ?? std.json.Value.Null)?
+    let label = trimmed_non_empty(provider_core.support.get(raw.clone(), "label".clone()) ?? std.json.Value.Null)?
+    let out = provider_core.support.obj_with([
+        ("id", provider_core.support.str_val(id)),
+        ("label", provider_core.support.str_val(label)),
+    ])
+    let mut_out = out.clone()
+    match provider_core.support.get(raw.clone(), "description".clone()) {
+        .Some(v) => {
+            let description = trimmed_non_empty(v)?
+            mut_out = provider_core.support.set_key(mut_out, "description".clone(), provider_core.support.str_val(description))
+        },
+        .None => (),
+    }
+    match provider_core.support.get(raw, "isDefault".clone()) {
+        .Some(v) => {
+            match contracts.json_value.as_bool(v) {
+                .Some(flag) => mut_out = provider_core.support.set_key(mut_out, "isDefault".clone(), provider_core.support.bool_val(flag)),
+                .None => return .None,
+            }
+        },
+        .None => (),
+    }
+    .Some(mut_out)
+}
+
+fn decode_option_descriptor(raw: std.json.Value) -> Option<std.json.Value> {
+    if !provider_core.support.is_object(raw.clone()) { return .None }
+    let id = trimmed_non_empty(provider_core.support.get(raw.clone(), "id".clone()) ?? std.json.Value.Null)?
+    let label = trimmed_non_empty(provider_core.support.get(raw.clone(), "label".clone()) ?? std.json.Value.Null)?
+    let kind = trimmed_non_empty(provider_core.support.get(raw.clone(), "type".clone()) ?? std.json.Value.Null)?
+    let out = provider_core.support.obj_with([
+        ("id", provider_core.support.str_val(id)),
+        ("label", provider_core.support.str_val(label)),
+        ("type", provider_core.support.str_val(kind.clone())),
+    ])
+    let mut_out = out.clone()
+    match provider_core.support.get(raw.clone(), "description".clone()) {
+        .Some(v) => {
+            let description = trimmed_non_empty(v)?
+            mut_out = provider_core.support.set_key(mut_out, "description".clone(), provider_core.support.str_val(description))
+        },
+        .None => (),
+    }
+    if kind == "select".clone() {
+        let options_raw = provider_core.support.get(raw.clone(), "options".clone()) ?? std.json.Value.Null
+        let options_list = provider_core.support.as_list(options_raw)
+        let options: Vec<std.json.Value> = []
+        for i in 0..options_list.len() {
+            options.push(decode_option_choice(options_list[i].clone())?)
+        }
+        mut_out = provider_core.support.set_key(mut_out, "options".clone(), provider_core.support.list_val(options))
+        match provider_core.support.get(raw.clone(), "currentValue".clone()) {
+            .Some(v) => {
+                let current = trimmed_non_empty(v)?
+                mut_out = provider_core.support.set_key(mut_out, "currentValue".clone(), provider_core.support.str_val(current))
+            },
+            .None => (),
+        }
+        match provider_core.support.get(raw.clone(), "promptInjectedValues".clone()) {
+            .Some(v) => {
+                let items = provider_core.support.as_list(v)
+                let normalized: Vec<std.json.Value> = []
+                for i in 0..items.len() {
+                    let item = trimmed_non_empty(items[i].clone())?
+                    normalized.push(provider_core.support.str_val(item))
+                }
+                mut_out = provider_core.support.set_key(mut_out, "promptInjectedValues".clone(), provider_core.support.list_val(normalized))
+            },
+            .None => (),
+        }
+        match provider_core.support.get(raw.clone(), "role".clone()) {
+            .Some(v) => {
+                let role = trimmed_non_empty(v)?
+                if role != "reasoning".clone() && role != "mode".clone() { return .None }
+                mut_out = provider_core.support.set_key(mut_out, "role".clone(), provider_core.support.str_val(role))
+            },
+            .None => (),
+        }
+    } else if kind == "boolean".clone() {
+        match provider_core.support.get(raw.clone(), "currentValue".clone()) {
+            .Some(v) => {
+                match contracts.json_value.as_bool(v) {
+                    .Some(flag) => mut_out = provider_core.support.set_key(mut_out, "currentValue".clone(), provider_core.support.bool_val(flag)),
+                    .None => return .None,
+                }
+            },
+            .None => (),
+        }
+        match provider_core.support.get(raw, "role".clone()) {
+            .Some(v) => {
+                let role = trimmed_non_empty(v)?
+                if role != "mode".clone() { return .None }
+                mut_out = provider_core.support.set_key(mut_out, "role".clone(), provider_core.support.str_val(role))
+            },
+            .None => (),
+        }
+    } else {
+        return .None
+    }
+    .Some(mut_out)
+}
+
+fn decode_model_capabilities(raw: std.json.Value) -> Option<std.json.Value> {
+    if !provider_core.support.is_object(raw.clone()) { return .None }
+    let out = provider_core.support.empty_obj()
+    let mut_out = out.clone()
+    match provider_core.support.get(raw.clone(), "optionDescriptors".clone()) {
+        .Some(v) => {
+            let items = provider_core.support.as_list(v)
+            let normalized: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                normalized.push(decode_option_descriptor(items[i].clone())?)
+            }
+            mut_out = provider_core.support.set_key(mut_out, "optionDescriptors".clone(), provider_core.support.list_val(normalized))
+        },
+        .None => (),
+    }
+    match provider_core.support.get(raw, "optionProfileId".clone()) {
+        .Some(v) => {
+            let id = trimmed_non_empty(v)?
+            mut_out = provider_core.support.set_key(mut_out, "optionProfileId".clone(), provider_core.support.str_val(id))
+        },
+        .None => (),
+    }
+    .Some(mut_out)
+}
+
+@derive(std.Show)
+pub struct CustomModelDefinition {
+    pub slug: str,
+    pub name: str,
+    pub capabilities: Option<std.json.Value>,
+}
+
+pub fn read_custom_model_entries(custom_models: Vec<std.json.Value>) -> Vec<CustomModelDefinition> {
+    let entries: Vec<CustomModelDefinition> = []
+    let seen: Vec<str> = []
+    for i in 0..custom_models.len() {
+        let raw = custom_models[i].clone()
+        let slug_source: Option<str> = if provider_core.support.is_object(raw.clone()) {
+            provider_core.support.get_str(raw.clone(), "slug".clone())
+        } else {
+            provider_core.support.as_str(raw.clone())
+        }
+        let slug: str = match normalize_custom_model_slug(slug_source) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if provider_core.support.contains_str(seen.clone(), slug.clone()) { continue }
+        seen.push(slug.clone())
+        let name_source: Option<str> = if provider_core.support.is_object(raw.clone()) {
+            provider_core.support.get_str(raw.clone(), "name".clone())
+        } else {
+            Option.None
+        }
+        let name: str = match normalize_custom_model_slug(name_source) {
+            .Some(v) => v,
+            .None => slug.clone(),
+        }
+        let capabilities: Option<std.json.Value> = if provider_core.support.is_object(raw.clone()) {
+            match provider_core.support.get(raw.clone(), "capabilities".clone()) {
+                .Some(v) => {
+                    if provider_core.support.is_null(v.clone()) {
+                        Option.None
+                    } else {
+                        match decode_model_capabilities(v) {
+                            .Some(caps) => .Some(provider_core.support.obj_with([
+                                ("optionDescriptors", provider_core.support.list_val(provider_core.support.get_list(caps.clone(), "optionDescriptors".clone()))),
+                            ])),
+                            .None => Option.None,
+                        }
+                    }
+                },
+                .None => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        entries.push(CustomModelDefinition { slug: slug, name: name, capabilities: capabilities })
+    }
+    entries
+}
+
+pub fn provider_models_from_settings(
+    built_in_models: Vec<std.json.Value>,
+    custom_models: Vec<std.json.Value>,
+    custom_model_capabilities: std.json.Value,
+) -> Vec<std.json.Value> {
+    let entries = read_custom_model_entries(custom_models)
+    if entries.len() == 0u64 { return built_in_models.clone() }
+
+    let resolved_built_in: Vec<std.json.Value> = []
+    for i in 0..built_in_models.len() {
+        let model = built_in_models[i].clone()
+        let slug: str = provider_core.support.get_str(model.clone(), "slug".clone()) ?? "".clone()
+        let override_name: Option<str> = .None
+        for e in 0..entries.len() {
+            if entries[e].name != entries[e].slug && entries[e].slug == slug {
+                override_name = .Some(entries[e].name.clone())
+            }
+        }
+        match override_name {
+            .Some(name) => {
+                let rest = provider_core.support.remove_key(model.clone(), "shortName".clone())
+                resolved_built_in.push(provider_core.support.set_key(rest, "name".clone(), provider_core.support.str_val(name)))
+            },
+            .None => resolved_built_in.push(model.clone()),
+        }
+    }
+    let seen: Vec<str> = []
+    for i in 0..resolved_built_in.len() {
+        seen.push(provider_core.support.get_str(resolved_built_in[i].clone(), "slug".clone()) ?? "".clone())
+    }
+    let custom_entries: Vec<std.json.Value> = []
+    for e in 0..entries.len() {
+        if provider_core.support.contains_str(seen.clone(), entries[e].slug.clone()) { continue }
+        seen.push(entries[e].slug.clone())
+        let capabilities: std.json.Value = match entries[e].capabilities.clone() {
+            .Some(caps) => caps,
+            .None => custom_model_capabilities.clone(),
+        }
+        custom_entries.push(provider_core.support.obj_with([
+            ("slug", provider_core.support.str_val(entries[e].slug.clone())),
+            ("name", provider_core.support.str_val(entries[e].name.clone())),
+            ("isCustom", provider_core.support.bool_val(true)),
+            ("capabilities", capabilities),
+        ]))
+    }
+    let out: Vec<std.json.Value> = []
+    for i in 0..resolved_built_in.len() { out.push(resolved_built_in[i].clone()) }
+    for i in 0..custom_entries.len() { out.push(custom_entries[i].clone()) }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Option descriptors
+// ---------------------------------------------------------------------------
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => .None,
+    }
+}
+
+fn truthy_string(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.len > 0u64 { .Some(v.clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn build_select_option_descriptor(input: std.json.Value) -> std.json.Value {
+    let id: str = opt_str(input.clone(), "id".clone()) ?? "".clone()
+    let label: str = opt_str(input.clone(), "label".clone()) ?? "".clone()
+    let raw_options = provider_core.support.get_list(input.clone(), "options".clone())
+    let options: Vec<std.json.Value> = []
+    let current_value: Option<str> = .None
+    for i in 0..raw_options.len() {
+        let option = raw_options[i].clone()
+        let value: str = opt_str(option.clone(), "value".clone()) ?? "".clone()
+        let option_label: str = opt_str(option.clone(), "label".clone()) ?? "".clone()
+        let mapped = provider_core.support.obj_with([
+            ("id", provider_core.support.str_val(value.clone())),
+            ("label", provider_core.support.str_val(option_label)),
+        ])
+        let mut_mapped = mapped.clone()
+        match truthy_string(opt_str(option.clone(), "description".clone())) {
+            .Some(description) => {
+                mut_mapped = provider_core.support.set_key(mut_mapped, "description".clone(), provider_core.support.str_val(description))
+            },
+            .None => (),
+        }
+        let is_default: bool = provider_core.support.get_bool(option, "isDefault".clone()) ?? false
+        if is_default {
+            mut_mapped = provider_core.support.set_key(mut_mapped, "isDefault".clone(), provider_core.support.bool_val(true))
+            if current_value.is_none() { current_value = .Some(value.clone()) }
+        }
+        options.push(mut_mapped)
+    }
+    let out = provider_core.support.obj_with([
+        ("id", provider_core.support.str_val(id)),
+        ("label", provider_core.support.str_val(label)),
+        ("type", provider_core.support.str_val("select".clone())),
+        ("options", provider_core.support.list_val(options)),
+    ])
+    let mut_out = out.clone()
+    match current_value {
+        .Some(value) => {
+            if value.len > 0u64 {
+                mut_out = provider_core.support.set_key(mut_out, "currentValue".clone(), provider_core.support.str_val(value))
+            }
+        },
+        .None => (),
+    }
+    match truthy_string(opt_str(input.clone(), "description".clone())) {
+        .Some(description) => {
+            mut_out = provider_core.support.set_key(mut_out, "description".clone(), provider_core.support.str_val(description))
+        },
+        .None => (),
+    }
+    let injected = provider_core.support.get_list(input, "promptInjectedValues".clone())
+    if injected.len() > 0u64 {
+        let items: Vec<std.json.Value> = []
+        for i in 0..injected.len() { items.push(injected[i].clone()) }
+        mut_out = provider_core.support.set_key(mut_out, "promptInjectedValues".clone(), provider_core.support.list_val(items))
+    }
+    mut_out
+}
+
+pub fn build_boolean_option_descriptor(input: std.json.Value) -> std.json.Value {
+    let id: str = opt_str(input.clone(), "id".clone()) ?? "".clone()
+    let label: str = opt_str(input.clone(), "label".clone()) ?? "".clone()
+    let out = provider_core.support.obj_with([
+        ("id", provider_core.support.str_val(id)),
+        ("label", provider_core.support.str_val(label)),
+        ("type", provider_core.support.str_val("boolean".clone())),
+    ])
+    let mut_out = out.clone()
+    match truthy_string(opt_str(input.clone(), "description".clone())) {
+        .Some(description) => {
+            mut_out = provider_core.support.set_key(mut_out, "description".clone(), provider_core.support.str_val(description))
+        },
+        .None => (),
+    }
+    match provider_core.support.get_bool(input, "currentValue".clone()) {
+        .Some(flag) => mut_out = provider_core.support.set_key(mut_out, "currentValue".clone(), provider_core.support.bool_val(flag)),
+        .None => (),
+    }
+    mut_out
+}
+
+// ---------------------------------------------------------------------------
+// Server provider draft
+// ---------------------------------------------------------------------------
+
+pub fn build_server_provider(input: std.json.Value) -> std.json.Value {
+    let presentation: std.json.Value = provider_core.support.get(input.clone(), "presentation".clone()) ?? std.json.Value.Null
+    let probe: std.json.Value = provider_core.support.get(input.clone(), "probe".clone()) ?? std.json.Value.Null
+    let enabled: bool = provider_core.support.get_bool(input.clone(), "enabled".clone()) ?? false
+    let checked_at: str = opt_str(input.clone(), "checkedAt".clone()) ?? "".clone()
+    let models = provider_core.support.get_list(input.clone(), "models".clone())
+    let slash_commands = provider_core.support.get_list(input.clone(), "slashCommands".clone())
+    let skills = provider_core.support.get_list(input.clone(), "skills".clone())
+    let update_required = provider_core.support.get_list(input.clone(), "updateRequiredModels".clone())
+
+    let display_name: str = opt_str(presentation.clone(), "displayName".clone()) ?? "".clone()
+    let out = provider_core.support.obj_with([
+        ("displayName", provider_core.support.str_val(display_name)),
+        ("enabled", provider_core.support.bool_val(enabled)),
+        ("installed", provider_core.support.bool_val(provider_core.support.get_bool(probe.clone(), "installed".clone()) ?? false)),
+        ("version", json_nullable_str(opt_str(probe.clone(), "version".clone()))),
+        ("status", provider_core.support.str_val(if enabled { opt_str(probe.clone(), "status".clone()) ?? "".clone() } else { "disabled".clone() })),
+        ("auth", provider_core.support.get(probe.clone(), "auth".clone()) ?? std.json.Value.Null),
+        ("setup", provider_core.support.obj_with([
+            ("canAuthenticate", provider_core.support.bool_val(false)),
+            ("canInstall", provider_core.support.bool_val(false)),
+        ])),
+        ("checkedAt", provider_core.support.str_val(checked_at.clone())),
+        ("models", provider_core.support.list_val(models.clone())),
+        ("slashCommands", provider_core.support.list_val(slash_commands.clone())),
+        ("skills", provider_core.support.list_val(skills.clone())),
+    ])
+    let mut_out = out.clone()
+    match provider_core.support.get_bool(presentation.clone(), "supportsConversationRollback".clone()) {
+        .Some(flag) => mut_out = provider_core.support.set_key(mut_out, "supportsConversationRollback".clone(), provider_core.support.bool_val(flag)),
+        .None => (),
+    }
+    match truthy_string(opt_str(presentation.clone(), "badgeLabel".clone())) {
+        .Some(label) => mut_out = provider_core.support.set_key(mut_out, "badgeLabel".clone(), provider_core.support.str_val(label)),
+        .None => (),
+    }
+    match provider_core.support.get_bool(presentation.clone(), "showInteractionModeToggle".clone()) {
+        .Some(flag) => mut_out = provider_core.support.set_key(mut_out, "showInteractionModeToggle".clone(), provider_core.support.bool_val(flag)),
+        .None => (),
+    }
+    match provider_core.support.get_bool(presentation.clone(), "reportsContextWindow".clone()) {
+        .Some(flag) => mut_out = provider_core.support.set_key(mut_out, "reportsContextWindow".clone(), provider_core.support.bool_val(flag)),
+        .None => (),
+    }
+    match provider_core.support.get(presentation.clone(), "supportedRuntimeModes".clone()) {
+        .Some(v) => {
+            if !provider_core.support.is_null(v.clone()) {
+                let modes = provider_core.support.as_list(v)
+                let copied: Vec<std.json.Value> = []
+                for i in 0..modes.len() { copied.push(modes[i].clone()) }
+                mut_out = provider_core.support.set_key(mut_out, "supportedRuntimeModes".clone(), provider_core.support.list_val(copied))
+            }
+        },
+        .None => (),
+    }
+    match truthy_string(opt_str(probe.clone(), "message".clone())) {
+        .Some(message) => mut_out = provider_core.support.set_key(mut_out, "message".clone(), provider_core.support.str_val(message)),
+        .None => (),
+    }
+    if update_required.len() > 0u64 {
+        mut_out = provider_core.support.set_key(mut_out, "updateRequiredModels".clone(), provider_core.support.list_val(update_required))
+    }
+    match provider_core.support.get(probe.clone(), "usageLimits".clone()) {
+        .Some(limits) => {
+            if !provider_core.support.is_null(limits.clone()) {
+                mut_out = provider_core.support.set_key(mut_out, "usageLimits".clone(), limits)
+            }
+        },
+        .None => (),
+    }
+    match opt_str(input, "driver".clone()) {
+        .Some(driver) => {
+            let advisory = provider_core.maintenance_resolver.create_provider_version_advisory(
+                provider_core.maintenance_resolver.VersionAdvisoryInput {
+                    driver: driver.clone(),
+                    current_version: opt_str(probe.clone(), "version".clone()),
+                    checked_at: .Some(checked_at.clone()),
+                    latest_version: Option.None,
+                    check_failed: false,
+                    maintenance_capabilities: Option.None,
+                },
+            )
+            mut_out = provider_core.support.set_key(mut_out, "versionAdvisory".clone(), advisory)
+        },
+        .None => (),
+    }
+    mut_out
+}
+
+fn json_nullable_str(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(v) => provider_core.support.str_val(v),
+        .None => std.json.Value.Null,
+    }
+}

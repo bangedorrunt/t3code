@@ -1,0 +1,499 @@
+namespace provider_testing.adapter_harness
+
+// Port of the pure harness helpers in packages/provider-testing/src/adapterHarness.ts:
+// runtime policy / turn message / app thread builders, adapter event log summaries, assistant
+// text extraction and the canonical contract invariant checker. The Effect fiber/deferred harness
+// (`open`, turn handles, waiters) stays in the TS layer until the async harness is ported.
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+fn null() -> std.json.Value { std.json.Value.Null }
+fn opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => if provider_core.support.is_null(x.clone()) { Option.None } else { .Some(x) },
+        .None => Option.None,
+    }
+}
+fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match opt(v, key) { .Some(x) => provider_core.support.as_str(x), .None => Option.None }
+}
+fn opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match opt(v, key) { .Some(x) => provider_core.support.get_bool(obj([("v", x.clone())]), "v".clone()), .None => Option.None }
+}
+fn opt_str_or_null(v: std.json.Value, key: str) -> std.json.Value {
+    match opt_str(v, key) { .Some(x) => s(x), .None => null() }
+}
+fn bool_str(b: bool) -> str { if b { "true".clone() } else { "false".clone() } }
+
+@derive(std.Show)
+pub struct AdapterHarnessWaitError {
+    pub waiting_for: str,
+    pub reason: str,
+    pub event_summary: str,
+}
+
+pub fn wait_error_message(error: AdapterHarnessWaitError) -> str {
+    "AdapterHarness timed out or stopped while waiting for ${error.waiting_for}: ${error.reason}\nEvents seen:\n${error.event_summary}"
+}
+
+@derive(std.Show)
+pub struct AdapterHarnessInvariantError {
+    pub violations: Vec<str>,
+    pub event_summary: str,
+}
+
+pub fn invariant_error_message(error: AdapterHarnessInvariantError) -> str {
+    let joined: str = ""
+    for i in 0..error.violations.len() {
+        if i > 0u64 { std.text.push(mut joined, "\n- ".clone()) }
+        std.text.push(mut joined, error.violations[i].clone())
+    }
+    "Adapter canonical contract violations:\n- ${joined}\nEvents seen:\n${error.event_summary}"
+}
+
+pub fn default_runtime_policy(cwd: str) -> std.json.Value {
+    obj([
+        ("runtimeMode", s("approval-required".clone())),
+        ("interactionMode", s("default".clone())),
+        ("cwd", s(cwd)),
+    ])
+}
+
+pub fn runtime_policy(overrides: std.json.Value, cwd: str) -> std.json.Value {
+    let runtime_mode = opt_str(overrides.clone(), "runtimeMode".clone()).unwrap_or("approval-required".clone())
+    let interaction_mode = opt_str(overrides.clone(), "interactionMode".clone()).unwrap_or("default".clone())
+    let policy_cwd = opt_str(overrides.clone(), "cwd".clone()).unwrap_or(cwd.clone())
+    obj([
+        ("runtimeMode", s(runtime_mode)),
+        ("interactionMode", s(interaction_mode)),
+        ("cwd", s(policy_cwd)),
+    ])
+}
+
+fn empty_list_json() -> std.json.Value {
+    let v: Vec<std.json.Value> = []
+    provider_core.support.list_val(move v)
+}
+
+pub fn turn_message(text: str, overrides: std.json.Value) -> std.json.Value {
+    let message_id = opt_str(overrides.clone(), "messageId".clone()).unwrap_or("message:adapter-harness:1".clone())
+    let attachments: std.json.Value = match opt(overrides.clone(), "attachments".clone()) {
+        .Some(v) => v,
+        .None => empty_list_json(),
+    }
+    let created_by = opt_str(overrides.clone(), "createdBy".clone()).unwrap_or("user".clone())
+    let creation_source = opt_str(overrides.clone(), "creationSource".clone()).unwrap_or("web".clone())
+    let out = obj([
+        ("messageId", s(message_id)),
+        ("text", s(text)),
+        ("attachments", attachments),
+        ("createdBy", s(created_by)),
+        ("creationSource", s(creation_source)),
+    ])
+    let mut_out = out
+    let scheduled = opt(overrides.clone(), "scheduledTaskId".clone())
+    match scheduled {
+        .Some(v) => mut_out = provider_core.support.set_key(mut_out, "scheduledTaskId".clone(), v),
+        .None => (),
+    }
+    match opt_str(overrides.clone(), "senderThreadId".clone()) {
+        .Some(v) => mut_out = provider_core.support.set_key(mut_out, "senderThreadId".clone(), s(v)),
+        .None => (),
+    }
+    match opt(overrides.clone(), "carriedSteerMessageIds".clone()) {
+        .Some(v) => mut_out = provider_core.support.set_key(mut_out, "carriedSteerMessageIds".clone(), v),
+        .None => (),
+    }
+    mut_out
+}
+
+pub fn app_thread(input: std.json.Value) -> std.json.Value {
+    let thread_id = opt_str(input.clone(), "threadId".clone()).unwrap_or("".clone())
+    let model_selection: std.json.Value = opt(input.clone(), "modelSelection".clone()).unwrap_or(null())
+    let now: std.json.Value = opt(input.clone(), "now".clone()).unwrap_or(null())
+    let project_id = opt_str(input.clone(), "projectId".clone()).unwrap_or("project:adapter-harness".clone())
+    let title = opt_str(input.clone(), "title".clone()).unwrap_or("Adapter harness thread".clone())
+    let instance_id = opt_str(model_selection.clone(), "instanceId".clone()).unwrap_or("".clone())
+    let runtime_mode = opt_str(input.clone(), "runtimeMode".clone()).unwrap_or("approval-required".clone())
+    let interaction_mode = opt_str(input.clone(), "interactionMode".clone()).unwrap_or("default".clone())
+    let worktree_path: std.json.Value = match opt(input.clone(), "worktreePath".clone()) {
+        .Some(v) => v,
+        .None => null(),
+    }
+    let active_provider_thread_id: std.json.Value = match opt(input.clone(), "activeProviderThreadId".clone()) {
+        .Some(v) => v,
+        .None => null(),
+    }
+    obj([
+        ("id", s(thread_id.clone())),
+        ("createdBy", s("user".clone())),
+        ("creationSource", s("web".clone())),
+        ("projectId", s(project_id)),
+        ("title", s(title)),
+        ("providerInstanceId", s(instance_id)),
+        ("modelSelection", model_selection),
+        ("runtimeMode", s(runtime_mode)),
+        ("interactionMode", s(interaction_mode)),
+        ("branch", null()),
+        ("worktreePath", worktree_path),
+        ("activeProviderThreadId", active_provider_thread_id),
+        ("lineage", obj([
+            ("parentThreadId", null()),
+            ("relationshipToParent", null()),
+            ("rootThreadId", s(thread_id)),
+        ])),
+        ("forkedFrom", null()),
+        ("createdAt", now.clone()),
+        ("updatedAt", now),
+        ("archivedAt", null()),
+        ("settledOverride", null()),
+        ("settledAt", null()),
+        ("lastVisitedAt", null()),
+        ("deletedAt", null()),
+    ])
+}
+
+fn event_type(event: std.json.Value) -> str {
+    opt_str(event, "type".clone()).unwrap_or("".clone())
+}
+
+fn sub_field(event: std.json.Value, field: str) -> std.json.Value {
+    match provider_core.support.get(event, field) { .Some(v) => v, .None => null() }
+}
+
+fn json_string(value: str) -> str {
+    std.json.encode(s(value))
+}
+
+pub fn summarize_adapter_events(events: Vec<std.json.Value>) -> str {
+    if events.len() == 0u64 { return "  (none)".clone() }
+    let out: str = ""
+    for index in 0..events.len() {
+        if index > 0u64 { std.text.push(mut out, "\n".clone()) }
+        let event = events[index].clone()
+        let kind = event_type(event.clone())
+        let line = if kind == "turn.terminal".clone() {
+            let status = opt_str(event.clone(), "status".clone()).unwrap_or("".clone())
+            let turn_id = opt_str(event.clone(), "providerTurnId".clone()).unwrap_or("".clone())
+            let disposition = opt_str(event.clone(), "threadDisposition".clone()).unwrap_or("".clone())
+            let failure_part = match opt(event.clone(), "failure".clone()) {
+                .Some(f) => " failure=${opt_str(f.clone(), "class".clone()).unwrap_or("".clone())}:${opt_str(f, "message".clone()).unwrap_or("".clone())}",
+                .None => "".clone(),
+            }
+            "  [${index}] turn.terminal status=${status} turn=${turn_id} disp=${disposition}${failure_part}"
+        } else if kind == "message.updated".clone() {
+            let message = sub_field(event.clone(), "message".clone())
+            let role = opt_str(message.clone(), "role".clone()).unwrap_or("".clone())
+            let streaming = opt_bool(message.clone(), "streaming".clone()).unwrap_or(false)
+            let text = opt_str(message.clone(), "text".clone()).unwrap_or("".clone())
+            let sliced = shared.text.js_slice_utf16(text.clone(), 0u64, 60u64)
+            "  [${index}] message.updated role=${role} streaming=${bool_str(streaming)} text=${json_string(sliced)}"
+        } else if kind == "turn_item.updated".clone() {
+            let item = sub_field(event.clone(), "turnItem".clone())
+            let item_type = opt_str(item.clone(), "type".clone()).unwrap_or("".clone())
+            let status = opt_str(item.clone(), "status".clone()).unwrap_or("".clone())
+            let id = opt_str(item.clone(), "id".clone()).unwrap_or("".clone())
+            "  [${index}] turn_item.updated type=${item_type} status=${status} id=${id}"
+        } else if kind == "runtime_request.updated".clone() {
+            let request = sub_field(event.clone(), "runtimeRequest".clone())
+            let request_kind = opt_str(request.clone(), "kind".clone()).unwrap_or("".clone())
+            let status = opt_str(request.clone(), "status".clone()).unwrap_or("".clone())
+            let id = opt_str(request.clone(), "id".clone()).unwrap_or("".clone())
+            "  [${index}] runtime_request.updated kind=${request_kind} status=${status} id=${id}"
+        } else if kind == "provider_turn.updated".clone() {
+            let turn = sub_field(event.clone(), "providerTurn".clone())
+            let status = opt_str(turn.clone(), "status".clone()).unwrap_or("".clone())
+            let id = opt_str(turn.clone(), "id".clone()).unwrap_or("".clone())
+            "  [${index}] provider_turn.updated status=${status} id=${id}"
+        } else if kind == "provider_session.updated".clone() {
+            let session = sub_field(event.clone(), "providerSession".clone())
+            let status = opt_str(session.clone(), "status".clone()).unwrap_or("".clone())
+            let phase = opt_str(session.clone(), "startupPhase".clone()).unwrap_or("none".clone())
+            "  [${index}] provider_session.updated status=${status} phase=${phase}"
+        } else if kind == "provider_thread.updated".clone() {
+            let thread = sub_field(event.clone(), "providerThread".clone())
+            let status = opt_str(thread.clone(), "status".clone()).unwrap_or("".clone())
+            let native = opt(thread.clone(), "nativeThreadRef".clone())
+            let native_id = match native {
+                .Some(ref_value) => opt_str(ref_value, "nativeId".clone()).unwrap_or("none".clone()),
+                .None => "none".clone(),
+            }
+            "  [${index}] provider_thread.updated status=${status} native=${native_id}"
+        } else if kind == "subagent.updated".clone() {
+            let subagent = sub_field(event.clone(), "subagent".clone())
+            let status = opt_str(subagent.clone(), "status".clone()).unwrap_or("".clone())
+            let id = opt_str(subagent.clone(), "id".clone()).unwrap_or("".clone())
+            "  [${index}] subagent.updated status=${status} id=${id}"
+        } else if kind == "steer.updated".clone() {
+            let status = opt_str(event.clone(), "status".clone()).unwrap_or("".clone())
+            let message_id = opt_str(event.clone(), "messageId".clone()).unwrap_or("".clone())
+            "  [${index}] steer.updated status=${status} message=${message_id}"
+        } else {
+            "  [${index}] ${kind}"
+        }
+        std.text.push(mut out, line)
+    }
+    out
+}
+
+@derive(std.Show)
+pub struct TurnRef {
+    pub thread_id: str,
+    pub run_id: str,
+}
+
+pub fn assistant_text(events: Vec<std.json.Value>, turn: Option<TurnRef>) -> str {
+    let latest_ids: Vec<str> = []
+    let latest_texts: Vec<str> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if event_type(event.clone()) != "message.updated".clone() { continue }
+        let message = sub_field(event.clone(), "message".clone())
+        if (opt_str(message.clone(), "role".clone()).unwrap_or("".clone())) != "assistant".clone() { continue }
+        match turn.clone() {
+            .Some(t) => {
+                if (opt_str(message.clone(), "threadId".clone()).unwrap_or("".clone())) != t.thread_id { continue }
+                match opt_str(message.clone(), "runId".clone()) {
+                    .Some(run_id) => if run_id != t.run_id { continue },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let id = opt_str(message.clone(), "id".clone()).unwrap_or("".clone())
+        let text = opt_str(message.clone(), "text".clone()).unwrap_or("".clone())
+        let mut_found: bool = false
+        for j in 0..latest_ids.len() {
+            if latest_ids[j] == id {
+                latest_texts[j] = text.clone()
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            latest_ids.push(id)
+            latest_texts.push(text)
+        }
+    }
+    if latest_ids.len() > 0u64 {
+        let out: str = ""
+        for i in 0..latest_texts.len() {
+            if i > 0u64 { std.text.push(mut out, "\n".clone()) }
+            std.text.push(mut out, latest_texts[i].clone())
+        }
+        return out
+    }
+    // Fallback to the latest assistant_message turn items.
+    let item_ids: Vec<str> = []
+    let item_run_ids: Vec<Option<str>> = []
+    let item_texts: Vec<str> = []
+    for i in 0..events.len() {
+        let event = events[i].clone()
+        if event_type(event.clone()) != "turn_item.updated".clone() { continue }
+        let item = sub_field(event.clone(), "turnItem".clone())
+        if (opt_str(item.clone(), "type".clone()).unwrap_or("".clone())) != "assistant_message".clone() { continue }
+        let id = opt_str(item.clone(), "id".clone()).unwrap_or("".clone())
+        let run_id = opt_str(item.clone(), "runId".clone())
+        let text = opt_str(item.clone(), "text".clone()).unwrap_or("".clone())
+        let mut_found: bool = false
+        for j in 0..item_ids.len() {
+            if item_ids[j] == id {
+                item_run_ids[j] = run_id.clone()
+                item_texts[j] = text.clone()
+                mut_found = true
+            }
+        }
+        if !mut_found {
+            item_ids.push(id)
+            item_run_ids.push(run_id)
+            item_texts.push(text)
+        }
+    }
+    let out: str = ""
+    for i in 0..item_ids.len() {
+        match turn.clone() {
+            .Some(t) => {
+                match item_run_ids[i].clone() {
+                    .Some(run_id) => if run_id != t.run_id { continue },
+                    .None => if t.run_id != "".clone() { continue },
+                }
+            },
+            .None => (),
+        }
+        if out.len > 0u64 { std.text.push(mut out, "\n".clone()) }
+        std.text.push(mut out, item_texts[i].clone())
+    }
+    out
+}
+
+fn contains_str_vec(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn list_contains_string(list: Option<std.json.Value>, needle: str) -> bool {
+    match list {
+        .Some(value) => {
+            let items = provider_core.support.as_list(value)
+            for i in 0..items.len() {
+                match provider_core.support.as_str(items[i].clone()) {
+                    .Some(v) => if v == needle { return true },
+                    .None => (),
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+fn upsert_json(mut ids: Vec<str>, mut values: Vec<std.json.Value>, id: str, value: std.json.Value) {
+    let mut_found: bool = false
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            values[i] = value.clone()
+            mut_found = true
+        }
+    }
+    if !mut_found {
+        ids.push(id.clone())
+        values.push(value.clone())
+    }
+}
+
+/// Canonical contract violations across an adapter event stream. `responded_request_ids` models
+/// the harness's answered-request set; `allow_unsettled_requests` skips the pending check.
+pub fn canonical_invariant_violations(
+    events: Vec<std.json.Value>,
+    expected_driver: str,
+    allow_unsettled_requests: bool,
+    responded_request_ids: Vec<str>,
+) -> Vec<str> {
+    let violations: Vec<str> = []
+    let seen_keys: Vec<str> = []
+    let terminal_turn_ids: Vec<str> = []
+    let terminal_events: Vec<std.json.Value> = []
+    for index in 0..events.len() {
+        let event = events[index].clone()
+        let kind = event_type(event.clone())
+        let driver = opt_str(event.clone(), "driver".clone()).unwrap_or("".clone())
+        if driver != expected_driver {
+            violations.push("event[${index}] (${kind}) has driver=\"${driver}\", expected \"${expected_driver}\"")
+        }
+        if kind == "turn.terminal".clone() {
+            let provider_thread_id = opt_str(event.clone(), "providerThreadId".clone()).unwrap_or("".clone())
+            let provider_turn_id = opt_str(event.clone(), "providerTurnId".clone()).unwrap_or("".clone())
+            let key = "${provider_thread_id}:${provider_turn_id}"
+            if contains_str_vec(seen_keys.clone(), key.clone()) {
+                violations.push("duplicate turn.terminal emitted for ${key}")
+            }
+            seen_keys.push(key.clone())
+            let mut_found: bool = false
+            for j in 0..terminal_turn_ids.len() {
+                if terminal_turn_ids[j] == provider_turn_id {
+                    terminal_events[j] = event.clone()
+                    mut_found = true
+                }
+            }
+            if !mut_found {
+                terminal_turn_ids.push(provider_turn_id)
+                terminal_events.push(event.clone())
+            }
+            let status = opt_str(event.clone(), "status".clone()).unwrap_or("".clone())
+            let failure_is_null = opt(event.clone(), "failure".clone()).is_none()
+            if status == "failed".clone() && failure_is_null {
+                violations.push("turn.terminal for ${key} has status=\"failed\" with null failure")
+            }
+            if status != "failed".clone() && !failure_is_null {
+                violations.push("turn.terminal for ${key} has non-failed status with non-null failure")
+            }
+        }
+    }
+    if !allow_unsettled_requests && seen_keys.len() > 0u64 {
+        let turn_ids: Vec<str> = []
+        let turn_values: Vec<std.json.Value> = []
+        let request_ids: Vec<str> = []
+        let request_values: Vec<std.json.Value> = []
+        for i in 0..events.len() {
+            let event = events[i].clone()
+            let kind = event_type(event.clone())
+            if kind == "provider_turn.updated".clone() {
+                let turn = sub_field(event.clone(), "providerTurn".clone())
+                let id = opt_str(turn.clone(), "id".clone()).unwrap_or("".clone())
+                upsert_json(mut turn_ids, mut turn_values, id, turn)
+            } else if kind == "runtime_request.updated".clone() {
+                let request = sub_field(event.clone(), "runtimeRequest".clone())
+                let id = opt_str(request.clone(), "id".clone()).unwrap_or("".clone())
+                upsert_json(mut request_ids, mut request_values, id, request)
+            }
+        }
+        let node_ids: Vec<str> = []
+        let node_turn_ids: Vec<str> = []
+        for i in 0..turn_values.len() {
+            let turn = turn_values[i].clone()
+            let node_id = opt_str(turn.clone(), "nodeId".clone()).unwrap_or("".clone())
+            let turn_id = opt_str(turn.clone(), "id".clone()).unwrap_or("".clone())
+            let mut_found: bool = false
+            for j in 0..node_ids.len() {
+                if node_ids[j] == node_id {
+                    node_turn_ids[j] = turn_id.clone()
+                    mut_found = true
+                }
+            }
+            if !mut_found {
+                node_ids.push(node_id)
+                node_turn_ids.push(turn_id)
+            }
+        }
+        for i in 0..request_values.len() {
+            let request = request_values[i].clone()
+            let request_id = opt_str(request.clone(), "id".clone()).unwrap_or("".clone())
+            let status = opt_str(request.clone(), "status".clone()).unwrap_or("".clone())
+            if status != "pending".clone() || contains_str_vec(responded_request_ids.clone(), request_id.clone()) {
+                continue
+            }
+            let request_kind = opt_str(request.clone(), "kind".clone()).unwrap_or("".clone())
+            let mut_owning: Option<str> = opt_str(request.clone(), "providerTurnId".clone())
+            if mut_owning.is_none() {
+                let node_id = opt_str(request.clone(), "nodeId".clone()).unwrap_or("".clone())
+                for j in 0..node_ids.len() {
+                    if node_ids[j] == node_id {
+                        mut_owning = .Some(node_turn_ids[j].clone())
+                    }
+                }
+            }
+            match mut_owning {
+                .Some(owning_turn_id) => {
+                    let mut_terminal: Option<std.json.Value> = Option.None
+                    for j in 0..terminal_turn_ids.len() {
+                        if terminal_turn_ids[j] == owning_turn_id {
+                            mut_terminal = .Some(terminal_events[j].clone())
+                        }
+                    }
+                    match mut_terminal {
+                        .None => continue,
+                        .Some(terminal) => {
+                            let retained: Option<std.json.Value> = opt(terminal, "retainedRuntimeRequestIds".clone())
+                            if list_contains_string(retained, request_id.clone()) { continue }
+                        },
+                    }
+                },
+                .None => {
+                    let mut_retained_any: bool = false
+                    for j in 0..terminal_events.len() {
+                        let retained: Option<std.json.Value> = opt(terminal_events[j].clone(), "retainedRuntimeRequestIds".clone())
+                        if list_contains_string(retained, request_id.clone()) { mut_retained_any = true }
+                    }
+                    if mut_retained_any { continue }
+                },
+            }
+            violations.push("runtime request ${request_id} (${request_kind}) remained pending and unanswered after turn.terminal without being in retainedRuntimeRequestIds")
+        }
+    }
+    violations
+}
+
+pub fn format_event_log(events: Vec<std.json.Value>) -> str {
+    summarize_adapter_events(events)
+}

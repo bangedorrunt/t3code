@@ -1,0 +1,501 @@
+namespace provider_core.managed_provider_tests
+
+// Coverage for managed_provider.blood state transitions (mirrors key managedProvider.test.ts
+// behaviors synchronously).
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn n(value: i64) -> std.json.Value { provider_core.support.int_val(value) }
+fn b(value: bool) -> std.json.Value { provider_core.support.bool_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+
+fn auth_api_key() -> std.json.Value {
+    obj([("status", s("authenticated".clone())), ("type", s("apiKey".clone()))])
+}
+
+fn auth_chatgpt(email: str) -> std.json.Value {
+    obj([
+        ("status", s("authenticated".clone())),
+        ("type", s("chatgpt".clone())),
+        ("email", s(email.clone())),
+    ])
+}
+
+fn session_window(used: i64) -> std.json.Value {
+    obj([
+        ("id", s("five_hour".clone())),
+        ("kind", s("session".clone())),
+        ("label", s("Session".clone())),
+        ("usedPercent", n(used)),
+    ])
+}
+
+fn weekly_window(used: i64) -> std.json.Value {
+    obj([
+        ("id", s("seven_day".clone())),
+        ("kind", s("weekly".clone())),
+        ("label", s("Weekly".clone())),
+        ("usedPercent", n(used)),
+    ])
+}
+
+fn limits_at(checked_at: str, windows: Vec<std.json.Value>) -> std.json.Value {
+    obj([
+        ("checkedAt", s(checked_at.clone())),
+        ("windows", provider_core.support.list_val(windows.clone())),
+    ])
+}
+
+fn snapshot(auth: std.json.Value, status: str) -> std.json.Value {
+    obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("status", s(status.clone())),
+        ("auth", auth.clone()),
+    ])
+}
+
+test "withUsageLimits adds, removes and keeps limits with auth updates" {
+    let auth = auth_chatgpt("a@example.com".clone())
+    let base = snapshot(auth.clone(), "ready".clone())
+    let limits = limits_at("2026-04-10T00:00:00.000Z".clone(), [session_window(10i64)])
+    let with_limits = provider_core.managed_provider.with_usage_limits(base.clone(), .Some(limits.clone()), auth.clone())
+    std.test.assert_msg(
+        provider_core.support.json_equal(provider_core.support.get(with_limits.clone(), "usageLimits".clone()) ?? std.json.Value.Null, limits.clone()),
+        "limits attached",
+    )
+    let same = provider_core.managed_provider.with_usage_limits(with_limits.clone(), .Some(limits.clone()), auth.clone())
+    std.test.assert_msg(provider_core.support.json_equal(same.clone(), with_limits.clone()), "unchanged snapshot returned as is")
+    let relabeled_auth = provider_core.support.set_key(auth.clone(), "label".clone(), s("tier-1".clone()))
+    let relabeled = provider_core.managed_provider.with_usage_limits(with_limits.clone(), .Some(limits.clone()), relabeled_auth)
+    std.test.assert_eq_str("auth label updated", provider_core.support.get_str(provider_core.support.get(relabeled.clone(), "auth".clone()) ?? std.json.Value.Null, "label".clone()) ?? "", "tier-1")
+    let cleared = provider_core.managed_provider.with_usage_limits(relabeled, Option.None, auth.clone())
+    std.test.assert_msg(provider_core.support.get(cleared.clone(), "usageLimits".clone()).is_none(), "limits removed")
+    std.test.assert_eq("cleared still has auth", provider_core.support.json_equal(provider_core.support.get(cleared, "auth".clone()) ?? std.json.Value.Null, auth), true)
+}
+
+test "keepKnownLatestVersion retains an advisory for the same installed version only" {
+    let previous = obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("version", s("1.0.0".clone())),
+        ("versionAdvisory", obj([
+            ("status", s("behind_latest".clone())),
+            ("currentVersion", s("1.0.0".clone())),
+            ("latestVersion", s("2.0.0".clone())),
+        ])),
+    ])
+    let probed = obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("version", s("1.0.0".clone())),
+        ("versionAdvisory", obj([
+            ("status", s("unknown".clone())),
+            ("currentVersion", s("1.0.0".clone())),
+            ("latestVersion", std.json.Value.Null),
+        ])),
+    ])
+    let kept = provider_core.managed_provider.keep_known_latest_version(previous.clone(), probed.clone())
+    let advisory = provider_core.support.get(kept.clone(), "versionAdvisory".clone()) ?? std.json.Value.Null
+    std.test.assert_eq_str("kept latest", provider_core.support.get_str(advisory, "latestVersion".clone()) ?? "", "2.0.0")
+
+    let updated_probed = provider_core.support.set_key(probed.clone(), "version".clone(), s("2.0.0".clone()))
+    let updated = provider_core.managed_provider.keep_known_latest_version(previous.clone(), updated_probed.clone())
+    std.test.assert_msg(
+        provider_core.support.is_null(provider_core.support.get(provider_core.support.get(updated, "versionAdvisory".clone()) ?? std.json.Value.Null, "latestVersion".clone()) ?? s("x".clone())),
+        "different version drops stale advisory",
+    )
+    let disabled_probed = provider_core.support.set_key(probed, "enabled".clone(), b(false))
+    let disabled = provider_core.managed_provider.keep_known_latest_version(previous, disabled_probed.clone())
+    std.test.assert_msg(provider_core.support.json_equal(disabled, disabled_probed), "disabled probe unchanged")
+}
+
+test "limitsForSignIn keeps unsupported limits only for the same sign-in" {
+    let unsupported = obj([
+        ("checkedAt", s("2026-04-10T00:00:01.000Z".clone())),
+        ("windows", provider_core.support.list_val([])),
+        ("unavailable", obj([("reason", s("unsupported".clone()))])),
+    ])
+    let base = provider_core.support.set_key(snapshot(auth_api_key(), "ready".clone()), "usageLimits".clone(), unsupported.clone())
+    match provider_core.managed_provider.limits_for_sign_in(base.clone(), auth_api_key()) {
+        .Some(limits) => std.test.assert_msg(provider_core.support.json_equal(limits, unsupported.clone()), "same sign-in keeps unsupported limits"),
+        .None => std.test.fail_msg("expected limits kept"),
+    }
+    std.test.assert_msg(provider_core.managed_provider.limits_for_sign_in(base.clone(), auth_chatgpt("a@example.com".clone())).is_none(), "type change drops unsupported limits")
+    let failed_limits = obj([
+        ("checkedAt", s("2026-04-10T00:00:02.000Z".clone())),
+        ("windows", provider_core.support.list_val([])),
+        ("unavailable", obj([("reason", s("probeFailed".clone()))])),
+    ])
+    let other = provider_core.support.set_key(snapshot(auth_api_key(), "ready".clone()), "usageLimits".clone(), failed_limits.clone())
+    match provider_core.managed_provider.limits_for_sign_in(other, auth_api_key()) {
+        .Some(limits) => std.test.assert_msg(provider_core.support.json_equal(limits, failed_limits), "non-unsupported limits pass through"),
+        .None => std.test.fail_msg("expected limits unchanged"),
+    }
+}
+
+test "unpackUsageLimitsProbe handles plain and wrapped probe results" {
+    let limits = limits_at("2026-04-10T00:00:00.000Z".clone(), [session_window(10i64)])
+    let (plain_limits, plain_auth) = provider_core.managed_provider.unpack_usage_limits_probe(.Some(limits.clone()))
+    std.test.assert_msg(plain_auth.is_none(), "plain has no auth")
+    match plain_limits {
+        .Some(v) => std.test.assert_msg(provider_core.support.json_equal(v, limits.clone()), "plain limits"),
+        .None => std.test.fail_msg("expected plain limits"),
+    }
+    let wrapped = obj([("usageLimits", limits.clone()), ("auth", obj([("label", s("pro".clone()))]))])
+    let (wrapped_limits, wrapped_auth) = provider_core.managed_provider.unpack_usage_limits_probe(.Some(wrapped))
+    match wrapped_limits {
+        .Some(v) => std.test.assert_msg(provider_core.support.json_equal(v, limits), "wrapped limits"),
+        .None => std.test.fail_msg("expected wrapped limits"),
+    }
+    match wrapped_auth {
+        .Some(v) => std.test.assert_eq_str("wrapped auth label", provider_core.support.get_str(v, "label".clone()) ?? "", "pro"),
+        .None => std.test.fail_msg("expected wrapped auth"),
+    }
+    let (none_limits, none_auth) = provider_core.managed_provider.unpack_usage_limits_probe(Option.None)
+    std.test.assert_msg(none_limits.is_none() && none_auth.is_none(), "none unpacks to none")
+}
+
+test "refresh eligibility and interval usage reads" {
+    let ready = snapshot(auth_chatgpt("a@example.com".clone()), "ready".clone())
+    std.test.assert_msg(provider_core.managed_provider.can_refresh_usage(ready.clone(), true), "installed authenticated can refresh with checker")
+    let unauthenticated = snapshot(obj([("status", s("unauthenticated".clone()))]), "ready".clone())
+    std.test.assert_msg(!provider_core.managed_provider.can_refresh_usage(unauthenticated.clone(), true), "unauthenticated cannot refresh")
+    let disabled = provider_core.support.set_key(ready.clone(), "enabled".clone(), b(false))
+    std.test.assert_msg(!provider_core.managed_provider.can_refresh_usage(disabled, true), "disabled cannot refresh")
+    std.test.assert_msg(!provider_core.managed_provider.can_refresh_usage(ready.clone(), false), "no limits and no checker")
+    let unsupported_snapshot = provider_core.support.set_key(ready.clone(), "usageLimits".clone(), obj([
+        ("checkedAt", s("2026-04-10T00:00:00.000Z".clone())),
+        ("windows", provider_core.support.list_val([])),
+        ("unavailable", obj([("reason", s("unsupported".clone()))])),
+    ]))
+    std.test.assert_msg(!provider_core.managed_provider.can_refresh_usage(unsupported_snapshot, false), "unsupported limits cannot refresh")
+    let with_windows = provider_core.support.set_key(ready.clone(), "usageLimits".clone(), limits_at("2026-04-10T00:00:00.000Z".clone(), [session_window(10i64)]))
+    std.test.assert_msg(provider_core.managed_provider.can_refresh_usage(with_windows.clone(), false), "windows can refresh")
+
+    std.test.assert_eq_str("ready with windows refreshes", provider_core.managed_provider.interval_usage_read(with_windows.clone(), false, true, true), "refresh")
+    std.test.assert_eq_str("no refresher yields none", provider_core.managed_provider.interval_usage_read(with_windows.clone(), false, true, false), "none")
+    let probe_failed = provider_core.support.set_key(ready.clone(), "usageLimits".clone(), obj([
+        ("checkedAt", s("2026-04-10T00:00:00.000Z".clone())),
+        ("windows", provider_core.support.list_val([])),
+        ("unavailable", obj([("reason", s("probeFailed".clone()))])),
+    ]))
+    std.test.assert_eq_str("probe failed recovers with check", provider_core.managed_provider.interval_usage_read(probe_failed.clone(), true, true, true), "check")
+    std.test.assert_eq_str("probe failed without recovery is none", provider_core.managed_provider.interval_usage_read(probe_failed, false, true, true), "none")
+    let errored = snapshot(auth_chatgpt("a@example.com".clone()), "error".clone())
+    std.test.assert_eq_str("error status is none", provider_core.managed_provider.interval_usage_read(errored, true, true, true), "none")
+    std.test.assert_eq_str("unauthenticated is none", provider_core.managed_provider.interval_usage_read(unauthenticated, true, true, true), "none")
+
+    std.test.assert_msg(!provider_core.managed_provider.needs_provider_refresh("off".clone(), true), "off mode")
+    std.test.assert_msg(provider_core.managed_provider.needs_provider_refresh("on".clone(), false), "on mode")
+    std.test.assert_msg(provider_core.managed_provider.needs_provider_refresh("custom".clone(), true), "custom true")
+    std.test.assert_msg(!provider_core.managed_provider.needs_provider_refresh("custom".clone(), false), "custom false")
+}
+
+test "applyUsageLimits updates windows, labels and complete readings" {
+    let auth = auth_chatgpt("a@example.com".clone())
+    let initial = snapshot(auth.clone(), "ready".clone())
+    let initial = provider_core.support.set_key(initial, "usageLimits".clone(), limits_at("2026-04-10T00:00:01.000Z".clone(), [session_window(10i64), weekly_window(20i64)]))
+    let state = provider_core.managed_provider.new_state(initial.clone())
+    let state = state
+    let first = provider_core.managed_provider.apply_usage_limits(
+        mut state,
+        obj([
+            ("checkedAt", s("2026-04-10T00:05:00.000Z".clone())),
+            ("windows", provider_core.support.list_val([weekly_window(25i64)])),
+            ("authLabel", s("tier-1".clone())),
+        ]),
+    )
+    std.test.assert_msg(first.is_some(), "first update published")
+    let published = match first { .Some(v) => v, .None => std.json.Value.Null }
+    std.test.assert_eq_str("label set", provider_core.support.get_str(provider_core.support.get(published.clone(), "auth".clone()) ?? std.json.Value.Null, "label".clone()) ?? "", "tier-1")
+    let limits = provider_core.support.get(published.clone(), "usageLimits".clone()) ?? std.json.Value.Null
+    std.test.assert_eq_str("checkedAt advanced", provider_core.support.get_str(limits.clone(), "checkedAt".clone()) ?? "", "2026-04-10T00:05:00.000Z")
+    std.test.assert_eq("two windows kept", provider_core.support.get_list(limits, "windows".clone()).len(), 2u64)
+
+    // An empty update changes nothing and must not publish or relabel.
+    let second = provider_core.managed_provider.apply_usage_limits(
+        mut state,
+        obj([
+            ("checkedAt", s("2026-04-10T00:06:00.000Z".clone())),
+            ("windows", provider_core.support.list_val([])),
+            ("authLabel", s("tier-2".clone())),
+        ]),
+    )
+    std.test.assert_msg(second.is_none(), "empty update publishes nothing")
+    std.test.assert_eq_str("label unchanged", provider_core.support.get_str(provider_core.support.get(state.snapshot.clone(), "auth".clone()) ?? std.json.Value.Null, "label".clone()) ?? "", "tier-1")
+
+    // A complete reading replaces windows and can clear the label.
+    let third = provider_core.managed_provider.apply_usage_limits(
+        mut state,
+        obj([
+            ("checkedAt", s("2026-04-10T00:07:00.000Z".clone())),
+            ("windows", provider_core.support.list_val([session_window(40i64)])),
+            ("complete", b(true)),
+        ]),
+    )
+    std.test.assert_msg(third.is_some(), "complete reading publishes")
+    let third_limits = provider_core.support.get(state.snapshot.clone(), "usageLimits".clone()) ?? std.json.Value.Null
+    std.test.assert_eq("complete replaces windows", provider_core.support.get_list(third_limits, "windows".clone()).len(), 1u64)
+    std.test.assert_msg(provider_core.support.get(state.snapshot.clone(), "auth".clone()).is_some(), "auth retained")
+    std.test.assert_eq("label cleared", provider_core.support.get(provider_core.support.get(state.snapshot.clone(), "auth".clone()) ?? std.json.Value.Null, "label".clone()).is_some(), false)
+
+    // needsUsageAccess records an empty access request once.
+    let fourth = provider_core.managed_provider.apply_usage_limits(
+        mut state,
+        obj([
+            ("checkedAt", s("2026-04-10T00:08:00.000Z".clone())),
+            ("windows", provider_core.support.list_val([])),
+            ("needsUsageAccess", b(true)),
+        ]),
+    )
+    std.test.assert_msg(fourth.is_some(), "needsUsageAccess publishes")
+    let access_limits = provider_core.support.get(state.snapshot.clone(), "usageLimits".clone()) ?? std.json.Value.Null
+    std.test.assert_eq("needsUsageAccess flag", provider_core.support.get_bool(access_limits.clone(), "needsUsageAccess".clone()) ?? false, true)
+    std.test.assert_eq("no windows", provider_core.support.get_list(access_limits, "windows".clone()).len(), 0u64)
+    let fifth = provider_core.managed_provider.apply_usage_limits(
+        mut state,
+        obj([
+            ("checkedAt", s("2026-04-10T00:09:00.000Z".clone())),
+            ("windows", provider_core.support.list_val([])),
+            ("needsUsageAccess", b(true)),
+        ]),
+    )
+    std.test.assert_msg(fifth.is_none(), "repeated access request keeps previous limits")
+}
+
+test "applySnapshot publishes, defers enrichment and keeps known versions" {
+    let initial = snapshot(auth_chatgpt("a@example.com".clone()), "ready".clone())
+    let state = provider_core.managed_provider.new_state(initial.clone())
+    let state = state
+    let probed = provider_core.support.set_key(snapshot(auth_chatgpt("a@example.com".clone()), "ready".clone()), "usageLimits".clone(), limits_at("2026-04-10T00:00:01.000Z".clone(), [session_window(10i64)]))
+    let result = provider_core.managed_provider.apply_snapshot(mut state, probed.clone(), provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: true,
+        defer_failure: false,
+        defer_publish: false,
+        has_enrich_snapshot: false,
+        usage_before_probe: Option.None,
+        retry_check_soon: Option.None,
+    })
+    std.test.assert_msg(result.published.is_some(), "snapshot published")
+    std.test.assert_eq("checked", state.checked, true)
+    std.test.assert_eq("no generation bump without enrichment", state.enrichment_generation, 0i64)
+    std.test.assert_eq("awaiting first check false", provider_core.managed_provider.is_awaiting_first_check(state.clone()), false)
+
+    // Deferred publication holds the snapshot until the pending publish or enrichment completes.
+    let result2 = provider_core.managed_provider.apply_snapshot(mut state, probed.clone(), provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: true,
+        defer_failure: false,
+        defer_publish: true,
+        has_enrich_snapshot: true,
+        usage_before_probe: Option.None,
+        retry_check_soon: Option.None,
+    })
+    std.test.assert_msg(result2.published.is_none(), "deferred publish holds snapshot")
+    std.test.assert_eq("generation advanced", state.enrichment_generation, 1i64)
+    std.test.assert_msg(provider_core.managed_provider.publish_pending_snapshot(mut state, 0i64).is_none(), "stale generation ignored")
+    let pending = provider_core.managed_provider.publish_pending_snapshot(mut state, 1i64)
+    std.test.assert_msg(pending.is_some(), "pending snapshot published")
+    std.test.assert_msg(provider_core.managed_provider.publish_pending_snapshot(mut state, 1i64).is_none(), "already published")
+
+    // Stale enrichment callbacks are ignored; newer generation merges usage state.
+    let enriched = provider_core.support.set_key(probed.clone(), "displayName".clone(), s("Enriched".clone()))
+    std.test.assert_msg(provider_core.managed_provider.publish_enriched_snapshot(mut state, 0i64, enriched.clone()).is_none(), "stale enrichment ignored")
+    let merged = provider_core.managed_provider.publish_enriched_snapshot(mut state, 1i64, enriched.clone())
+    match merged {
+        .Some(v) => {
+            std.test.assert_eq_str("enriched display", provider_core.support.get_str(v.clone(), "displayName".clone()) ?? "", "Enriched")
+            std.test.assert_msg(provider_core.support.get(v, "usageLimits".clone()).is_some(), "usage limits preserved through enrichment")
+        },
+        .None => std.test.assert_msg(false, "expected enriched snapshot"),
+    }
+    std.test.assert_msg(provider_core.managed_provider.publish_enriched_snapshot(mut state, 1i64, enriched).is_none(), "identical enrichment publishes nothing")
+}
+
+test "applySnapshot keeps known updates through a recheck and defers one failed periodic check" {
+    let auth = auth_chatgpt("a@example.com".clone())
+    let initial = obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("status", s("ready".clone())),
+        ("auth", auth.clone()),
+        ("version", s("1.0.0".clone())),
+        ("versionAdvisory", obj([
+            ("status", s("behind_latest".clone())),
+            ("currentVersion", s("1.0.0".clone())),
+            ("latestVersion", s("2.0.0".clone())),
+        ])),
+    ])
+    let state = provider_core.managed_provider.new_state(initial.clone())
+    let state = state
+    let probed = obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("status", s("ready".clone())),
+        ("auth", auth.clone()),
+        ("version", s("1.0.0".clone())),
+        ("versionAdvisory", obj([
+            ("status", s("unknown".clone())),
+            ("currentVersion", s("1.0.0".clone())),
+            ("latestVersion", std.json.Value.Null),
+        ])),
+    ])
+    let kept = provider_core.managed_provider.apply_snapshot(mut state, probed.clone(), provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: true,
+        defer_failure: false,
+        defer_publish: false,
+        has_enrich_snapshot: true,
+        usage_before_probe: Option.None,
+        retry_check_soon: Option.None,
+    })
+    let advisory = provider_core.support.get(kept.snapshot.clone(), "versionAdvisory".clone()) ?? std.json.Value.Null
+    std.test.assert_eq_str("known update kept", provider_core.support.get_str(advisory, "latestVersion".clone()) ?? "", "2.0.0")
+
+    // A failed periodic check over a ready provider is deferred for a recheck.
+    let error_snapshot = obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("status", s("error".clone())),
+        ("auth", auth.clone()),
+    ])
+    let deferred = provider_core.managed_provider.apply_snapshot(mut state, error_snapshot.clone(), provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: false,
+        defer_failure: true,
+        defer_publish: false,
+        has_enrich_snapshot: false,
+        usage_before_probe: Option.None,
+        retry_check_soon: .Some(false),
+    })
+    std.test.assert_msg(deferred.deferred_failure, "failure deferred")
+    std.test.assert_msg(deferred.published.is_none(), "nothing published for deferred failure")
+    std.test.assert_eq("recheck pending", state.recheck_pending, true)
+    std.test.assert_eq_str("snapshot unchanged", provider_core.support.get_str(state.snapshot.clone(), "status".clone()) ?? "", "ready")
+
+    // An unauthenticated failure is published normally.
+    let signed_out = obj([
+        ("enabled", b(true)),
+        ("installed", b(true)),
+        ("status", s("error".clone())),
+        ("auth", obj([("status", s("unauthenticated".clone()))])),
+    ])
+    let published = provider_core.managed_provider.apply_snapshot(mut state, signed_out, provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: false,
+        defer_failure: true,
+        defer_publish: false,
+        has_enrich_snapshot: false,
+        usage_before_probe: Option.None,
+        retry_check_soon: .Some(false),
+    })
+    std.test.assert_msg(!published.deferred_failure, "unauthenticated failure not deferred")
+    std.test.assert_msg(published.published.is_some(), "unauthenticated failure published")
+    std.test.assert_eq("recheck cleared", state.recheck_pending, false)
+}
+
+test "applySnapshot retains unsupported limits only for the same sign-in" {
+    let unsupported = obj([
+        ("checkedAt", s("2026-04-10T00:00:01.000Z".clone())),
+        ("windows", provider_core.support.list_val([])),
+        ("unavailable", obj([("reason", s("unsupported".clone()))])),
+    ])
+    let failed = obj([
+        ("checkedAt", s("2026-04-10T00:05:00.000Z".clone())),
+        ("windows", provider_core.support.list_val([])),
+        ("unavailable", obj([("reason", s("probeFailed".clone()))])),
+    ])
+    let initial = provider_core.support.set_key(snapshot(auth_api_key(), "ready".clone()), "usageLimits".clone(), unsupported.clone())
+    let state = provider_core.managed_provider.new_state(initial.clone())
+    let state = state
+    let same_sign_in = provider_core.support.set_key(snapshot(auth_api_key(), "ready".clone()), "usageLimits".clone(), failed.clone())
+    let first = provider_core.managed_provider.apply_snapshot(mut state, same_sign_in, provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: true,
+        defer_failure: false,
+        defer_publish: false,
+        has_enrich_snapshot: false,
+        usage_before_probe: Option.None,
+        retry_check_soon: Option.None,
+    })
+    let first_limits = provider_core.support.get(first.snapshot.clone(), "usageLimits".clone()) ?? std.json.Value.Null
+    std.test.assert_eq_str("unsupported kept for same sign-in", provider_core.support.get_str(provider_core.support.get(first_limits.clone(), "unavailable".clone()) ?? std.json.Value.Null, "reason".clone()) ?? "", "unsupported")
+
+    let switched = provider_core.support.set_key(snapshot(auth_chatgpt("a@example.com".clone()), "ready".clone()), "usageLimits".clone(), failed.clone())
+    let second = provider_core.managed_provider.apply_snapshot(mut state, switched, provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: true,
+        defer_failure: false,
+        defer_publish: false,
+        has_enrich_snapshot: false,
+        usage_before_probe: Option.None,
+        retry_check_soon: Option.None,
+    })
+    let second_limits = provider_core.support.get(second.snapshot.clone(), "usageLimits".clone()) ?? std.json.Value.Null
+    std.test.assert_eq_str("failed limits shown after sign-in change", provider_core.support.get_str(provider_core.support.get(second_limits, "unavailable".clone()) ?? std.json.Value.Null, "reason".clone()) ?? "", "probeFailed")
+}
+
+test "applyUsageLimitsProbe updates auth labels, detects account switches and ignores stale probes" {
+    let before = snapshot(auth_chatgpt("a@example.com".clone()), "ready".clone())
+    let state = provider_core.managed_provider.new_state(before.clone())
+    let state = state
+    let limits = limits_at("2026-04-10T00:05:00.000Z".clone(), [session_window(30i64)])
+    let probe = obj([
+        ("usageLimits", limits.clone()),
+        ("auth", obj([("label", s("team".clone()))])),
+    ])
+    let published = provider_core.managed_provider.apply_usage_limits_probe(mut state, before.clone(), .Some(probe))
+    match published.clone() {
+        .Some(snapshot_value) => {
+            std.test.assert_msg(provider_core.support.json_equal(provider_core.support.get(snapshot_value.clone(), "usageLimits".clone()) ?? std.json.Value.Null, limits.clone()), "limits applied")
+            std.test.assert_eq_str("label applied", provider_core.support.get_str(provider_core.support.get(snapshot_value, "auth".clone()) ?? std.json.Value.Null, "label".clone()) ?? "", "team")
+        },
+        .None => std.test.assert_msg(false, "expected probe to publish"),
+    }
+    let repeated = provider_core.managed_provider.apply_usage_limits_probe(mut state, before.clone(), .Some(obj([
+        ("usageLimits", limits.clone()),
+        ("auth", obj([("label", s("team".clone()))])),
+    ])))
+    std.test.assert_msg(repeated.is_none(), "unchanged probe publishes nothing")
+
+    // A probe that reports another account switches auth and advances the enrichment generation.
+    let other_account = obj([
+        ("usageLimits", limits_at("2026-04-10T00:06:00.000Z".clone(), [session_window(50i64)])),
+        ("auth", obj([
+            ("email", s("b@example.com".clone())),
+            ("workspaceId", s("ws-2".clone())),
+            ("label", s("pro".clone())),
+        ])),
+    ])
+    let switched = provider_core.managed_provider.apply_usage_limits_probe(mut state, before.clone(), .Some(other_account))
+    match switched {
+        .Some(snapshot_value) => {
+            let auth = provider_core.support.get(snapshot_value, "auth".clone()) ?? std.json.Value.Null
+            std.test.assert_eq_str("email switched", provider_core.support.get_str(auth.clone(), "email".clone()) ?? "", "b@example.com")
+            std.test.assert_eq_str("workspace switched", provider_core.support.get_str(auth.clone(), "workspaceId".clone()) ?? "", "ws-2")
+            std.test.assert_eq_str("label switched", provider_core.support.get_str(auth, "label".clone()) ?? "", "pro")
+        },
+        .None => std.test.assert_msg(false, "expected account switch to publish"),
+    }
+    std.test.assert_eq("generation bumped on switch", state.enrichment_generation, 1i64)
+
+    // A probe that started before a concurrent sign-in change is discarded.
+    let stale_state = provider_core.managed_provider.new_state(before.clone())
+    let stale_state = stale_state
+    let changed = provider_core.managed_provider.apply_snapshot(mut stale_state, snapshot(auth_chatgpt("b@example.com".clone()), "ready".clone()), provider_core.managed_provider.ApplySnapshotOptions {
+        force_refresh: true,
+        defer_failure: false,
+        defer_publish: false,
+        has_enrich_snapshot: false,
+        usage_before_probe: Option.None,
+        retry_check_soon: Option.None,
+    })
+    std.test.assert_msg(changed.published.is_some(), "concurrent sign-in change applied")
+    let stale = provider_core.managed_provider.apply_usage_limits_probe(mut stale_state, before, .Some(obj([("usageLimits", limits), ("auth", obj([("label", s("old".clone()))]))])))
+    std.test.assert_msg(stale.is_none(), "probe for previous account discarded")
+}
+
+test "claimUsageRefresh serializes one queued refresh" {
+    let state = provider_core.managed_provider.new_state(snapshot(auth_chatgpt("a@example.com".clone()), "ready".clone()))
+    let state = state
+    std.test.assert_eq_str("cannot refresh", provider_core.managed_provider.claim_usage_refresh(mut state, false), "skipped")
+    std.test.assert_eq_str("first claim", provider_core.managed_provider.claim_usage_refresh(mut state, true), "claimed")
+    std.test.assert_eq_str("second claim queued", provider_core.managed_provider.claim_usage_refresh(mut state, true), "queued")
+    provider_core.managed_provider.release_usage_refresh(mut state)
+    std.test.assert_eq_str("released can claim", provider_core.managed_provider.claim_usage_refresh(mut state, true), "claimed")
+    std.test.assert_eq("deferring failed check default", provider_core.managed_provider.deferring_failed_check_default(), false)
+}

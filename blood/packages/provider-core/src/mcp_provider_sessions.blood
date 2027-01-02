@@ -1,0 +1,1136 @@
+namespace provider_core.mcp_provider_sessions
+
+// Port of packages/provider-core/src/server/McpProviderSessions.ts as a synchronous state store.
+// Effect Ref/SubscriptionRef become explicit state mutated in place. The startup-failure row's
+// `matches` predicate becomes `clear_startup_failures_for_sign_in`; `load` object identity is
+// modeled by `{ ended: bool }` plus presence.
+
+pub const MAX_KEPT_HTML_RENDERS: u64 = 64u64
+pub const MAX_KEPT_TOOL_RESULTS: u64 = 64u64
+pub const MAX_KEPT_TOOL_RESULT_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+pub const MAX_KEPT_APPROVAL_REQUESTS: u64 = 8u64
+pub const BOUNDED_TEXT_MARKER: str = "[Earlier output truncated]\n\n"
+pub const KEPT_HTML_END_LENGTH: u64 = 8_000u64
+
+fn s(value: str) -> std.json.Value { provider_core.support.str_val(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_core.support.obj_with(pairs) }
+fn null() -> std.json.Value { std.json.Value.Null }
+
+fn opt_str(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => Option.None,
+    }
+}
+
+fn opt_json(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => if provider_core.support.is_null(x.clone()) { Option.None } else { .Some(x) },
+        .None => Option.None,
+    }
+}
+
+fn opt_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => contracts.json_value.as_bool(x),
+        .None => Option.None,
+    }
+}
+
+fn json_opt_str(value: Option<str>) -> std.json.Value {
+    match value { .Some(v) => s(v), .None => null() }
+}
+
+fn hash_text(text: str) -> str {
+    provider_core.support.sha256_hex(text.clone())
+}
+
+/// Hashes a tool input object with sorted keys; non-object inputs normalize to `{}`.
+pub fn hash_tool_input(input: std.json.Value) -> str {
+    let normalized: std.json.Value = if provider_core.support.is_object(input.clone()) { input } else { provider_core.support.empty_obj() }
+    hash_text(provider_core.support.stable_stringify(normalized))
+}
+
+// ---------------------------------------------------------------------------
+// HTML render pages
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct KeptHtmlRender {
+    pub path: Option<str>,
+    pub title: str,
+    pub height: f64,
+    pub html_length: u64,
+    pub html_hash: str,
+    pub html_end: str,
+    pub reference: std.json.Value,
+}
+
+fn number_value(v: std.json.Value) -> Option<f64> {
+    match provider_core.support.get_f64(obj([("v", v.clone())]), "v".clone()) {
+        .Some(f) => .Some(f),
+        .None => Option.None,
+    }
+}
+
+fn page_input_height(input: std.json.Value) -> Option<f64> {
+    match provider_core.support.get(input.clone(), "height".clone()) {
+        .Some(v) => match v {
+            .Str { value } => {
+                let trimmed = provider_core.support.js_trim(value.clone())
+                if trimmed.len == 0u64 { return Option.None }
+                let parsed = try { std.num.parse_f64(trimmed.clone())? } catch { _ => return Option.None }
+                .Some(parsed)
+            },
+            _ => number_value(v),
+        },
+        .None => Option.None,
+    }
+}
+
+fn same_frame(page: KeptHtmlRender, input: std.json.Value) -> bool {
+    let title: Option<str> = opt_str(input.clone(), "title".clone())
+    let title_matches: bool = match title {
+        .Some(t) => t == page.title,
+        .None => false,
+    }
+    if !title_matches { return false }
+    match page_input_height(input) {
+        .Some(height) => height == page.height,
+        .None => false,
+    }
+}
+
+/// Index of the page a reported attachment or tool call refers to; -1 when none matches.
+pub fn matching_page_index(kept: Vec<KeptHtmlRender>, input: std.json.Value) -> i64 {
+    let path_value: std.json.Value = provider_core.support.get(input.clone(), "path".clone()) ?? null()
+    let html_value: std.json.Value = provider_core.support.get(input.clone(), "html".clone()) ?? null()
+    let path_present: bool = !provider_core.support.is_null(path_value.clone())
+    let html_present: bool = !provider_core.support.is_null(html_value.clone())
+    if path_present && html_present { return -1i64 }
+    let path: Option<str> = match path_value.clone() {
+        .Str { value } => .Some(value),
+        _ => Option.None,
+    }
+    match path {
+        .Some(p) => {
+            if p.len > 0u64 {
+                for i in 0..kept.len() {
+                    if kept[i].path.clone().unwrap_or("".clone()) == p && same_frame(kept[i].clone(), input.clone()) {
+                        return i.to_i64()
+                    }
+                }
+                return -1i64
+            }
+        },
+        .None => (),
+    }
+    let html: str = match html_value.clone() {
+        .Str { value } => value,
+        _ => return -1i64,
+    }
+    if html.len == 0u64 { return -1i64 }
+    let html_hash = hash_text(html.clone())
+    let tail: Option<str> = if std.text.starts_with(html.clone(), BOUNDED_TEXT_MARKER.clone()) {
+        .Some(html[BOUNDED_TEXT_MARKER.len..html.len].clone())
+    } else {
+        Option.None
+    }
+    let matches: Vec<u64> = []
+    for i in 0..kept.len() {
+        let page = kept[i].clone()
+        if page.path.is_some() || !same_frame(page.clone(), input.clone()) { continue }
+        let mut_matches: bool = page.html_hash == html_hash
+        match tail.clone() {
+            .Some(t) => {
+                if t.len > 0u64 && shared.text.utf16_len(t.clone()) < page.html_length && std.text.ends_with(page.html_end.clone(), t.clone()) {
+                    mut_matches = true
+                }
+            },
+            .None => (),
+        }
+        if mut_matches { matches.push(i) }
+    }
+    if matches.len() > 1u64 {
+        let mut_all_same: bool = true
+        for i in 0..matches.len() {
+            if kept[matches[i]].html_hash != html_hash { mut_all_same = false }
+        }
+        if mut_all_same { return matches[0].to_i64() }
+    }
+    if matches.len() == 1u64 { return matches[0].to_i64() }
+    -1i64
+}
+
+// ---------------------------------------------------------------------------
+// Tool results
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct KeptToolResult {
+    pub tool_name: str,
+    pub input_hash: str,
+    pub output_json: str,
+    pub output: std.json.Value,
+}
+
+/// Index of the kept result for a reported output, or an unambiguous input-only match; -1 otherwise.
+pub fn matching_tool_result_index(
+    kept: Vec<KeptToolResult>,
+    tool_name: str,
+    input: std.json.Value,
+    reported: Option<std.json.Value>,
+) -> i64 {
+    let input_hash = hash_tool_input(input);
+    match reported {
+        .Some(value) => {
+            let reported_json = provider_core.support.stable_stringify(value)
+            for i in 0..kept.len() {
+                if kept[i].tool_name == tool_name && kept[i].input_hash == input_hash && kept[i].output_json == reported_json {
+                    return i.to_i64()
+                }
+            }
+            -1i64
+        },
+        .None => {
+            let matches: Vec<u64> = []
+            for i in 0..kept.len() {
+                if kept[i].tool_name == tool_name && kept[i].input_hash == input_hash { matches.push(i) }
+            }
+            if matches.len() == 0u64 { return -1i64 }
+            if matches.len() == 1u64 { return matches[0].to_i64() }
+            let first_output = kept[matches[0]].output_json.clone()
+            let mut_all_same: bool = true
+            for i in 0..matches.len() {
+                if kept[matches[i]].output_json != first_output { mut_all_same = false }
+            }
+            if mut_all_same { matches[0].to_i64() } else { -1i64 }
+        },
+    }
+}
+
+/// Drops the oldest results until the thread fits the count and byte limits. Every result kept for
+/// the same call input goes with it, so an input-only lookup can never hand the dropped call's
+/// sibling output to another call.
+pub fn within_limits(kept: Vec<KeptToolResult>) -> Vec<KeptToolResult> {
+    let rest = kept.clone()
+    let mut_bytes: u64 = 0u64
+    for i in 0..rest.len() {
+        mut_bytes = mut_bytes + shared.text.utf16_len(rest[i].output_json.clone())
+    }
+    while rest.len() > MAX_KEPT_TOOL_RESULTS || mut_bytes > MAX_KEPT_TOOL_RESULT_BYTES {
+        if rest.len() == 0u64 { break }
+        let oldest = rest[0].clone()
+        let next: Vec<KeptToolResult> = []
+        let mut_dropped_bytes: u64 = 0u64
+        for i in 0..rest.len() {
+            let entry = rest[i].clone()
+            if entry.tool_name == oldest.tool_name && entry.input_hash == oldest.input_hash {
+                mut_dropped_bytes = mut_dropped_bytes + shared.text.utf16_len(entry.output_json.clone())
+            } else {
+                next.push(entry)
+            }
+        }
+        mut_bytes = mut_bytes - mut_dropped_bytes
+        rest = next
+    }
+    rest
+}
+
+// ---------------------------------------------------------------------------
+// Startup failures
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct StartupStatus {
+    pub can_disable: bool,
+    pub sign_in: Option<std.json.Value>,
+}
+
+@derive(std.Show)
+pub struct WaitingThread {
+    pub status: StartupStatus,
+    pub load_id: Option<u64>,
+    pub project_id: Option<str>,
+}
+
+@derive(std.Show)
+pub struct StartupFailureRow {
+    pub instance_id: str,
+    pub name: str,
+    pub defined_by: str,
+    pub project_id: Option<str>,
+    pub can_disable: bool,
+    pub sign_in: Option<std.json.Value>,
+    pub threads: Vec<(str, WaitingThread)>,
+    pub shown_by: Option<str>,
+}
+
+fn same_status(left: StartupStatus, right: StartupStatus) -> bool {
+    if left.can_disable != right.can_disable { return false }
+    let left_sign_in = left.sign_in.clone();
+    let right_sign_in = right.sign_in.clone();
+    match (left_sign_in, right_sign_in) {
+        (.None, .None) => true,
+        (.Some(l), .Some(r)) => {
+            let lt = opt_str(l.clone(), "threadId".clone())
+            let rt = opt_str(r.clone(), "threadId".clone())
+            let lp = opt_str(l, "providerThreadId".clone())
+            let rp = opt_str(r, "providerThreadId".clone())
+            opt_str_equal(lt, rt) && opt_str_equal(lp, rp)
+        },
+        _ => false,
+    }
+}
+
+fn opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn opt_u64_equal(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+@derive(std.Show)
+pub struct McpProviderSessionsState {
+    pub sessions: Vec<(str, std.json.Value)> = [],
+    pub html_renders: Vec<(str, Vec<KeptHtmlRender>)> = [],
+    pub tool_entries: Vec<(str, Vec<KeptToolResult>)> = [],
+    pub tool_epochs: Vec<(str, i64)> = [],
+    pub approval_requests: Vec<(str, Vec<std.json.Value>)> = [],
+    pub approval_shown_by: Vec<str> = [],
+    pub tool_images_recovered_by: Vec<str> = [],
+    pub failures: Vec<StartupFailureRow> = [],
+    pub ended_loads: Vec<u64> = [],
+    pub next_approval_id: u64 = 1u64,
+}
+
+pub fn new_state() -> McpProviderSessionsState {
+    McpProviderSessionsState {
+        sessions: [],
+        html_renders: [],
+        tool_entries: [],
+        tool_epochs: [],
+        approval_requests: [],
+        approval_shown_by: [],
+        tool_images_recovered_by: [],
+        failures: [],
+        ended_loads: [],
+        next_approval_id: 1u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sessions
+// ---------------------------------------------------------------------------
+
+fn find_session(state: McpProviderSessionsState, thread_id: str) -> Option<std.json.Value> {
+    for i in 0..state.sessions.len() {
+        if state.sessions[i].0 == thread_id { return .Some(state.sessions[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn read_session(state: McpProviderSessionsState, thread_id: str) -> Option<std.json.Value> {
+    find_session(state, thread_id)
+}
+
+fn thread_epoch(state: McpProviderSessionsState, thread_id: str) -> i64 {
+    for i in 0..state.tool_epochs.len() {
+        if state.tool_epochs[i].0 == thread_id { return state.tool_epochs[i].1 }
+    }
+    0i64
+}
+
+fn bump_epoch(mut state: McpProviderSessionsState, thread_id: str) {
+    let next = thread_epoch(state.clone(), thread_id.clone()) + 1i64
+    let mut_replaced: bool = false
+    for i in 0..state.tool_epochs.len() {
+        if state.tool_epochs[i].0 == thread_id {
+            state.tool_epochs[i].1 = next
+            mut_replaced = true
+        }
+    }
+    if !mut_replaced { state.tool_epochs.push((thread_id.clone(), next)) }
+}
+
+fn clear_thread_tool_results(mut state: McpProviderSessionsState, thread_id: str) {
+    let next_entries: Vec<(str, Vec<KeptToolResult>)> = []
+    for i in 0..state.tool_entries.len() {
+        if state.tool_entries[i].0 != thread_id {
+            next_entries.push((state.tool_entries[i].0.clone(), state.tool_entries[i].1.clone()))
+        }
+    }
+    state.tool_entries = next_entries
+    bump_epoch(mut state, thread_id)
+}
+
+fn without_thread_html(renders: Vec<(str, Vec<KeptHtmlRender>)>, thread_id: str) -> Vec<(str, Vec<KeptHtmlRender>)> {
+    let out: Vec<(str, Vec<KeptHtmlRender>)> = []
+    for i in 0..renders.len() {
+        if renders[i].0 != thread_id { out.push((renders[i].0.clone(), renders[i].1.clone())) }
+    }
+    out
+}
+
+fn without_thread_approvals(approvals: Vec<(str, Vec<std.json.Value>)>, thread_id: str) -> Vec<(str, Vec<std.json.Value>)> {
+    let out: Vec<(str, Vec<std.json.Value>)> = []
+    for i in 0..approvals.len() {
+        if approvals[i].0 != thread_id { out.push((approvals[i].0.clone(), approvals[i].1.clone())) }
+    }
+    out
+}
+
+pub fn set_session(mut state: McpProviderSessionsState, config: std.json.Value) {
+    let thread_id: str = opt_str(config.clone(), "threadId".clone()) ?? "".clone()
+    let provider_session_id: Option<str> = opt_str(config.clone(), "providerSessionId".clone())
+    let existing = find_session(state.clone(), thread_id.clone())
+    let replaced: bool = match existing {
+        .Some(previous) => !opt_str_equal(opt_str(previous, "providerSessionId".clone()), provider_session_id.clone()),
+        .None => false,
+    }
+    let mut_replaced: bool = false
+    for i in 0..state.sessions.len() {
+        if state.sessions[i].0 == thread_id {
+            state.sessions[i].1 = config.clone()
+            mut_replaced = true
+        }
+    }
+    if !mut_replaced { state.sessions.push((thread_id.clone(), config.clone())) }
+    if replaced {
+        state.html_renders = without_thread_html(state.html_renders.clone(), thread_id.clone())
+        clear_thread_tool_results(mut state, thread_id.clone())
+        state.approval_requests = without_thread_approvals(state.approval_requests.clone(), thread_id.clone())
+    }
+}
+
+pub fn clear_session(mut state: McpProviderSessionsState, thread_id: str) {
+    let next_sessions: Vec<(str, std.json.Value)> = []
+    for i in 0..state.sessions.len() {
+        if state.sessions[i].0 != thread_id { next_sessions.push((state.sessions[i].0.clone(), state.sessions[i].1.clone())) }
+    }
+    state.sessions = next_sessions
+    state.html_renders = without_thread_html(state.html_renders.clone(), thread_id.clone())
+    clear_thread_tool_results(mut state, thread_id.clone())
+    state.approval_requests = without_thread_approvals(state.approval_requests.clone(), thread_id.clone())
+}
+
+// ---------------------------------------------------------------------------
+// HTML renders
+// ---------------------------------------------------------------------------
+
+pub fn record_html_render(
+    mut state: McpProviderSessionsState,
+    thread_id: str,
+    input: std.json.Value,
+    reference: std.json.Value,
+) {
+    let html: str = opt_str(input.clone(), "html".clone()) ?? "".clone()
+    let units: u64 = shared.text.utf16_len(html.clone())
+    let html_end: str = if units > KEPT_HTML_END_LENGTH {
+        shared.text.js_slice_utf16(html.clone(), units - KEPT_HTML_END_LENGTH, units)
+    } else {
+        html.clone()
+    }
+    let page = KeptHtmlRender {
+        path: opt_str(input.clone(), "path".clone()),
+        title: opt_str(input.clone(), "title".clone()) ?? "".clone(),
+        height: number_value(provider_core.support.get(input.clone(), "height".clone()) ?? null()).unwrap_or(0.0),
+        html_length: units,
+        html_hash: hash_text(html.clone()),
+        html_end: html_end,
+        reference: reference.clone(),
+    }
+    let mut_found: bool = false
+    for i in 0..state.html_renders.len() {
+        if state.html_renders[i].0 == thread_id {
+            let list = state.html_renders[i].1.clone()
+            list.push(page.clone())
+            state.html_renders[i].1 = trim_oldest_pages(list)
+            mut_found = true
+        }
+    }
+    if !mut_found {
+        let list: Vec<KeptHtmlRender> = []
+        list.push(page)
+        state.html_renders.push((thread_id.clone(), trim_oldest_pages(list)))
+    }
+}
+
+fn trim_oldest_pages(pages: Vec<KeptHtmlRender>) -> Vec<KeptHtmlRender> {
+    if pages.len() <= MAX_KEPT_HTML_RENDERS { return pages.clone() }
+    let start: u64 = pages.len() - MAX_KEPT_HTML_RENDERS
+    let out: Vec<KeptHtmlRender> = []
+    for i in start..pages.len() { out.push(pages[i].clone()) }
+    out
+}
+
+fn find_html_pages(state: McpProviderSessionsState, thread_id: str) -> Vec<KeptHtmlRender> {
+    for i in 0..state.html_renders.len() {
+        if state.html_renders[i].0 == thread_id { return state.html_renders[i].1.clone() }
+    }
+    []
+}
+
+pub fn take_html_render(
+    mut state: McpProviderSessionsState,
+    thread_id: str,
+    input: std.json.Value,
+    reported: Option<std.json.Value>,
+) -> Option<std.json.Value> {
+    let kept = find_html_pages(state.clone(), thread_id.clone())
+    let index: i64 = match reported.clone() {
+        .Some(ref_value) => {
+            let attachment_id: Option<str> = opt_str(ref_value, "attachmentId".clone())
+            let mut_found: i64 = -1i64
+            for i in 0..kept.len() {
+                let page_attachment: Option<str> = provider_core.support.as_str(provider_core.support.get(kept[i].reference.clone(), "attachmentId".clone()) ?? null())
+                if opt_str_equal(page_attachment, attachment_id.clone()) {
+                    mut_found = i.to_i64()
+                    break
+                }
+            }
+            mut_found
+        },
+        .None => matching_page_index(kept.clone(), input),
+    }
+    if index < 0i64 { return Option.None }
+    let idx = index.to_u64()
+    let reference = kept[idx].reference.clone()
+    let rest: Vec<KeptHtmlRender> = []
+    for i in 0..kept.len() {
+        if i != idx { rest.push(kept[i].clone()) }
+    }
+    let mut_replaced: bool = false
+    for i in 0..state.html_renders.len() {
+        if state.html_renders[i].0 == thread_id {
+            mut_replaced = true
+            if rest.len() == 0u64 {
+                state.html_renders = without_thread_html(state.html_renders.clone(), thread_id.clone())
+            } else {
+                state.html_renders[i].1 = rest.clone()
+            }
+            break
+        }
+    }
+    let _ = mut_replaced
+    .Some(reference)
+}
+
+// ---------------------------------------------------------------------------
+// Tool results
+// ---------------------------------------------------------------------------
+
+pub fn tool_result_epoch(state: McpProviderSessionsState, thread_id: str) -> i64 {
+    thread_epoch(state, thread_id)
+}
+
+fn find_tool_entries(state: McpProviderSessionsState, thread_id: str) -> Vec<KeptToolResult> {
+    for i in 0..state.tool_entries.len() {
+        if state.tool_entries[i].0 == thread_id { return state.tool_entries[i].1.clone() }
+    }
+    []
+}
+
+pub fn record_tool_result(
+    mut state: McpProviderSessionsState,
+    thread_id: str,
+    tool_name: str,
+    input: std.json.Value,
+    output: std.json.Value,
+    provider_session_id: Option<str>,
+    expected_epoch: Option<i64>,
+) {
+    let canonical_tool: str = match provider_core.mcp_tool_presentation.resolve_t3_mcp_tool_id(.Some(tool_name.clone())) {
+        .Some(id) => id,
+        .None => tool_name.clone(),
+    }
+    let entry = KeptToolResult {
+        tool_name: canonical_tool.clone(),
+        input_hash: hash_tool_input(input.clone()),
+        output_json: provider_core.support.stable_stringify(output.clone()),
+        output: output.clone(),
+    }
+    match provider_session_id.clone() {
+        .Some(session_id) => {
+            match find_session(state.clone(), thread_id.clone()) {
+                .Some(active) => {
+                    let active_session_id: Option<str> = opt_str(active, "providerSessionId".clone())
+                    if !opt_str_equal(active_session_id, .Some(session_id)) { return }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match expected_epoch {
+        .Some(epoch) => {
+            if thread_epoch(state.clone(), thread_id.clone()) != epoch { return }
+        },
+        .None => (),
+    }
+    let kept = find_tool_entries(state.clone(), thread_id.clone())
+    kept.push(entry)
+    let trimmed = within_limits(kept)
+    let mut_replaced: bool = false
+    for i in 0..state.tool_entries.len() {
+        if state.tool_entries[i].0 == thread_id {
+            state.tool_entries[i].1 = trimmed.clone()
+            mut_replaced = true
+        }
+    }
+    if !mut_replaced { state.tool_entries.push((thread_id.clone(), trimmed)) }
+}
+
+pub fn take_tool_result(
+    mut state: McpProviderSessionsState,
+    thread_id: str,
+    tool_name: str,
+    input: std.json.Value,
+    reported: Option<std.json.Value>,
+) -> Option<std.json.Value> {
+    let canonical_tool: str = match provider_core.mcp_tool_presentation.resolve_t3_mcp_tool_id(.Some(tool_name.clone())) {
+        .Some(id) => id,
+        .None => tool_name.clone(),
+    }
+    let kept = find_tool_entries(state.clone(), thread_id.clone())
+    let index: i64 = matching_tool_result_index(kept.clone(), canonical_tool, input, reported)
+    if index < 0i64 { return Option.None }
+    let idx = index.to_u64()
+    let output = kept[idx].output.clone()
+    let rest: Vec<KeptToolResult> = []
+    for i in 0..kept.len() {
+        if i != idx { rest.push(kept[i].clone()) }
+    }
+    if rest.len() == 0u64 {
+        let next: Vec<(str, Vec<KeptToolResult>)> = []
+        for i in 0..state.tool_entries.len() {
+            if state.tool_entries[i].0 != thread_id {
+                next.push((state.tool_entries[i].0.clone(), state.tool_entries[i].1.clone()))
+            }
+        }
+        state.tool_entries = next
+    } else {
+        for i in 0..state.tool_entries.len() {
+            if state.tool_entries[i].0 == thread_id { state.tool_entries[i].1 = rest.clone() }
+        }
+    }
+    .Some(output)
+}
+
+pub fn clear_tool_results(mut state: McpProviderSessionsState, thread_id: str) {
+    clear_thread_tool_results(mut state, thread_id)
+}
+
+// ---------------------------------------------------------------------------
+// Approval requests
+// ---------------------------------------------------------------------------
+
+fn find_approval_entries(state: McpProviderSessionsState, thread_id: str) -> Vec<std.json.Value> {
+    for i in 0..state.approval_requests.len() {
+        if state.approval_requests[i].0 == thread_id { return state.approval_requests[i].1.clone() }
+    }
+    []
+}
+
+fn set_approval_entries(mut state: McpProviderSessionsState, thread_id: str, entries: Vec<std.json.Value>) {
+    if entries.len() == 0u64 {
+        let next: Vec<(str, Vec<std.json.Value>)> = []
+        for i in 0..state.approval_requests.len() {
+            if state.approval_requests[i].0 != thread_id {
+                next.push((state.approval_requests[i].0.clone(), state.approval_requests[i].1.clone()))
+            }
+        }
+        state.approval_requests = next
+        return
+    }
+    for i in 0..state.approval_requests.len() {
+        if state.approval_requests[i].0 == thread_id {
+            state.approval_requests[i].1 = entries.clone()
+            return
+        }
+    }
+    state.approval_requests.push((thread_id.clone(), entries.clone()))
+}
+
+/// Records a T3 approval request; returns its id (a deterministic stand-in for `randomUuidV4`).
+pub fn record_approval_request(mut state: McpProviderSessionsState, thread_id: str, request: std.json.Value) -> str {
+    let id = "approval-${state.next_approval_id}"
+    state.next_approval_id = state.next_approval_id + 1u64
+    let entry = provider_core.support.set_key(request.clone(), "id".clone(), s(id.clone()))
+    let mut_entries = find_approval_entries(state.clone(), thread_id.clone())
+    mut_entries.push(entry)
+    while mut_entries.len() > MAX_KEPT_APPROVAL_REQUESTS {
+        let next: Vec<std.json.Value> = []
+        for i in 1..mut_entries.len() { next.push(mut_entries[i].clone()) }
+        mut_entries = next
+    }
+    set_approval_entries(mut state, thread_id, mut_entries)
+    id
+}
+
+pub fn find_approval_request(state: McpProviderSessionsState, thread_id: str, message: str) -> Option<std.json.Value> {
+    let entries = find_approval_entries(state, thread_id)
+    for i in 0..entries.len() {
+        if (opt_str(entries[i].clone(), "message".clone()) ?? "".clone()) == message { return .Some(entries[i].clone()) }
+    }
+    Option.None
+}
+
+fn remove_approval_entry(mut state: McpProviderSessionsState, thread_id: str, id: str) -> Option<std.json.Value> {
+    let entries = find_approval_entries(state.clone(), thread_id.clone())
+    let mut_taken: Option<std.json.Value> = Option.None
+    let rest: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        if mut_taken.is_none() && (opt_str(entries[i].clone(), "id".clone()) ?? "".clone()) == id {
+            mut_taken = .Some(entries[i].clone())
+        } else {
+            rest.push(entries[i].clone())
+        }
+    }
+    if mut_taken.is_none() { return Option.None }
+    set_approval_entries(mut state, thread_id, rest)
+    mut_taken
+}
+
+pub fn forget_approval_request(mut state: McpProviderSessionsState, thread_id: str, id: str) {
+    let _ = remove_approval_entry(mut state, thread_id, id)
+}
+
+pub fn take_approval_request(mut state: McpProviderSessionsState, thread_id: str, id: str) -> Option<std.json.Value> {
+    remove_approval_entry(mut state, thread_id, id)
+}
+
+pub fn answer_approval_requests(mut state: McpProviderSessionsState, thread_id: str, message: str, approved: bool) {
+    let entries = find_approval_entries(state.clone(), thread_id.clone())
+    let mut_any: bool = false
+    let next: Vec<std.json.Value> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let matches_message: bool = (opt_str(entry.clone(), "message".clone()) ?? "".clone()) == message
+        let unanswered: bool = opt_json(entry.clone(), "approved".clone()).is_none()
+        if matches_message && unanswered {
+            mut_any = true
+            next.push(provider_core.support.set_key(entry, "approved".clone(), provider_core.support.bool_val(approved)))
+        } else {
+            next.push(entry)
+        }
+    }
+    if mut_any { set_approval_entries(mut state, thread_id, next) }
+}
+
+pub fn shows_approval_requests(mut state: McpProviderSessionsState, instance_id: str) {
+    if !provider_core.support.contains_str(state.approval_shown_by.clone(), instance_id.clone()) {
+        state.approval_shown_by.push(instance_id.clone())
+    }
+}
+
+pub fn are_approval_requests_shown(state: McpProviderSessionsState, instance_id: str) -> bool {
+    provider_core.support.contains_str(state.approval_shown_by, instance_id)
+}
+
+pub fn recovers_tool_result_images(mut state: McpProviderSessionsState, instance_id: str) {
+    if !provider_core.support.contains_str(state.tool_images_recovered_by.clone(), instance_id.clone()) {
+        state.tool_images_recovered_by.push(instance_id.clone())
+    }
+}
+
+pub fn are_tool_result_images_recovered(state: McpProviderSessionsState, instance_id: str) -> bool {
+    provider_core.support.contains_str(state.tool_images_recovered_by, instance_id)
+}
+
+// ---------------------------------------------------------------------------
+// Startup failures (core row bookkeeping)
+// ---------------------------------------------------------------------------
+
+fn opt_str_or_null(v: std.json.Value, key: str) -> Option<str> {
+    match provider_core.support.get(v, key) {
+        .Some(x) => provider_core.support.as_str(x),
+        .None => Option.None,
+    }
+}
+
+fn session_provider_instance(sessions: Vec<(str, std.json.Value)>, thread_id: str) -> Option<str> {
+    for i in 0..sessions.len() {
+        if sessions[i].0 == thread_id {
+            return opt_str(sessions[i].1.clone(), "providerInstanceId".clone())
+        }
+    }
+    Option.None
+}
+
+fn session_loaded(sessions: Vec<(str, std.json.Value)>, thread_id: str, instance_id: str) -> bool {
+    match session_provider_instance(sessions, thread_id) {
+        .Some(v) => v == instance_id,
+        .None => false,
+    }
+}
+
+fn waiting_thread(state: McpProviderSessionsState, row: StartupFailureRow, thread_id: str) -> Option<WaitingThread> {
+    for i in 0..row.threads.len() {
+        if row.threads[i].0 == thread_id { return .Some(row.threads[i].1.clone()) }
+    }
+    Option.None
+}
+
+fn contains_load(loads: Vec<u64>, id: u64) -> bool {
+    for i in 0..loads.len() {
+        if loads[i] == id { return true }
+    }
+    false
+}
+
+fn load_ended(state: McpProviderSessionsState, load_id: Option<u64>) -> bool {
+    match load_id {
+        .Some(id) => contains_load(state.ended_loads.clone(), id),
+        .None => false,
+    }
+}
+
+/// Marks a `load` handle as ended; mirrors mutating `load.ended = true` on the TS object.
+pub fn end_load(mut state: McpProviderSessionsState, load_id: u64) {
+    if !contains_load(state.ended_loads.clone(), load_id) {
+        state.ended_loads.push(load_id)
+    }
+}
+
+fn is_loaded(state: McpProviderSessionsState, waiting: StartupFailureRow, thread_id: str, instance_id: str) -> bool {
+    let thread_ended: bool = match waiting_thread(state.clone(), waiting, thread_id.clone()) {
+        .Some(thread) => load_ended(state.clone(), thread.load_id.clone()),
+        .None => false,
+    };
+    !thread_ended && session_loaded(state.sessions.clone(), thread_id, instance_id)
+}
+
+/// `still_waits` modes: 0 default (loaded on instance), 1 reporter included, 2 moved-row filter.
+fn still_waits(
+    state: McpProviderSessionsState,
+    waiting: StartupFailureRow,
+    mode: i64,
+    reporter: str,
+    session_project_id: Option<str>,
+    thread_id: str,
+    thread: WaitingThread,
+    instance_id: str,
+) -> bool {
+    if mode == 1i64 {
+        return thread_id == reporter || is_loaded(state, waiting.clone(), thread_id, instance_id)
+    }
+    if mode == 2i64 {
+        let same_project: bool = opt_str_equal(thread.project_id.clone(), session_project_id.clone())
+        return thread_id != reporter && (!same_project || is_loaded(state, waiting.clone(), thread_id, instance_id))
+    }
+    is_loaded(state, waiting, thread_id, instance_id)
+}
+
+/// Recomputes the shown row from its waiting threads. Returns the (possibly pruned) row or None.
+fn shown_failure(
+    row: StartupFailureRow,
+    state: McpProviderSessionsState,
+    mode: i64,
+    reporter: str,
+    session_project_id: Option<str>,
+) -> Option<StartupFailureRow> {
+    let mut_shown: Option<StartupStatus> = Option.None
+    let threads = row.threads.clone()
+    let kept_threads: Vec<(str, WaitingThread)> = []
+    let mut_shown_by: Option<str> = row.shown_by.clone()
+    for i in 0..threads.len() {
+        let thread_id = threads[i].0.clone()
+        let thread = threads[i].1.clone()
+        if !still_waits(state.clone(), row.clone(), mode, reporter.clone(), session_project_id.clone(), thread_id.clone(), thread.clone(), row.instance_id.clone()) {
+            continue
+        }
+        kept_threads.push((thread_id.clone(), thread.clone()))
+        let has_sign_in: bool = thread.status.sign_in.is_some()
+        let shown_has_sign_in: bool = match mut_shown.clone() {
+            .Some(v) => v.sign_in.is_some(),
+            .None => false,
+        }
+        if has_sign_in || !shown_has_sign_in {
+            mut_shown = .Some(thread.status.clone())
+            mut_shown_by = .Some(thread_id)
+        }
+    }
+    let shown: StartupStatus = match mut_shown {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let current_status = StartupStatus { can_disable: row.can_disable, sign_in: row.sign_in.clone() }
+    if same_status(current_status, shown.clone()) {
+        return .Some(StartupFailureRow {
+            instance_id: row.instance_id.clone(),
+            name: row.name.clone(),
+            defined_by: row.defined_by.clone(),
+            project_id: row.project_id.clone(),
+            can_disable: row.can_disable,
+            sign_in: row.sign_in.clone(),
+            threads: kept_threads,
+            shown_by: mut_shown_by,
+        })
+    }
+    .Some(StartupFailureRow {
+        instance_id: row.instance_id.clone(),
+        name: row.name.clone(),
+        defined_by: row.defined_by.clone(),
+        project_id: row.project_id.clone(),
+        can_disable: shown.can_disable,
+        sign_in: shown.sign_in.clone(),
+        threads: kept_threads,
+        shown_by: mut_shown_by,
+    })
+}
+
+@derive(std.Show)
+pub struct StartupReportOptions {
+    pub settings: Option<std.json.Value> = Option.None,
+    pub load: Option<u64> = Option.None,
+    pub every_project: bool = false,
+}
+
+fn row_matches(row: StartupFailureRow, instance_id: str, name: str, defined_by: str, project_id: Option<str>) -> bool {
+    row.instance_id == instance_id && row.name == name && row.defined_by == defined_by && opt_str_equal(row.project_id.clone(), project_id.clone())
+}
+
+pub fn report_startup(
+    mut state: McpProviderSessionsState,
+    thread_id: str,
+    instance_id: str,
+    name: str,
+    status: Option<StartupStatus>,
+    options: StartupReportOptions,
+) {
+    if status.is_none() && state.failures.len() == 0u64 { return }
+    let session = find_session(state.clone(), thread_id.clone())
+    match session.clone() {
+        .Some(session_value) => {
+            if opt_bool(session_value.clone(), "subagent".clone()) ?? false { return }
+        },
+        .None => (),
+    }
+    let session_value: std.json.Value = match session.clone() {
+        .Some(v) => v,
+        .None => null(),
+    }
+    let supplied: bool = {
+        let servers = provider_core.support.get_list(provider_core.support.get(session_value.clone(), "tools".clone()) ?? null(), "servers".clone())
+        let mut_found: bool = false
+        for i in 0..servers.len() {
+            if (opt_str(servers[i].clone(), "name".clone()) ?? "".clone()) == name { mut_found = true }
+        }
+        mut_found
+    }
+    let mcp_project: std.json.Value = match opt_json(session_value.clone(), "mcpProject".clone()) {
+        .Some(v) => v,
+        .None => null(),
+    }
+    let project_owns: bool = {
+        let servers_raw: std.json.Value = provider_core.support.get(mcp_project.clone(), "servers".clone()) ?? null()
+        let mut_has: bool = false
+        let list = provider_core.support.as_list(servers_raw)
+        for i in 0..list.len() {
+            match provider_core.support.as_str(list[i].clone()) {
+                .Some(v) => if v == name { mut_has = true },
+                .None => (),
+            }
+        }
+        mut_has
+    }
+    let defined_by: str = if !supplied { "agent".clone() } else if project_owns { "project".clone() } else { "settings".clone() }
+    // `stillLoads` needs settings; without them the failure is kept as reported.
+    let session_project_id: Option<str> = opt_str(mcp_project.clone(), "id".clone())
+    let project_id: Option<str> = if defined_by == "settings".clone() || (defined_by == "agent".clone() && options.every_project) {
+        Option.None
+    } else {
+        session_project_id.clone()
+    }
+    if load_ended(state.clone(), options.load.clone()) { return }
+
+    // Prune rows whose server moved from the user's config to the project's.
+    let current_rows = state.failures.clone()
+    let mut_pruned: Vec<StartupFailureRow> = []
+    for i in 0..current_rows.len() {
+        let row = current_rows[i].clone()
+        let moved_away: bool = defined_by == "agent".clone()
+            && row.defined_by == "agent".clone()
+            && row.instance_id == instance_id
+            && row.name == name
+            && !opt_str_equal(row.project_id.clone(), project_id.clone())
+        if !moved_away {
+            mut_pruned.push(row)
+            continue
+        }
+        let all_still_wait: bool = {
+            let mut_all: bool = true
+            for t in 0..row.threads.len() {
+                if !still_waits(state.clone(), row.clone(), 2i64, thread_id.clone(), session_project_id.clone(), row.threads[t].0.clone(), row.threads[t].1.clone(), instance_id.clone()) {
+                    mut_all = false
+                }
+            }
+            mut_all
+        }
+        if all_still_wait {
+            mut_pruned.push(row)
+        } else {
+            match shown_failure(row.clone(), state.clone(), 2i64, thread_id.clone(), session_project_id.clone()) {
+                .Some(next_row) => mut_pruned.push(next_row),
+                .None => (),
+            }
+        }
+    }
+    state.failures = mut_pruned
+    let mut_index: i64 = -1i64
+    for i in 0..state.failures.len() {
+        if row_matches(state.failures[i].clone(), instance_id.clone(), name.clone(), defined_by.clone(), project_id.clone()) {
+            mut_index = i.to_i64()
+            break
+        }
+    }
+    let row_present: bool = mut_index >= 0i64
+    let mut_waiting: StartupFailureRow = if row_present {
+        state.failures[mut_index.to_u64()].clone()
+    } else {
+        StartupFailureRow {
+            instance_id: instance_id.clone(),
+            name: name.clone(),
+            defined_by: defined_by.clone(),
+            project_id: project_id.clone(),
+            can_disable: false,
+            sign_in: Option.None,
+            threads: [],
+            shown_by: Option.None,
+        }
+    }
+    let shown_by: Option<str> = mut_waiting.shown_by.clone()
+    let shown_stays: bool = match shown_by.clone() {
+        .Some(shown_thread) => shown_thread != thread_id && is_loaded(state.clone(), mut_waiting.clone(), shown_thread, instance_id.clone()),
+        .None => false,
+    }
+    let previous: Option<WaitingThread> = waiting_thread(state.clone(), mut_waiting.clone(), thread_id.clone())
+    match status.clone() {
+        .None => {
+            let next_threads: Vec<(str, WaitingThread)> = []
+            for i in 0..mut_waiting.threads.len() {
+                if mut_waiting.threads[i].0 != thread_id {
+                    next_threads.push((mut_waiting.threads[i].0.clone(), mut_waiting.threads[i].1.clone()))
+                }
+            }
+            mut_waiting.threads = next_threads
+            if shown_stays { return }
+        },
+        .Some(new_status) => {
+            let same_previous: bool = match previous.clone() {
+                .Some(prev) => opt_u64_equal(prev.load_id.clone(), options.load.clone())
+                    && opt_str_equal(prev.project_id.clone(), session_project_id.clone())
+                    && same_status(prev.status.clone(), new_status.clone()),
+                .None => false,
+            }
+            if same_previous {
+                if shown_stays || opt_str_equal(shown_by.clone(), .Some(thread_id.clone())) { return }
+            } else {
+                let next_threads: Vec<(str, WaitingThread)> = []
+                for i in 0..mut_waiting.threads.len() {
+                    if mut_waiting.threads[i].0 != thread_id {
+                        next_threads.push((mut_waiting.threads[i].0.clone(), mut_waiting.threads[i].1.clone()))
+                    }
+                }
+                next_threads.push((thread_id.clone(), WaitingThread {
+                    status: new_status.clone(),
+                    load_id: options.load.clone(),
+                    project_id: session_project_id.clone(),
+                }))
+                mut_waiting.threads = next_threads
+            }
+        },
+    }
+    let next_row = shown_failure(
+        mut_waiting.clone(),
+        state.clone(),
+        1i64,
+        thread_id.clone(),
+        session_project_id.clone(),
+    )
+    match next_row {
+        .None => {
+            if row_present {
+                let remaining: Vec<StartupFailureRow> = []
+                for i in 0..state.failures.len() {
+                    if i != mut_index.to_u64() { remaining.push(state.failures[i].clone()) }
+                }
+                state.failures = remaining
+            }
+        },
+        .Some(row_value) => {
+            if row_present {
+                state.failures[mut_index.to_u64()] = row_value
+            } else {
+                state.failures.push(row_value)
+            }
+        },
+    }
+}
+
+/// Clears waiting threads whose sign-in belongs to `sign_in_thread_id`, recomputing shown rows.
+pub fn clear_startup_failures_for_sign_in(mut state: McpProviderSessionsState, sign_in_thread_id: str) {
+    let rows = state.failures.clone()
+    let next_rows: Vec<StartupFailureRow> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        let mut_matched: bool = false
+        let kept_threads: Vec<(str, WaitingThread)> = []
+        for t in 0..row.threads.len() {
+            let thread = row.threads[t].1.clone()
+            let mut_matches: bool = false
+            match thread.status.sign_in.clone() {
+                .Some(sign_in) => {
+                    if (opt_str(sign_in, "threadId".clone()) ?? "".clone()) == sign_in_thread_id { mut_matches = true }
+                },
+                .None => (),
+            }
+            if mut_matches {
+                mut_matched = true
+            } else {
+                kept_threads.push((row.threads[t].0.clone(), thread))
+            }
+        }
+        if !mut_matched {
+            next_rows.push(row)
+            continue
+        }
+        let mut_row = row.clone()
+        mut_row.threads = kept_threads
+        match shown_failure(mut_row, state.clone(), 0i64, "".clone(), Option.None) {
+            .Some(next_row) => next_rows.push(next_row),
+            .None => (),
+        }
+    }
+    state.failures = next_rows
+}
+
+pub fn startup_failures(state: McpProviderSessionsState) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..state.failures.len() {
+        let row = state.failures[i].clone()
+        let sign_in: std.json.Value = match row.sign_in.clone() {
+            .Some(v) => v,
+            .None => null(),
+        }
+        out.push(obj([
+            ("instanceId", s(row.instance_id.clone())),
+            ("name", s(row.name.clone())),
+            ("definedBy", s(row.defined_by.clone())),
+            ("projectId", json_opt_str(row.project_id.clone())),
+            ("canDisable", provider_core.support.bool_val(row.can_disable)),
+            ("signIn", sign_in),
+        ]))
+    }
+    out
+}
