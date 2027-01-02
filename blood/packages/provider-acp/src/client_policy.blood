@@ -1,0 +1,708 @@
+namespace provider_acp.client_policy
+
+// Port of packages/provider-acp/src/server/clientPolicy.ts: runtime permission dispositions,
+// changed-path extraction from tool calls (locations/diffs/raw input, "unknown" propagation),
+// workspace containment with symlink-aware canonicalization, MCP approval elicitation policy,
+// client execute disposition and approval grants.
+
+pub const ACP_RAW_INPUT_PATH_KEYS: Vec<str> = ["path".clone(), "filePath".clone(), "file_path".clone()]
+pub const MAX_ACP_CHANGED_PATHS: u64 = 256u64
+
+@derive(Eq, Show)
+pub enum AcpPermissionDisposition {
+    Allow,
+    Ask,
+    Deny,
+}
+
+pub fn AcpPermissionDisposition.text(value: AcpPermissionDisposition) -> str {
+    match value {
+        .Allow => "allow".clone(),
+        .Ask => "ask".clone(),
+        .Deny => "deny".clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub enum AcpChangedPaths {
+    Unknown,
+    Paths { paths: Vec<str> },
+}
+
+pub struct AcpRuntimePolicy {
+    pub runtime_mode: str,
+    pub cwd: Option<str>,
+    pub approval_policy: Option<std.json.Value>,
+    pub sandbox_policy: Option<std.json.Value>,
+    pub extra_roots: Vec<str>,
+}
+
+enum SandboxKind {
+    Missing,
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+    ExternalSandbox,
+    Other,
+}
+
+pub fn unknown_record(value: std.json.Value) -> Option<std.json.Value> {
+    if provider_acp.support.is_object(value.clone()) { .Some(value.clone()) } else { Option.None }
+}
+
+fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+fn contains_str(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value { return true }
+    }
+    false
+}
+
+fn is_never(approval: Option<std.json.Value>) -> bool {
+    match approval {
+        .Some(v) => provider_acp.support.as_str(v) == Option.Some("never".clone()),
+        .None => false,
+    }
+}
+
+pub fn acp_policy_requires_approval(policy: AcpRuntimePolicy) -> bool {
+    match policy.approval_policy {
+        .None => policy.runtime_mode == "approval-required",
+        .Some(v) => provider_acp.support.as_str(v) != Option.Some("never".clone()),
+    }
+}
+
+fn sandbox_kind(policy: AcpRuntimePolicy) -> SandboxKind {
+    let obj = match unknown_record(policy.sandbox_policy.clone().unwrap_or(std.json.Value.Null)) {
+        .Some(v) => v,
+        .None => return SandboxKind.Missing,
+    }
+    let type_value: Option<std.json.Value> = provider_acp.support.get(obj, "type".clone())
+    let type_value = match type_value {
+        .Some(v) => v,
+        .None => return SandboxKind.Missing,
+    }
+    match provider_acp.support.as_str(type_value) {
+        .Some(t) => {
+            if t == "readOnly" { SandboxKind.ReadOnly }
+            else if t == "workspaceWrite" { SandboxKind.WorkspaceWrite }
+            else if t == "dangerFullAccess" { SandboxKind.DangerFullAccess }
+            else if t == "externalSandbox" { SandboxKind.ExternalSandbox }
+            else { SandboxKind.Other }
+        },
+        .None => SandboxKind.Other,
+    }
+}
+
+fn is_read_kind(tool_kind: str) -> bool {
+    tool_kind == "read" || tool_kind == "search" || tool_kind == "think"
+}
+
+fn is_mutation_kind(tool_kind: str) -> bool {
+    tool_kind == "edit" || tool_kind == "delete" || tool_kind == "move"
+}
+
+fn acp_read_disposition(policy: AcpRuntimePolicy) -> AcpPermissionDisposition {
+    match sandbox_kind(policy) {
+        .Missing => AcpPermissionDisposition.Allow,
+        .ReadOnly => AcpPermissionDisposition.Allow,
+        .WorkspaceWrite => AcpPermissionDisposition.Allow,
+        .DangerFullAccess => AcpPermissionDisposition.Allow,
+        .ExternalSandbox => AcpPermissionDisposition.Allow,
+        .Other => AcpPermissionDisposition.Deny,
+    }
+}
+
+fn host_sep() -> str {
+    match std.path.host_flavor() {
+        .Posix => "/".clone(),
+        .Windows => "\\".clone(),
+    }
+}
+
+fn is_absolute_path(path: str) -> bool {
+    std.path.is_abs_in(std.path.host_flavor(), path.clone())
+}
+
+fn trim_trailing_seps(path: str) -> str {
+    let sep: str = host_sep()
+    let sep_byte: u8 = sep.byte(0u64)
+    let end: u64 = path.len
+    while end > 1u64 && path.byte(end - 1u64) == sep_byte {
+        end = end - 1u64
+    }
+    if end == path.len { path.clone() } else { path[0u64..end].clone() }
+}
+
+fn path_dirname(path: str) -> str {
+    let sep: str = host_sep()
+    let sep_byte: u8 = sep.byte(0u64)
+    let p: str = trim_trailing_seps(path)
+    if p.len <= 1u64 { return p.clone() }
+    let i: u64 = p.len
+    while i > 0u64 {
+        i = i - 1u64
+        if p.byte(i) == sep_byte {
+            if i == 0u64 { return sep.clone() }
+            return p[0u64..i].clone()
+        }
+    }
+    ".".clone()
+}
+
+fn path_basename(path: str) -> str {
+    let sep_byte: u8 = host_sep().byte(0u64)
+    let p: str = trim_trailing_seps(path)
+    if p.len <= 1u64 && p.byte(0u64) == sep_byte { return "".clone() }
+    let i: u64 = p.len
+    while i > 0u64 {
+        i = i - 1u64
+        if p.byte(i) == sep_byte {
+            return p[i + 1u64..p.len].clone()
+        }
+    }
+    p
+}
+
+fn lexical_normalize_absolute(path: str) -> str {
+    let parts: Vec<str> = []
+    let n: u64 = path.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && path.byte(i) == 0x2fu8 { i = i + 1u64 }
+        let start: u64 = i
+        while i < n && path.byte(i) != 0x2fu8 { i = i + 1u64 }
+        if i > start {
+            let seg: str = path[start..i].clone()
+            if seg == "." {
+            } else if seg == ".." {
+                if parts.len() > 0u64 {
+                    parts.truncate(parts.len() - 1u64)
+                }
+            } else {
+                parts.push(seg)
+            }
+        }
+    }
+    let out: str = "/".clone()
+    for idx in 0..parts.len() {
+        if idx > 0u64 { std.text.push(mut out, "/".clone()) }
+        std.text.push(mut out, parts[idx].clone())
+    }
+    out
+}
+
+fn acp_canonical_path_for_containment(path: str) -> Option<str> needs { std.sys.Fs } {
+    let candidate: str = trim_trailing_seps(path)
+    let missing: Vec<str> = []
+    while true {
+        let lstat_kind: Option<std.sys.FileKind> = try {
+            .Some(std.sys.Fs.lstat(candidate.clone())?.kind)
+        } catch { e => match e.kind { .NotFound => Option.None, _ => return Option.None } }
+        match lstat_kind {
+            .Some(kind) => {
+                match kind {
+                    .Symlink => {
+                        let target_ok: bool = try { std.sys.Fs.stat(candidate.clone())?; true } catch { _ => false }
+                        if !target_ok { return Option.None }
+                    },
+                    _ => (),
+                }
+                let resolved: Option<str> = try { .Some(std.path.resolve(candidate.clone())?) } catch { _ => Option.None }
+                let resolved = match resolved {
+                    .Some(r) => r,
+                    .None => return Option.None,
+                }
+                let combined: str = ""
+                std.text.push(mut combined, resolved)
+                let idx: u64 = missing.len()
+                while idx > 0u64 {
+                    let pos: u64 = idx - 1u64
+                    std.text.push(mut combined, "/".clone())
+                    std.text.push(mut combined, missing[pos].clone())
+                    idx = pos
+                }
+                return .Some(lexical_normalize_absolute(combined))
+            },
+            .None => {
+                let parent: str = path_dirname(candidate.clone())
+                if parent == candidate { return Option.None }
+                let base: str = path_basename(candidate.clone())
+                missing.push(base)
+                candidate = parent
+            },
+        }
+    }
+    Option.None
+}
+
+fn acp_path_is_within_root(path: str, root: str) -> bool {
+    let sep: str = host_sep()
+    let relative: str = std.path.relative(root, path)
+    if relative == "" { return true }
+    if relative == ".." { return false }
+    let dotdot: str = "..${sep}"
+    if std.text.starts_with(relative.clone(), dotdot) { return false }
+    if is_absolute_path(relative) { return false }
+    true
+}
+
+fn resolve_acp_permission_path(path: str, cwd: Option<str>) -> Option<str> {
+    if provider_acp.support.trim(path.clone()).len == 0u64 { return Option.None }
+    if is_absolute_path(path.clone()) { return .Some(path.clone()) }
+    let base: str = match cwd {
+        .Some(c) => c,
+        .None => return Option.None,
+    }
+    if provider_acp.support.trim(base.clone()).len == 0u64 { return Option.None }
+    let sep: str = host_sep()
+    if std.text.ends_with(base.clone(), sep.clone()) {
+        .Some("${base}${path}")
+    } else {
+        .Some("${base}${sep}${path}")
+    }
+}
+
+fn process_cwd() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn acp_mutation_stays_in_workspace(
+    policy: AcpRuntimePolicy,
+    changed_paths: AcpChangedPaths,
+) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let paths: Vec<str> = match changed_paths {
+        .Unknown => return false,
+        .Paths { paths } => paths,
+    }
+    if paths.len() == 0u64 { return false }
+    let process_cwd: str = process_cwd()
+    let cwd: Option<str> = match policy.cwd {
+        .Some(c) => if provider_acp.support.trim(c.clone()).len > 0u64 {
+            resolve_acp_permission_path(c, .Some(process_cwd.clone()))
+        } else {
+            Option.None
+        },
+        .None => Option.None,
+    }
+    let roots: Vec<str> = []
+    match cwd.clone() {
+        .Some(c) => match acp_canonical_path_for_containment(c) {
+            .Some(canonical) => roots.push(canonical),
+            .None => (),
+        },
+        .None => (),
+    }
+    let writable_roots: Vec<std.json.Value> = []
+    match unknown_record(policy.sandbox_policy.clone().unwrap_or(std.json.Value.Null)) {
+        .Some(sandbox) => match provider_acp.support.get(sandbox, "writableRoots".clone()) {
+            .Some(v) => match contracts.json_value.list_items(v) {
+                .Some(items) => {
+                    for i in 0..items.len() { writable_roots.push(items[i].clone()) }
+                },
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    for i in 0..policy.extra_roots.len() {
+        writable_roots.push(provider_acp.support.str_val(policy.extra_roots[i].clone()))
+    }
+    for i in 0..writable_roots.len() {
+        match provider_acp.support.as_str(writable_roots[i].clone()) {
+            .Some(writable_root) => {
+                match resolve_acp_permission_path(writable_root, cwd.clone()) {
+                    .Some(resolved) => match acp_canonical_path_for_containment(resolved) {
+                        .Some(canonical) => roots.push(canonical),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    if roots.len() == 0u64 { return false }
+    for i in 0..paths.len() {
+        match resolve_acp_permission_path(paths[i].clone(), cwd.clone()) {
+            .Some(resolved) => match acp_canonical_path_for_containment(resolved) {
+                .Some(canonical_path) => {
+                    let within: bool = false
+                    for j in 0..roots.len() {
+                        if acp_path_is_within_root(canonical_path.clone(), roots[j].clone()) {
+                            within = true
+                        }
+                    }
+                    if !within { return false }
+                },
+                .None => return false,
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn acp_operation_disposition(
+    policy: AcpRuntimePolicy,
+    kind: Option<str>,
+    changed_paths: AcpChangedPaths,
+) -> AcpPermissionDisposition needs { std.sys.Fs, std.sys.Env } {
+    let tool_kind: str = kind.clone().unwrap_or("other".clone())
+    if is_read_kind(tool_kind.clone()) {
+        return acp_read_disposition(policy)
+    }
+    if acp_policy_requires_approval(policy.clone()) {
+        return AcpPermissionDisposition.Ask
+    }
+    match sandbox_kind(policy.clone()) {
+        .ReadOnly => AcpPermissionDisposition.Deny,
+        .WorkspaceWrite => {
+            if is_mutation_kind(tool_kind) && acp_mutation_stays_in_workspace(policy, changed_paths) {
+                AcpPermissionDisposition.Allow
+            } else {
+                AcpPermissionDisposition.Deny
+            }
+        },
+        .DangerFullAccess => AcpPermissionDisposition.Allow,
+        .ExternalSandbox => AcpPermissionDisposition.Allow,
+        .Missing => {
+            if policy.runtime_mode == "approval-required" {
+                return AcpPermissionDisposition.Deny
+            }
+            if policy.runtime_mode == "auto-accept-edits" && policy.approval_policy.is_none() {
+                if is_mutation_kind(tool_kind) && acp_mutation_stays_in_workspace(policy, changed_paths) {
+                    return AcpPermissionDisposition.Allow
+                }
+                return AcpPermissionDisposition.Ask
+            }
+            AcpPermissionDisposition.Allow
+        },
+        .Other => AcpPermissionDisposition.Deny,
+    }
+}
+
+fn has_nul(value: str) -> bool {
+    for i in 0..value.len {
+        if value.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+fn has_backslash(value: str) -> bool {
+    for i in 0..value.len {
+        if value.byte(i) == 0x5cu8 { return true }
+    }
+    false
+}
+
+fn has_url_scheme(value: str) -> bool {
+    if value.len == 0u64 { return false }
+    let b0: u8 = value.byte(0u64)
+    let alpha0: bool = (b0 >= 0x41u8 && b0 <= 0x5au8) || (b0 >= 0x61u8 && b0 <= 0x7au8)
+    if !alpha0 { return false }
+    let i: u64 = 1u64
+    while i < value.len {
+        let b: u8 = value.byte(i)
+        if b == 0x3au8 { return true }
+        let alpha: bool = (b >= 0x41u8 && b <= 0x5au8) || (b >= 0x61u8 && b <= 0x7au8)
+        let digit: bool = b >= 0x30u8 && b <= 0x39u8
+        if alpha || digit || b == 0x2bu8 || b == 0x2du8 || b == 0x2eu8 {
+            i = i + 1u64
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+fn acp_checkable_path(value: std.json.Value) -> Option<str> {
+    let path: str = match provider_acp.support.as_str(value) {
+        .Some(s) => s,
+        .None => return Option.None,
+    }
+    if provider_acp.support.trim(path.clone()).len == 0u64 || has_nul(path.clone()) {
+        return Option.None
+    }
+    if is_absolute_path(path.clone()) { return .Some(path.clone()) }
+    if std.text.starts_with(path.clone(), "~".clone()) { return Option.None }
+    if has_url_scheme(path.clone()) { return Option.None }
+    match std.path.host_flavor() {
+        .Posix => if has_backslash(path.clone()) { return Option.None },
+        .Windows => (),
+    }
+    .Some(path)
+}
+
+pub fn merge_acp_changed_paths(
+    left: Option<AcpChangedPaths>,
+    right: Option<AcpChangedPaths>,
+) -> AcpChangedPaths {
+    let is_unknown: bool = match (left.clone(), right.clone()) {
+        (.Some(AcpChangedPaths.Unknown), _) => true,
+        (_, .Some(AcpChangedPaths.Unknown)) => true,
+        _ => false,
+    }
+    if is_unknown { return AcpChangedPaths.Unknown }
+    let left_paths: Vec<str> = match left {
+        .Some(AcpChangedPaths.Paths { paths }) => paths.clone(),
+        _ => [],
+    }
+    let right_paths: Vec<str> = match right {
+        .Some(AcpChangedPaths.Paths { paths }) => paths.clone(),
+        _ => [],
+    }
+    if left_paths.len() == 0u64 {
+        return AcpChangedPaths.Paths { paths: right_paths }
+    }
+    if right_paths.len() == 0u64 {
+        return AcpChangedPaths.Paths { paths: left_paths }
+    }
+    let merged: Vec<str> = []
+    for i in 0..left_paths.len() {
+        if !contains_str(merged.clone(), left_paths[i].clone()) { merged.push(left_paths[i].clone()) }
+    }
+    for i in 0..right_paths.len() {
+        if !contains_str(merged.clone(), right_paths[i].clone()) { merged.push(right_paths[i].clone()) }
+    }
+    if merged.len() > MAX_ACP_CHANGED_PATHS {
+        AcpChangedPaths.Unknown
+    } else {
+        AcpChangedPaths.Paths { paths: merged }
+    }
+}
+
+pub fn acp_changed_paths_of_tool_call(tool_call: std.json.Value) -> AcpChangedPaths {
+    let paths: Vec<str> = []
+    let complete: bool = true
+    // locations
+    match provider_acp.support.get(tool_call.clone(), "locations".clone()) {
+        .Some(locations) => {
+            match contracts.json_value.list_items(locations) {
+                .Some(items) => {
+                    for i in 0..items.len() {
+                        match unknown_record(items[i].clone()) {
+                            .Some(loc) => match acp_checkable_path(provider_acp.support.get(loc, "path".clone()) ?? std.json.Value.Null) {
+                                .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                .None => complete = false,
+                            },
+                            .None => complete = false,
+                        }
+                    }
+                },
+                .None => if !provider_acp.support.is_null(locations) { complete = false },
+            }
+        },
+        .None => (),
+    }
+    // content
+    match provider_acp.support.get(tool_call.clone(), "content".clone()) {
+        .Some(content) => {
+            match contracts.json_value.list_items(content) {
+                .Some(items) => {
+                    for i in 0..items.len() {
+                        let entry: Option<std.json.Value> = unknown_record(items[i].clone())
+                        let entry_obj = match entry {
+                            .Some(v) => v,
+                            .None => {
+                                complete = false
+                                continue
+                            },
+                        }
+                        let entry_type: Option<str> = provider_acp.support.get_str(entry_obj.clone(), "type".clone())
+                        if opt_str_eq(entry_type.clone(), .Some("content".clone())) || opt_str_eq(entry_type.clone(), .Some("terminal".clone())) {
+                            continue
+                        }
+                        if !opt_str_eq(entry_type, .Some("diff".clone())) {
+                            complete = false
+                            continue
+                        }
+                        let changes: Option<std.json.Value> = match provider_acp.support.get(entry_obj.clone(), "changes".clone()) {
+                            .Some(v) => if provider_acp.support.is_null(v.clone()) { Option.None } else { .Some(v) },
+                            .None => Option.None,
+                        }
+                        match changes {
+                            .None => {
+                                match acp_checkable_path(provider_acp.support.get(entry_obj, "path".clone()) ?? std.json.Value.Null) {
+                                    .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                    .None => complete = false,
+                                }
+                            },
+                            .Some(changes_value) => {
+                                match contracts.json_value.list_items(changes_value) {
+                                    .Some(change_items) => {
+                                        match provider_acp.support.get(entry_obj, "path".clone()) {
+                                            .Some(pv) => if !provider_acp.support.is_null(pv.clone()) {
+                                                match acp_checkable_path(pv) {
+                                                    .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                                    .None => complete = false,
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                        for j in 0..change_items.len() {
+                                            let change: Option<std.json.Value> = unknown_record(change_items[j].clone())
+                                            let change_obj = match change {
+                                                .Some(v) => v,
+                                                .None => {
+                                                    complete = false
+                                                    continue
+                                                },
+                                            }
+                                            let operation: Option<str> = provider_acp.support.get_str(change_obj.clone(), "operation".clone())
+                                            let op: str = operation.unwrap_or("".clone())
+                                            if op == "move" {
+                                                match acp_checkable_path(provider_acp.support.get(change_obj.clone(), "oldPath".clone()) ?? std.json.Value.Null) {
+                                                    .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                                    .None => complete = false,
+                                                }
+                                                match acp_checkable_path(provider_acp.support.get(change_obj, "path".clone()) ?? std.json.Value.Null) {
+                                                    .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                                    .None => complete = false,
+                                                }
+                                            } else if op == "add" || op == "delete" || op == "modify" || op == "copy" {
+                                                match acp_checkable_path(provider_acp.support.get(change_obj, "path".clone()) ?? std.json.Value.Null) {
+                                                    .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                                    .None => complete = false,
+                                                }
+                                            } else {
+                                                complete = false
+                                            }
+                                        }
+                                    },
+                                    .None => complete = false,
+                                }
+                            },
+                        }
+                    }
+                },
+                .None => if !provider_acp.support.is_null(content) { complete = false },
+            }
+        },
+        .None => (),
+    }
+    // rawInput
+    match provider_acp.support.get(tool_call, "rawInput".clone()) {
+        .Some(raw_input) => {
+            match unknown_record(raw_input) {
+                .Some(input) => {
+                    for k in 0..ACP_RAW_INPUT_PATH_KEYS.len() {
+                        let key: str = ACP_RAW_INPUT_PATH_KEYS[k].clone()
+                        match provider_acp.support.get(input.clone(), key) {
+                            .Some(value) => if !provider_acp.support.is_null(value.clone()) {
+                                match acp_checkable_path(value) {
+                                    .Some(p) => if !contains_str(paths.clone(), p.clone()) { paths.push(p) },
+                                    .None => complete = false,
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if complete && paths.len() <= MAX_ACP_CHANGED_PATHS {
+        AcpChangedPaths.Paths { paths: paths }
+    } else {
+        AcpChangedPaths.Unknown
+    }
+}
+
+pub fn acp_permission_disposition(
+    policy: AcpRuntimePolicy,
+    request: std.json.Value,
+) -> AcpPermissionDisposition needs { std.sys.Fs, std.sys.Env } {
+    let tool_call: std.json.Value = provider_acp.support.get(request.clone(), "toolCall".clone()) ?? std.json.Value.Null
+    let subject_kind: Option<str> = match provider_acp.support.get(request, "subject".clone()) {
+        .Some(subject) => match unknown_record(subject) {
+            .Some(obj) => provider_acp.support.get_str(obj, "type".clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let kind: Option<str> = if opt_str_eq(subject_kind, .Some("command".clone())) {
+        .Some("execute".clone())
+    } else {
+        provider_acp.support.get_str(tool_call.clone(), "kind".clone())
+    }
+    let changed_paths: AcpChangedPaths = acp_changed_paths_of_tool_call(tool_call)
+    acp_operation_disposition(policy, kind, changed_paths)
+}
+
+pub fn acp_mcp_tool_approval_elicitation_disposition(
+    policy: AcpRuntimePolicy,
+    request: std.json.Value,
+    native_request_id: Option<str>,
+) -> Option<str> {
+    let mode: Option<str> = provider_acp.support.get_str(request.clone(), "mode".clone())
+    if !opt_str_eq(mode, .Some("form".clone())) { return Option.None }
+    let approval_kind: Option<str> = match provider_acp.support.get(request, "_meta".clone()) {
+        .Some(meta) => match unknown_record(meta) {
+            .Some(obj) => provider_acp.support.get_str(obj, "codex_approval_kind".clone()),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    let tagged: bool = opt_str_eq(approval_kind, .Some("mcp_tool_call".clone()))
+    let native_tagged: bool = match native_request_id {
+        .Some(id) => std.text.starts_with(id.clone(), "mcp_tool_call_approval_".clone()),
+        .None => false,
+    }
+    if !tagged && !native_tagged { return Option.None }
+    if acp_policy_requires_approval(policy) {
+        .Some("ask".clone())
+    } else {
+        .Some("allow".clone())
+    }
+}
+
+pub fn acp_client_execute_disposition(
+    policy: AcpRuntimePolicy,
+) -> AcpPermissionDisposition needs { std.sys.Fs, std.sys.Env } {
+    acp_operation_disposition(policy, .Some("execute".clone()), AcpChangedPaths.Paths { paths: [] })
+}
+
+pub struct AcpClientPolicyGrants {
+    pub session_execute: bool,
+    pub turn_execute: Option<str>,
+}
+
+pub fn AcpClientPolicyGrants.new() -> AcpClientPolicyGrants {
+    AcpClientPolicyGrants { session_execute: false, turn_execute: Option.None }
+}
+
+pub fn AcpClientPolicyGrants.record_approval(
+    mut grants: AcpClientPolicyGrants,
+    tool_kind: str,
+    scope: str,
+    turn_key: str,
+) {
+    if tool_kind != "execute" { return }
+    if scope == "session" {
+        grants.session_execute = true
+    } else {
+        grants.turn_execute = .Some(turn_key.clone())
+    }
+}
+
+pub fn AcpClientPolicyGrants.allows_execute(grants: AcpClientPolicyGrants, turn_key: Option<str>) -> bool {
+    if grants.session_execute { return true }
+    match (turn_key, grants.turn_execute) {
+        (.Some(key), .Some(turn)) => key == turn,
+        _ => false,
+    }
+}

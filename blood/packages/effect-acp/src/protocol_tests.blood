@@ -1,0 +1,227 @@
+namespace effect_acp.protocol_tests
+
+fn contains_text(text: str, needle: str) -> bool {
+    let found: Option<u64> = try { .Some(std.text.find(text, needle)?) } catch { _ => Option.None }
+    found.is_some()
+}
+
+fn parse_text(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+fn s(value: str) -> std.json.Value { contracts.json_value.str_value(value) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for i in 0..pairs.len() {
+        o.append(pairs[i].0.clone(), pairs[i].1.clone())
+    }
+    o.to_value()
+}
+
+test "ACP request identity keeps numeric and prefixed string ids apart" {
+    std.test.assert_eq_str("number", effect_acp.protocol.acp_request_identity(effect_acp.errors.AcpRequestId.Num { value: 7i64 }), "$$t3:jsonrpc:number:7")
+    std.test.assert_eq_str("plain string", effect_acp.protocol.acp_request_identity(effect_acp.errors.AcpRequestId.Str { value: "peer-1".clone() }), "peer-1")
+    std.test.assert_eq_str("prefixed string", effect_acp.protocol.acp_request_identity(effect_acp.errors.AcpRequestId.Str { value: "$$t3:jsonrpc:peer".clone() }), "$$t3:jsonrpc:string:$$t3:jsonrpc:peer")
+    std.test.assert_eq("rpc id start", effect_acp.protocol.RPC_REQUEST_ID_START, 1_073_741_824i64)
+    std.test.assert_msg(effect_acp.protocol.is_effect_rpc_request_id(effect_acp.errors.AcpRequestId.Num { value: 0i64 }), "zero is an effect rpc id")
+    std.test.assert_msg(!effect_acp.protocol.is_effect_rpc_request_id(effect_acp.errors.AcpRequestId.Str { value: "x".clone() }), "strings are extension ids")
+}
+
+test "ACP error constructors and messages match effect-acp" {
+    let diag = effect_acp.errors.SchemaIssueDiagnostics { issue_count: 3i64, issue_kinds: ["Composite".clone(), "Pointer".clone()], maximum_path_depth: 2i64 }
+    let err = effect_acp.errors.invalid_extension_payload("x/private".clone(), diag.clone())
+    std.test.assert_eq("code", err.code, -32602i64)
+    std.test.assert_eq_str("message", err.message(), "Invalid payload for ACP extension method 'x/private'.")
+    std.test.assert_eq("operation", err.operation.clone().unwrap_or("".clone()), "decode-extension-request-payload")
+    std.test.assert_eq_str("method", err.method.clone().unwrap_or("".clone()), "x/private")
+    std.test.assert_eq("depth", err.maximum_path_depth.unwrap_or(0i64), 2i64)
+    std.test.assert_eq("issue count", err.issue_count.unwrap_or(0i64), 3i64)
+    let protocol_text = std.json.encode(err.to_protocol_error())
+    std.test.assert_msg(!contains_text(protocol_text.clone(), "acp-schema-payload-secret".clone()), "no rejected payload values in protocol error")
+    std.test.assert_msg(contains_text(protocol_text, "Composite".clone()), "issue kinds stay in diagnostics")
+
+    let parse_err = effect_acp.errors.protocol_parse_error_from_diagnostics("decode-notification-payload".clone(), "x/private".clone(), diag.clone(), .Some("payload.token wrong type".clone()))
+    std.test.assert_eq_str("parse message", parse_err.message(), "ACP protocol operation 'decode-notification-payload' failed for method 'x/private': payload.token wrong type.")
+    std.test.assert_eq("parse depth", parse_err.maximum_path_depth.unwrap_or(0i64), 2i64)
+
+    std.test.assert_eq_str("spawn", effect_acp.errors.spawn_error_message(.Some("agent".clone())), "Failed to spawn ACP process for command: agent")
+    std.test.assert_eq_str("spawn none", effect_acp.errors.spawn_error_message(.None), "Failed to spawn ACP process")
+    let exited = effect_acp.errors.AcpProcessExitedError { code: .Some(2i64), signal: .None, pid: .None, stderr: .Some("  boom  ".clone()), has_cause: false }
+    std.test.assert_eq_str("exited", effect_acp.errors.process_exited_message(exited.clone()), "ACP process exited with code 2\nboom")
+    let signaled = effect_acp.errors.AcpProcessExitedError { code: .None, signal: .Some("SIGTERM".clone()), pid: .None, stderr: .Some("   ".clone()), has_cause: false }
+    std.test.assert_eq_str("signaled", effect_acp.errors.process_exited_message(signaled), "ACP process exited after signal SIGTERM")
+    let transport = effect_acp.errors.AcpTransportError { operation: .Some("call-rpc".clone()), method: .Some("session/prompt".clone()), detail: .Some("socket closed.".clone()), pid: .None, has_cause: false }
+    std.test.assert_eq_str("transport", transport.message(), "ACP transport operation call-rpc failed for method session/prompt: socket closed.")
+    std.test.assert_eq_str("input ended", effect_acp.errors.input_stream_ended_message(), "ACP input stream ended.")
+}
+
+test "ACP handler error wrapping preserves request errors and protocol error data" {
+    let request_error = effect_acp.errors.invalid_params("bad input".clone(), .Some(obj([("field", s("name".clone()))])))
+    let kept = effect_acp.errors.from_core_handler_error(effect_acp.errors.AcpError.Request { error: request_error.clone() }, "session/prompt".clone())
+    std.test.assert_eq("request error unchanged", kept.code, -32602i64)
+    std.test.assert_eq_str("request message unchanged", kept.message(), "bad input")
+    let wrapped = effect_acp.errors.from_core_handler_error(effect_acp.errors.AcpError.InputStreamEnded, "session/prompt".clone())
+    std.test.assert_eq("wrapped code", wrapped.code, -32603i64)
+    std.test.assert_eq_str("wrapped message", wrapped.message(), "ACP request handler failed for method 'session/prompt'")
+    std.test.assert_eq_str("wrapped operation", wrapped.operation.clone().unwrap_or("".clone()), "handle-request")
+    let ext = effect_acp.errors.from_extension_handler_error(effect_acp.errors.AcpError.InputStreamEnded, "x/test".clone())
+    std.test.assert_eq_str("ext message", ext.message(), "ACP extension request handler failed for method 'x/test'")
+    std.test.assert_eq_str("ext operation", ext.operation.clone().unwrap_or("".clone()), "handle-extension-request")
+
+    let from_proto = effect_acp.errors.from_protocol_error(-32602i64, "Invalid params".clone(), .Some(obj([("field", s("hello".clone()))])), "x/private".clone(), .Some(effect_acp.errors.AcpRequestId.Num { value: 1i64 }))
+    std.test.assert_eq("proto code", from_proto.code, -32602i64)
+    std.test.assert_eq_str("proto method", from_proto.method.clone().unwrap_or("".clone()), "x/private")
+    std.test.assert_eq_str("proto operation", from_proto.operation.clone().unwrap_or("".clone()), "receive-response")
+    std.test.assert_eq_str("proto id", effect_acp.errors.request_id_text(from_proto.request_id.clone().unwrap_or(effect_acp.errors.AcpRequestId.Num { value: -1i64 })), "1")
+    let encoded = std.json.encode(from_proto.to_protocol_error())
+    std.test.assert_eq_str("protocol error text", encoded, "{\"code\":-32602,\"message\":\"Invalid params\",\"data\":{\"field\":\"hello\"}}")
+    let no_data = effect_acp.errors.internal_error("Internal error".clone(), .None)
+    std.test.assert_eq_str("protocol error without data", std.json.encode(no_data.to_protocol_error()), "{\"code\":-32603,\"message\":\"Internal error\"}")
+
+    std.test.assert_eq_str("summary path", effect_acp.errors.summary_path(["profile".clone(), "token".clone(), "bad key".clone()]), "profile.token.*")
+    std.test.assert_eq_str("summary reason", effect_acp.errors.summary_reason("MissingKey".clone()), "missing")
+    std.test.assert_eq_str("issue summary", effect_acp.errors.format_issue_summary(["a invalid".clone(), "b missing".clone(), "c wrong type".clone(), "d invalid".clone()]), "a invalid, b missing, c wrong type (+1 more)")
+}
+
+test "strict NDJSON framer handles splits, blank lines, batches, and malformed lines" {
+    let update = "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{\"sessionUpdate\":\"plan\",\"entries\":[]}}}"
+    let notification = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}"
+    let wire = "\n\r\n \t\n${update}\n\n${notification}\n"
+    let framer = effect_acp.protocol.NdJsonFramer.new()
+    let first = effect_acp.protocol.NdJsonFramer.decode_chunk(mut framer, wire[0..10].clone())?
+    std.test.assert_eq("partial chunk yields none", first.len(), 0u64)
+    let rest = effect_acp.protocol.NdJsonFramer.decode_chunk(mut framer, wire[10..wire.len].clone())?
+    std.test.assert_eq("two messages", rest.len(), 2u64)
+    match rest[0].message.clone() {
+        .Notification { method, params } => {
+            std.test.assert_eq_str("first method", method, "session/update")
+            std.test.assert_eq_str("first session", contracts.json_value.get_str(contracts.json_value.get(params, "sessionId") ?? std.json.Value.Null, "x".clone()).unwrap_or(contracts.json_value.get_str(params, "sessionId") ?? ""), "s")
+        },
+        _ => std.test.fail_msg("expected notification"),
+    }
+    std.test.assert_eq("line length counts UTF-16 units", rest[0].line_length, contracts.schema_runtime.utf16_len(update.clone()))
+    match rest[1].message.clone() {
+        .Notification { method, params } => {
+            std.test.assert_eq_str("second method", method, "session/cancel")
+            std.test.assert_eq_str("second session", contracts.json_value.get_str(params, "sessionId") ?? "", "session-1")
+        },
+        _ => std.test.fail_msg("expected notification"),
+    }
+
+    // Batch members each carry the whole line length.
+    let batch = "[{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"session/request_permission\",\"params\":{}},{\"jsonrpc\":\"2.0\",\"id\":\"peer-1\",\"method\":\"x/test\",\"params\":{}}]"
+    let batch_messages = effect_acp.protocol.decode_line(batch.clone())?
+    std.test.assert_eq("batch size", batch_messages.len(), 2u64)
+    std.test.assert_eq("batch line length", batch_messages[0].line_length, contracts.schema_runtime.utf16_len(batch.clone()))
+    match batch_messages[0].message.clone() {
+        .Request { id, method, .. } => {
+            std.test.assert_eq_str("zero id preserved", effect_acp.errors.request_id_text(id), "0")
+            std.test.assert_eq_str("request method", method, "session/request_permission")
+        },
+        _ => std.test.fail_msg("expected request"),
+    }
+    match batch_messages[1].message.clone() {
+        .Request { id, .. } => std.test.assert_eq_str("string id preserved", effect_acp.errors.request_id_text(id), "peer-1"),
+        _ => std.test.fail_msg("expected request"),
+    }
+
+    // Malformed lines end the session with a protocol parse error.
+    let bad_framer = effect_acp.protocol.NdJsonFramer.new()
+    let bad: Option<Vec<effect_acp.protocol.DecodedWireMessage>> = try { .Some(effect_acp.protocol.NdJsonFramer.decode_chunk(mut bad_framer, "{not json}\n".clone())?) } catch { e => {
+        std.test.assert_eq_str("bad line operation", e.operation, "decode-wire-message")
+        .None
+    } }
+    std.test.assert_msg(bad.is_none(), "malformed line rejected")
+
+    // A truncated final line is decoded by end(); malformed trailing content is dropped.
+    let end_framer = effect_acp.protocol.NdJsonFramer.new()
+    let _ = effect_acp.protocol.NdJsonFramer.decode_chunk(mut end_framer, notification.clone())?
+    let ended = effect_acp.protocol.NdJsonFramer.end(mut end_framer)
+    std.test.assert_eq("end decodes trailing line", ended.len(), 1u64)
+    let bad_end = effect_acp.protocol.NdJsonFramer.new()
+    let _ = effect_acp.protocol.NdJsonFramer.decode_chunk(mut bad_end, "{\"broken\":".clone())?
+    let ended_bad = effect_acp.protocol.NdJsonFramer.end(mut bad_end)
+    std.test.assert_eq("end drops malformed trailing line", ended_bad.len(), 0u64)
+}
+
+test "JSON-RPC responses decode standard and Cause envelopes" {
+    let success = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"ok\":true}}"
+    let decoded = effect_acp.protocol.decode_line(success)?
+    match decoded[0].message.clone() {
+        .ResponseSuccess { id, result } => {
+            std.test.assert_eq_str("success id", effect_acp.errors.request_id_text(id), "2")
+            std.test.assert_eq_str("success result", std.json.encode(result), "{\"ok\":true}")
+        },
+        _ => std.test.fail_msg("expected success"),
+    }
+    let cause = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"_tag\":\"Cause\",\"code\":-32602,\"message\":\"Invalid params\",\"data\":[{\"_tag\":\"Fail\",\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":{\"field\":\"hello\"}}}]}}"
+    let cause_decoded = effect_acp.protocol.decode_line(cause)?
+    match cause_decoded[0].message.clone() {
+        .ResponseError { error, .. } => {
+            std.test.assert_eq("cause code", error.code, -32602i64)
+            std.test.assert_eq_str("cause message", error.message(), "Invalid params")
+            let data = error.data.clone().unwrap_or(std.json.Value.Null)
+            std.test.assert_eq_str("cause data", contracts.json_value.get_str(data, "field") ?? "", "hello")
+        },
+        _ => std.test.fail_msg("expected error"),
+    }
+    let typed_failure = "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32602,\"message\":\"bad input\",\"data\":null}}"
+    let tf = effect_acp.protocol.decode_line(typed_failure)?
+    match tf[0].message.clone() {
+        .ResponseError { error, .. } => {
+            std.test.assert_msg(error.data.is_some(), "null data stays present")
+            std.test.assert_eq_str("typed failure", std.json.encode(error.to_protocol_error()), "{\"code\":-32602,\"message\":\"bad input\",\"data\":null}")
+        },
+        _ => std.test.fail_msg("expected error"),
+    }
+}
+
+test "outgoing Cause frames normalize to standard ACP errors" {
+    let cause_frame = parse_text("{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"_tag\":\"Cause\",\"data\":[{\"_tag\":\"Fail\",\"error\":{\"code\":-32602,\"message\":\"bad input\",\"data\":null}}]}}".clone())
+    let normalized = effect_acp.protocol.normalize_outgoing_frame(cause_frame)
+    std.test.assert_eq_str("normalized typed failure", std.json.encode(normalized), "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32602,\"message\":\"bad input\",\"data\":null}}")
+
+    let with_interrupt = parse_text("{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"_tag\":\"Cause\",\"data\":[{\"_tag\":\"Fail\",\"error\":{\"code\":-32602,\"message\":\"bad input\",\"data\":{\"field\":\"name\"}}},{\"_tag\":\"Interrupt\",\"fiberId\":null}]}}".clone())
+    let normalized_interrupt = effect_acp.protocol.normalize_outgoing_frame(with_interrupt)
+    std.test.assert_eq_str("interrupt skipped", std.json.encode(normalized_interrupt), "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32602,\"message\":\"bad input\",\"data\":{\"field\":\"name\"}}}")
+
+    let defect = parse_text("{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"_tag\":\"Cause\",\"data\":[{\"_tag\":\"Die\",\"defect\":\"private defect\"}]}}".clone())
+    let normalized_defect = effect_acp.protocol.normalize_outgoing_frame(defect)
+    std.test.assert_eq_str("defect hidden", std.json.encode(normalized_defect), "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}")
+
+    let batch = parse_text("[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"_tag\":\"Cause\",\"data\":[{\"_tag\":\"Die\",\"defect\":\"x\"}]}}]".clone())
+    std.test.assert_eq_str("batch normalized", std.json.encode(effect_acp.protocol.normalize_outgoing_frame(batch)), "[{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}]")
+}
+
+test "protocol encoders emit exact JSON-RPC lines" {
+    let cancel = effect_acp.protocol.encode_notification("session/cancel".clone(), obj([("sessionId", s("session-1".clone()))]))
+    std.test.assert_eq_str("notification", cancel, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"session-1\"}}\n")
+    let request = effect_acp.protocol.encode_request(effect_acp.errors.AcpRequestId.Str { value: "peer-1".clone() }, "x/test".clone(), obj([]))
+    std.test.assert_eq_str("request", request, "{\"jsonrpc\":\"2.0\",\"id\":\"peer-1\",\"method\":\"x/test\",\"params\":{}}\n")
+    let response = effect_acp.protocol.encode_response_success(effect_acp.errors.AcpRequestId.Num { value: 0i64 }, obj([("action", s("accept".clone()))]))
+    std.test.assert_eq_str("success response", response, "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"action\":\"accept\"}}\n")
+    let err = effect_acp.errors.invalid_params("bad input".clone(), .Some(obj([("field", s("name".clone()))])))
+    let error_response = effect_acp.protocol.encode_response_error(effect_acp.errors.AcpRequestId.Str { value: "peer-1".clone() }, err)
+    std.test.assert_eq_str("error response", error_response, "{\"jsonrpc\":\"2.0\",\"id\":\"peer-1\",\"error\":{\"code\":-32602,\"message\":\"bad input\",\"data\":{\"field\":\"name\"}}}\n")
+}
+
+test "raw notification buffer keeps newest within count and length limits" {
+    let buf = effect_acp.protocol.RawNotificationBuffer.new()
+    for i in 0..40u64 {
+        effect_acp.protocol.RawNotificationBuffer.offer(mut buf, effect_acp.protocol.BufferedRawNotification { tag: "SessionUpdate".clone(), method: "session/update".clone(), params: std.json.Value.from_i64(i.to_i64()), line_length: 10u64 })
+    }
+    std.test.assert_eq("bounded count", effect_acp.protocol.RawNotificationBuffer.len(buf.clone()), 32u64)
+    std.test.assert_eq("json length", buf.clone().json_length, 320u64)
+    let first = effect_acp.protocol.RawNotificationBuffer.take(mut buf).unwrap_or(effect_acp.protocol.BufferedRawNotification { tag: "".clone(), method: "".clone(), params: std.json.Value.Null, line_length: 0u64 })
+    std.test.assert_eq("oldest kept is item 8", contracts.json_value.as_i64(first.params) ?? 0i64, 8i64)
+    std.test.assert_eq("json length after take", buf.clone().json_length, 310u64)
+
+    let len_buf = effect_acp.protocol.RawNotificationBuffer.new()
+    let huge: u64 = effect_acp.protocol.MAX_BUFFERED_RAW_NOTIFICATION_JSON_LENGTH + 1u64
+    effect_acp.protocol.RawNotificationBuffer.offer(mut len_buf, effect_acp.protocol.BufferedRawNotification { tag: "A".clone(), method: "a".clone(), params: std.json.Value.Null, line_length: huge })
+    std.test.assert_eq("single huge item kept", effect_acp.protocol.RawNotificationBuffer.len(len_buf.clone()), 1u64)
+    effect_acp.protocol.RawNotificationBuffer.offer(mut len_buf, effect_acp.protocol.BufferedRawNotification { tag: "B".clone(), method: "b".clone(), params: std.json.Value.Null, line_length: 10u64 })
+    std.test.assert_eq("length limit evicts oldest", effect_acp.protocol.RawNotificationBuffer.len(len_buf.clone()), 1u64)
+    let kept = effect_acp.protocol.RawNotificationBuffer.take(mut len_buf).unwrap_or(effect_acp.protocol.BufferedRawNotification { tag: "".clone(), method: "".clone(), params: std.json.Value.Null, line_length: 0u64 })
+    std.test.assert_eq_str("newest kept", kept.tag, "B")
+}

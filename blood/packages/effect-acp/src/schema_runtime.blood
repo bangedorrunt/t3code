@@ -1,0 +1,272 @@
+namespace effect_acp.schema_runtime
+
+// JSON-level runtime for the ACP v1/v2 wire schemas generated from the real Effect Schema ASTs
+// in packages/effect-acp/src/_generated/schema.gen.ts and schema-v1.gen.ts.
+//
+// The ACP schemas use a restricted Effect Schema subset: strings (length/pattern filters),
+// integers/numbers with bounds, booleans, null, string/boolean/number literals, arrays,
+// string-keyed records of JSON, structs with optionalKey fields and StructWithRest(Json),
+// unions, JSON declarations and recursive references. decode/encode mirror Effect's JSON codec
+// behavior: structs emit declaration order and drop unknown keys unless they carry an index
+// signature, optional fields may be absent, unions take the first matching member.
+
+pub enum CodecError {
+    UnknownSchema,
+    InvalidType,
+    MissingField,
+    InvalidValue,
+    PatternMismatch,
+    TooShort,
+    TooLong,
+    NotInteger,
+    OutOfRange,
+    InvalidLiteral,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Version {
+    V1,
+    V2,
+}
+
+@derive(Eq, Show)
+pub enum Node {
+    Bool,
+    Null,
+    Json,
+    Str { min_len: u64, max_len: u64, pattern: str },
+    Int { min: f64, max: f64, has_min: bool, has_max: bool },
+    Num { min: f64, max: f64, has_min: bool, has_max: bool, finite: bool },
+    LiteralStr { value: str },
+    LiteralBool { value: bool },
+    LiteralNum { value: f64 },
+    Literals { values: Vec<str> },
+    Array { elem: Vec<Node> },
+    Record { key: Vec<Node>, value: Vec<Node> },
+    Struct { fields: Vec<Field>, rest_json: bool },
+    Union { members: Vec<Node> },
+    Ref { name: str },
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str,
+    pub optional: bool,
+    pub node: Node,
+}
+
+pub fn n_bool() -> Node { Node.Bool }
+pub fn n_null() -> Node { Node.Null }
+pub fn n_json() -> Node { Node.Json }
+pub fn n_str(min_len: u64, max_len: u64, pattern: str) -> Node { Node.Str { min_len: min_len, max_len: max_len, pattern: pattern.clone() } }
+pub fn n_int(has_min: bool, min: f64, has_max: bool, max: f64) -> Node { Node.Int { min: min, max: max, has_min: has_min, has_max: has_max } }
+pub fn n_num(has_min: bool, min: f64, has_max: bool, max: f64, finite: bool) -> Node { Node.Num { min: min, max: max, has_min: has_min, has_max: has_max, finite: finite } }
+pub fn lit_str(value: str) -> Node { Node.LiteralStr { value: value.clone() } }
+pub fn lit_bool(value: bool) -> Node { Node.LiteralBool { value: value } }
+pub fn lit_num(value: f64) -> Node { Node.LiteralNum { value: value } }
+pub fn n_literals(move values: Vec<str>) -> Node { Node.Literals { values: move values } }
+pub fn arr(elem: Node) -> Node { Node.Array { elem: [elem.clone()] } }
+pub fn rec(key: Node, value: Node) -> Node { Node.Record { key: [key.clone()], value: [value.clone()] } }
+pub fn fld(name: str, optional: bool, node: Node) -> Field { Field { name: name.clone(), optional: optional, node: node.clone() } }
+pub fn stn(move fields: Vec<Field>, rest_json: bool) -> Node { Node.Struct { fields: move fields, rest_json: rest_json } }
+pub fn unin(move members: Vec<Node>) -> Node { Node.Union { members: move members } }
+pub fn refn(name: str) -> Node { Node.Ref { name: name.clone() } }
+
+priv fn first_node(inner: Vec<Node>) -> Node {
+    if inner.len() > 0u64 { inner[0].clone() } else { Node.Json }
+}
+
+pub fn lookup(version: Version, name: str) -> Option<Node> {
+    match version {
+        .V1 => effect_acp.schema_v1.descriptor(name),
+        .V2 => effect_acp.schema_v2.descriptor(name),
+    }
+}
+
+pub fn has_schema(version: Version, name: str) -> bool {
+    lookup(version, name).is_some()
+}
+
+pub fn decode_named(version: Version, name: str, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match lookup(version, name) {
+        .Some(node) => decode(version, node, v)?,
+        .None => fail .UnknownSchema,
+    }
+}
+
+pub fn encode_named(version: Version, name: str, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    decode_named(version, name, v)?
+}
+
+pub fn is_valid(version: Version, name: str, v: std.json.Value) -> bool {
+    let r: Option<std.json.Value> = try { .Some(decode_named(version, name, v)?) } catch { _ => .None }
+    r.is_some()
+}
+
+priv fn matches_pattern(pattern: str, s: str) -> bool {
+    if pattern.len == 0u64 { return true }
+    let re = try { regex.compile_pcre(pattern.clone())? } catch { _ => return false }
+    re.is_match(s.clone())
+}
+
+priv fn check_bounds(x: f64, min: f64, max: f64, has_min: bool, has_max: bool) -> () fails { CodecError } {
+    if has_min && x < min { fail .OutOfRange }
+    if has_max && x > max { fail .OutOfRange }
+    ()
+}
+
+pub fn decode(version: Version, node: Node, v: std.json.Value) -> std.json.Value fails { CodecError } {
+    match node {
+        .Bool => match v {
+            .Bool { .. } => v.clone(),
+            _ => fail .InvalidType,
+        },
+        .Null => match v {
+            .Null => std.json.Value.Null,
+            _ => fail .InvalidType,
+        },
+        .Json => v.clone(),
+        .Str { min_len, max_len, pattern } => match v {
+            .Str { value } => {
+                let len: u64 = contracts.schema_runtime.utf16_len(value)
+                if max_len > 0u64 && len > max_len { fail .TooLong }
+                if min_len > 0u64 && len < min_len { fail .TooShort }
+                if !matches_pattern(pattern, value) { fail .PatternMismatch }
+                contracts.json_value.str_value(value)
+            },
+            _ => fail .InvalidType,
+        },
+        .Int { min, max, has_min, has_max } => {
+            match v {
+                .Number { .. } => (),
+                _ => fail .InvalidType,
+            }
+            let n: i64 = try { contracts.base_schemas.json_integer(v.clone())? } catch { _ => fail .NotInteger }
+            let x: f64 = n.to_f64()
+            check_bounds(x, min, max, has_min, has_max)?
+            std.json.Value.from_i64(n)
+        },
+        .Num { min, max, has_min, has_max, finite } => {
+            let text: str = match v {
+                .Number { value: n } => n.text.clone(),
+                _ => fail .InvalidType,
+            }
+            let x: f64 = try { std.num.parse_f64(text.clone())? } catch { _ => fail .InvalidType }
+            if finite {
+                let bits: u64 = x.to_bits()
+                if ((bits >> 52u64) & 0x7ffu64) == 0x7ffu64 { fail .OutOfRange }
+            }
+            check_bounds(x, min, max, has_min, has_max)?
+            std.json.Value.Number {
+                value: std.json.Number { text: contracts.canonical_digest.js_number_text(text.clone()) },
+            }
+        },
+        .LiteralStr { value: expected } => match v {
+            .Str { value } => {
+                if value != expected { fail .InvalidLiteral }
+                v.clone()
+            },
+            _ => fail .InvalidLiteral,
+        },
+        .LiteralBool { value: expected } => match v {
+            .Bool { value } => {
+                if value != expected { fail .InvalidLiteral }
+                v.clone()
+            },
+            _ => fail .InvalidLiteral,
+        },
+        .LiteralNum { value: expected } => {
+            match contracts.json_value.number_f64(v.clone()) {
+                .Some(x) => {
+                    if x != expected { fail .InvalidLiteral }
+                    v.clone()
+                },
+                .None => fail .InvalidLiteral,
+            }
+        },
+        .Literals { values } => match v {
+            .Str { value } => {
+                for x in values {
+                    if x == value { return v.clone() }
+                }
+                fail .InvalidLiteral
+            },
+            _ => fail .InvalidLiteral,
+        },
+        .Array { elem } => match v {
+            .List { items } => {
+                let element: Node = first_node(elem)
+                let out: Vec<std.json.Value> = []
+                for i in 0..items.len() {
+                    out.push(decode(version, element.clone(), items[i].clone())?)
+                }
+                contracts.json_value.list_from(move out)
+            },
+            _ => fail .InvalidType,
+        },
+        .Record { key, value } => match v {
+            .Object { keys, values } => {
+                let key_node: Node = first_node(key)
+                let value_node: Node = first_node(value)
+                let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let key_ok: bool = try { let _ = decode(version, key_node.clone(), contracts.json_value.str_value(keys[i].clone()))?; true } catch { _ => false }
+                    if key_ok {
+                        let dv: std.json.Value = decode(version, value_node.clone(), values[i].clone())?
+                        out.set(keys[i].clone(), dv)
+                    }
+                }
+                out.to_value()
+            },
+            _ => fail .InvalidType,
+        },
+        .Struct { fields, rest_json } => match v {
+            .Object { keys, values } => {
+                let out: contracts.json_value.Obj = contracts.json_value.Obj.new()
+                for field in fields {
+                    match contracts.json_value.get(v.clone(), field.name.clone()) {
+                        .Some(raw) => {
+                            let dv: std.json.Value = decode(version, field.node.clone(), raw)?
+                            out.append(field.name.clone(), dv)
+                        },
+                        .None => {
+                            if !field.optional { fail .MissingField }
+                        },
+                    }
+                }
+                if rest_json {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let k: str = keys[i].clone()
+                        let known: bool = is_field_name(fields.clone(), k.clone())
+                        if !known { out.append(k, values[i].clone()) }
+                    }
+                }
+                out.to_value()
+            },
+            _ => fail .InvalidType,
+        },
+        .Union { members } => {
+            for m in members {
+                let r: Option<std.json.Value> = try { .Some(decode(version, m.clone(), v.clone())?) } catch { _ => .None }
+                match r {
+                    .Some(x) => return x,
+                    .None => (),
+                }
+            }
+            fail .InvalidValue
+        },
+        .Ref { name } => match lookup(version, name.clone()) {
+            .Some(target) => decode(version, target, v)?,
+            .None => fail .UnknownSchema,
+        },
+    }
+}
+
+priv fn is_field_name(fields: Vec<Field>, name: str) -> bool {
+    for f in fields {
+        if f.name == name { return true }
+    }
+    false
+}

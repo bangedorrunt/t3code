@@ -1,0 +1,518 @@
+namespace provider_acp.client_policy_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+fn num(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+fn join(a: str, b: str) -> str { "${a}/${b}" }
+
+fn policy_full(runtime_mode: str, cwd: str) -> provider_acp.client_policy.AcpRuntimePolicy {
+    provider_acp.client_policy.AcpRuntimePolicy {
+        runtime_mode: runtime_mode.clone(),
+        cwd: .Some(cwd.clone()),
+        approval_policy: Option.None,
+        sandbox_policy: Option.None,
+        extra_roots: [],
+    }
+}
+
+fn approval(value: str) -> Option<std.json.Value> {
+    .Some(s(value))
+}
+
+fn sandbox(value: std.json.Value) -> Option<std.json.Value> {
+    .Some(value.clone())
+}
+
+fn location(path: std.json.Value) -> std.json.Value {
+    obj([("path", path.clone())])
+}
+
+fn permission_request(kind: Option<str>, locations: Option<Vec<std.json.Value>>) -> std.json.Value {
+    let tc: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match kind {
+        .Some(k) => tc.append("kind", s(k)),
+        .None => (),
+    }
+    match locations {
+        .Some(locs) => tc.append("locations", arr(locs.clone())),
+        .None => (),
+    }
+    tc.append("toolCallId", s("permission-tool-call"))
+    obj([
+        ("options", arr([])),
+        ("sessionId", s("permission-session")),
+        ("toolCall", tc.to_value()),
+    ])
+}
+
+fn request_with_subject(kind: Option<str>, locations: Option<Vec<std.json.Value>>, cwd: str) -> std.json.Value {
+    let tc: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match kind {
+        .Some(k) => tc.append("kind", s(k)),
+        .None => (),
+    }
+    match locations {
+        .Some(locs) => tc.append("locations", arr(locs.clone())),
+        .None => (),
+    }
+    tc.append("toolCallId", s("permission-tool-call"))
+    obj([
+        ("options", arr([])),
+        ("sessionId", s("permission-session")),
+        ("toolCall", tc.to_value()),
+        ("subject", obj([
+            ("type", s("command")),
+            ("command", s("rm -rf /tmp/probe")),
+            ("cwd", s(cwd)),
+        ])),
+    ])
+}
+
+fn disposition_text(
+    policy: provider_acp.client_policy.AcpRuntimePolicy,
+    request: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    provider_acp.client_policy.AcpPermissionDisposition.text(
+        provider_acp.client_policy.acp_permission_disposition(policy, request),
+    )
+}
+
+fn execute_text(policy: provider_acp.client_policy.AcpRuntimePolicy) -> str needs { std.sys.Fs, std.sys.Env } {
+    provider_acp.client_policy.AcpPermissionDisposition.text(
+        provider_acp.client_policy.acp_client_execute_disposition(policy),
+    )
+}
+
+fn current_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD".clone()) {
+        .Some(v) => v,
+        .None => "".clone(),
+    }
+}
+
+fn workspace_write(roots: Vec<str>) -> std.json.Value {
+    let root_values: Vec<std.json.Value> = []
+    for i in 0..roots.len() { root_values.push(s(roots[i].clone())) }
+    obj([
+        ("type", s("workspaceWrite")),
+        ("writableRoots", arr(root_values)),
+        ("networkAccess", std.json.Value.Bool { value: false }),
+    ])
+}
+
+fn with_nul(prefix: str, suffix: str) -> str {
+    let out: str = ""
+    std.text.push(mut out, prefix)
+    std.text.push_scalar(mut out, 0u32)
+    std.text.push(mut out, suffix)
+    out
+}
+
+fn raw_tool_call(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let tc: contracts.json_value.Obj = provider_acp.support.obj_new()
+    tc.append("kind", s("edit"))
+    tc.append("toolCallId", s("permission-tool-call"))
+    for i in 0..fields.len() {
+        tc.append(fields[i].0.clone(), fields[i].1.clone())
+    }
+    obj([
+        ("options", arr([])),
+        ("sessionId", s("permission-session")),
+        ("toolCall", tc.to_value()),
+    ])
+}
+
+fn edit_disposition(
+    policy: provider_acp.client_policy.AcpRuntimePolicy,
+    tool_call: std.json.Value,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let tc: contracts.json_value.Obj = provider_acp.support.obj_new()
+    tc.append("kind", s("edit".clone()))
+    tc.append("toolCallId", s("permission-tool-call".clone()))
+    match contracts.json_value.Obj.from_value(tool_call) {
+        .Some(o) => {
+            for i in 0..o.keys.len() {
+                tc.append(o.keys[i].clone(), o.values[i].clone())
+            }
+        },
+        .None => (),
+    }
+    disposition_text(policy, obj([
+        ("options", arr([])),
+        ("sessionId", s("permission-session".clone())),
+        ("toolCall", tc.to_value()),
+    ]))
+}
+
+test "auto-allows mutations only when every location is in cwd or an additional writable root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let cwd: str = join(base.clone(), "acp-permission-workspace".clone())
+        let writable_root: str = join(base.clone(), "acp-additional-writable-root".clone())
+        let policy = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(workspace_write([writable_root.clone()])),
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("edit in cwd", disposition_text(policy.clone(), permission_request(.Some("edit".clone()), .Some([location(s("src/index.ts".clone()))]))), "allow")
+        std.test.assert_eq_str("delete in writable root", disposition_text(policy.clone(), permission_request(.Some("delete".clone()), .Some([location(s(join(writable_root.clone(), "generated.ts".clone())))]))), "allow")
+        std.test.assert_eq_str("move across roots", disposition_text(policy.clone(), permission_request(.Some("move".clone()), .Some([location(s(join(cwd.clone(), "from.ts".clone()))), location(s(join(writable_root.clone(), "to.ts".clone())))]))), "allow")
+        let tracked = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(obj([("type", s("workspaceWrite".clone())), ("networkAccess", std.json.Value.Bool { value: false })])),
+            extra_roots: [writable_root.clone()],
+        }
+        std.test.assert_eq_str("extra root allowed", disposition_text(tracked.clone(), permission_request(.Some("edit".clone()), .Some([location(s(join(writable_root.clone(), "generated.ts".clone())))]))), "allow")
+        std.test.assert_eq_str("untracked folder denied", disposition_text(tracked, permission_request(.Some("edit".clone()), .Some([location(s(join(base.clone(), "untracked-folder/file.ts".clone())))]))), "deny")
+    }
+}
+
+test "auto-accept-edits approves file changes inside the thread's folders and asks for the rest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let cwd: str = join(base.clone(), "acp-permission-workspace".clone())
+        let writable_root: str = join(base.clone(), "acp-additional-writable-root".clone())
+        let outside: str = join(base.clone(), "outside-acp-permission-workspace/file.ts".clone())
+        let auto_accept = policy_full("auto-accept-edits".clone(), cwd.clone())
+        for kind in ["edit".clone(), "delete".clone(), "move".clone()] {
+            std.test.assert_eq_str("inside allowed", disposition_text(auto_accept.clone(), permission_request(.Some(kind.clone()), .Some([location(s("src/a.ts".clone()))]))), "allow")
+            std.test.assert_eq_str("outside asks", disposition_text(auto_accept.clone(), permission_request(.Some(kind.clone()), .Some([location(s(outside.clone()))]))), "ask")
+            std.test.assert_eq_str("mixed asks", disposition_text(auto_accept.clone(), permission_request(.Some(kind.clone()), .Some([location(s(join(cwd.clone(), "inside.ts".clone()))), location(s(outside.clone()))]))), "ask")
+            std.test.assert_eq_str("parent traversal asks", disposition_text(auto_accept.clone(), permission_request(.Some(kind.clone()), .Some([location(s("../up.ts".clone()))]))), "ask")
+            std.test.assert_eq_str("no location asks", disposition_text(auto_accept.clone(), permission_request(.Some(kind.clone()), Option.None)), "ask")
+        }
+        let with_extra = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "auto-accept-edits".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: Option.None,
+            sandbox_policy: Option.None,
+            extra_roots: [writable_root.clone()],
+        }
+        std.test.assert_eq_str("extra root allowed", disposition_text(with_extra, permission_request(.Some("edit".clone()), .Some([location(s(join(writable_root.clone(), "generated.ts".clone())))]))), "allow")
+        for kind in ["execute".clone(), "fetch".clone(), "other".clone()] {
+            std.test.assert_eq_str("non-mutation asks", disposition_text(auto_accept.clone(), permission_request(.Some(kind.clone()), Option.None)), "ask")
+        }
+        std.test.assert_eq_str("read allowed", disposition_text(auto_accept.clone(), permission_request(.Some("read".clone()), Option.None)), "allow")
+        let command_kinds: Vec<Option<str>> = [Option.None, .Some("edit".clone()), .Some("read".clone())]
+        for k in 0..command_kinds.len() {
+            let kind: Option<str> = command_kinds[k].clone()
+            let command_request: std.json.Value = request_with_subject(kind.clone(), .Some([location(s("src/a.ts".clone()))]), cwd.clone())
+            std.test.assert_eq_str("command subject asks", disposition_text(auto_accept.clone(), command_request.clone()), "ask")
+            std.test.assert_eq_str("approval-required asks", disposition_text(policy_full("approval-required".clone(), cwd.clone()), command_request.clone()), "ask")
+            let ws_policy = provider_acp.client_policy.AcpRuntimePolicy {
+                runtime_mode: "full-access".clone(),
+                cwd: .Some(cwd.clone()),
+                approval_policy: approval("never".clone()),
+                sandbox_policy: sandbox(workspace_write([])),
+                extra_roots: [],
+            }
+            std.test.assert_eq_str("workspaceWrite denies command", disposition_text(ws_policy, command_request.clone()), "deny")
+            let ro_policy = provider_acp.client_policy.AcpRuntimePolicy {
+                runtime_mode: "full-access".clone(),
+                cwd: .Some(cwd.clone()),
+                approval_policy: approval("never".clone()),
+                sandbox_policy: sandbox(obj([("type", s("readOnly".clone()))])),
+                extra_roots: [],
+            }
+            std.test.assert_eq_str("readOnly denies command", disposition_text(ro_policy, command_request), "deny")
+        }
+        let on_request = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "auto-accept-edits".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("on-request".clone()),
+            sandbox_policy: Option.None,
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("explicit approval asks", disposition_text(on_request, permission_request(.Some("edit".clone()), .Some([location(s("src/a.ts".clone()))]))), "ask")
+        for runtime_mode in ["full-access".clone(), "auto".clone()] {
+            std.test.assert_eq_str("full access not narrowed", disposition_text(policy_full(runtime_mode, cwd.clone()), permission_request(.Some("edit".clone()), .Some([location(s(outside.clone()))]))), "allow")
+        }
+    }
+}
+
+test "asks about a file change whose path may mean another file to the agent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let cwd: str = join(base.clone(), "acp-permission-workspace".clone())
+        let auto_accept = policy_full("auto-accept-edits".clone(), cwd.clone())
+        std.test.assert_eq_str("relative allowed", disposition_text(auto_accept.clone(), permission_request(.Some("edit".clone()), .Some([location(s("src/a.ts".clone()))]))), "allow")
+        std.test.assert_eq_str("normalized relative allowed", disposition_text(auto_accept.clone(), permission_request(.Some("edit".clone()), .Some([location(s("./src/../src/a.ts".clone()))]))), "allow")
+        let invalid_paths: Vec<std.json.Value> = [
+            s("".clone()),
+            s(" ".clone()),
+            s("\n".clone()),
+            num(7i64),
+            std.json.Value.Null,
+            arr([s("src/a.ts".clone())]),
+            s("~".clone()),
+            s("~/notes.txt".clone()),
+            s("~other/notes.txt".clone()),
+            s("file://${cwd}/src/a.ts".clone()),
+            s("file:src/a.ts".clone()),
+            s("vscode-remote://host/src/a.ts".clone()),
+            s(with_nul("src/a.ts".clone(), "".clone())),
+            s(with_nul("${cwd}/src/a.ts".clone(), ".png".clone())),
+            s("src/../../up.ts".clone()),
+            s("${cwd}/../up.ts".clone()),
+        ]
+        for i in 0..invalid_paths.len() {
+            std.test.assert_eq_str("uncheckable path asks", disposition_text(auto_accept.clone(), permission_request(.Some("edit".clone()), .Some([location(invalid_paths[i].clone())]))), "ask")
+        }
+        // Missing path key.
+        std.test.assert_eq_str("missing path asks", disposition_text(auto_accept.clone(), permission_request(.Some("edit".clone()), .Some([obj([])]))), "ask")
+        // Windows-looking paths on a POSIX host.
+        match std.path.host_flavor() {
+            .Posix => {
+                let windows_paths: Vec<str> = ["C:\\work\\a.ts".clone(), "C:a.ts".clone(), "\\\\host\\share\\a.ts".clone(), "src\\..\\a.ts".clone()]
+                for i in 0..windows_paths.len() {
+                    std.test.assert_eq_str("backslash path asks", disposition_text(auto_accept.clone(), permission_request(.Some("edit".clone()), .Some([location(s(windows_paths[i].clone()))]))), "ask")
+                }
+            },
+            .Windows => (),
+        }
+    }
+}
+
+test "reads a request's diffs and raw input as well as its locations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let cwd: str = join(base.clone(), "acp-permission-workspace".clone())
+        let outside: str = join(base.clone(), "outside-acp-permission-workspace/file.ts".clone())
+        let auto_accept = policy_full("auto-accept-edits".clone(), cwd.clone())
+        let inside: std.json.Value = arr([location(s("src/a.ts".clone()))])
+        std.test.assert_eq_str("locations and raw input", edit_disposition(auto_accept.clone(), obj([("locations", inside.clone()), ("rawInput", obj([("path", s("src/a.ts".clone()))]))])), "allow")
+        std.test.assert_eq_str("diff path", edit_disposition(auto_accept.clone(), obj([("content", arr([obj([("type", s("diff".clone())), ("path", s("src/a.ts".clone())), ("newText", s("".clone()))])]))])), "allow")
+        std.test.assert_eq_str("raw file_path", edit_disposition(auto_accept.clone(), obj([("rawInput", obj([("file_path", s("src/a.ts".clone())), ("command", s("write".clone()))]))])), "allow")
+        let bad_cases: Vec<std.json.Value> = [
+            obj([("locations", inside.clone()), ("content", arr([obj([("type", s("diff".clone())), ("path", s(outside.clone())), ("newText", s("".clone()))])]))]),
+            obj([("locations", inside.clone()), ("rawInput", obj([("path", s(outside.clone()))]))]),
+            obj([("locations", inside.clone()), ("rawInput", obj([("path", s("src/a.ts".clone())), ("filePath", s(outside.clone()))]))]),
+            obj([("locations", inside.clone()), ("rawInput", obj([("path", s("src/a.ts".clone())), ("file_path", s(outside.clone()))]))]),
+            obj([("locations", inside.clone()), ("rawInput", obj([("path", num(7i64))]))]),
+            obj([("locations", inside.clone()), ("rawInput", obj([("path", s(" ".clone()))]))]),
+            obj([("locations", inside.clone()), ("content", arr([obj([("type", s("diff".clone())), ("newText", s("".clone()))])]))]),
+            obj([("locations", inside.clone()), ("content", arr([obj([("type", s("diff".clone())), ("changes", obj([]))])]))]),
+            obj([("locations", inside.clone()), ("content", arr([obj([("type", s("_t3_unknown".clone())), ("originalType", s("_patch".clone())), ("raw", obj([]))])]))]),
+            obj([("locations", inside.clone()), ("content", s("diff".clone()))]),
+            obj([("locations", obj([("path", s("src/a.ts".clone()))]))]),
+            obj([("content", arr([obj([("type", s("diff".clone())), ("path", s(outside.clone())), ("changes", arr([obj([("operation", s("modify".clone())), ("path", s("src/a.ts".clone()))])]))])]))]),
+            obj([("content", arr([obj([("type", s("diff".clone())), ("changes", arr([obj([("operation", s("_swap".clone())), ("path", s("src/a.ts".clone()))])]))])]))]),
+            obj([("content", arr([obj([("type", s("diff".clone())), ("changes", arr([obj([("operation", s("move".clone())), ("oldPath", s(outside.clone())), ("path", s("src/a.ts".clone()))])]))])]))]),
+            obj([("content", arr([obj([("type", s("diff".clone())), ("changes", arr([obj([("operation", s("move".clone())), ("path", s("src/a.ts".clone()))])]))])]))]),
+            obj([]),
+            obj([("locations", arr([]))]),
+            obj([("rawInput", s("src/a.ts".clone()))]),
+        ]
+        for i in 0..bad_cases.len() {
+            std.test.assert_eq_str("incomplete change asks", edit_disposition(auto_accept.clone(), bad_cases[i].clone()), "ask")
+        }
+    }
+}
+
+test "auto-allows read-kind permission requests under on-request approval" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let cwd: str = join(base.clone(), "acp-permission-workspace".clone())
+        let writable_root: str = join(base.clone(), "acp-additional-writable-root".clone())
+        let p1 = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("on-request".clone()),
+            sandbox_policy: sandbox(workspace_write([writable_root.clone()])),
+            extra_roots: [],
+        }
+        let p2 = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("on-request".clone()),
+            sandbox_policy: sandbox(obj([("type", s("readOnly".clone()))])),
+            extra_roots: [],
+        }
+        let p3 = policy_full("approval-required".clone(), cwd.clone())
+        let policies: Vec<provider_acp.client_policy.AcpRuntimePolicy> = [p1, p2, p3]
+        for i in 0..policies.len() {
+            for kind in ["read".clone(), "search".clone(), "think".clone()] {
+                std.test.assert_eq_str("read kind allows", disposition_text(policies[i].clone(), permission_request(.Some(kind.clone()), Option.None)), "allow")
+            }
+            for kind in ["edit".clone(), "delete".clone(), "move".clone(), "execute".clone(), "fetch".clone(), "other".clone()] {
+                std.test.assert_eq_str("other kind asks", disposition_text(policies[i].clone(), permission_request(.Some(kind.clone()), Option.None)), "ask")
+            }
+        }
+    }
+}
+
+test "denies mutations through workspace symlinks that escape the writable roots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = "/tmp/tcod34-acp-policy-${std.perf.now_ns()}"
+        std.sys.Fs.remove_tree(root.clone()) ?? ()
+        defer std.sys.Fs.remove_tree(root.clone()) ?? ()
+        let workspace: str = join(root.clone(), "workspace".clone())
+        let outside: str = join(root.clone(), "outside".clone())
+        std.sys.Fs.make_dir_all(workspace.clone())?
+        std.sys.Fs.make_dir_all(outside.clone())?
+        let outside_file: str = join(outside.clone(), "existing.ts".clone())
+        std.sys.Fs.write(outside_file.clone(), std.text.into_bytes("outside".clone()).into_vec())?
+        std.sys.Fs.symlink(outside_file.clone(), join(workspace.clone(), "linked-file.ts".clone()))?
+        std.sys.Fs.symlink(outside.clone(), join(workspace.clone(), "linked-directory".clone()))?
+        let real_policy = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(workspace.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(workspace_write([])),
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("linked file denied", disposition_text(real_policy.clone(), permission_request(.Some("edit".clone()), .Some([location(s("linked-file.ts".clone()))]))), "deny")
+        std.test.assert_eq_str("new file below linked dir denied", disposition_text(real_policy.clone(), permission_request(.Some("edit".clone()), .Some([location(s("linked-directory/new-file.ts".clone()))]))), "deny")
+        std.test.assert_eq_str("physical traversal before parent segments denied", disposition_text(real_policy, permission_request(.Some("edit".clone()), .Some([location(s("linked-directory/../escaped-file.ts".clone()))]))), "deny")
+    }
+}
+
+test "allows existing and new files beneath canonical writable roots" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = "/tmp/tcod34-acp-policy-link-${std.perf.now_ns()}"
+        std.sys.Fs.remove_tree(root.clone()) ?? ()
+        defer std.sys.Fs.remove_tree(root.clone()) ?? ()
+        let workspace: str = join(root.clone(), "workspace".clone())
+        let link_parent: str = join(root.clone(), "link-parent".clone())
+        let workspace_link: str = join(link_parent.clone(), "workspace-link".clone())
+        std.sys.Fs.make_dir_all(join(workspace.clone(), "src".clone()))?
+        std.sys.Fs.make_dir_all(link_parent.clone())?
+        std.sys.Fs.write(join(workspace.clone(), "src/existing.ts".clone()), std.text.into_bytes("existing".clone()).into_vec())?
+        std.sys.Fs.symlink(workspace.clone(), workspace_link.clone())?
+        let real_policy = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(workspace_link.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(workspace_write([])),
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("existing file allowed", disposition_text(real_policy.clone(), permission_request(.Some("edit".clone()), .Some([location(s("src/existing.ts".clone()))]))), "allow")
+        std.test.assert_eq_str("new descendant allowed", disposition_text(real_policy, permission_request(.Some("edit".clone()), .Some([location(s("src/generated/new-file.ts".clone()))]))), "allow")
+    }
+}
+
+test "applies runtime policy only to explicitly tagged MCP approval elicitations" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let full_access = policy_full("full-access".clone(), base.clone())
+        let approval_required = policy_full("approval-required".clone(), base.clone())
+        let tagged: std.json.Value = obj([
+            ("sessionId", s("session-1".clone())),
+            ("message", s("Approve this request?".clone())),
+            ("mode", s("form".clone())),
+            ("requestedSchema", obj([("type", s("object".clone())), ("properties", obj([]))])),
+            ("_meta", obj([("codex_approval_kind", s("mcp_tool_call".clone()))])),
+        ])
+        std.test.assert_eq_str("full access allows", provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(full_access.clone(), tagged.clone(), Option.None).unwrap_or("".clone()), "allow")
+        std.test.assert_eq_str("approval required asks", provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(approval_required, tagged.clone(), Option.None).unwrap_or("".clone()), "ask")
+        let on_request = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(base.clone()),
+            approval_policy: approval("on-request".clone()),
+            sandbox_policy: Option.None,
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("on-request asks", provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(on_request, tagged.clone(), Option.None).unwrap_or("".clone()), "ask")
+        let auto_edits = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "auto-accept-edits".clone(),
+            cwd: .Some(base.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(workspace_write([])),
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("auto accept edits allows", provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(auto_edits, tagged.clone(), Option.None).unwrap_or("".clone()), "allow")
+        let untagged: std.json.Value = provider_acp.support.remove_key(tagged.clone(), "_meta".clone())
+        std.test.assert_eq_str("native request id tags", provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(full_access.clone(), untagged, .Some("mcp_tool_call_approval_exec-123".clone())).unwrap_or("".clone()), "allow")
+        let ordinary: std.json.Value = provider_acp.support.set_key(tagged.clone(), "_meta".clone(), obj([("codex_approval_kind", s("ordinary_form".clone()))]))
+        std.test.assert_msg(provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(full_access.clone(), ordinary, Option.None).is_none(), "ordinary form untagged")
+        let url_request: std.json.Value = obj([
+            ("sessionId", s("session-1".clone())),
+            ("message", s("Authenticate".clone())),
+            ("mode", s("url".clone())),
+            ("elicitationId", s("elicitation-1".clone())),
+            ("url", s("https://example.com/login".clone())),
+            ("_meta", obj([("codex_approval_kind", s("mcp_tool_call".clone()))])),
+        ])
+        std.test.assert_msg(provider_acp.client_policy.acp_mcp_tool_approval_elicitation_disposition(full_access, url_request, Option.None).is_none(), "url mode not approval")
+    }
+}
+
+test "client execute disposition asks in approval-required and auto-accept-edits, allows in auto and full access" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = current_dir()
+        let cwd: str = join(base.clone(), "acp-client-policy-workspace".clone())
+        std.test.assert_eq_str("approval-required asks", execute_text(policy_full("approval-required".clone(), cwd.clone())), "ask")
+        std.test.assert_eq_str("auto-accept-edits asks", execute_text(policy_full("auto-accept-edits".clone(), cwd.clone())), "ask")
+        std.test.assert_eq_str("auto allows", execute_text(policy_full("auto".clone(), cwd.clone())), "allow")
+        std.test.assert_eq_str("full access allows", execute_text(policy_full("full-access".clone(), cwd.clone())), "allow")
+        let read_only = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(obj([("type", s("readOnly".clone()))])),
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("read-only denies", execute_text(read_only), "deny")
+        let ws = provider_acp.client_policy.AcpRuntimePolicy {
+            runtime_mode: "full-access".clone(),
+            cwd: .Some(cwd.clone()),
+            approval_policy: approval("never".clone()),
+            sandbox_policy: sandbox(workspace_write([])),
+            extra_roots: [],
+        }
+        std.test.assert_eq_str("workspace-write denies", execute_text(ws), "deny")
+    }
+}
+
+test "grants terminals only from execute approvals and keeps session grants across turns" {
+    let grants: provider_acp.client_policy.AcpClientPolicyGrants = provider_acp.client_policy.AcpClientPolicyGrants.new()
+    for kind in ["read".clone(), "edit".clone(), "switch_mode".clone(), "other".clone(), "unknown".clone(), "browse".clone()] {
+        grants.record_approval(kind, "session".clone(), "turn-1".clone())
+    }
+    std.test.assert_msg(!grants.allows_execute(.Some("turn-1".clone())), "non-execute approvals do not grant terminals")
+    grants.record_approval("execute".clone(), "turn".clone(), "turn-1".clone())
+    std.test.assert_msg(grants.allows_execute(.Some("turn-1".clone())), "turn grant allows its turn")
+    std.test.assert_msg(!grants.allows_execute(.Some("turn-2".clone())), "turn grant excludes other turns")
+    std.test.assert_msg(!grants.allows_execute(Option.None), "turn grant excludes null turn")
+
+    let session_grants: provider_acp.client_policy.AcpClientPolicyGrants = provider_acp.client_policy.AcpClientPolicyGrants.new()
+    session_grants.record_approval("execute".clone(), "session".clone(), "turn-1".clone())
+    std.test.assert_msg(session_grants.allows_execute(.Some("turn-9".clone())), "session grant allows later turn")
+    std.test.assert_msg(session_grants.allows_execute(Option.None), "session grant allows null turn")
+}
+
+test "merges changed paths keeping unknown and bounding the set" {
+    let a: Option<provider_acp.client_policy.AcpChangedPaths> = .Some(provider_acp.client_policy.AcpChangedPaths.Paths { paths: ["a".clone(), "b".clone()] })
+    let b: Option<provider_acp.client_policy.AcpChangedPaths> = .Some(provider_acp.client_policy.AcpChangedPaths.Paths { paths: ["b".clone(), "c".clone()] })
+    let merged: provider_acp.client_policy.AcpChangedPaths = provider_acp.client_policy.merge_acp_changed_paths(a.clone(), b.clone())
+    match merged {
+        .Paths { paths } => std.test.assert_eq_str("deduped order", provider_acp.support.json_text(arr([s(paths[0].clone()), s(paths[1].clone()), s(paths[2].clone())])), "[\"a\",\"b\",\"c\"]"),
+        .Unknown => std.test.assert_msg(false, "expected paths"),
+    }
+    let unknown: provider_acp.client_policy.AcpChangedPaths = provider_acp.client_policy.merge_acp_changed_paths(a.clone(), .Some(provider_acp.client_policy.AcpChangedPaths.Unknown))
+    match unknown {
+        .Unknown => (),
+        .Paths { .. } => std.test.assert_msg(false, "unknown propagates"),
+    }
+    let empty: Option<provider_acp.client_policy.AcpChangedPaths> = Option.None
+    let from_none: provider_acp.client_policy.AcpChangedPaths = provider_acp.client_policy.merge_acp_changed_paths(empty, b.clone())
+    match from_none {
+        .Paths { paths } => std.test.assert_eq("right paths kept", paths.len(), 2u64),
+        .Unknown => std.test.assert_msg(false, "expected right paths"),
+    }
+    let many: Vec<str> = []
+    for i in 0..256u64 { many.push("p${i}".clone()) }
+    let left_many: Option<provider_acp.client_policy.AcpChangedPaths> = .Some(provider_acp.client_policy.AcpChangedPaths.Paths { paths: many.clone() })
+    let right_one: Option<provider_acp.client_policy.AcpChangedPaths> = .Some(provider_acp.client_policy.AcpChangedPaths.Paths { paths: ["extra".clone()] })
+    let over: provider_acp.client_policy.AcpChangedPaths = provider_acp.client_policy.merge_acp_changed_paths(left_many, right_one)
+    match over {
+        .Unknown => (),
+        .Paths { .. } => std.test.assert_msg(false, "over cap becomes unknown"),
+    }
+}

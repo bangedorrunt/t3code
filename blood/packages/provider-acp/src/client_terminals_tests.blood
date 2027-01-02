@@ -1,0 +1,167 @@
+namespace provider_acp.client_terminals_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+
+fn repeat_text(text: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n { std.text.push(mut out, text.clone()) }
+    out
+}
+
+fn bytes_of(text: str) -> Vec<u8> {
+    std.text.into_bytes(text.clone()).into_vec()
+}
+
+fn env_value(entries: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..entries.len() {
+        if entries[i].0 == name { return .Some(entries[i].1.clone()) }
+    }
+    Option.None
+}
+
+test "truncates buffered output from the beginning at the byte limit" {
+    let text: str = "${repeat_text("a".clone(), 64u64)}TAIL"
+    let buffer = provider_acp.client_terminals.AcpTerminalOutputBuffer.new(16u64)
+    let i: u64 = 0u64
+    while i < text.len {
+        buffer.append(bytes_of(text[i..i + 1u64].clone()))
+        i = i + 1u64
+    }
+    std.test.assert_msg(buffer.truncated, "truncated")
+    std.test.assert_eq_str("tail", buffer.read(), "aaaaaaaaaaaaTAIL")
+    std.test.assert_eq("bytes", buffer.bytes, 16u64)
+
+    let small = provider_acp.client_terminals.AcpTerminalOutputBuffer.new(4u64)
+    small.append(bytes_of("a".clone()))
+    std.test.assert_msg(!small.truncated, "under limit not truncated")
+    std.test.assert_eq_str("under limit", small.read(), "a")
+    std.test.assert_eq("limit clamps max", provider_acp.client_terminals.output_byte_limit(.Some(100u64 * 1024u64 * 1024u64)), provider_acp.client_terminals.MAX_OUTPUT_BYTE_LIMIT)
+    std.test.assert_eq("default limit", provider_acp.client_terminals.output_byte_limit(Option.None), provider_acp.client_terminals.DEFAULT_OUTPUT_BYTE_LIMIT)
+}
+
+test "drops a partial UTF-8 code point when reading truncated output" {
+    let buffer = provider_acp.client_terminals.AcpTerminalOutputBuffer.new(5u64)
+    buffer.append(bytes_of("ééé".clone()))
+    std.test.assert_msg(buffer.truncated, "truncated mid-character")
+    std.test.assert_eq_str("boundary", buffer.read(), "éé")
+}
+
+test "resolves terminal environment from the requesting ACP session" {
+    let inherited: Vec<(str, str)> = [
+        ("T3_ACP_MCP_AUTHORIZATION".clone(), "launching-thread-token".clone()),
+        ("t3_Acp_Mcp_Endpoint".clone(), "launching-thread-endpoint".clone()),
+        ("T3CODE_THREAD_ID".clone(), "launching-thread".clone()),
+        ("T3CODE_LISTENER_OWNER".clone(), "launching-session".clone()),
+        ("T3_TEST_INHERITED".clone(), "kept".clone()),
+        ("T3_TEST_OVERRIDE".clone(), "inherited".clone()),
+    ]
+    let session: Vec<(str, str)> = [
+        ("T3_ACP_MCP_AUTHORIZATION".clone(), "token-a".clone()),
+        ("T3CODE_THREAD_ID".clone(), "session-a".clone()),
+    ]
+    let request: Vec<(str, str)> = [
+        ("T3Code_Listener_Owner".clone(), "request-owner".clone()),
+        ("T3_TEST_OVERRIDE".clone(), "first".clone()),
+        ("t3_Test_Override".clone(), "second".clone()),
+        ("T3_TEST_OVERRIDE".clone(), "request".clone()),
+    ]
+    let merged = provider_acp.client_terminals.terminal_environment(true, inherited, .Some(session), request, "provider/session".clone())
+    std.test.assert_eq_str("token", env_value(merged.clone(), "T3_ACP_MCP_AUTHORIZATION".clone()) ?? "", "token-a")
+    std.test.assert_msg(env_value(merged.clone(), "t3_Acp_Mcp_Endpoint".clone()).is_none(), "endpoint dropped")
+    std.test.assert_eq_str("thread", env_value(merged.clone(), "T3CODE_THREAD_ID".clone()) ?? "", "session-a")
+    std.test.assert_eq_str("inherited", env_value(merged.clone(), "T3_TEST_INHERITED".clone()) ?? "", "kept")
+    std.test.assert_eq_str("override", env_value(merged.clone(), "T3_TEST_OVERRIDE".clone()) ?? "", "request")
+    std.test.assert_eq_str("owner", env_value(merged.clone(), "T3CODE_LISTENER_OWNER".clone()) ?? "", "provider-instance:provider%2Fsession")
+    // Case-insensitive merge replaces the earlier T3Code_Listener_Owner entry in place.
+    let mut_count: u64 = 0u64
+    for i in 0..merged.len() {
+        if std.text.ascii_lower_str(merged[i].0.clone()) == "t3code_listener_owner" { mut_count = mut_count + 1u64 }
+    }
+    std.test.assert_eq("single listener owner", mut_count, 1u64)
+
+    let unknown = provider_acp.client_terminals.terminal_environment(true, inherited, Option.None, request, "provider/session".clone())
+    std.test.assert_msg(env_value(unknown.clone(), "T3_ACP_MCP_AUTHORIZATION".clone()).is_none(), "no session token")
+    std.test.assert_msg(env_value(unknown.clone(), "T3CODE_THREAD_ID".clone()).is_none(), "no thread id")
+    std.test.assert_eq_str("unknown override", env_value(unknown, "T3_TEST_OVERRIDE".clone()) ?? "", "request")
+}
+
+test "builds terminal command specs for shell and executable requests" {
+    let env: Vec<(str, str)> = [("A".clone(), "1".clone())]
+    let direct = provider_acp.client_terminals.acp_terminal_command(
+        "bun".clone(), ["run".clone(), "test".clone()], .Some("/work".clone()), "/default".clone(), env.clone(), true, Option.None,
+    )
+    std.test.assert_eq_str("direct command", direct.command.clone(), "bun")
+    std.test.assert_eq("direct args", direct.args.len(), 2u64)
+    std.test.assert_eq_str("direct cwd", direct.cwd.clone(), "/work")
+    std.test.assert_msg(!direct.shell, "args make it not shell source")
+
+    let shell_source = provider_acp.client_terminals.acp_terminal_command(
+        "printf hi | tr a-z A-Z".clone(), [], Option.None, "/default".clone(), env.clone(), true, Option.None,
+    )
+    std.test.assert_eq_str("shell command", shell_source.command.clone(), "printf hi | tr a-z A-Z")
+    std.test.assert_msg(shell_source.shell, "shell source")
+    std.test.assert_eq_str("default cwd", shell_source.cwd.clone(), "/default")
+
+    let posix = provider_acp.client_terminals.acp_terminal_command(
+        "echo hi".clone(), [], Option.None, "/default".clone(), env.clone(), true, .Some("/usr/bin/bash".clone()),
+    )
+    std.test.assert_eq_str("posix shell", posix.command.clone(), "/usr/bin/bash")
+    std.test.assert_eq("posix args", posix.args.len(), 2u64)
+    std.test.assert_eq_str("posix arg0", posix.args[0].clone(), "-c")
+    std.test.assert_eq_str("posix source", posix.args[1].clone(), "chcp.com 65001 >/dev/null 2>&1\necho hi")
+    std.test.assert_msg(!posix.shell, "posix shell source not passed to cmd")
+
+    let devin = provider_acp.client_terminals.acp_terminal_command(
+        "echo hi".clone(), ["ignored".clone()], Option.None, "/default".clone(), env.clone(), true, .Some("/usr/bin/bash".clone()),
+    )
+    std.test.assert_eq_str("args keep executable path", devin.command.clone(), "echo hi")
+    std.test.assert_eq_str("args preserved", devin.args[0].clone(), "ignored")
+    std.test.assert_msg(!devin.shell, "args disable shell source")
+}
+
+test "rewrites terminal content into text from the buffered snapshot" {
+    let notification = obj([
+        ("sessionId", s("session".clone())),
+        ("update", obj([
+            ("sessionUpdate", s("tool_call_update".clone())),
+            ("toolCallId", s("call-1".clone())),
+            ("content", provider_acp.support.list_from([
+                obj([("type", s("content".clone())), ("content", obj([("type", s("text".clone())), ("text", s("before".clone()))]))]),
+                obj([("type", s("terminal".clone())), ("terminalId", s("t3-term-1".clone()))]),
+                obj([("type", s("terminal".clone())), ("terminalId", s("t3-term-unknown".clone()))]),
+            ])),
+        ])),
+    ])
+    let reader = provider_acp.client_terminals.MapTerminalSnapshots {
+        snapshots: [(
+            "session".clone(),
+            "t3-term-1".clone(),
+            provider_acp.client_terminals.AcpTerminalOutputSnapshot { output: "compiled 3 files".clone(), truncated: false, exit_status: Option.None },
+        )],
+    }
+    let resolved = provider_acp.client_terminals.resolve_embedded_terminal_content(notification, reader)
+    let update = provider_acp.support.get(resolved, "update".clone()) ?? obj([])
+    let content = provider_acp.support.get_list(update, "content".clone())
+    std.test.assert_eq("content count", content.len(), 3u64)
+    let first = provider_acp.support.get(content[0].clone(), "content".clone()) ?? obj([])
+    std.test.assert_eq_str("first text", provider_acp.support.get_str(first, "text".clone()) ?? "", "before")
+    let second = provider_acp.support.get(content[1].clone(), "content".clone()) ?? obj([])
+    std.test.assert_eq_str("second text", provider_acp.support.get_str(second, "text".clone()) ?? "", "compiled 3 files")
+    std.test.assert_eq_str("second type", provider_acp.support.get_str(content[1].clone(), "type".clone()) ?? "", "content")
+    let third = provider_acp.support.get(content[2].clone(), "content".clone()) ?? obj([])
+    std.test.assert_eq_str("unknown text", provider_acp.support.get_str(third, "text".clone()) ?? "", "[terminal t3-term-unknown]")
+
+    let unrelated = obj([
+        ("sessionId", s("session".clone())),
+        ("update", obj([("sessionUpdate", s("agent_message_chunk".clone())), ("content", obj([("type", s("text".clone())), ("text", s("hello".clone()))]))])),
+    ])
+    let reader2 = provider_acp.client_terminals.MapTerminalSnapshots { snapshots: [] }
+    let unchanged = provider_acp.client_terminals.resolve_embedded_terminal_content(unrelated.clone(), reader2)
+    std.test.assert_msg(provider_acp.support.json_equal(unchanged, unrelated), "unrelated notification unchanged")
+
+    std.test.assert_eq_str("exit signal", provider_acp.client_terminals.terminal_exit_signal("failed: Error: signal: 'SIGTERM'".clone()).unwrap_or("".clone()), "SIGTERM")
+    std.test.assert_msg(provider_acp.client_terminals.terminal_exit_signal("failed without signal".clone()).is_none(), "no signal")
+    std.test.assert_eq_str("unknown message", provider_acp.client_terminals.unknown_terminal_message("terminal/output".clone(), "t3-term-9".clone()), "ACP terminal/output received an unknown terminal ID 't3-term-9'.")
+    std.test.assert_eq_str("limit message", provider_acp.client_terminals.live_limit_message(), "ACP terminal/create exceeded the limit of 16 concurrent terminals.")
+}

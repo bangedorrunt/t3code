@@ -1,0 +1,798 @@
+namespace provider_acp_registry.support_pure
+
+// Pure port of packages/provider-acp-registry/src/server/AcpRegistrySupport.ts: registry
+// schema validation, platform targets, package specs, distribution resolution, archive
+// checks, environment helpers, search ranking and launch identity. The Effect catalog
+// (HTTP, downloads, installs, locks) is tracked separately.
+
+pub const ACP_REGISTRY_URL: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+pub const MAX_REGISTRY_BYTES: u64 = 1024 * 1024
+pub const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024
+pub const MAX_COMMAND_OUTPUT_BYTES: u64 = 1024 * 1024
+pub const MAX_COMMAND_ERROR_TAIL_CHARS: u64 = 1_000
+pub const MAX_ARCHIVE_LISTING_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024
+pub const DEFAULT_SEARCH_LIMIT: u64 = 20
+pub const REGISTRY_SEARCH_MAX_AGE_MS: u64 = 5 * 60 * 1000
+pub const INSTALL_LOCK_RETRY_COUNT: u64 = 300
+pub const INSTALL_LOCK_STALE_MS: u64 = 5 * 60 * 1000
+pub const PREPARED_BINARY_RESERVATION_MS: u64 = 30 * 1000
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+
+fn utf16_len(text: str) -> u64 { provider_acp.support.utf16_len(text) }
+
+fn string_value(value: std.json.Value, max_len: u64) -> Option<str> {
+    match provider_acp.support.as_str(value) {
+        .Some(text) => if utf16_len(text.clone()) <= max_len { .Some(text) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn trimmed_nonempty(value: std.json.Value, max_len: u64) -> Option<str> {
+    match provider_acp.support.as_str(value) {
+        .Some(raw) => {
+            let trimmed: str = provider_acp.support.trim(raw)
+            if trimmed.len > 0u64 && utf16_len(trimmed.clone()) <= max_len { .Some(trimmed) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+pub fn is_valid_acp_agent_id(id: str) -> bool {
+    if id.len == 0u64 || utf16_len(id.clone()) > 128u64 { return false }
+    provider_acp.support.regex_is_match(id, "^[a-z0-9][a-z0-9._-]*$".clone())
+}
+
+pub fn is_valid_acp_version(version: str) -> bool {
+    if version.len == 0u64 || utf16_len(version.clone()) > 128u64 { return false }
+    provider_acp.support.regex_is_match(version, "^[A-Za-z0-9][A-Za-z0-9._+-]*$".clone())
+}
+
+pub fn is_package_command_name(name: str) -> bool {
+    if utf16_len(name.clone()) > 128u64 { return false }
+    provider_acp.support.regex_is_match(name, "(?i)^[a-z0-9][a-z0-9._-]*$".clone())
+}
+
+pub fn is_exact_npx_package(value: str) -> bool {
+    if utf16_len(value.clone()) > 256u64 { return false }
+    provider_acp.support.regex_is_match(
+        value,
+        "(?i)^(?:@[^/@\\s]+/[^@\\s]+|[a-z0-9][a-z0-9._-]*)@v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$".clone(),
+    )
+}
+
+pub fn is_exact_uvx_package(value: str) -> bool {
+    if utf16_len(value.clone()) > 256u64 { return false }
+    provider_acp.support.regex_is_match(
+        value,
+        "(?i)^[a-z0-9][a-z0-9._-]*(?:@|==)v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$".clone(),
+    )
+}
+
+pub fn is_https_url(value: str) -> bool {
+    if utf16_len(value.clone()) > 2048u64 { return false }
+    let parsed: std.url.Url = try { std.url.parse(value)? } catch { _ => return false }
+    parsed.scheme == "https" && parsed.userinfo.len == 0u64
+}
+
+fn validate_args(value: std.json.Value) -> Option<std.json.Value> {
+    let list: Vec<std.json.Value> = provider_acp.support.list_items(value.clone())
+    if list.len() > 64u64 { return Option.None }
+    for i in 0..list.len() {
+        if string_value(list[i].clone(), 1024u64).is_none() { return Option.None }
+    }
+    .Some(provider_acp.support.list_from(list))
+}
+
+fn validate_env(value: std.json.Value) -> Option<std.json.Value> {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    match value.clone() {
+        .Object { keys: k, values: v } => {
+            let n: u64 = std.num.min<u64>(k.len(), v.len())
+            for i in 0..n {
+                if string_value(s(k[i].clone()), 256u64).is_none() { return Option.None }
+                if string_value(v[i].clone(), 1024u64).is_none() { return Option.None }
+                keys.push(k[i].clone())
+                values.push(v[i].clone())
+            }
+        },
+        _ => return Option.None,
+    }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    for i in 0..keys.len() { out.append(keys[i].clone(), values[i].clone()) }
+    .Some(out.to_value())
+}
+
+fn validate_package_distribution(value: std.json.Value, uvx: bool) -> Option<std.json.Value> {
+    let package_value = match provider_acp.support.get(value.clone(), "package".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let package: str = match provider_acp.support.as_str(package_value) {
+        .Some(text) => text,
+        .None => return Option.None,
+    }
+    let valid: bool = if uvx { is_exact_uvx_package(package.clone()) } else { is_exact_npx_package(package.clone()) }
+    if !valid { return Option.None }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("package", s(package))
+    match provider_acp.support.get(value.clone(), "args".clone()) {
+        .Some(args) => {
+            let checked = match validate_args(args) { .Some(v) => v, .None => return Option.None }
+            out.append("args", checked)
+        },
+        .None => (),
+    }
+    match provider_acp.support.get(value, "env".clone()) {
+        .Some(env) => {
+            let checked = match validate_env(env) { .Some(v) => v, .None => return Option.None }
+            out.append("env", checked)
+        },
+        .None => (),
+    }
+    .Some(out.to_value())
+}
+
+fn validate_binary_target(value: std.json.Value) -> Option<std.json.Value> {
+    let archive: str = match provider_acp.support.get(value.clone(), "archive".clone()) {
+        .Some(v) => match provider_acp.support.as_str(v) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    if !is_https_url(archive.clone()) { return Option.None }
+    let cmd: str = match provider_acp.support.get(value.clone(), "cmd".clone()) {
+        .Some(v) => match string_value(v, 1024u64) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("archive", s(archive))
+    out.append("cmd", s(cmd))
+    match provider_acp.support.get(value.clone(), "sha256".clone()) {
+        .Some(v) => {
+            let digest: str = match provider_acp.support.as_str(v) { .Some(text) => text, .None => return Option.None }
+            if !provider_acp.support.regex_is_match(digest.clone(), "(?i)^[a-f0-9]{64}$".clone()) { return Option.None }
+            out.append("sha256", s(digest))
+        },
+        .None => (),
+    }
+    match provider_acp.support.get(value.clone(), "args".clone()) {
+        .Some(args) => {
+            let checked = match validate_args(args) { .Some(v) => v, .None => return Option.None }
+            out.append("args", checked)
+        },
+        .None => (),
+    }
+    match provider_acp.support.get(value, "env".clone()) {
+        .Some(env) => {
+            let checked = match validate_env(env) { .Some(v) => v, .None => return Option.None }
+            out.append("env", checked)
+        },
+        .None => (),
+    }
+    .Some(out.to_value())
+}
+
+fn validate_distribution(value: std.json.Value) -> Option<std.json.Value> {
+    if !provider_acp.support.is_object(value.clone()) { return Option.None }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match provider_acp.support.get(value.clone(), "binary".clone()) {
+        .Some(binary_value) => {
+            let keys: Vec<str> = []
+            let values: Vec<std.json.Value> = []
+            match binary_value.clone() {
+                .Object { keys: k, values: v } => {
+                    let n: u64 = std.num.min<u64>(k.len(), v.len())
+                    for i in 0..n {
+                        let target = match validate_binary_target(v[i].clone()) { .Some(t) => t, .None => return Option.None }
+                        keys.push(k[i].clone())
+                        values.push(target)
+                    }
+                },
+                _ => return Option.None,
+            }
+            let bin: contracts.json_value.Obj = provider_acp.support.obj_new()
+            for i in 0..keys.len() { bin.append(keys[i].clone(), values[i].clone()) }
+            out.append("binary", bin.to_value())
+        },
+        .None => (),
+    }
+    match provider_acp.support.get(value.clone(), "npx".clone()) {
+        .Some(npx) => {
+            let checked = match validate_package_distribution(npx, false) { .Some(v) => v, .None => return Option.None }
+            out.append("npx", checked)
+        },
+        .None => (),
+    }
+    match provider_acp.support.get(value, "uvx".clone()) {
+        .Some(uvx) => {
+            let checked = match validate_package_distribution(uvx, true) { .Some(v) => v, .None => return Option.None }
+            out.append("uvx", checked)
+        },
+        .None => (),
+    }
+    .Some(out.to_value())
+}
+
+pub fn decode_registry_agent(value: std.json.Value) -> Option<std.json.Value> {
+    if !provider_acp.support.is_object(value.clone()) { return Option.None }
+    let id: str = match provider_acp.support.get(value.clone(), "id".clone()) {
+        .Some(v) => match provider_acp.support.as_str(v) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    if !is_valid_acp_agent_id(id.clone()) { return Option.None }
+    let name: str = match provider_acp.support.get(value.clone(), "name".clone()) {
+        .Some(v) => match trimmed_nonempty(v, 160u64) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    let version: str = match provider_acp.support.get(value.clone(), "version".clone()) {
+        .Some(v) => match trimmed_nonempty(v, 128u64) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    if !is_valid_acp_version(version.clone()) { return Option.None }
+    let description: str = match provider_acp.support.get(value.clone(), "description".clone()) {
+        .Some(v) => match string_value(v, 1024u64) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("id", s(id))
+    out.append("name", s(name))
+    out.append("version", s(version))
+    out.append("description", s(description))
+    match provider_acp.support.get(value.clone(), "authors".clone()) {
+        .Some(authors) => {
+            let items: Vec<std.json.Value> = provider_acp.support.list_items(authors)
+            if items.len() > 16u64 { return Option.None }
+            for i in 0..items.len() {
+                if string_value(items[i].clone(), 256u64).is_none() { return Option.None }
+            }
+            out.append("authors", provider_acp.support.list_from(items))
+        },
+        .None => (),
+    }
+    match provider_acp.support.get(value.clone(), "license".clone()) {
+        .Some(v) => {
+            let license = match string_value(v, 128u64) { .Some(text) => text, .None => return Option.None }
+            out.append("license", s(license))
+        },
+        .None => (),
+    }
+    let url_fields: Vec<str> = ["website".clone(), "repository".clone(), "icon".clone()]
+    for i in 0..url_fields.len() {
+        match provider_acp.support.get(value.clone(), url_fields[i].clone()) {
+            .Some(v) => {
+                let url = match provider_acp.support.as_str(v) { .Some(text) => text, .None => return Option.None }
+                if !is_https_url(url.clone()) { return Option.None }
+                out.append(url_fields[i].clone(), s(url))
+            },
+            .None => (),
+        }
+    }
+    let distribution_value = match provider_acp.support.get(value, "distribution".clone()) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let distribution = match validate_distribution(distribution_value) { .Some(v) => v, .None => return Option.None }
+    out.append("distribution", distribution)
+    .Some(out.to_value())
+}
+
+pub fn decode_registry_envelope(value: std.json.Value) -> Option<(str, Vec<std.json.Value>)> {
+    if !provider_acp.support.is_object(value.clone()) { return Option.None }
+    let version: str = match provider_acp.support.get(value.clone(), "version".clone()) {
+        .Some(v) => match trimmed_nonempty(v, 128u64) { .Some(text) => text, .None => return Option.None },
+        .None => return Option.None,
+    }
+    if !is_valid_acp_version(version.clone()) { return Option.None }
+    let agents = match provider_acp.support.get(value, "agents".clone()) {
+        .Some(v) => {
+            if !provider_acp.support.is_list(v.clone()) { return Option.None }
+            provider_acp.support.list_items(v)
+        },
+        .None => return Option.None,
+    }
+    if agents.len() > 512u64 { return Option.None }
+    .Some((version, agents))
+}
+
+pub fn resolve_acp_registry_platform_target(platform: str, architecture: str, linux_libc: Option<str>) -> Option<str> {
+    let os: str = if platform == "darwin" { "darwin".clone() }
+        else if platform == "linux" { "linux".clone() }
+        else if platform == "win32" { "windows".clone() }
+        else { return Option.None }
+    let arch: str = if architecture == "arm64" { "aarch64".clone() }
+        else if architecture == "x64" { "x86_64".clone() }
+        else { return Option.None }
+    let libc: str = match linux_libc {
+        .Some(value) => if os == "linux" && value == "musl" { "-musl".clone() } else { "".clone() },
+        .None => "".clone(),
+    }
+    .Some("${os}-${arch}${libc}")
+}
+
+pub fn resolve_acp_registry_platform_target_candidates(platform_target: Option<str>) -> Vec<str> {
+    match platform_target {
+        .None => [],
+        .Some(target) => {
+            if target == "windows-aarch64" { ["windows-aarch64".clone(), "windows-x86_64".clone()] }
+            else { [target.clone()] }
+        },
+    }
+}
+
+pub fn parse_npx_package_spec(package_spec: str) -> (str, str) {
+    match provider_acp.support.last_find_sub(package_spec.clone(), "@".clone()) {
+        .Some(separator) => {
+            let version: str = package_spec[separator + 1u64..package_spec.len].clone()
+            let stripped: str = if version.len > 0u64 && (version.byte(0u64) == 'v' || version.byte(0u64) == 'V') {
+                version[1u64..version.len].clone()
+            } else { version }
+            (package_spec[0u64..separator].clone(), stripped)
+        },
+        .None => (package_spec.clone(), "".clone()),
+    }
+}
+
+pub fn parse_uvx_package_spec(package_spec: str) -> (str, str) {
+    let equals_sep: Option<u64> = provider_acp.support.last_find_sub(package_spec.clone(), "==".clone())
+    let (separator, sep_len): (u64, u64) = match equals_sep {
+        .Some(value) => (value, 2u64),
+        .None => match provider_acp.support.last_find_sub(package_spec.clone(), "@".clone()) {
+            .Some(value) => (value, 1u64),
+            .None => return (package_spec.clone(), "".clone()),
+        },
+    }
+    let version: str = package_spec[separator + sep_len..package_spec.len].clone()
+    let stripped: str = if version.len > 0u64 && (version.byte(0u64) == 'v' || version.byte(0u64) == 'V') {
+        version[1u64..version.len].clone()
+    } else { version }
+    (package_spec[0u64..separator].clone(), stripped)
+}
+
+pub fn package_manager_for(distribution: str) -> Option<str> {
+    if distribution == "npx" { .Some("npm".clone()) }
+    else if distribution == "uvx" { .Some("uv".clone()) }
+    else { Option.None }
+}
+
+pub fn package_command_candidates(agent_id: str, package_name: str) -> Vec<str> {
+    let unscoped: str = match provider_acp.support.last_find_sub(package_name.clone(), "/".clone()) {
+        .Some(index) => package_name[index + 1u64..package_name.len].clone(),
+        .None => package_name.clone(),
+    }
+    let trimmed_suffix: str = if std.text.ends_with(unscoped.clone(), "-acp".clone()) {
+        unscoped[0u64..unscoped.len - 4u64].clone()
+    } else { unscoped.clone() }
+    let raw: Vec<str> = [agent_id.clone(), unscoped, trimmed_suffix]
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        if is_package_command_name(raw[i].clone()) {
+            let seen: bool = false
+            for j in 0..out.len() { if out[j] == raw[i] { seen = true } }
+            if !seen { out.push(raw[i].clone()) }
+        }
+    }
+    out
+}
+
+pub fn read_environment_path(environment: Vec<(str, str)>, platform: str) -> Option<str> {
+    if platform != "win32" {
+        for i in 0..environment.len() {
+            if environment[i].0 == "PATH" { return .Some(environment[i].1.clone()) }
+        }
+        return Option.None
+    }
+    for i in 0..environment.len() {
+        if environment[i].0 == "PATH" { return .Some(environment[i].1.clone()) }
+    }
+    for i in 0..environment.len() {
+        if std.text.ascii_lower_str(environment[i].0.clone()) == "path" { return .Some(environment[i].1.clone()) }
+    }
+    Option.None
+}
+
+pub fn without_npm_prefix(environment: Vec<(str, str)>, platform: str) -> Vec<(str, str)> {
+    if platform != "win32" { return environment.clone() }
+    let out: Vec<(str, str)> = []
+    for i in 0..environment.len() {
+        if std.text.ascii_lower_str(environment[i].0.clone()) != "npm_config_prefix" {
+            out.push((environment[i].0.clone(), environment[i].1.clone()))
+        }
+    }
+    out
+}
+
+pub fn merge_path_entries(preferred_path: Option<str>, inherited_path: Option<str>, platform: str) -> Option<str> {
+    let delimiter: str = if platform == "win32" { ";".clone() } else { ":".clone() }
+    let merged: Vec<str> = []
+    let layers: Vec<Option<str>> = [preferred_path.clone(), inherited_path.clone()]
+    for li in 0..layers.len() {
+        match layers[li].clone() {
+            .None => (),
+            .Some(value) => {
+                if value.len == 0u64 { continue }
+                let parts: Vec<str> = std.text.split(value.clone(), delimiter.clone())
+                for i in 0..parts.len() {
+                    let entry: str = if platform == "win32" { provider_acp.support.trim(parts[i].clone()) } else { parts[i].clone() }
+                    if entry.len == 0u64 { continue }
+                    let seen: bool = false
+                    for j in 0..merged.len() { if merged[j] == entry { seen = true } }
+                    if !seen { merged.push(entry) }
+                }
+            },
+        }
+    }
+    if merged.len() == 0u64 { return Option.None }
+    let out: str = ""
+    for i in 0..merged.len() {
+        if i > 0u64 { std.text.push(mut out, delimiter.clone()) }
+        std.text.push(mut out, merged[i].clone())
+    }
+    .Some(out)
+}
+
+pub fn with_preferred_path(environment: Vec<(str, str)>, directory: str, platform: str) -> Vec<(str, str)> {
+    let merged: Option<str> = merge_path_entries(.Some(directory.clone()), read_environment_path(environment.clone(), platform.clone()), platform)
+    let out: Vec<(str, str)> = []
+    let replaced: bool = false
+    for i in 0..environment.len() {
+        if environment[i].0 == "PATH" {
+            match merged.clone() {
+                .Some(value) => out.push(("PATH".clone(), value)),
+                .None => out.push((environment[i].0.clone(), environment[i].1.clone())),
+            }
+            replaced = true
+        } else {
+            out.push((environment[i].0.clone(), environment[i].1.clone()))
+        }
+    }
+    if !replaced {
+        match merged {
+            .Some(value) => out.push(("PATH".clone(), value)),
+            .None => (),
+        }
+    }
+    out
+}
+
+pub fn normalize_registry_command_path(command: str) -> Option<Vec<str>> {
+    let trimmed: str = provider_acp.support.trim(command)
+    let slashed: str = provider_acp.support.regex_replace_all(trimmed, "\\\\".clone(), "/".clone())
+    let normalized: str = if std.text.starts_with(slashed.clone(), "./".clone()) { slashed[2u64..slashed.len].clone() } else { slashed }
+    if normalized.len == 0u64 { return Option.None }
+    if normalized.byte(0u64) == '/' { return Option.None }
+    if provider_acp.support.regex_is_match(normalized.clone(), "^[a-zA-Z]:".clone()) { return Option.None }
+    let segments: Vec<str> = []
+    let raw_parts: Vec<str> = std.text.split(normalized, "/".clone())
+    for i in 0..raw_parts.len() {
+        let segment: str = raw_parts[i].clone()
+        if segment.len == 0u64 { continue }
+        if segment == "." || segment == ".." { return Option.None }
+        segments.push(segment)
+    }
+    if segments.len() == 0u64 { return Option.None }
+    .Some(segments)
+}
+
+pub fn validate_archive_entries(output: str) -> bool {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= output.len {
+        let at_end: bool = i == output.len
+        let newline: bool = !at_end && output.byte(i) == '\n'
+        if at_end || newline {
+            let mut_end: u64 = i
+            if mut_end > start && output.byte(mut_end - 1u64) == '\r' { mut_end = mut_end - 1u64 }
+            lines.push(output[start..mut_end].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    for li in 0..lines.len() {
+        let entry: str = provider_acp.support.trim(lines[li].clone())
+        if entry.len == 0u64 { continue }
+        if entry == "./" { continue }
+        if normalize_registry_command_path(entry).is_none() { return false }
+    }
+    true
+}
+
+pub fn archive_kind(url: str) -> str {
+    let parsed: Option<std.url.Url> = try { .Some(std.url.parse(url.clone())?) } catch { _ => Option.None }
+    let path: str = match parsed {
+        .Some(value) => std.text.ascii_lower_str(value.path.clone()),
+        .None => std.text.ascii_lower_str(url),
+    }
+    if std.text.ends_with(path.clone(), ".tar.gz".clone()) || std.text.ends_with(path.clone(), ".tgz".clone()) { return "tar_gz".clone() }
+    if std.text.ends_with(path.clone(), ".tar.bz2".clone()) || std.text.ends_with(path.clone(), ".tbz2".clone()) { return "tar_bz2".clone() }
+    if std.text.ends_with(path, ".zip".clone()) { return "zip".clone() }
+    "raw".clone()
+}
+
+pub fn archive_file_name(kind: str) -> str {
+    if kind == "tar_gz" { "agent.tar.gz".clone() }
+    else if kind == "tar_bz2" { "agent.tar.bz2".clone() }
+    else if kind == "zip" { "agent.zip".clone() }
+    else { "agent.bin".clone() }
+}
+
+pub fn compare_text(left: str, right: str) -> i64 {
+    if left < right { -1i64 } else if left > right { 1i64 } else { 0i64 }
+}
+
+pub fn search_rank(agent: std.json.Value, query: str) -> Option<i64> {
+    let normalized: str = shared.text.js_lowercase(provider_acp.support.trim(query))
+    if normalized.len == 0u64 { return .Some(100i64) }
+    let id: str = shared.text.js_lowercase(provider_acp.support.get_str(agent.clone(), "id".clone()) ?? "".clone())
+    let name: str = shared.text.js_lowercase(provider_acp.support.get_str(agent.clone(), "name".clone()) ?? "".clone())
+    let description: str = shared.text.js_lowercase(provider_acp.support.get_str(agent.clone(), "description".clone()) ?? "".clone())
+    let authors: str = ""
+    let author_list = provider_acp.support.get_list(agent.clone(), "authors".clone())
+    for i in 0..author_list.len() {
+        if i > 0u64 { std.text.push(mut authors, " ".clone()) }
+        std.text.push(mut authors, shared.text.js_lowercase(provider_acp.support.as_str(author_list[i].clone()) ?? "".clone()))
+    }
+    if id == normalized || name == normalized { return .Some(0i64) }
+    if std.text.starts_with(id.clone(), normalized.clone()) || std.text.starts_with(name.clone(), normalized.clone()) { return .Some(10i64) }
+    let terms: Vec<str> = []
+    let term_raw: Vec<str> = std.text.split(normalized.clone(), " ".clone())
+    for i in 0..term_raw.len() {
+        if term_raw[i].len > 0u64 { terms.push(term_raw[i].clone()) }
+    }
+    let identity_tokens: Vec<str> = []
+    let combined: str = "${id} ${name}"
+    let token_parts: Vec<str> = std.text.split(provider_acp.support.regex_replace_all(combined, "[^a-z0-9]+".clone(), " ".clone()), " ".clone())
+    for i in 0..token_parts.len() {
+        if token_parts[i].len > 0u64 { identity_tokens.push(token_parts[i].clone()) }
+    }
+    let all_tokens: bool = true
+    for i in 0..terms.len() {
+        let matched: bool = false
+        for j in 0..identity_tokens.len() {
+            if std.text.starts_with(identity_tokens[j].clone(), terms[i].clone()) { matched = true }
+        }
+        if !matched { all_tokens = false }
+    }
+    if all_tokens { return .Some(20i64) }
+    let all_in_names: bool = true
+    for i in 0..terms.len() {
+        if !provider_acp.support.contains_text(id.clone(), terms[i].clone()) && !provider_acp.support.contains_text(name.clone(), terms[i].clone()) {
+            all_in_names = false
+        }
+    }
+    if all_in_names { return .Some(30i64) }
+    let all_authors: bool = true
+    for i in 0..terms.len() {
+        if !provider_acp.support.contains_text(authors.clone(), terms[i].clone()) { all_authors = false }
+    }
+    if all_authors { return .Some(40i64) }
+    let everything: str = "${id} ${name} ${authors} ${description}"
+    let all_everything: bool = true
+    for i in 0..terms.len() {
+        if !provider_acp.support.contains_text(everything.clone(), terms[i].clone()) { all_everything = false }
+    }
+    if all_everything { return .Some(50i64) }
+    Option.None
+}
+
+fn distribution_field(distribution: std.json.Value, key: str) -> Option<std.json.Value> {
+    provider_acp.support.get(distribution, key)
+}
+
+pub fn resolve_acp_registry_distribution(
+    agent: std.json.Value,
+    preference: str,
+    platform_target: Option<str>,
+    command_override: bool,
+) -> Option<std.json.Value> {
+    let distribution = provider_acp.support.get(agent, "distribution".clone()) ?? obj([])
+    let targets: Vec<str> = resolve_acp_registry_platform_target_candidates(platform_target)
+    let binary_candidates: Vec<str> = []
+    for i in 0..targets.len() {
+        if command_override {
+            binary_candidates.push(targets[i].clone())
+            let gnu: str = provider_acp.support.regex_replace_all(targets[i].clone(), "-musl$".clone(), "".clone())
+            binary_candidates.push(gnu)
+        } else {
+            binary_candidates.push(targets[i].clone())
+        }
+    }
+    let binary_value: Option<std.json.Value> = Option.None
+    let binaries = provider_acp.support.get(distribution.clone(), "binary".clone())
+    match binaries {
+        .Some(bin_map) => {
+            for i in 0..binary_candidates.len() {
+                match provider_acp.support.get(bin_map.clone(), binary_candidates[i].clone()) {
+                    .Some(entry) => {
+                        binary_value = .Some(entry)
+                        break
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    let kinds: Vec<str> = if preference == "auto" { ["binary".clone(), "npx".clone(), "uvx".clone()] } else { [preference.clone()] }
+    for k in 0..kinds.len() {
+        let kind: str = kinds[k].clone()
+        if kind == "binary" {
+            match binary_value.clone() {
+                .Some(binary) => {
+                    let args = match provider_acp.support.get(binary.clone(), "args".clone()) { .Some(v) => v, .None => provider_acp.support.list_from([]) }
+                    let env = match provider_acp.support.get(binary.clone(), "env".clone()) { .Some(v) => v, .None => obj([]) }
+                    return .Some(obj([
+                        ("kind", s("binary".clone())),
+                        ("args", args),
+                        ("env", env),
+                        ("binaryTarget", binary),
+                    ]))
+                },
+                .None => (),
+            }
+        } else if kind == "npx" || kind == "uvx" {
+            match provider_acp.support.get(distribution.clone(), kind.clone()) {
+                .Some(entry) => {
+                    let package_name = provider_acp.support.get_str(entry.clone(), "package".clone()) ?? "".clone()
+                    let args = match provider_acp.support.get(entry.clone(), "args".clone()) { .Some(v) => v, .None => provider_acp.support.list_from([]) }
+                    let env = match provider_acp.support.get(entry, "env".clone()) { .Some(v) => v, .None => obj([]) }
+                    return .Some(obj([
+                        ("kind", s(kind.clone())),
+                        ("args", args),
+                        ("env", env),
+                        ("packageName", s(package_name)),
+                    ]))
+                },
+                .None => (),
+            }
+        }
+    }
+    Option.None
+}
+
+pub fn registry_launch_identity(version: Option<str>, distribution: std.json.Value, command_override: Option<str>) -> str {
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match version {
+        .Some(v) => out.append("version", s(v)),
+        .None => out.append("version", std.json.Value.Null),
+    }
+    out.append("kind", s(provider_acp.support.get_str(distribution.clone(), "kind".clone()) ?? "".clone()))
+    match command_override {
+        .Some(v) => if v.len > 0u64 { out.append("commandOverride", s(v)) },
+        .None => (),
+    }
+    match provider_acp.support.get_str(distribution.clone(), "packageName".clone()) {
+        .Some(v) => out.append("packageName", s(v)),
+        .None => (),
+    }
+    match provider_acp.support.get(distribution.clone(), "binaryTarget".clone()) {
+        .Some(binary) => {
+            let target: contracts.json_value.Obj = provider_acp.support.obj_new()
+            target.append("archive", s(provider_acp.support.get_str(binary.clone(), "archive".clone()) ?? "".clone()))
+            target.append("cmd", s(provider_acp.support.get_str(binary.clone(), "cmd".clone()) ?? "".clone()))
+            match provider_acp.support.get(binary, "sha256".clone()) {
+                .Some(v) => target.append("sha256", v),
+                .None => target.append("sha256", std.json.Value.Null),
+            }
+            out.append("binaryTarget", target.to_value())
+        },
+        .None => (),
+    }
+    let args = match provider_acp.support.get(distribution.clone(), "args".clone()) { .Some(v) => v, .None => provider_acp.support.list_from([]) }
+    out.append("args", args)
+    let env_value = provider_acp.support.get(distribution, "env".clone()) ?? obj([])
+    let env_entries: Vec<(str, str)> = []
+    match env_value {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                env_entries.push((keys[i].clone(), provider_acp.support.as_str(values[i].clone()) ?? "".clone()))
+            }
+        },
+        _ => (),
+    }
+    // Insertion sort by key.
+    let i: u64 = 1u64
+    while i < env_entries.len() {
+        let current = env_entries[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && compare_text(env_entries[j.to_u64()].0.clone(), current.0.clone()) > 0i64 {
+            env_entries[j.to_u64() + 1u64] = env_entries[j.to_u64()].clone()
+            j = j - 1i64
+        }
+        env_entries[(j + 1i64).to_u64()] = current
+        i = i + 1u64
+    }
+    let env_list: Vec<std.json.Value> = []
+    for k in 0..env_entries.len() {
+        env_list.push(provider_acp.support.list_from([s(env_entries[k].0.clone()), s(env_entries[k].1.clone())]))
+    }
+    out.append("env", provider_acp.support.list_from(env_list))
+    provider_acp.support.json_text(out.to_value())
+}
+
+fn agent_search_result(agent: std.json.Value, distribution: std.json.Value) -> std.json.Value {
+    let out: contracts.json_value.Obj = provider_acp.support.obj_new()
+    out.append("id", s(provider_acp.support.get_str(agent.clone(), "id".clone()) ?? "".clone()))
+    out.append("name", s(provider_acp.support.get_str(agent.clone(), "name".clone()) ?? "".clone()))
+    out.append("version", s(provider_acp.support.get_str(agent.clone(), "version".clone()) ?? "".clone()))
+    out.append("description", s(provider_acp.support.get_str(agent.clone(), "description".clone()) ?? "".clone()))
+    let authors = match provider_acp.support.get(agent.clone(), "authors".clone()) { .Some(v) => v, .None => provider_acp.support.list_from([]) }
+    out.append("authors", authors)
+    let optional_fields: Vec<str> = ["license".clone(), "website".clone(), "repository".clone(), "icon".clone()]
+    for i in 0..optional_fields.len() {
+        match provider_acp.support.get(agent.clone(), optional_fields[i].clone()) {
+            .Some(v) => out.append(optional_fields[i].clone(), v),
+            .None => out.append(optional_fields[i].clone(), std.json.Value.Null),
+        }
+    }
+    let kind: str = provider_acp.support.get_str(distribution.clone(), "kind".clone()) ?? "".clone()
+    out.append("distribution", s(kind.clone()))
+    let has_sha: bool = false
+    if kind == "binary" {
+        match provider_acp.support.get(distribution, "binaryTarget".clone()) {
+            .Some(binary) => if provider_acp.support.get_str(binary, "sha256".clone()).is_some() { has_sha = true },
+            .None => (),
+        }
+    }
+    out.append("integrity", s(if has_sha { "sha256".clone() } else { "registry".clone() }))
+    out.to_value()
+}
+
+pub fn search_registry_agents(
+    agents: Vec<std.json.Value>,
+    query: str,
+    platform_target: Option<str>,
+    limit: Option<u64>,
+) -> Vec<std.json.Value> {
+    let ranked_agents: Vec<std.json.Value> = []
+    let ranked_distributions: Vec<std.json.Value> = []
+    let ranks: Vec<i64> = []
+    for i in 0..agents.len() {
+        let decoded = match decode_registry_agent(agents[i].clone()) { .Some(v) => v, .None => continue }
+        let distribution = match resolve_acp_registry_distribution(decoded.clone(), "auto".clone(), platform_target.clone(), false) { .Some(v) => v, .None => continue }
+        let rank = match search_rank(decoded.clone(), query.clone()) { .Some(v) => v, .None => continue }
+        ranked_agents.push(decoded)
+        ranked_distributions.push(distribution)
+        ranks.push(rank)
+    }
+    // Insertion sort by rank, name lower, id.
+    let i: u64 = 1u64
+    while i < ranked_agents.len() {
+        let cur_agent = ranked_agents[i].clone()
+        let cur_dist = ranked_distributions[i].clone()
+        let cur_rank = ranks[i]
+        let cur_name: str = shared.text.js_lowercase(provider_acp.support.get_str(cur_agent.clone(), "name".clone()) ?? "".clone())
+        let cur_id: str = provider_acp.support.get_str(cur_agent.clone(), "id".clone()) ?? "".clone()
+        let mut_j: i64 = i.to_i64() - 1i64
+        while mut_j >= 0i64 {
+            let j: u64 = mut_j.to_u64()
+            let prev_agent = ranked_agents[j].clone()
+            let prev_rank = ranks[j]
+            let prev_name: str = shared.text.js_lowercase(provider_acp.support.get_str(prev_agent.clone(), "name".clone()) ?? "".clone())
+            let prev_id: str = provider_acp.support.get_str(prev_agent, "id".clone()) ?? "".clone()
+            let prev_before: bool = prev_rank < cur_rank
+                || (prev_rank == cur_rank && compare_text(prev_name.clone(), cur_name.clone()) < 0i64)
+                || (prev_rank == cur_rank && compare_text(prev_name.clone(), cur_name.clone()) == 0i64 && compare_text(prev_id.clone(), cur_id.clone()) <= 0i64)
+            if prev_before { break }
+            ranked_agents[j + 1u64] = ranked_agents[j].clone()
+            ranked_distributions[j + 1u64] = ranked_distributions[j].clone()
+            ranks[j + 1u64] = ranks[j]
+            mut_j = mut_j - 1i64
+        }
+        let at: u64 = (mut_j + 1i64).to_u64()
+        ranked_agents[at] = cur_agent
+        ranked_distributions[at] = cur_dist
+        ranks[at] = cur_rank
+        i = i + 1u64
+    }
+    let max_items: u64 = limit ?? DEFAULT_SEARCH_LIMIT
+    let out: Vec<std.json.Value> = []
+    let count: u64 = std.num.min(ranked_agents.len(), max_items)
+    for i in 0..count {
+        out.push(agent_search_result(ranked_agents[i].clone(), ranked_distributions[i].clone()))
+    }
+    out
+}
