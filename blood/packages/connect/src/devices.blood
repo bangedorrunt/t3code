@@ -1,0 +1,930 @@
+namespace connect.devices;
+
+pub const BASE64URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+pub const CONNECT_SHORT_TTL_MS: u64 = 120_000u64
+
+pub const CONNECT_TTL_MS: u64 = 600_000u64
+
+pub enum ClaimOutcome {
+    Pending { pairing_link_id: str, verification_code: str }
+    Enrolled { session: p2p.session.ScopedSession, device: ConnectDevice, pairing_link_id: str }
+}
+
+/// Client metadata reported by a device (mirrors `AuthClientMetadata` in keys-only form).
+@derive(Eq, Show, std.Json)
+pub struct ClientInfo {
+    @std.Json(omit_empty: true)
+    pub label: Option<str>
+    @std.Json(rename: "deviceType", omit_empty: true)
+    pub device_type: Option<str>
+    @std.Json(omit_empty: true)
+    pub os: Option<str>
+    @std.Json(omit_empty: true)
+    pub browser: Option<str>
+}
+
+pub fn ClientInfo.default() -> ClientInfo {
+    ClientInfo { label: .None, device_type: .Some("desktop".clone()), os: .None, browser: .None }
+}
+
+pub fn ClientInfo.with_label(label: str) -> ClientInfo {
+    ClientInfo { label: .Some(label.clone()), device_type: .Some("desktop".clone()), os: .None, browser: .None }
+}
+
+/// In-memory device authority (the seam `connect.sql_auth` mirrors over SQLite).
+pub struct ConnectAuthority {
+    pub links: Vec<PairingLink>
+    pub devices: Vec<ConnectDevice>
+    pub sessions: p2p.session.SessionRegistry
+    pub revoked_peers: Vec<str>
+    pub repair: RepairState
+    pub counter: u64
+    pub inactivity_ms: u64
+}
+
+pub fn ConnectAuthority.new() -> ConnectAuthority {
+    ConnectAuthority {
+        links: [],
+        devices: [],
+        sessions: p2p.session.SessionRegistry.new(),
+        revoked_peers: [],
+        repair: .Healthy,
+        counter: 0u64,
+        inactivity_ms: p2p.session.DEFAULT_SESSION_INACTIVITY_MS,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ConnectCredential {
+    pub credential: str
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64
+    @std.Json(rename: "requiresApproval")
+    pub requires_approval: bool
+    @std.Json(rename: "pendingApproval")
+    pub pending_approval: bool
+    @std.Json(rename: "verificationCode", omit_empty: true)
+    pub verification_code: str
+    @std.Json(rename: "pairingLinkId")
+    pub pairing_link_id: str
+}
+
+/// A trusted device key (mirrors `auth_connect_devices` rows; keys-only: the p2p peer key).
+@derive(Eq, Show, std.Json)
+pub struct ConnectDevice {
+    pub proof_key_thumbprint: str
+    pub client: Option<ClientInfo>
+    pub approved_at_ms: u64
+    pub last_seen_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum DeviceError {
+    UnknownToken
+    Expired
+    Unavailable
+    ProofKeyMismatch
+    ApprovalPending { pairing_link_id: str, verification_code: str }
+    NoPendingRequest
+    NotFound
+    InvalidRequest { msg: str }
+    RandomUnavailable
+    Session { err: p2p.session.SessionError }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DeviceView {
+    @std.Json(rename: "proofKeyThumbprint")
+    pub proof_key_thumbprint: str
+    @std.Json(rename: "verificationCode")
+    pub verification_code: str
+    @std.Json(omit_empty: true)
+    pub client: Option<ClientInfo>
+    @std.Json(rename: "approvedAtMs")
+    pub approved_at_ms: u64
+    @std.Json(rename: "lastSeenMs")
+    pub last_seen_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IdentityStatus {
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    pub repair: RepairState
+    @std.Json(rename: "trustedDevices")
+    pub trusted_devices: u64
+    @std.Json(rename: "activeSessions")
+    pub active_sessions: u64
+    @std.Json(rename: "pendingApprovals")
+    pub pending_approvals: u64
+    @std.Json(rename: "activePairingLinks")
+    pub active_pairing_links: u64
+    pub revoked: bool
+}
+
+pub struct IssuePairingInput {
+    pub ttl_ms: u64 = 0u64
+    pub scopes: Vec<str> = []
+    pub subject: str = "one-time-token"
+    pub label: Option<str> = .None
+    pub proof_key_thumbprint: Option<str> = .None
+    pub requires_connect_approval: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct IssuedPairing {
+    pub id: str
+    pub credential: str
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64
+    pub scopes: Vec<str>
+    pub subject: str
+    @std.Json(rename: "requiresApproval")
+    pub requires_approval: bool
+    @std.Json(rename: "verificationCode", omit_empty: true)
+    pub verification_code: str
+}
+
+/// A trusted device may renew/connect while T3 Connect is out for at most 23 hours since it
+/// last connected (t3code `ConnectRenewal` cap semantics, simplified to host-local state).
+pub const OUTAGE_RENEWAL_CAP_MS: u64 = 82_800_000u64
+
+pub const PAIRING_CODE_ALPHABET: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+pub const PAIRING_CODE_LENGTH: u64 = 12u64
+
+pub const PAIR_TTL_DEFAULT_MS: u64 = 300_000u64
+
+/// A one-time pairing link (mirrors `auth_pairing_links` rows).
+@derive(Eq, Show)
+pub struct PairingLink {
+    pub id: str
+    pub credential: str
+    pub method: str
+    pub scopes: Vec<str>
+    pub subject: str
+    pub label: Option<str>
+    pub proof_key_thumbprint: Option<str>
+    pub created_at_ms: u64
+    pub expires_at_ms: u64
+    pub consumed_at_ms: Option<u64>
+    pub revoked_at_ms: Option<u64>
+    pub requires_connect_approval: bool
+    pub connect_approved: bool
+    pub requested_client: Option<ClientInfo>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PairingLinkView {
+    pub id: str
+    pub scopes: Vec<str>
+    pub subject: str
+    @std.Json(omit_empty: true)
+    pub label: Option<str>
+    @std.Json(rename: "createdAtMs")
+    pub created_at_ms: u64
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64
+    @std.Json(rename: "requiresConnectApproval")
+    pub requires_connect_approval: bool
+    @std.Json(rename: "verificationCode", omit_empty: true)
+    pub verification_code: Option<str>
+    @std.Json(omit_empty: true)
+    pub client: Option<ClientInfo>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RenewalDecision {
+    pub allow: bool,
+    pub reason: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub enum RepairState {
+    @std.Json(rename: "healthy") Healthy
+    @std.Json(rename: "retry") Retry
+    @std.Json(rename: "identity_repair") IdentityRepair
+    @std.Json(rename: "revoked") Revoked
+    @std.Json(rename: "policy_denied") PolicyDenied
+    @std.Json(rename: "protocol") Protocol
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RevokedSummary {
+    @std.Json(rename: "deviceRemoved")
+    pub device_removed: bool
+    @std.Json(rename: "sessionsRevoked")
+    pub sessions_revoked: u64
+    @std.Json(rename: "linksRevoked")
+    pub links_revoked: u64
+}
+
+pub const SUBJECT_CLOUD_CONNECT: str = "cloud-connect"
+
+pub const SUBJECT_ONE_TIME: str = "one-time-token"
+
+@derive(Eq, Show, std.Json)
+pub struct SessionView {
+    @std.Json(rename: "sessionId")
+    pub session_id: str
+    @std.Json(rename: "peerKey")
+    pub peer_key_hex: str
+    pub scopes: Vec<str>
+    @std.Json(rename: "createdAtNs")
+    pub created_at_ns: u64
+    @std.Json(rename: "lastConnectedAtNs")
+    pub last_connected_at_ns: u64
+    pub revoked: bool
+}
+
+/// Approves the waiting device showing `verification_code` (separators/case ignored).
+pub fn approve_by_code(mut auth: ConnectAuthority, code: str, now_ms: u64) -> Result<ConnectDevice, DeviceError> {
+    let wanted = normalize_verification_code(code)
+    if wanted.len() != 8u64 { return .Err(.InvalidRequest { msg: "verification code must be 8 characters".clone() }) }
+    let matched: Option<u64> = .None
+    for i in 0u64..auth.links.len() {
+        let l = auth.links[i].clone()
+        if !l.requires_connect_approval { continue }
+        if l.revoked_at_ms is .Some(_) || l.consumed_at_ms is .Some(_) || now_ms >= l.expires_at_ms { continue }
+        let .Some(proof_key) = l.proof_key_thumbprint else { continue }
+        if normalize_verification_code(verification_code(proof_key)) == wanted {
+            matched = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = matched else { return .Err(.NoPendingRequest) }
+    approve_link_at(mut auth, idx, now_ms)
+}
+
+/// Approves the waiting device behind `pairing_link_id`.
+pub fn approve_by_link_id(mut auth: ConnectAuthority, pairing_link_id: str, now_ms: u64) -> Result<ConnectDevice, DeviceError> {
+    let .Some(idx) = link_index(auth, pairing_link_id) else { return .Err(.NoPendingRequest) }
+    approve_link_at(mut auth, idx, now_ms)
+}
+
+fn approve_link_at(mut auth: ConnectAuthority, idx: u64, now_ms: u64) -> Result<ConnectDevice, DeviceError> {
+    let link = auth.links[idx].clone()
+    if !link.requires_connect_approval { return .Err(.NoPendingRequest) }
+    if link.revoked_at_ms is .Some(_) || link.consumed_at_ms is .Some(_) || now_ms >= link.expires_at_ms {
+        return .Err(.NoPendingRequest)
+    }
+    let .Some(proof_key) = link.proof_key_thumbprint else { return .Err(.NoPendingRequest) }
+    if !link.connect_approved {
+        auth.links[idx].connect_approved = true
+        trust_device(mut auth, proof_key.clone(), link.requested_client.clone(), now_ms)
+        auth.repair = repair_after_pair(auth.repair)
+    }
+    match device_index(auth, proof_key.clone()) {
+        .Some(di) => .Ok(auth.devices[di].clone()),
+        .None => .Err(.NotFound),
+    }
+}
+
+pub fn authenticate_stream(
+    mut auth: ConnectAuthority,
+    token: str,
+    peer_key_hex: str,
+    now_ns: u64,
+) -> Result<p2p.session.StreamPrincipal, DeviceError> {
+    if is_revoked_peer(auth, peer_key_hex.clone()) { return .Err(.Unavailable) }
+    let res: Result<p2p.session.StreamPrincipal, p2p.session.SessionError> = try {
+        .Ok(p2p.session.SessionRegistry.authenticate_stream(mut auth.sessions, token.clone(), peer_key_hex.clone(), now_ns)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(p) => {
+            // Refresh device liveness on successful stream auth.
+            if device_index(auth, peer_key_hex.clone()) is .Some(di) {
+                auth.devices[di].last_seen_ms = now_ns / 1_000_000u64
+            }
+            .Ok(p)
+        },
+        .Err(e) => .Err(.Session { err: e }),
+    }
+}
+
+fn base64url_index(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i64() }
+    if b >= 'a' && b <= 'z' { return 26i64 + (b - 'a').to_i64() }
+    if b >= '0' && b <= '9' { return 52i64 + (b - '0').to_i64() }
+    if b == '-' { return 62i64 }
+    if b == '_' { return 63i64 }
+    -1i64
+}
+
+/// Claims a pairing token as `peer_key_hex`. Pending-approval links record the client and
+/// return `Pending`; approved/plain links are consumed, trust the device key, and issue a
+/// scoped session bound to the peer key.
+pub fn claim_pair_token(
+    mut auth: ConnectAuthority,
+    credential: str,
+    peer_key_hex: str,
+    client: Option<ClientInfo>,
+    now_ms: u64,
+) -> Result<ClaimOutcome, DeviceError> needs { std.sys.Random } {
+    if peer_key_hex.len() != 64u64 {
+        return .Err(.InvalidRequest { msg: "peer key must be 64 hex characters".clone() })
+    }
+    let normalized = normalize_credential(credential)
+    let .Some(i) = link_index_by_credential(auth, normalized.clone()) else {
+        return .Err(.UnknownToken)
+    }
+    let link = auth.links[i].clone()
+    if link.revoked_at_ms is .Some(_) { return .Err(.Unavailable) }
+    if link.consumed_at_ms is .Some(_) { return .Err(.UnknownToken) }
+    if now_ms >= link.expires_at_ms { return .Err(.Expired) }
+    match link.proof_key_thumbprint {
+        .Some(p) => if p != peer_key_hex { return .Err(.ProofKeyMismatch) },
+        .None => (),
+    }
+    if link.requires_connect_approval && !link.connect_approved {
+        if auth.links[i].requested_client is .None {
+            auth.links[i].requested_client = client.clone()
+        }
+        let code = match link.proof_key_thumbprint {
+            .Some(p) => verification_code(p),
+            .None => verification_code(peer_key_hex.clone()),
+        }
+        return .Ok(.Pending { pairing_link_id: link.id.clone(), verification_code: code })
+    }
+    auth.links[i].consumed_at_ms = .Some(now_ms)
+    let trusted = match link.proof_key_thumbprint {
+        .Some(p) => trust_device(mut auth, p, client.clone(), now_ms),
+        .None => trust_device(mut auth, peer_key_hex.clone(), client.clone(), now_ms),
+    }
+    let _ = trusted
+    let now_ns = now_ms.saturating_mul(1_000_000u64)
+    let issued: Result<p2p.session.ScopedSession, p2p.session.SessionError> = try {
+        .Ok(p2p.session.SessionRegistry.issue(mut auth.sessions, peer_key_hex.clone(), link.scopes.clone(), now_ns)?)
+    } catch { e => .Err(e) }
+    match issued {
+        .Ok(session) => {
+            auth.repair = repair_after_pair(auth.repair)
+            let dev = match device_index(auth, peer_key_hex.clone()) {
+                .Some(di) => auth.devices[di].clone(),
+                .None => ConnectDevice {
+                    proof_key_thumbprint: peer_key_hex.clone(),
+                    client: client.clone(),
+                    approved_at_ms: now_ms,
+                    last_seen_ms: now_ms,
+                },
+            }
+            .Ok(.Enrolled { session, device: dev, pairing_link_id: link.id })
+        },
+        .Err(e) => .Err(.Session { err: e }),
+    }
+}
+
+pub fn device_error_code(err: DeviceError) -> str {
+    match err {
+        .UnknownToken => "unknown_token",
+        .Expired => "expired",
+        .Unavailable => "unavailable",
+        .ProofKeyMismatch => "proof_key_mismatch",
+        .ApprovalPending { .. } => "connect_approval_pending",
+        .NoPendingRequest => "no_pending_request",
+        .NotFound => "not_found",
+        .InvalidRequest { .. } => "invalid_request",
+        .RandomUnavailable => "random_unavailable",
+        .Session { .. } => "session_error",
+    }
+}
+
+fn device_index(auth: ConnectAuthority, proof_key: str) -> Option<u64> {
+    for i in 0u64..auth.devices.len() {
+        if auth.devices[i].proof_key_thumbprint == proof_key { return .Some(i) }
+    }
+    .None
+}
+
+/// Clears all authorization (devices, links, sessions) — `t3 connect logout` / forget.
+pub fn forget_all_authorization(mut auth: ConnectAuthority, now_ms: u64) -> RevokedSummary {
+    let links_revoked = revoke_unspent_links(mut auth, .None, .None, true, now_ms)
+    let device_removed = auth.devices.len() > 0u64
+    for d in auth.devices { note_revoked(mut auth, d.proof_key_thumbprint.clone()) }
+    auth.devices = []
+    let sessions_revoked = p2p.session.SessionRegistry.revoke_except_peer(mut auth.sessions, "")
+    RevokedSummary { device_removed, sessions_revoked, links_revoked }
+}
+
+/// Formats a pairing token in groups of four for humans: `XXXX-XXXX-XXXX`.
+pub fn format_pairing_code(credential: str) -> str {
+    if credential.len() != PAIRING_CODE_LENGTH { return credential.clone() }
+    let out = ""
+    for i in 0u64..credential.len() {
+        if i == 4u64 || i == 8u64 { std.text.push_byte(mut out, 45u8) }
+        std.text.push_byte(mut out, credential.byte(i))
+    }
+    out
+}
+
+pub fn identity_status(auth: ConnectAuthority, peer_key: str, now_ns: u64) -> IdentityStatus {
+    let now_ms = now_ns / 1_000_000u64
+    IdentityStatus {
+        peer_key: peer_key.clone(),
+        repair: repair_copy(auth.repair),
+        trusted_devices: auth.devices.len(),
+        active_sessions: p2p.session.SessionRegistry.count_active(auth.sessions, now_ns),
+        pending_approvals: pending_approval_count(auth, now_ms),
+        active_pairing_links: list_active_links(auth, now_ms).len(),
+        revoked: is_revoked_peer(auth, peer_key),
+    }
+}
+
+fn is_pairing_alphabet_byte(b: u8) -> bool {
+    let c = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+    for i in 0u64..PAIRING_CODE_ALPHABET.len() {
+        if PAIRING_CODE_ALPHABET.byte(i) == c { return true }
+    }
+    false
+}
+
+pub fn is_revoked_peer(auth: ConnectAuthority, peer_key: str) -> bool {
+    for p in auth.revoked_peers {
+        if p == peer_key { return true }
+    }
+    false
+}
+
+pub fn is_trusted_device(auth: ConnectAuthority, proof_key: str) -> bool {
+    device_index(auth, proof_key) is .Some(_)
+}
+
+/// Issues (or reuses) a T3 Connect credential for a device key. Untrusted devices wait for
+/// approval on a 10-minute link (reusing the open request so retries keep one code); trusted or
+/// non-approval requests get a 2-minute one-time link bound to the key.
+pub fn issue_connect_credential(
+    mut auth: ConnectAuthority,
+    proof_key_thumbprint: str,
+    require_approval: bool,
+    now_ms: u64,
+) -> Result<ConnectCredential, DeviceError> needs { std.sys.Random } {
+    if proof_key_thumbprint.trim().len() == 0u64 {
+        return .Err(.InvalidRequest { msg: "proof key thumbprint is required".clone() })
+    }
+    let trusted = is_trusted_device(auth, proof_key_thumbprint.clone())
+    let must_wait = require_approval && !trusted
+    if must_wait {
+        for l in auth.links {
+            if l.requires_connect_approval && !l.connect_approved && l.revoked_at_ms is .None
+                && l.consumed_at_ms is .None && now_ms < l.expires_at_ms
+                && l.proof_key_thumbprint is .Some(p) && p == proof_key_thumbprint {
+                return .Ok(ConnectCredential {
+                    credential: l.credential.clone(),
+                    expires_at_ms: l.expires_at_ms,
+                    requires_approval: true,
+                    pending_approval: true,
+                    verification_code: verification_code(proof_key_thumbprint.clone()),
+                    pairing_link_id: l.id.clone(),
+                })
+            }
+        }
+    }
+    let ttl = if must_wait { CONNECT_TTL_MS } else { CONNECT_SHORT_TTL_MS }
+    let issued = issue_pairing(mut auth, IssuePairingInput {
+        ttl_ms: ttl,
+        scopes: p2p.session.pairing_session_scopes(),
+        subject: SUBJECT_CLOUD_CONNECT.clone(),
+        label: .Some("T3 Connect".clone()),
+        proof_key_thumbprint: .Some(proof_key_thumbprint.clone()),
+        requires_connect_approval: must_wait,
+    }, now_ms)?
+    .Ok(ConnectCredential {
+        credential: issued.credential,
+        expires_at_ms: issued.expires_at_ms,
+        requires_approval: must_wait,
+        pending_approval: must_wait,
+        verification_code: if must_wait { verification_code(proof_key_thumbprint) } else { "" },
+        pairing_link_id: issued.id,
+    })
+}
+
+pub fn issue_pairing(mut auth: ConnectAuthority, input: IssuePairingInput, now_ms: u64) -> Result<IssuedPairing, DeviceError> needs { std.sys.Random } {
+    let ttl = if input.ttl_ms == 0u64 { PAIR_TTL_DEFAULT_MS } else { input.ttl_ms }
+    let scopes = if input.scopes.len() == 0u64 { p2p.session.pairing_session_scopes() } else { input.scopes.clone() }
+    for sc in scopes {
+        if !p2p.session.scope_is_valid(sc) { return .Err(.InvalidRequest { msg: "invalid scope: ${sc}".clone() }) }
+    }
+    let subject = if input.subject.is_empty() { SUBJECT_ONE_TIME.clone() } else { input.subject.clone() }
+    if input.requires_connect_approval && input.proof_key_thumbprint is .None {
+        return .Err(.InvalidRequest { msg: "connect approval requires a proof key thumbprint".clone() })
+    }
+    auth.counter += 1u64
+    let id = random_id("pl", auth.counter)?
+    let credential = random_pairing_token()?
+    let expires_at = p2p_core.mc_sat_add(now_ms, ttl)
+    auth.links.push(PairingLink {
+        id: id.clone(),
+        credential: credential.clone(),
+        method: "one-time-token".clone(),
+        scopes: scopes.clone(),
+        subject: subject.clone(),
+        label: input.label.clone(),
+        proof_key_thumbprint: input.proof_key_thumbprint.clone(),
+        created_at_ms: now_ms,
+        expires_at_ms: expires_at,
+        consumed_at_ms: .None,
+        revoked_at_ms: .None,
+        requires_connect_approval: input.requires_connect_approval,
+        connect_approved: false,
+        requested_client: .None,
+    })
+    let code = match input.proof_key_thumbprint {
+        .Some(p) => if input.requires_connect_approval { verification_code(p) } else { "" },
+        .None => "",
+    }
+    .Ok(IssuedPairing {
+        id,
+        credential,
+        expires_at_ms: expires_at,
+        scopes,
+        subject,
+        requires_approval: input.requires_connect_approval,
+        verification_code: code,
+    })
+}
+
+fn link_index(auth: ConnectAuthority, id: str) -> Option<u64> {
+    for i in 0u64..auth.links.len() {
+        if auth.links[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn link_index_by_credential(auth: ConnectAuthority, normalized: str) -> Option<u64> {
+    for i in 0u64..auth.links.len() {
+        let stored = normalize_credential(auth.links[i].credential.clone())
+        if stored == normalized { return .Some(i) }
+    }
+    .None
+}
+
+pub fn list_active_links(auth: ConnectAuthority, now_ms: u64) -> Vec<PairingLinkView> {
+    let out: Vec<PairingLinkView> = []
+    for l in auth.links {
+        if l.revoked_at_ms is .Some(_) || l.consumed_at_ms is .Some(_) { continue }
+        if now_ms >= l.expires_at_ms { continue }
+        if l.requires_connect_approval && l.connect_approved { continue }
+        let code: Option<str> = match l.proof_key_thumbprint {
+            .Some(p) => .Some(verification_code(p)),
+            .None => .None,
+        }
+        out.push(PairingLinkView {
+            id: l.id.clone(),
+            scopes: l.scopes.clone(),
+            subject: l.subject.clone(),
+            label: l.label.clone(),
+            created_at_ms: l.created_at_ms,
+            expires_at_ms: l.expires_at_ms,
+            requires_connect_approval: l.requires_connect_approval,
+            verification_code: code,
+            client: l.requested_client.clone(),
+        })
+    }
+    out
+}
+
+pub fn list_devices(auth: ConnectAuthority) -> Vec<DeviceView> {
+    let out: Vec<DeviceView> = []
+    for d in auth.devices {
+        out.push(DeviceView {
+            proof_key_thumbprint: d.proof_key_thumbprint.clone(),
+            verification_code: verification_code(d.proof_key_thumbprint.clone()),
+            client: d.client.clone(),
+            approved_at_ms: d.approved_at_ms,
+            last_seen_ms: d.last_seen_ms,
+        })
+    }
+    out
+}
+
+pub fn list_sessions(auth: ConnectAuthority) -> Vec<SessionView> {
+    let out: Vec<SessionView> = []
+    for s in p2p.session.SessionRegistry.all_sessions(auth.sessions) {
+        out.push(SessionView {
+            session_id: s.session_id.clone(),
+            peer_key_hex: s.peer_key_hex.clone(),
+            scopes: s.scopes.clone(),
+            created_at_ns: s.created_at_ns,
+            last_connected_at_ns: s.last_connected_at_ns,
+            revoked: s.revoked,
+        })
+    }
+    out
+}
+
+/// Normalizes a pairing credential: strips whitespace/dashes and uppercases only when the
+/// compacted form is a 12-char pairing code (matching `PairingGrantStore.consume`).
+pub fn normalize_credential(credential: str) -> str {
+    let compact = ""
+    for i in 0u64..credential.len() {
+        let b = credential.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '-' { continue }
+        let up = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        std.text.push_byte(mut compact, up)
+    }
+    if compact.len() == PAIRING_CODE_LENGTH {
+        let all_valid = true
+        for i in 0u64..compact.len() {
+            if !is_pairing_alphabet_byte(compact.byte(i)) { all_valid = false; break }
+        }
+        if all_valid { return compact }
+    }
+    credential.trim().clone()
+}
+
+/// Uppercases and strips separators/punctuation so `abcd-efgh` and `ABCDEFGH` compare equal.
+pub fn normalize_verification_code(code: str) -> str {
+    let out = ""
+    for i in 0u64..code.len() {
+        let b = code.byte(i)
+        let up = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if (up >= '0' && up <= '9') || (up >= 'A' && up <= 'Z') {
+            std.text.push_byte(mut out, up)
+        }
+    }
+    out
+}
+
+fn note_revoked(mut auth: ConnectAuthority, peer_key: str) {
+    if !is_revoked_peer(auth, peer_key.clone()) {
+        auth.revoked_peers.push(peer_key.clone())
+    }
+}
+
+/// Host-local T3 Connect outage renewal: a trusted, unrevoked device whose last connection is
+/// within the 23-hour cap may reconnect/renew while the relay is unreachable. When the relay is
+/// online, normal session validation applies.
+pub fn outage_renewal_decision(
+    relay_online: bool,
+    device_trusted: bool,
+    session_revoked: bool,
+    last_connected_ms: u64,
+    now_ms: u64,
+) -> RenewalDecision {
+    if session_revoked {
+        return RenewalDecision { allow: false, reason: "session_revoked".clone() }
+    }
+    if !device_trusted {
+        return RenewalDecision { allow: false, reason: "device_not_trusted".clone() }
+    }
+    if relay_online {
+        return RenewalDecision { allow: true, reason: "relay_online".clone() }
+    }
+    if last_connected_ms == 0u64 {
+        return RenewalDecision { allow: false, reason: "no_last_connection".clone() }
+    }
+    let elapsed = if now_ms < last_connected_ms { 0u64 } else { now_ms - last_connected_ms }
+    if elapsed > OUTAGE_RENEWAL_CAP_MS {
+        return RenewalDecision { allow: false, reason: "outage_cap_exceeded".clone() }
+    }
+    RenewalDecision { allow: true, reason: "relay_outage".clone() }
+}
+
+pub fn pending_approval_count(auth: ConnectAuthority, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for l in auth.links {
+        if l.requires_connect_approval && !l.connect_approved && l.revoked_at_ms is .None
+            && l.consumed_at_ms is .None && now_ms < l.expires_at_ms {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn random_bytes(n: u64) -> Result<Vec<u8>, DeviceError> needs { std.sys.Random } {
+    let res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(n)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(b) => .Ok(b),
+        .Err(_) => .Err(.RandomUnavailable),
+    }
+}
+
+fn random_id(prefix: str, counter: u64) -> Result<str, DeviceError> needs { std.sys.Random } {
+    let raw = random_bytes(8u64)?
+    let hex = p2p_core.mc_hex_encode(raw.view_of())
+    .Ok("${prefix}_${counter}_${hex}")
+}
+
+pub fn random_pairing_token() -> Result<str, DeviceError> needs { std.sys.Random } {
+    let raw = random_bytes(PAIRING_CODE_LENGTH)?
+    let out = ""
+    for i in 0u64..PAIRING_CODE_LENGTH {
+        let idx = raw[i].to_u64() % 32u64
+        std.text.push_byte(mut out, PAIRING_CODE_ALPHABET.byte(idx))
+    }
+    .Ok(out)
+}
+
+fn remove_device_at(mut auth: ConnectAuthority, idx: u64) -> bool {
+    let old = std.mem.take(mut auth.devices)
+    let kept: Vec<ConnectDevice> = []
+    for j in 0u64..old.len() {
+        if j != idx { kept.push(old[j].clone()) }
+    }
+    auth.devices = kept
+    true
+}
+
+/// A successful pairing claim/approval clears a prior identity/revocation repair state.
+pub fn repair_after_pair(prev: RepairState) -> RepairState {
+    match prev {
+        .Revoked => .Healthy,
+        .IdentityRepair => .Healthy,
+        .PolicyDenied => prev,
+        .Protocol => prev,
+        .Healthy => .Healthy,
+        .Retry => .Healthy,
+    }
+}
+
+/// Whether the client may dial while in this repair state (terminal states need re-pairing or
+/// a policy change first).
+pub fn repair_can_dial(state: RepairState) -> bool {
+    match state {
+        .Healthy => true,
+        .Retry => true,
+        _ => false,
+    }
+}
+
+pub fn repair_copy(state: RepairState) -> RepairState {
+    match state {
+        .Healthy => .Healthy,
+        .Retry => .Retry,
+        .IdentityRepair => .IdentityRepair,
+        .Revoked => .Revoked,
+        .PolicyDenied => .PolicyDenied,
+        .Protocol => .Protocol,
+    }
+}
+
+/// Maps a p2p close reason's repair class onto the connect identity repair state.
+pub fn repair_from_close(info: p2p.close.CloseInfo) -> RepairState {
+    if info.repair_state == p2p.close.REPAIR_IDENTITY { return .IdentityRepair }
+    if info.repair_state == p2p.close.REPAIR_REVOKED { return .Revoked }
+    if info.repair_state == p2p.close.REPAIR_POLICY { return .PolicyDenied }
+    if info.repair_state == p2p.close.REPAIR_PROTOCOL { return .Protocol }
+    if info.repair_state == p2p.close.REPAIR_RETRY { return .Retry }
+    .Healthy
+}
+
+pub fn repair_label(state: RepairState) -> str {
+    match state {
+        .Healthy => "healthy",
+        .Retry => "retry",
+        .IdentityRepair => "identity_repair",
+        .Revoked => "revoked",
+        .PolicyDenied => "policy_denied",
+        .Protocol => "protocol",
+    }
+}
+
+/// Revokes a device key: removes trust, revokes its unspent pairing links and all sessions
+/// bound to the key, and records the key as revoked so active connections are closed and
+/// re-dials rejected until a fresh pairing claim.
+pub fn revoke_device(mut auth: ConnectAuthority, proof_key: str, now_ms: u64) -> RevokedSummary {
+    let links_revoked = revoke_unspent_links(mut auth, .Some(proof_key.clone()), .None, false, now_ms)
+    let device_removed = match device_index(auth, proof_key.clone()) {
+        .Some(di) => remove_device_at(mut auth, di),
+        .None => false,
+    }
+    let sessions_revoked = p2p.session.SessionRegistry.revoke_by_peer(mut auth.sessions, proof_key.clone())
+    if device_removed || sessions_revoked > 0u64 || links_revoked > 0u64 {
+        note_revoked(mut auth, proof_key)
+    }
+    if auth.repair is .Healthy || auth.repair is .Retry {
+        auth.repair = .Revoked
+    }
+    RevokedSummary { device_removed, sessions_revoked, links_revoked }
+}
+
+/// "Revoke all other devices": keeps `keep_proof_key` (empty keeps none), revokes every other
+/// device, its sessions, and all unspent links not bound to the kept key.
+pub fn revoke_other_devices(mut auth: ConnectAuthority, keep_proof_key: str, now_ms: u64) -> RevokedSummary {
+    let keep: Option<str> = if keep_proof_key.is_empty() { .None } else { .Some(keep_proof_key.clone()) }
+    let links_revoked = revoke_unspent_links(mut auth, .None, keep.clone(), true, now_ms)
+    let removed_peers: Vec<str> = []
+    let old = std.mem.take(mut auth.devices)
+    let kept: Vec<ConnectDevice> = []
+    for d in move old {
+        let is_keep = match keep {
+            .Some(k) => d.proof_key_thumbprint == k,
+            .None => false,
+        }
+        if is_keep {
+            kept.push(move d)
+        } else {
+            removed_peers.push(d.proof_key_thumbprint.clone())
+        }
+    }
+    auth.devices = kept
+    let sessions_revoked = match keep {
+        .Some(k) => p2p.session.SessionRegistry.revoke_except_peer(mut auth.sessions, k),
+        .None => p2p.session.SessionRegistry.revoke_except_peer(mut auth.sessions, ""),
+    }
+    for p in removed_peers {
+        note_revoked(mut auth, p)
+    }
+    RevokedSummary { device_removed: removed_peers.len() > 0u64, sessions_revoked, links_revoked }
+}
+
+/// Revokes a single pairing link (pending or not) without touching trusted devices.
+pub fn revoke_pairing_link(mut auth: ConnectAuthority, id: str, now_ms: u64) -> bool {
+    match link_index(auth, id) {
+        .Some(i) => {
+            if auth.links[i].revoked_at_ms is .Some(_) { return false }
+            if auth.links[i].requires_connect_approval && auth.links[i].connect_approved { return false }
+            auth.links[i].revoked_at_ms = .Some(now_ms)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn revoke_session(mut auth: ConnectAuthority, session_id: str) -> bool {
+    p2p.session.SessionRegistry.revoke(mut auth.sessions, session_id)
+}
+
+fn revoke_unspent_links(mut auth: ConnectAuthority, proof_key: Option<str>, keep_proof_key: Option<str>, include_unbound: bool, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..auth.links.len() {
+        let l = auth.links[i].clone()
+        if l.revoked_at_ms is .Some(_) || l.consumed_at_ms is .Some(_) { continue }
+        let bound = l.proof_key_thumbprint
+        let matches = match bound {
+            .Some(b) => match proof_key {
+                .Some(want) => b == want,
+                .None => match keep_proof_key {
+                    .Some(keep) => b != keep,
+                    .None => include_unbound,
+                },
+            },
+            .None => include_unbound,
+        }
+        if matches {
+            auth.links[i].revoked_at_ms = .Some(now_ms)
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn trust_device(mut auth: ConnectAuthority, proof_key: str, client: Option<ClientInfo>, now_ms: u64) {
+    match device_index(auth, proof_key.clone()) {
+        .Some(i) => {
+            auth.devices[i].last_seen_ms = now_ms
+            if auth.devices[i].client is .None {
+                auth.devices[i].client = client.clone()
+            }
+        },
+        .None => {
+            auth.devices.push(ConnectDevice {
+                proof_key_thumbprint: proof_key.clone(),
+                client: client.clone(),
+                approved_at_ms: now_ms,
+                last_seen_ms: now_ms,
+            })
+        },
+    }
+    let kept: Vec<str> = []
+    let old = std.mem.take(mut auth.revoked_peers)
+    for p in move old {
+        if p != proof_key { kept.push(move p) }
+    }
+    auth.revoked_peers = kept
+}
+
+pub fn update_device_liveness(mut auth: ConnectAuthority, peer_key: str, now_ms: u64) {
+    if device_index(auth, peer_key.clone()) is .Some(di) {
+        auth.devices[di].last_seen_ms = now_ms
+    }
+}
+
+pub fn validate_session(mut auth: ConnectAuthority, token: str, now_ns: u64) -> Result<p2p.session.ScopedSession, DeviceError> {
+    let res: Result<p2p.session.ScopedSession, p2p.session.SessionError> = try {
+        .Ok(p2p.session.SessionRegistry.validate(mut auth.sessions, token.clone(), now_ns)?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(.Session { err: e }),
+    }
+}
+
+/// Mirrors `connectDeviceVerificationCode(proofKeyThumbprint)`: the first 8 characters of the
+/// base64url proof-key thumbprint map onto the pairing alphabet as `XXXX-XXXX`.
+pub fn verification_code(proof_key_thumbprint: str) -> str {
+    let code: Vec<u8> = []
+    let take = std.num.min(8u64, proof_key_thumbprint.len())
+    for i in 0u64..take {
+        let idx = base64url_index(proof_key_thumbprint.byte(i))
+        let value = if idx < 0i64 { 0u64 } else { idx.to_u64() }
+        code.push(PAIRING_CODE_ALPHABET.byte(value % 32u64))
+    }
+    while code.len() < 8u64 { code.push(PAIRING_CODE_ALPHABET.byte(0u64)) }
+    let out = ""
+    for i in 0u64..4u64 { std.text.push_byte(mut out, code[i]) }
+    std.text.push(mut out, "-".clone())
+    for i in 4u64..8u64 { std.text.push_byte(mut out, code[i]) }
+    out
+}

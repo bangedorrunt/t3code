@@ -10,7 +10,7 @@ Two interop checks are available against the upstream TypeScript SDK (`blood-p2p
      reason empty instead of `invalid_authed`; it is an upstream TS SDK close-frame
      reporting mismatch, not a Blood adapter regression.
 2. **TS SDK endpoint ↔ Blood adapter endpoint over the live relay** — `ts_sdk_peer.ts`
-   spawns `blood run p2p.interop_peer` (Blood endpoint A, `t3code/ws/1`) and dials it from
+   spawns `blood run p2p_interop.peer.main` (Blood endpoint A, `t3code/ws/1`) and dials it from
    the Bun FFI SDK (`bind()` → `connect()` → `openStream()` → `"ping"`/`"pong"`).
 
 ```sh

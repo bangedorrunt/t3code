@@ -1,0 +1,502 @@
+namespace connect.client;
+
+pub struct DeviceProbe {
+    pub ep: p2p.endpoint.Endpoint,
+    pub target_key: [u8; 32],
+    pub target_hex: str,
+    pub protocol: str,
+    pub session_token: str,
+    pub conn: Option<p2p_core.ConnId>,
+    pub stream_id: Option<u16>,
+    pub codec: p2p.bridge.StreamCodec,
+    pub reg: p2p.session.SessionRegistry,
+    pub events: Vec<p2p.bridge.StreamEvent>,
+    pub closed: bool,
+    pub close_reason: Option<p2p_conn.CloseReason>,
+    pub phase: ProbePhase,
+    pub pending_out: Vec<Vec<u8>>,
+}
+
+pub struct JoinOptions {
+    pub seed: [u8; 32]
+    pub relay_urls: Vec<str>
+    pub peer_hex: str
+    pub token: str
+    pub client: connect.devices.ClientInfo
+    pub timeout_ms: u64
+}
+
+@derive(Eq, Show)
+pub enum JoinOutcome {
+    Enrolled { session_token: str, session_id: str, scopes: Vec<str>, peer_key: str, pairing_link_id: str }
+    Pending { verification_code: str, pairing_link_id: str }
+    Failed { code: str, message: str }
+}
+
+pub struct PairProbe {
+    pub ep: p2p.endpoint.Endpoint,
+    pub target_key: [u8; 32],
+    pub target_hex: str,
+    pub token: str,
+    pub client: connect.devices.ClientInfo,
+    pub conn: Option<p2p_core.ConnId>,
+    pub stream_id: Option<u16>,
+    pub reassembler: p2p.streams.FrameReassembler,
+    pub outcome: Option<JoinOutcome>,
+    pub closed: bool,
+    pub close_reason: Option<p2p_conn.CloseReason>,
+    pub phase: ProbePhase,
+    pub pending_out: Vec<Vec<u8>>,
+    pub claim_sent: bool,
+}
+
+@derive(Eq, Show)
+pub enum ProbeError {
+    BadPeerKey
+    BindFailed
+    Offline
+    TimedOut
+    DialFailed
+    StreamFailed
+}
+
+@derive(Eq, Show)
+pub enum ProbePhase {
+    Dialing
+    Connecting
+    Open
+    Closed
+}
+
+pub fn device_probe_close(move probe: DeviceProbe, now_ns: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto
+} {
+    let DeviceProbe { ep, target_key: _, target_hex: _, protocol: _, session_token: _, conn: _, stream_id: _, codec: _, reg: _, events: _, closed: _, close_reason: _, phase: _, pending_out: _ } = move probe
+    p2p.endpoint.ep_close(move ep, .None, now_ns)
+}
+
+fn device_probe_drain_out(mut probe: DeviceProbe) {
+    while p2p.bridge.StreamCodec.pop_message(mut probe.codec) is .Some(msg) {
+        probe.pending_out.push(msg)
+    }
+}
+
+pub fn device_probe_new(
+    seed: [u8; 32],
+    relay_urls: Vec<str>,
+    host_peer_hex: str,
+    protocol: str,
+    session_token: str,
+) -> Result<DeviceProbe, ProbeError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
+} {
+    let .Some(target_key) = p2p.identity.parse_peer_hex(host_peer_hex.clone()) else {
+        return .Err(.BadPeerKey)
+    }
+    let ep = probe_endpoint(seed, relay_urls)?
+    let codec = p2p.bridge.StreamCodec.client(protocol.clone(), session_token.clone(), connect.host.MAX_STREAM_QUEUE_BYTES)
+    .Ok(DeviceProbe {
+        ep: move ep,
+        target_key,
+        target_hex: host_peer_hex.clone(),
+        protocol: protocol.clone(),
+        session_token: session_token.clone(),
+        conn: .None,
+        stream_id: .None,
+        codec,
+        reg: p2p.session.SessionRegistry.new(),
+        events: [],
+        closed: false,
+        close_reason: .None,
+        phase: .Dialing,
+        pending_out: [],
+    })
+}
+
+pub fn device_probe_send_text(mut probe: DeviceProbe, text: str) -> bool {
+    match p2p.bridge.StreamCodec.send_text(mut probe.codec, text) {
+        .Ok(_) => {
+            device_probe_drain_out(mut probe)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Advances the session probe: relay auth, dial, stream open, auth frame send, decoded events.
+pub fn device_probe_step(mut probe: DeviceProbe, max_wait_ms: u64, now_ns: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto
+} {
+    let did = p2p.endpoint.ep_step(mut probe.ep, max_wait_ms)
+    let mut_progress = did
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        let ev = p2p.endpoint.ep_poll_event(mut probe.ep)
+        let .Some(e) = ev else { break }
+        mut_progress = true
+        match move e {
+            .RelayState { authed, url: _, limits: _ } => {
+                if authed && probe.phase is .Dialing {
+                    let opts = p2p.endpoint.DialOptions {
+                        protocol: probe.protocol.clone(),
+                        timeout_ms: 15_000u64,
+                        idle_timeout_ms: 60_000u64,
+                    }
+                    match p2p.endpoint.ep_dial_start(mut probe.ep, probe.target_key, opts, now_ns) {
+                        .Ok(ch) => {
+                            probe.conn = .Some(ch.id)
+                            probe.phase = .Connecting
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Connected { conn, mode: _, peer_key: _, protocol: _ } => {
+                if probe.conn is .Some(cid) && cid == conn && probe.phase is .Connecting {
+                    match p2p.endpoint.ep_open_stream(mut probe.ep, conn, now_ns) {
+                        .Ok(sid) => {
+                            probe.stream_id = .Some(sid)
+                            probe.phase = .Open
+                            device_probe_drain_out(mut probe)
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Frame { conn, stream_id, bytes } => {
+                if probe.conn is .Some(cid) && cid == conn && probe.stream_id is .Some(sid) && sid == stream_id {
+                    let res: Result<Vec<p2p.bridge.StreamEvent>, p2p.bridge.BridgeError> = try {
+                        .Ok(p2p.bridge.StreamCodec.feed(mut probe.codec, mut probe.reg, bytes.view_of(), probe.target_hex.clone(), now_ns)?)
+                    } catch { e => .Err(e) }
+                    match res {
+                        .Ok(events) => {
+                            for ev2 in move events {
+                                match ev2.clone() {
+                                    .Close { .. } => probe.closed = true,
+                                    _ => (),
+                                }
+                                probe.events.push(move ev2)
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Closed { conn, reason, retryable: _, peer_key: _, protocol: _ } => {
+                if probe.conn is .Some(cid) && cid == conn {
+                    probe.closed = true
+                    probe.close_reason = .Some(reason)
+                    probe.phase = .Closed
+                }
+            },
+            _ => (),
+        }
+        guard += 1u64
+    }
+    if probe.phase is .Open && probe.pending_out.len() > 0u64 {
+        match probe.conn {
+            .Some(cid) => match probe.stream_id {
+                .Some(sid) => {
+                    let taken = std.mem.take(mut probe.pending_out)
+                    let (left, _ok) = flush_messages(mut probe.ep, cid, sid, taken, now_ns)
+                    probe.pending_out = left
+                    mut_progress = true
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    mut_progress
+}
+
+pub fn device_probe_texts(probe: DeviceProbe) -> Vec<str> {
+    let out: Vec<str> = []
+    for ev in probe.events {
+        match ev {
+            .Text { text } => out.push(text.clone()),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn flush_messages(
+    mut ep: p2p.endpoint.Endpoint,
+    conn: p2p_core.ConnId,
+    stream_id: u16,
+    pending: Vec<Vec<u8>>,
+    now_ns: u64,
+) -> (Vec<Vec<u8>>, bool) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let left: Vec<Vec<u8>> = []
+    let ok = true
+    let i = 0u64
+    while i < pending.len() {
+        let res = p2p.endpoint.ep_stream_send(mut ep, conn, stream_id, pending[i].view_of(), now_ns)
+        match res {
+            .Ok(status) => {
+                if status is .Sent {
+                    i += 1u64
+                } else if status is .WouldBlock || status is .Full {
+                    left.push(pending[i].clone())
+                    i += 1u64
+                    for j in i..pending.len() { left.push(pending[j].clone()) }
+                    return (left, false)
+                } else {
+                    ok = false
+                    break
+                }
+            },
+            .Err(_) => {
+                ok = false
+                break
+            },
+        }
+    }
+    (left, ok)
+}
+
+/// Blocking device-side claim used by `t3 pair join`.
+pub fn join_pair(move opts: JoinOptions) -> JoinOutcome needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto
+} {
+    let probe = match pair_probe_new(opts.seed, opts.relay_urls.clone(), opts.peer_hex.clone(), opts.token.clone(), opts.client.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return JoinOutcome.Failed { code: probe_error_code(e), message: "could not start pairing probe".clone() },
+    }
+    let probe = probe
+    let deadline = p2p_core.mc_sat_add(std.sys.Clock.now(), opts.timeout_ms.saturating_mul(1_000_000u64))
+    let outcome: Option<JoinOutcome> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        let _ = pair_probe_step(mut probe, 5u64, now)
+        match probe.outcome.clone() {
+            .Some(o) => {
+                outcome = .Some(o)
+                break
+            },
+            .None => (),
+        }
+        if probe.closed || now >= deadline { break }
+    }
+    let close_now = std.sys.Clock.now()
+    let closed_reason: Option<p2p_conn.CloseReason> = probe.close_reason
+    pair_probe_close(move probe, close_now)
+    match outcome {
+        .Some(o) => o,
+        .None => match closed_reason {
+            .Some(reason) => JoinOutcome.Failed { code: p2p.close.label(reason), message: "connection closed before pairing finished".clone() },
+            .None => JoinOutcome.Failed { code: "timed_out".clone(), message: "pairing timed out".clone() },
+        },
+    }
+}
+
+pub fn outcome_status(outcome: JoinOutcome) -> str {
+    match outcome {
+        .Enrolled { .. } => "enrolled",
+        .Pending { .. } => "pending",
+        .Failed { .. } => "error",
+    }
+}
+
+pub fn pair_probe_close(move probe: PairProbe, now_ns: u64) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto
+} {
+    let PairProbe { ep, target_key: _, target_hex: _, token: _, client: _, conn: _, stream_id: _, reassembler: _, outcome: _, closed: _, close_reason: _, phase: _, pending_out: _, claim_sent: _ } = move probe
+    p2p.endpoint.ep_close(move ep, .None, now_ns)
+}
+
+fn pair_probe_feed_frames(mut probe: PairProbe, frames: Vec<Vec<u8>>) {
+    for frame in frames {
+        let text = match (try std.text.from_utf8_slice(frame.view_of())) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        match connect.pairing_protocol.decode_result(text.clone()) {
+            .Ok(result) => {
+                if result.status == connect.pairing_protocol.STATUS_ENROLLED {
+                    probe.outcome = .Some(JoinOutcome.Enrolled {
+                        session_token: result.session_token.clone(),
+                        session_id: result.session_id.clone(),
+                        scopes: result.scopes.clone(),
+                        peer_key: result.peer_key.clone(),
+                        pairing_link_id: result.pairing_link_id.clone(),
+                    })
+                } else if result.status == connect.pairing_protocol.STATUS_PENDING {
+                    probe.outcome = .Some(JoinOutcome.Pending {
+                        verification_code: result.verification_code.clone(),
+                        pairing_link_id: result.pairing_link_id.clone(),
+                    })
+                } else {
+                    probe.outcome = .Some(JoinOutcome.Failed { code: result.error_code.clone(), message: result.message.clone() })
+                }
+                return
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+pub fn pair_probe_new(
+    seed: [u8; 32],
+    relay_urls: Vec<str>,
+    peer_hex: str,
+    token: str,
+    client: connect.devices.ClientInfo,
+) -> Result<PairProbe, ProbeError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
+} {
+    let .Some(target_key) = p2p.identity.parse_peer_hex(peer_hex.clone()) else {
+        return .Err(.BadPeerKey)
+    }
+    let ep = probe_endpoint(seed, relay_urls)?
+    .Ok(PairProbe {
+        ep: move ep,
+        target_key,
+        target_hex: peer_hex.clone(),
+        token: token.clone(),
+        client: client.clone(),
+        conn: .None,
+        stream_id: .None,
+        reassembler: p2p.streams.FrameReassembler.new(),
+        outcome: .None,
+        closed: false,
+        close_reason: .None,
+        phase: .Dialing,
+        pending_out: [],
+        claim_sent: false,
+    })
+}
+
+fn pair_probe_queue_claim(mut probe: PairProbe) {
+    let claim = connect.pairing_protocol.make_claim(probe.token.clone(), .Some(probe.client.clone()))
+    let text = connect.pairing_protocol.encode_claim(claim)
+    let frames: Result<Vec<Vec<u8>>, connect.pairing_protocol.PairProtocolError> = connect.pairing_protocol.encode_framed(text)
+    match move frames {
+        .Ok(chunks) => {
+            for chunk in move chunks { probe.pending_out.push(move chunk) }
+        },
+        .Err(_) => (),
+    }
+}
+
+/// Advances the pairing probe: relay auth, dial, claim send, response decode.
+pub fn pair_probe_step(mut probe: PairProbe, max_wait_ms: u64, now_ns: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto
+} {
+    let did = p2p.endpoint.ep_step(mut probe.ep, max_wait_ms)
+    let mut_progress = did
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        let ev = p2p.endpoint.ep_poll_event(mut probe.ep)
+        let .Some(e) = ev else { break }
+        mut_progress = true
+        match move e {
+            .RelayState { authed, url: _, limits: _ } => {
+                if authed && probe.phase is .Dialing {
+                    let opts = p2p.endpoint.DialOptions {
+                        protocol: p2p.streams.PROTOCOL_PAIR_LINK.clone(),
+                        timeout_ms: 15_000u64,
+                        idle_timeout_ms: 60_000u64,
+                    }
+                    match p2p.endpoint.ep_dial_start(mut probe.ep, probe.target_key, opts, now_ns) {
+                        .Ok(ch) => {
+                            probe.conn = .Some(ch.id)
+                            probe.phase = .Connecting
+                        },
+                        .Err(err) => {
+                            if !(err is .NotAuthed || err is .Offline) {
+                                probe.outcome = .Some(JoinOutcome.Failed { code: "dial_failed".clone(), message: "pair dial failed".clone() })
+                            }
+                        },
+                    }
+                }
+            },
+            .Connected { conn, mode: _, peer_key: _, protocol: _ } => {
+                if probe.conn is .Some(cid) && cid == conn && probe.phase is .Connecting {
+                    match p2p.endpoint.ep_open_stream(mut probe.ep, conn, now_ns) {
+                        .Ok(sid) => {
+                            probe.stream_id = .Some(sid)
+                            probe.phase = .Open
+                            pair_probe_queue_claim(mut probe)
+                        },
+                        .Err(_) => {
+                            probe.outcome = .Some(JoinOutcome.Failed { code: "stream_failed".clone(), message: "could not open pair stream".clone() })
+                        },
+                    }
+                }
+            },
+            .Frame { conn, stream_id, bytes } => {
+                if probe.conn is .Some(cid) && cid == conn && probe.stream_id is .Some(sid) && sid == stream_id && probe.phase is .Open {
+                    let frames: Result<Vec<Vec<u8>>, p2p.streams.FrameError> = try {
+                        .Ok(probe.reassembler.feed(bytes.view_of())?)
+                    } catch { _ => .Err(.Malformed) }
+                    match frames {
+                        .Ok(list) => if list.len() > 0u64 { pair_probe_feed_frames(mut probe, list) },
+                        .Err(_) => (),
+                    }
+                }
+            },
+            .Closed { conn, reason, retryable: _, peer_key: _, protocol: _ } => {
+                if probe.conn is .Some(cid) && cid == conn {
+                    probe.closed = true
+                    probe.close_reason = .Some(reason)
+                    probe.phase = .Closed
+                }
+            },
+            _ => (),
+        }
+        guard += 1u64
+    }
+    if probe.phase is .Open && probe.pending_out.len() > 0u64 {
+        match probe.conn {
+            .Some(cid) => match probe.stream_id {
+                .Some(sid) => {
+                    let taken = std.mem.take(mut probe.pending_out)
+                    let (left, _ok) = flush_messages(mut probe.ep, cid, sid, taken, now_ns)
+                    probe.pending_out = left
+                    mut_progress = true
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    mut_progress
+}
+
+fn probe_endpoint(seed: [u8; 32], relay_urls: Vec<str>) -> Result<p2p.endpoint.Endpoint, ProbeError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
+} {
+    let cfg = p2p.endpoint.EndpointConfig {
+        secret_key: seed,
+        relay_urls: relay_urls.clone(),
+        live_relay: true,
+        udp: false,
+        stun_addr: "",
+        keepalive_ms: 15_000u64,
+        min_backoff_ms: 100u64,
+        max_backoff_ms: 1_000u64,
+        reconnect: true,
+    }
+    match p2p.endpoint.ep_bind(move cfg) {
+        .Ok(ep) => .Ok(move ep),
+        .Err(_) => .Err(.BindFailed),
+    }
+}
+
+pub fn probe_error_code(err: ProbeError) -> str {
+    match err {
+        .BadPeerKey => "bad_peer_key",
+        .BindFailed => "bind_failed",
+        .Offline => "offline",
+        .TimedOut => "timed_out",
+        .DialFailed => "dial_failed",
+        .StreamFailed => "stream_failed",
+    }
+}

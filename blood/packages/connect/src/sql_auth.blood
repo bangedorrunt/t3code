@@ -1,0 +1,604 @@
+namespace connect.sql_auth;
+
+pub const SESSION_DEFAULT_TTL_MS: u64 = 2_592_000_000u64
+
+@derive(Eq, Show)
+pub enum SqlAuthError {
+    Store { msg: str }
+    InvalidRequest { msg: str }
+    UnknownToken
+    Expired
+    Unavailable
+    ProofKeyMismatch
+    ApprovalPending { pairing_link_id: str, verification_code: str }
+    RandomUnavailable
+}
+
+pub enum SqlClaimOutcome {
+    Pending { pairing_link_id: str, verification_code: str }
+    Enrolled { session_id: str, pairing_link_id: str, scopes: Vec<str>, peer_key_hex: str }
+}
+
+pub fn client_from_json(value: std.json.Value) -> connect.devices.ClientInfo {
+    let label = json_field_str(value.clone(), "label")
+    let dt = json_field_str(value.clone(), "deviceType")
+    let os = json_field_str(value.clone(), "os")
+    let browser = json_field_str(value.clone(), "browser")
+    connect.devices.ClientInfo { label, device_type: dt, os, browser }
+}
+
+/// Builds the `auth.AuthClientMetadata` JSON shape the persistence store validates.
+pub fn client_to_json(client: connect.devices.ClientInfo) -> std.json.Value {
+    let obj = std.json.object()
+    match client.label {
+        .Some(v) => obj.push("label", std.json.Value.Str { value: v.clone() }),
+        .None => (),
+    }
+    let dt = match client.device_type {
+        .Some(v) => v.clone(),
+        .None => "desktop".clone(),
+    }
+    obj.push("deviceType", std.json.Value.Str { value: dt })
+    match client.os {
+        .Some(v) => obj.push("os", std.json.Value.Str { value: v.clone() }),
+        .None => (),
+    }
+    match client.browser {
+        .Some(v) => obj.push("browser", std.json.Value.Str { value: v.clone() }),
+        .None => (),
+    }
+    obj.finish()
+}
+
+pub fn client_to_metadata(client: connect.devices.ClientInfo) -> persistence.auth_sessions.ClientMetadataRecord {
+    let dt = match client.device_type {
+        .Some(v) => v.clone(),
+        .None => "desktop".clone(),
+    }
+    persistence.auth_sessions.ClientMetadataRecord {
+        label: client.label.clone(),
+        ip_address: .None,
+        user_agent: .None,
+        device_type: dt,
+        os: client.os.clone(),
+        browser: client.browser.clone(),
+    }
+}
+
+pub fn iso_from_ms(ms: u64) -> str {
+    let ts = std.time.Timestamp { ns: ms.to_i64().saturating_mul(1_000_000i64) }
+    std.time.format_rfc3339(ts)
+}
+
+fn json_field(value: std.json.Value, key: str) -> Option<std.json.Value> {
+    let res: Option<std.json.Value> = try { Option.Some(value.get(key.clone())?) } catch { _ => Option.None }
+    res
+}
+
+fn json_field_str(value: std.json.Value, key: str) -> Option<str> {
+    match json_field(value, key) {
+        .Some(.Str { value: v }) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn ms_from_iso(text: str) -> u64 {
+    let parsed: Result<std.time.Timestamp, std.Malformed> = try { .Ok(std.time.parse_rfc3339(text.clone())?) } catch { e => .Err(e) }
+    match parsed {
+        .Ok(ts) => if ts.ns <= 0i64 { 0u64 } else { ts.ns.to_u64() / 1_000_000u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+fn random_hex(n: u64) -> Result<str, SqlAuthError> needs { std.sys.Random } {
+    let res: Result<Vec<u8>, std.os.Errno> = try { .Ok(std.sys.Random.bytes(n)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(b) => .Ok(p2p_core.mc_hex_encode(b.view_of())),
+        .Err(_) => .Err(.RandomUnavailable),
+    }
+}
+
+pub fn sql_approve_by_code(mut db: bsqlite.Database, code: str, now_ms: u64) -> Result<bool, SqlAuthError> needs { std.sys.Fs } {
+    let wanted = connect.devices.normalize_verification_code(code)
+    if wanted.len() != 8u64 {
+        return .Err(.InvalidRequest { msg: "verification code must be 8 characters".clone() })
+    }
+    let links_res: Result<Vec<persistence.auth_pairing_links.AuthPairingLinkRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.list_active(mut db, persistence.auth_pairing_links.ListActiveAuthPairingLinksInput { now: iso_from_ms(now_ms) })?)
+    } catch { e => .Err(e) }
+    let links = match links_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    for l in links {
+        if l.requires_connect_approval != 1i64 { continue }
+        let .Some(proof_key) = l.proof_key_thumbprint else { continue }
+        if connect.devices.normalize_verification_code(connect.devices.verification_code(proof_key)) == wanted {
+            return sql_approve_by_link_id(mut db, l.id.clone(), now_ms)
+        }
+    }
+    .Ok(false)
+}
+
+pub fn sql_approve_by_link_id(mut db: bsqlite.Database, pairing_link_id: str, now_ms: u64) -> Result<bool, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.trust_from_active_connect_request(mut db, persistence.auth_connect_devices.TrustFromActiveConnectRequestInput {
+            pairing_link_id: pairing_link_id.clone(),
+            approved_at: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+pub fn sql_auth_error_code(err: SqlAuthError) -> str {
+    match err {
+        .Store { .. } => "store_error",
+        .InvalidRequest { .. } => "invalid_request",
+        .UnknownToken => "unknown_token",
+        .Expired => "expired",
+        .Unavailable => "unavailable",
+        .ProofKeyMismatch => "proof_key_mismatch",
+        .ApprovalPending { .. } => "connect_approval_pending",
+        .RandomUnavailable => "random_unavailable",
+    }
+}
+
+pub fn sql_claim_pairing(
+    mut db: bsqlite.Database,
+    credential: str,
+    peer_key_hex: str,
+    client: Option<connect.devices.ClientInfo>,
+    now_ms: u64,
+    session_ttl_ms: u64,
+) -> Result<SqlClaimOutcome, SqlAuthError> needs { std.sys.Fs, std.sys.Random } {
+    if peer_key_hex.len() != 64u64 {
+        return .Err(.InvalidRequest { msg: "peer key must be 64 hex characters".clone() })
+    }
+    let normalized = connect.devices.normalize_credential(credential)
+    let lookup: Result<Option<persistence.auth_pairing_links.AuthPairingLinkRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.get_by_credential(mut db, normalized.clone())?)
+    } catch { e => .Err(e) }
+    let record = match lookup {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err(.UnknownToken),
+        .Err(e) => return .Err(store_error(e)),
+    }
+    if record.revoked_at is .Some(_) { return .Err(.Unavailable) }
+    if record.consumed_at is .Some(_) { return .Err(.UnknownToken) }
+    if now_ms >= ms_from_iso(record.expires_at.clone()) { return .Err(.Expired) }
+    match record.proof_key_thumbprint.clone() {
+        .Some(p) => if p != peer_key_hex { return .Err(.ProofKeyMismatch) },
+        .None => (),
+    }
+    if record.requires_connect_approval == 1i64 && record.connect_approved == 0i64 {
+        let code = match record.proof_key_thumbprint.clone() {
+            .Some(p) => connect.devices.verification_code(p),
+            .None => connect.devices.verification_code(peer_key_hex.clone()),
+        }
+        if record.requested_client is .None {
+            match client.clone() {
+                .Some(c) => {
+                    let rec: Result<bool, persistence.errors.StoreError> = try {
+                        .Ok(persistence.auth_pairing_links.record_connect_request_client(mut db, persistence.auth_pairing_links.RecordConnectRequestClientInput {
+                            id: record.id.clone(),
+                            client: client_to_json(c),
+                        })?)
+                    } catch { e => .Err(e) }
+                    match rec {
+                        .Ok(_) => (),
+                        .Err(e) => return .Err(store_error(e)),
+                    }
+                },
+                .None => (),
+            }
+        }
+        return .Ok(.Pending { pairing_link_id: record.id.clone(), verification_code: code })
+    }
+    let consumed_res: Result<Option<persistence.auth_pairing_links.AuthPairingLinkRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.consume_available(mut db, persistence.auth_pairing_links.ConsumeAuthPairingLinkInput {
+            credential: normalized,
+            proof_key_thumbprint: .Some(peer_key_hex.clone()),
+            requested_scopes: .None,
+            required_scopes: .None,
+            allowed_subject: .None,
+            consumed_at: iso_from_ms(now_ms),
+            now: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    let consumed = match consumed_res {
+        .Ok(.Some(r)) => r,
+        .Ok(.None) => return .Err(.Unavailable),
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let client_json: Option<std.json.Value> = match client.clone() {
+        .Some(c) => .Some(client_to_json(c)),
+        .None => .None,
+    }
+    let trust_res: Result<(), persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: peer_key_hex.clone(),
+            client: client_json,
+            approved_at: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    match trust_res {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let suffix = random_hex(16u64)?
+    let session_id = "ses_${suffix}"
+    let ttl = if session_ttl_ms == 0u64 { SESSION_DEFAULT_TTL_MS } else { session_ttl_ms }
+    let meta = match client {
+        .Some(c) => client_to_metadata(c),
+        .None => persistence.auth_sessions.ClientMetadataRecord {
+            label: .None, ip_address: .None, user_agent: .None,
+            device_type: "desktop".clone(), os: .None, browser: .None,
+        },
+    }
+    let create_res: Result<(), persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.create(mut db, persistence.auth_sessions.CreateAuthSessionInput {
+            session_id: session_id.clone(),
+            subject: consumed.subject.clone(),
+            scopes: consumed.scopes.clone(),
+            method: "dpop-access-token".clone(),
+            client: meta,
+            issued_at: iso_from_ms(now_ms),
+            expires_at: iso_from_ms(p2p_core.mc_sat_add(now_ms, ttl)),
+            proof_key_thumbprint: .Some(peer_key_hex.clone()),
+        })?)
+    } catch { e => .Err(e) }
+    match create_res {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error(e)),
+    }
+    .Ok(.Enrolled { session_id, pairing_link_id: consumed.id.clone(), scopes: consumed.scopes.clone(), peer_key_hex: peer_key_hex.clone() })
+}
+
+/// SQL mirror of `connect.devices.issue_connect_credential`: untrusted devices requesting
+/// approval reuse one pending 10-minute request; trusted or non-approval requests get a
+/// 2-minute one-time link bound to the proof key.
+pub fn sql_issue_connect_credential(
+    mut db: bsqlite.Database,
+    proof_key_thumbprint: str,
+    require_approval: bool,
+    now_ms: u64,
+) -> Result<connect.devices.ConnectCredential, SqlAuthError> needs { std.sys.Fs, std.sys.Random } {
+    if proof_key_thumbprint.trim().len() == 0u64 {
+        return .Err(.InvalidRequest { msg: "proof key thumbprint is required".clone() })
+    }
+    let trusted_res: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.is_trusted(mut db, proof_key_thumbprint.clone())?)
+    } catch { e => .Err(e) }
+    let trusted = match trusted_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let must_wait = require_approval && !trusted
+    if must_wait {
+        let pending_res: Result<Option<persistence.auth_pairing_links.AuthPairingLinkRecord>, persistence.errors.StoreError> = try {
+            .Ok(persistence.auth_pairing_links.find_pending_connect(mut db, persistence.auth_pairing_links.FindPendingConnectPairingLinkInput {
+                proof_key_thumbprint: proof_key_thumbprint.clone(),
+                now: iso_from_ms(now_ms),
+            })?)
+        } catch { e => .Err(e) }
+        match pending_res {
+            .Ok(.Some(r)) => {
+                if r.revoked_at is .None && r.consumed_at is .None {
+                    return .Ok(connect.devices.ConnectCredential {
+                        credential: r.credential.clone(),
+                        expires_at_ms: ms_from_iso(r.expires_at.clone()),
+                        requires_approval: true,
+                        pending_approval: true,
+                        verification_code: connect.devices.verification_code(proof_key_thumbprint.clone()),
+                        pairing_link_id: r.id.clone(),
+                    })
+                }
+            },
+            .Ok(.None) => (),
+            .Err(e) => return .Err(store_error(e)),
+        }
+    }
+    let ttl = if must_wait { connect.devices.CONNECT_TTL_MS } else { connect.devices.CONNECT_SHORT_TTL_MS }
+    let issued = sql_issue_pairing(mut db, connect.devices.IssuePairingInput {
+        ttl_ms: ttl,
+        scopes: p2p.session.pairing_session_scopes(),
+        subject: connect.devices.SUBJECT_CLOUD_CONNECT.clone(),
+        label: .Some("T3 Connect".clone()),
+        proof_key_thumbprint: .Some(proof_key_thumbprint.clone()),
+        requires_connect_approval: must_wait,
+    }, now_ms)?
+    .Ok(connect.devices.ConnectCredential {
+        credential: issued.credential,
+        expires_at_ms: issued.expires_at_ms,
+        requires_approval: must_wait,
+        pending_approval: must_wait,
+        verification_code: if must_wait { connect.devices.verification_code(proof_key_thumbprint) } else { "" },
+        pairing_link_id: issued.id,
+    })
+}
+
+pub fn sql_issue_pairing(
+    mut db: bsqlite.Database,
+    input: connect.devices.IssuePairingInput,
+    now_ms: u64,
+) -> Result<connect.devices.IssuedPairing, SqlAuthError> needs { std.sys.Fs, std.sys.Random } {
+    let ttl = if input.ttl_ms == 0u64 { connect.devices.PAIR_TTL_DEFAULT_MS } else { input.ttl_ms }
+    let scopes = if input.scopes.len() == 0u64 { p2p.session.pairing_session_scopes() } else { input.scopes.clone() }
+    for sc in scopes {
+        if !p2p.session.scope_is_valid(sc) {
+            return .Err(.InvalidRequest { msg: "invalid scope: ${sc}".clone() })
+        }
+    }
+    let subject = if input.subject.is_empty() { connect.devices.SUBJECT_ONE_TIME.clone() } else { input.subject.clone() }
+    if input.requires_connect_approval && input.proof_key_thumbprint is .None {
+        return .Err(.InvalidRequest { msg: "connect approval requires a proof key thumbprint".clone() })
+    }
+    let suffix = random_hex(8u64)?
+    let id = "pl_${suffix}"
+    let credential = match connect.devices.random_pairing_token() {
+        .Ok(c) => c,
+        .Err(_) => return .Err(.RandomUnavailable),
+    }
+    let expires_at = p2p_core.mc_sat_add(now_ms, ttl)
+    let res: Result<(), persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.create(mut db, persistence.auth_pairing_links.CreateAuthPairingLinkInput {
+            id: id.clone(),
+            credential: credential.clone(),
+            method: "one-time-token".clone(),
+            scopes: scopes.clone(),
+            subject: subject.clone(),
+            label: input.label.clone(),
+            proof_key_thumbprint: input.proof_key_thumbprint.clone(),
+            requires_connect_approval: input.requires_connect_approval,
+            created_at: iso_from_ms(now_ms),
+            expires_at: iso_from_ms(expires_at),
+        })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let code = match input.proof_key_thumbprint {
+        .Some(p) => if input.requires_connect_approval { connect.devices.verification_code(p) } else { "" },
+        .None => "",
+    }
+    .Ok(connect.devices.IssuedPairing {
+        id,
+        credential,
+        expires_at_ms: expires_at,
+        scopes,
+        subject,
+        requires_approval: input.requires_connect_approval,
+        verification_code: code,
+    })
+}
+
+pub fn sql_list_active_links(mut db: bsqlite.Database, now_ms: u64) -> Result<Vec<connect.devices.PairingLinkView>, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<Vec<persistence.auth_pairing_links.AuthPairingLinkRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.list_active(mut db, persistence.auth_pairing_links.ListActiveAuthPairingLinksInput { now: iso_from_ms(now_ms) })?)
+    } catch { e => .Err(e) }
+    let rows = match res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let out: Vec<connect.devices.PairingLinkView> = []
+    for r in rows {
+        if r.requires_connect_approval == 1i64 && r.connect_approved == 1i64 { continue }
+        let code: Option<str> = match r.proof_key_thumbprint.clone() {
+            .Some(p) => .Some(connect.devices.verification_code(p)),
+            .None => .None,
+        }
+        let client: Option<connect.devices.ClientInfo> = match r.requested_client.clone() {
+            .Some(v) => .Some(client_from_json(v)),
+            .None => .None,
+        }
+        out.push(connect.devices.PairingLinkView {
+            id: r.id.clone(),
+            scopes: r.scopes.clone(),
+            subject: r.subject.clone(),
+            label: r.label.clone(),
+            created_at_ms: ms_from_iso(r.created_at.clone()),
+            expires_at_ms: ms_from_iso(r.expires_at.clone()),
+            requires_connect_approval: r.requires_connect_approval == 1i64,
+            verification_code: code,
+            client,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn sql_list_active_sessions(mut db: bsqlite.Database, now_ms: u64) -> Result<Vec<persistence.auth_sessions.AuthSessionRecord>, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<Vec<persistence.auth_sessions.AuthSessionRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput { now: iso_from_ms(now_ms), connected_session_ids: [] })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+pub fn sql_list_devices(mut db: bsqlite.Database) -> Result<Vec<connect.devices.DeviceView>, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<Vec<persistence.auth_connect_devices.AuthConnectDeviceRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.list(mut db)?)
+    } catch { e => .Err(e) }
+    let rows = match res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let out: Vec<connect.devices.DeviceView> = []
+    for r in rows {
+        let client: Option<connect.devices.ClientInfo> = match r.client.clone() {
+            .Some(v) => .Some(client_from_json(v)),
+            .None => .None,
+        }
+        let approved = ms_from_iso(r.approved_at.clone())
+        out.push(connect.devices.DeviceView {
+            proof_key_thumbprint: r.proof_key_thumbprint.clone(),
+            verification_code: connect.devices.verification_code(r.proof_key_thumbprint.clone()),
+            client,
+            approved_at_ms: approved,
+            last_seen_ms: approved,
+        })
+    }
+    .Ok(out)
+}
+
+pub fn sql_revoke_device(mut db: bsqlite.Database, proof_key: str, now_ms: u64) -> Result<connect.devices.RevokedSummary, SqlAuthError> needs { std.sys.Fs } {
+    let revoked_at = iso_from_ms(now_ms)
+    let links_res: Result<Vec<str>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.revoke_unspent_by_proof_key(mut db, persistence.auth_pairing_links.RevokeUnspentByProofKeyInput {
+            proof_key_thumbprint: .Some(proof_key.clone()),
+            keep_proof_key_thumbprint: .None,
+            include_unbound: false,
+            revoked_at: revoked_at.clone(),
+        })?)
+    } catch { e => .Err(e) }
+    let link_ids = match links_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let removed_res: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.remove(mut db, proof_key.clone())?)
+    } catch { e => .Err(e) }
+    let removed = match removed_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let sessions_res: Result<Vec<str>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.revoke_by_proof_key(mut db, persistence.auth_sessions.RevokeByProofKeyInput {
+            proof_key_thumbprint: proof_key.clone(),
+            revoked_at: revoked_at.clone(),
+        })?)
+    } catch { e => .Err(e) }
+    let session_ids = match sessions_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    .Ok(connect.devices.RevokedSummary { device_removed: removed, sessions_revoked: session_ids.len(), links_revoked: link_ids.len() })
+}
+
+pub fn sql_revoke_other_devices(mut db: bsqlite.Database, keep_proof_key: str, now_ms: u64) -> Result<connect.devices.RevokedSummary, SqlAuthError> needs { std.sys.Fs } {
+    let keep: Option<str> = if keep_proof_key.is_empty() { .None } else { .Some(keep_proof_key.clone()) }
+    let revoked_at = iso_from_ms(now_ms)
+    let links_res: Result<Vec<str>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.revoke_unspent_by_proof_key(mut db, persistence.auth_pairing_links.RevokeUnspentByProofKeyInput {
+            proof_key_thumbprint: .None,
+            keep_proof_key_thumbprint: keep.clone(),
+            include_unbound: true,
+            revoked_at: revoked_at.clone(),
+        })?)
+    } catch { e => .Err(e) }
+    let link_ids = match links_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let removed_res: Result<u64, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.remove_all_except(mut db, keep.clone())?)
+    } catch { e => .Err(e) }
+    let removed = match removed_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let active_res: Result<Vec<persistence.auth_sessions.AuthSessionRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.list_active(mut db, persistence.auth_sessions.ListActiveInput { now: revoked_at.clone(), connected_session_ids: [] })?)
+    } catch { e => .Err(e) }
+    let active = match active_res {
+        .Ok(v) => v,
+        .Err(e) => return .Err(store_error(e)),
+    }
+    let revoked_sessions: u64 = 0u64
+    for s in active {
+        let is_keep = match keep {
+            .Some(k) => s.proof_key_thumbprint is .Some(p) && p == k,
+            .None => false,
+        }
+        if is_keep { continue }
+        let r: Result<bool, persistence.errors.StoreError> = try {
+            .Ok(persistence.auth_sessions.revoke(mut db, persistence.auth_sessions.RevokeInput {
+                session_id: s.session_id.clone(),
+                revoked_at: revoked_at.clone(),
+            })?)
+        } catch { e => .Err(e) }
+        match r {
+            .Ok(true) => revoked_sessions += 1u64,
+            .Ok(false) => (),
+            .Err(e) => return .Err(store_error(e)),
+        }
+    }
+    .Ok(connect.devices.RevokedSummary { device_removed: removed > 0u64, sessions_revoked: revoked_sessions, links_revoked: link_ids.len() })
+}
+
+pub fn sql_revoke_pairing_link(mut db: bsqlite.Database, id: str, now_ms: u64) -> Result<bool, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_pairing_links.revoke(mut db, persistence.auth_pairing_links.RevokeAuthPairingLinkInput {
+            id: id.clone(),
+            revoked_at: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+pub fn sql_revoke_session(mut db: bsqlite.Database, session_id: str, now_ms: u64) -> Result<bool, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<bool, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.revoke(mut db, persistence.auth_sessions.RevokeInput {
+            session_id: session_id.clone(),
+            revoked_at: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+pub fn sql_session_revoked(mut db: bsqlite.Database, session_id: str) -> Result<bool, SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<Option<persistence.auth_sessions.AuthSessionRecord>, persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.get_by_id(mut db, session_id.clone())?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(.Some(r)) => .Ok(r.revoked_at is .Some(_)),
+        .Ok(.None) => .Ok(true),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+pub fn sql_touch_session(mut db: bsqlite.Database, session_id: str, now_ms: u64) -> Result<(), SqlAuthError> needs { std.sys.Fs } {
+    let res: Result<(), persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_sessions.set_last_connected_at(mut db, persistence.auth_sessions.SetLastConnectedAtInput {
+            session_id: session_id.clone(),
+            last_connected_at: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+pub fn sql_trust_device(mut db: bsqlite.Database, proof_key: str, client: Option<connect.devices.ClientInfo>, now_ms: u64) -> Result<(), SqlAuthError> needs { std.sys.Fs } {
+    let client_json: Option<std.json.Value> = match client {
+        .Some(c) => .Some(client_to_json(c)),
+        .None => .None,
+    }
+    let res: Result<(), persistence.errors.StoreError> = try {
+        .Ok(persistence.auth_connect_devices.trust(mut db, persistence.auth_connect_devices.TrustInput {
+            proof_key_thumbprint: proof_key.clone(),
+            client: client_json,
+            approved_at: iso_from_ms(now_ms),
+        })?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(store_error(e)),
+    }
+}
+
+fn store_error(e: persistence.errors.StoreError) -> SqlAuthError {
+    .Store { msg: persistence.errors.store_error_message(e) }
+}

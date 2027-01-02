@@ -1,0 +1,563 @@
+namespace connect.directory;
+
+@derive(Eq, Show)
+pub enum DirectoryClientError {
+    Transport { msg: str }
+    Status { status: u16, code: str, message: str }
+    Decode { msg: str }
+}
+
+@derive(Eq, Show)
+pub enum DirectoryError {
+    NotFound
+    PeerMismatch
+    InvalidRequest { msg: str }
+    Unlinked
+}
+
+/// HTTP exchange serving the directory API. Mount it with
+/// `provide { DirectoryExchange.Live(state) }` next to `http.BoundServer`.
+pub layer DirectoryExchange.Live(state: Shared<Mutex<DirectoryState>>): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, PATH_HEALTH, R_HEALTH)?
+        b.add(.Post, PATH_REGISTER, R_REGISTER)?
+        b.add(.Post, PATH_HEARTBEAT, R_HEARTBEAT)?
+        b.add(.Post, PATH_UNLINK, R_UNLINK)?
+        b.add(.Get, PATH_ENVIRONMENTS, R_LIST)?
+        b.add(.Get, "/v1/environments/{id}", R_LOOKUP)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(r) { return .Reply(move r) }
+        let rid = meta.route_id
+        let now = now_ms()
+        if rid == R_HEALTH {
+            return .Reply(json_response(200u16, "{\"ok\":true,\"service\":\"t3-connect-directory\"}"))
+        }
+        if rid == R_REGISTER {
+            let text = std.text.from_utf8_lossy(req.body_bytes())
+            let parsed = try { std.json.decode<EnvironmentRegistration>(text)? } catch { _ => {
+                return .Reply(error_response(400u16, ERR_INVALID_REQUEST, "invalid registration JSON"))
+            } }
+            let res = state.with_mutex { s => connect.directory.register(mut s, parsed.clone(), now) }
+            return .Reply(match res {
+                .Ok(ack) => json_response(200u16, std.json.encode(ack)),
+                .Err(.PeerMismatch) => error_response(409u16, ERR_PEER_MISMATCH, "environment id is registered to another peer key"),
+                .Err(.InvalidRequest { msg }) => error_response(400u16, ERR_INVALID_REQUEST, msg),
+                .Err(_) => error_response(400u16, ERR_INVALID_REQUEST, "invalid registration"),
+            })
+        }
+        if rid == R_HEARTBEAT {
+            let text = std.text.from_utf8_lossy(req.body_bytes())
+            let parsed = try { std.json.decode<HeartbeatRequest>(text)? } catch { _ => {
+                return .Reply(error_response(400u16, ERR_INVALID_REQUEST, "invalid heartbeat JSON"))
+            } }
+            let res = state.with_mutex { s => connect.directory.heartbeat(mut s, parsed.clone(), now) }
+            return .Reply(match res {
+                .Ok(ack) => json_response(200u16, std.json.encode(ack)),
+                .Err(.NotFound) => error_response(404u16, ERR_NOT_FOUND, "environment is not registered"),
+                .Err(.PeerMismatch) => error_response(409u16, ERR_PEER_MISMATCH, "peer key does not own this registration"),
+                .Err(.Unlinked) => error_response(410u16, ERR_REVOKED, "environment was unlinked"),
+                .Err(.InvalidRequest { msg }) => error_response(400u16, ERR_INVALID_REQUEST, msg),
+            })
+        }
+        if rid == R_UNLINK {
+            let text = std.text.from_utf8_lossy(req.body_bytes())
+            let parsed = try { std.json.decode<UnlinkRequest>(text)? } catch { _ => {
+                return .Reply(error_response(400u16, ERR_INVALID_REQUEST, "invalid unlink JSON"))
+            } }
+            let res = state.with_mutex { s => connect.directory.unlink(mut s, parsed.clone()) }
+            return .Reply(match res {
+                .Ok(ack) => json_response(200u16, std.json.encode(ack)),
+                .Err(.PeerMismatch) => error_response(409u16, ERR_PEER_MISMATCH, "peer key does not own this registration"),
+                .Err(_) => error_response(400u16, ERR_INVALID_REQUEST, "invalid unlink request"),
+            })
+        }
+        if rid == R_LIST {
+            let query: [u8] = http.Request.query(req)
+            let peer = match query_param(query, "peerKey") {
+                .Some(p) => p,
+                .None => "",
+            }
+            let online_only = match query_param(query, "online") {
+                .Some(v) => v == "1" || v == "true",
+                .None => false,
+            }
+            let views = state.with_mutex { s =>
+                let _ = connect.directory.sweep_expired(mut s, now)
+                if !peer.is_empty() {
+                    let out: Vec<RegistrationView> = []
+                    match connect.directory.lookup_by_peer(s, peer.clone(), now) {
+                        .Some(v) => out.push(v),
+                        .None => (),
+                    }
+                    out
+                } else {
+                    connect.directory.list(s, now, online_only)
+                }
+            }
+            let body = EnvironmentList { ok: true, environments: views }
+            return .Reply(json_response(200u16, std.json.encode(body)))
+        }
+        if rid == R_LOOKUP {
+            let id = req.param(0u64) ?? ""
+            let found = state.with_mutex { s =>
+                let _ = connect.directory.sweep_expired(mut s, now)
+                connect.directory.lookup(s, id.clone(), now)
+            }
+            return .Reply(match found {
+                .Some(view) => json_response(200u16, std.json.encode(EnvironmentLookup { ok: true, online: view.online, environment: .Some(view) })),
+                .None => json_response(404u16, std.json.encode(EnvironmentLookup { ok: false, online: false, environment: .None })),
+            })
+        }
+        .Reply(http.Response.status(404u16))
+    }
+}
+
+/// In-memory directory state (the directory is stateless across restarts by design; hosts
+/// re-register on startup, so no database is required).
+pub struct DirectoryState {
+    pub records: Vec<RegistrationRecord>
+    pub registrations_total: u64
+    pub heartbeats_total: u64
+    pub unlinks_total: u64
+    pub sweeps_total: u64
+}
+
+pub fn DirectoryState.new() -> DirectoryState {
+    DirectoryState {
+        records: [],
+        registrations_total: 0u64,
+        heartbeats_total: 0u64,
+        unlinks_total: 0u64,
+        sweeps_total: 0u64,
+    }
+}
+
+pub const ERR_INVALID_REQUEST: str = "invalid_request"
+
+pub const ERR_NOT_FOUND: str = "not_found"
+
+pub const ERR_PEER_MISMATCH: str = "peer_mismatch"
+
+pub const ERR_REVOKED: str = "revoked"
+
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentList {
+    pub ok: bool
+    pub environments: Vec<RegistrationView>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentLookup {
+    pub ok: bool
+    pub online: bool
+    @std.Json(omit_empty: true)
+    pub environment: Option<RegistrationView>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct EnvironmentRegistration {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    pub label: str
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    @std.Json(rename: "relayUrls")
+    pub relay_urls: Vec<str>
+    @std.Json(omit_empty: true)
+    pub endpoints: Vec<str>
+    @std.Json(rename: "serverVersion", omit_empty: true)
+    pub server_version: str
+    @std.Json(rename: "ttlMs")
+    pub ttl_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ErrorBody {
+    pub ok: bool
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatAck {
+    pub ok: bool
+    pub online: bool
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64
+    pub seq: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeartbeatRequest {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    @std.Json(rename: "nowMs")
+    pub now_ms: u64
+    @std.Json(rename: "ttlMs")
+    pub ttl_ms: u64
+}
+
+pub const PATH_ENVIRONMENTS: str = "/v1/environments"
+
+pub const PATH_ENVIRONMENT_PREFIX: str = "/v1/environments/"
+
+pub const PATH_HEALTH: str = "/health"
+
+pub const PATH_HEARTBEAT: str = "/v1/environments/heartbeat"
+
+pub const PATH_REGISTER: str = "/v1/environments/register"
+
+pub const PATH_UNLINK: str = "/v1/environments/unlink"
+
+priv const R_HEALTH: u32 = 1u32
+
+priv const R_HEARTBEAT: u32 = 3u32
+
+priv const R_LIST: u32 = 5u32
+
+priv const R_LOOKUP: u32 = 6u32
+
+priv const R_REGISTER: u32 = 2u32
+
+priv const R_UNLINK: u32 = 4u32
+
+@derive(Eq, Show, std.Json)
+pub struct RegisterAck {
+    pub ok: bool
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64
+    @std.Json(rename: "ttlMs")
+    pub ttl_ms: u64
+    pub seq: u64
+}
+
+/// Server-side registration record.
+@derive(Eq, Show)
+pub struct RegistrationRecord {
+    pub environment_id: str
+    pub label: str
+    pub peer_key: str
+    pub relay_urls: Vec<str>
+    pub endpoints: Vec<str>
+    pub server_version: str
+    pub updated_at_ms: u64
+    pub expires_at_ms: u64
+    pub ttl_ms: u64
+    pub seq: u64
+}
+
+pub fn RegistrationRecord.view(rec: RegistrationRecord, now_ms: u64) -> RegistrationView {
+    RegistrationView {
+        environment_id: rec.environment_id.clone(),
+        label: rec.label.clone(),
+        peer_key: rec.peer_key.clone(),
+        relay_urls: rec.relay_urls.clone(),
+        endpoints: rec.endpoints.clone(),
+        server_version: rec.server_version.clone(),
+        updated_at_ms: rec.updated_at_ms,
+        expires_at_ms: rec.expires_at_ms,
+        seq: rec.seq,
+        online: is_online(rec, now_ms),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RegistrationView {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    pub label: str
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+    @std.Json(rename: "relayUrls")
+    pub relay_urls: Vec<str>
+    pub endpoints: Vec<str>
+    @std.Json(rename: "serverVersion")
+    pub server_version: str
+    @std.Json(rename: "updatedAtMs")
+    pub updated_at_ms: u64
+    @std.Json(rename: "expiresAtMs")
+    pub expires_at_ms: u64
+    pub seq: u64
+    pub online: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UnlinkAck {
+    pub ok: bool
+    pub removed: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct UnlinkRequest {
+    @std.Json(rename: "environmentId")
+    pub environment_id: str
+    @std.Json(rename: "peerKey")
+    pub peer_key: str
+}
+
+fn client_error_of(status: u16, text: str) -> DirectoryClientError {
+    let parsed: Option<ErrorBody> = try { Option.Some(std.json.decode<ErrorBody>(text.clone())?) } catch { _ => Option.None }
+    match parsed {
+        .Some(e) => .Status { status, code: e.code, message: e.message },
+        .None => .Status { status, code: "http_error".clone(), message: "directory request failed" },
+    }
+}
+
+pub fn count_online(state: DirectoryState, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    for rec in state.records {
+        if is_online(rec, now_ms) { n += 1u64 }
+    }
+    n
+}
+
+fn error_response(status: u16, code: str, message: str) -> http.Response {
+    let body = ErrorBody { ok: false, code: code.clone(), message: message.clone() }
+    json_response(status, std.json.encode(body))
+}
+
+fn find_index(state: DirectoryState, env_id: str) -> Option<u64> {
+    for i in 0u64..state.records.len() {
+        if state.records[i].environment_id == env_id { return .Some(i) }
+    }
+    .None
+}
+
+fn get_url(url: str) -> Result<http.ClientResponse, DirectoryClientError> needs { http.Client } {
+    let req = http.ClientRequest.get(url.clone())
+    let res: Result<http.ClientResponse, http.ClientError> = try { .Ok(http.Client.execute(req)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(.Transport { msg: "${e}" }),
+    }
+}
+
+pub fn heartbeat(mut state: DirectoryState, req: HeartbeatRequest, now_ms: u64) -> Result<HeartbeatAck, DirectoryError> {
+    let _ = sweep_expired(mut state, now_ms)
+    let .Some(i) = find_index(state, req.environment_id.clone()) else { return .Err(.NotFound) }
+    if state.records[i].peer_key != req.peer_key {
+        return .Err(.PeerMismatch)
+    }
+    let ttl = if req.ttl_ms == 0u64 { state.records[i].ttl_ms } else { req.ttl_ms }
+    let expires_at = p2p_core.mc_sat_add(now_ms, ttl)
+    state.records[i].updated_at_ms = now_ms
+    state.records[i].expires_at_ms = expires_at
+    state.records[i].ttl_ms = ttl
+    state.heartbeats_total += 1u64
+    .Ok(HeartbeatAck { ok: true, online: true, expires_at_ms: expires_at, seq: state.records[i].seq })
+}
+
+pub fn heartbeat_remote(base_url: str, req: HeartbeatRequest) -> Result<HeartbeatAck, DirectoryClientError> needs { http.Client } {
+    let resp = post_json("${base_url}${PATH_HEARTBEAT}", std.json.encode(req))?
+    let text = response_text(resp)
+    if resp.status != 200u16 { return .Err(client_error_of(resp.status, text)) }
+    let ack: HeartbeatAck = try { std.json.decode<HeartbeatAck>(text.clone())? } catch { _ => return .Err(.Decode { msg: "heartbeat response was not valid JSON".clone() }) }
+    .Ok(ack)
+}
+
+fn is_online(rec: RegistrationRecord, now_ms: u64) -> bool {
+    now_ms < rec.expires_at_ms
+}
+
+fn json_response(status: u16, move body: str) -> http.Response {
+    let res: http.Response = http.Response.text(status, move body)
+    res.content_type = "application/json"
+    res
+}
+
+pub fn list(state: DirectoryState, now_ms: u64, online_only: bool) -> Vec<RegistrationView> {
+    let out: Vec<RegistrationView> = []
+    for rec in state.records {
+        let online = is_online(rec, now_ms)
+        if online_only && !online { continue }
+        out.push(rec.view(now_ms))
+    }
+    out
+}
+
+pub fn list_remote(base_url: str) -> Result<Vec<RegistrationView>, DirectoryClientError> needs { http.Client } {
+    let resp = get_url("${base_url}${PATH_ENVIRONMENTS}")?
+    let text = response_text(resp)
+    if resp.status != 200u16 { return .Err(client_error_of(resp.status, text)) }
+    let parsed: EnvironmentList = try { std.json.decode<EnvironmentList>(text.clone())? } catch { _ => return .Err(.Decode { msg: "list response was not valid JSON".clone() }) }
+    .Ok(parsed.environments)
+}
+
+pub fn lookup(state: DirectoryState, env_id: str, now_ms: u64) -> Option<RegistrationView> {
+    for rec in state.records {
+        if rec.environment_id == env_id {
+            if now_ms >= rec.expires_at_ms { return .None }
+            return .Some(rec.view(now_ms))
+        }
+    }
+    .None
+}
+
+pub fn lookup_by_peer(state: DirectoryState, peer_key: str, now_ms: u64) -> Option<RegistrationView> {
+    for rec in state.records {
+        if rec.peer_key == peer_key {
+            if now_ms >= rec.expires_at_ms { return .None }
+            return .Some(rec.view(now_ms))
+        }
+    }
+    .None
+}
+
+pub fn lookup_remote(base_url: str, env_id: str) -> Result<Option<RegistrationView>, DirectoryClientError> needs { http.Client } {
+    let resp = get_url("${base_url}${PATH_ENVIRONMENT_PREFIX}${env_id}")?
+    let text = response_text(resp)
+    if resp.status == 404u16 { return .Ok(.None) }
+    if resp.status != 200u16 { return .Err(client_error_of(resp.status, text)) }
+    let parsed: EnvironmentLookup = try { std.json.decode<EnvironmentLookup>(text.clone())? } catch { _ => return .Err(.Decode { msg: "lookup response was not valid JSON".clone() }) }
+    .Ok(parsed.environment)
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64)
+}
+
+fn post_json(url: str, body: str) -> Result<http.ClientResponse, DirectoryClientError> needs { http.Client } {
+    let req = http.ClientRequest.post(url.clone()).with_json_body(body)
+    let res: Result<http.ClientResponse, http.ClientError> = try { .Ok(http.Client.execute(req)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(.Transport { msg: "${e}" }),
+    }
+}
+
+priv fn query_param(query: [u8], key: str) -> Option<str> {
+    let q: str = std.bytes.to_str(query) ?? ""
+    let n: u64 = q.len()
+    let at: u64 = 0u64
+    while at <= n {
+        let amp: u64 = std.bytes.find_byte(q, at, n, 38u8)
+        let eq: u64 = std.bytes.find_byte(q, at, amp, 61u8)
+        if eq < amp {
+            let k: str = q[at..eq].clone()
+            if k == key {
+                return Option.Some(q[eq + 1u64..amp].clone())
+            }
+        }
+        if amp >= n { break }
+        at = amp + 1u64
+    }
+    Option.None
+}
+
+/// Registers or refreshes an environment. A different peer key may not take over an existing
+/// environment id while it is live; expired records are swept first so a re-paired host can
+/// reclaim its id.
+pub fn register(mut state: DirectoryState, reg: EnvironmentRegistration, now_ms: u64) -> Result<RegisterAck, DirectoryError> {
+    if !valid_registration(reg.clone()) {
+        return .Err(.InvalidRequest { msg: "environmentId, 64-hex peerKey, relayUrls and ttlMs are required".clone() })
+    }
+    let _ = sweep_expired(mut state, now_ms)
+    let expires_at = p2p_core.mc_sat_add(now_ms, reg.ttl_ms)
+    match find_index(state, reg.environment_id.clone()) {
+        .Some(i) => {
+            if state.records[i].peer_key != reg.peer_key {
+                return .Err(.PeerMismatch)
+            }
+            let next_seq = p2p_core.mc_sat_add(state.records[i].seq, 1u64)
+            state.records[i] = RegistrationRecord {
+                environment_id: reg.environment_id.clone(),
+                label: reg.label.clone(),
+                peer_key: reg.peer_key.clone(),
+                relay_urls: reg.relay_urls.clone(),
+                endpoints: reg.endpoints.clone(),
+                server_version: reg.server_version.clone(),
+                updated_at_ms: now_ms,
+                expires_at_ms: expires_at,
+                ttl_ms: reg.ttl_ms,
+                seq: next_seq,
+            }
+            state.registrations_total += 1u64
+            .Ok(RegisterAck { ok: true, environment_id: reg.environment_id.clone(), expires_at_ms: expires_at, ttl_ms: reg.ttl_ms, seq: next_seq })
+        },
+        .None => {
+            state.records.push(RegistrationRecord {
+                environment_id: reg.environment_id.clone(),
+                label: reg.label.clone(),
+                peer_key: reg.peer_key.clone(),
+                relay_urls: reg.relay_urls.clone(),
+                endpoints: reg.endpoints.clone(),
+                server_version: reg.server_version.clone(),
+                updated_at_ms: now_ms,
+                expires_at_ms: expires_at,
+                ttl_ms: reg.ttl_ms,
+                seq: 1u64,
+            })
+            state.registrations_total += 1u64
+            .Ok(RegisterAck { ok: true, environment_id: reg.environment_id.clone(), expires_at_ms: expires_at, ttl_ms: reg.ttl_ms, seq: 1u64 })
+        },
+    }
+}
+
+pub fn register_remote(base_url: str, reg: EnvironmentRegistration) -> Result<RegisterAck, DirectoryClientError> needs { http.Client } {
+    let resp = post_json("${base_url}${PATH_REGISTER}", std.json.encode(reg))?
+    let text = response_text(resp)
+    if resp.status != 200u16 { return .Err(client_error_of(resp.status, text)) }
+    let ack: RegisterAck = try { std.json.decode<RegisterAck>(text.clone())? } catch { _ => return .Err(.Decode { msg: "register response was not valid JSON".clone() }) }
+    .Ok(ack)
+}
+
+fn response_text(resp: http.ClientResponse) -> str {
+    resp.text() catch { _ => "" }
+}
+
+/// Removes registrations whose heartbeat TTL elapsed; returns how many expired.
+pub fn sweep_expired(mut state: DirectoryState, now_ms: u64) -> u64 {
+    let removed: u64 = 0u64
+    let kept: Vec<RegistrationRecord> = []
+    let old = std.mem.take(mut state.records)
+    for rec in move old {
+        if now_ms >= rec.expires_at_ms {
+            removed += 1u64
+        } else {
+            kept.push(move rec)
+        }
+    }
+    state.records = kept
+    state.sweeps_total += removed
+    removed
+}
+
+pub fn unlink(mut state: DirectoryState, req: UnlinkRequest) -> Result<UnlinkAck, DirectoryError> {
+    let idx = find_index(state, req.environment_id.clone())
+    let .Some(i) = idx else {
+        return .Ok(UnlinkAck { ok: true, removed: false })
+    }
+    if state.records[i].peer_key != req.peer_key {
+        return .Err(.PeerMismatch)
+    }
+    let old = std.mem.take(mut state.records)
+    let kept: Vec<RegistrationRecord> = []
+    for j in 0u64..old.len() {
+        if j != i { kept.push(old[j].clone()) }
+    }
+    state.records = kept
+    state.unlinks_total += 1u64
+    .Ok(UnlinkAck { ok: true, removed: true })
+}
+
+pub fn unlink_remote(base_url: str, req: UnlinkRequest) -> Result<UnlinkAck, DirectoryClientError> needs { http.Client } {
+    let resp = post_json("${base_url}${PATH_UNLINK}", std.json.encode(req))?
+    let text = response_text(resp)
+    if resp.status != 200u16 { return .Err(client_error_of(resp.status, text)) }
+    let ack: UnlinkAck = try { std.json.decode<UnlinkAck>(text.clone())? } catch { _ => return .Err(.Decode { msg: "unlink response was not valid JSON".clone() }) }
+    .Ok(ack)
+}
+
+fn valid_registration(reg: EnvironmentRegistration) -> bool {
+    if reg.environment_id.trim().len() == 0u64 { return false }
+    if reg.peer_key.len() != 64u64 { return false }
+    if reg.relay_urls.len() == 0u64 { return false }
+    if reg.ttl_ms == 0u64 { return false }
+    true
+}

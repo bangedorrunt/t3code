@@ -1,0 +1,1047 @@
+/// Unit tests for the connect package control plane: config, directory state, keys-only
+/// device authority, registration/outage/reconnect state machine, pairing protocol, and file
+/// state roundtrips. The SQL-backed auth wiring and CLI are covered in `sql_cli_tests.blood`.
+namespace connect.tests
+
+fn env_map(pairs: Vec<(str, str)>) -> std.sys.EnvMap {
+    let res: Result<std.sys.EnvMap, std.Malformed> = try { .Ok(std.sys.EnvMap.from(pairs)?) } catch { e => .Err(e) }
+    match res {
+        .Ok(m) => m,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+}
+
+fn lower_ascii(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lo)
+    }
+    out
+}
+
+fn sample_registration(env_id: str, peer_hex: str) -> connect.directory.EnvironmentRegistration {
+    connect.directory.EnvironmentRegistration {
+        environment_id: env_id.clone(),
+        label: "host".clone(),
+        peer_key: peer_hex.clone(),
+        relay_urls: ["ws://127.0.0.1:28080/ws".clone()],
+        endpoints: [],
+        server_version: "0.1.0".clone(),
+        ttl_ms: 1000u64,
+    }
+}
+
+fn input_defaults() -> connect.devices.IssuePairingInput {
+    connect.devices.IssuePairingInput {
+        ttl_ms: 0u64,
+        scopes: [],
+        subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+        label: .None,
+        proof_key_thumbprint: .None,
+        requires_connect_approval: false,
+    }
+}
+
+// ── Config ──────────────────────────────────────────────────────────────────────────────────
+
+test "config validates relay and directory urls, durations, and derived ids" {
+    assert connect.config.validate_relay_url("ws://127.0.0.1:28080/ws")
+    assert connect.config.validate_relay_url("wss://relay.example.com/ws")
+    assert connect.config.validate_relay_url("ws://relay.example.com")
+    assert !connect.config.validate_relay_url("http://127.0.0.1:28080/ws")
+    assert !connect.config.validate_relay_url("ws://")
+    assert !connect.config.validate_relay_url("")
+    assert connect.config.validate_directory_url("http://127.0.0.1:9000")
+    assert connect.config.validate_directory_url("https://dir.example.com/")
+    assert !connect.config.validate_directory_url("ws://dir.example.com")
+    assert !connect.config.validate_directory_url("http://")
+    assert !connect.config.validate_directory_url("")
+    let urls = connect.config.parse_relay_urls(" ws://a.example/ws , ,wss://b.example/ws ")
+    assert urls.len() == 2u64
+    assert urls[0] == "ws://a.example/ws"
+    assert urls[1] == "wss://b.example/ws"
+    assert connect.config.validate_relay_urls(urls.view_of()) is .Ok(_)
+    match connect.config.validate_relay_urls([]) {
+        .Err(.MissingRelay) => (),
+        _ => assert false,
+    }
+    match connect.config.validate_relay_urls(["ftp://x".clone()]) {
+        .Err(.InvalidRelayUrl { url }) => assert url == "ftp://x",
+        _ => assert false,
+    }
+    assert connect.config.normalize_directory_url(" http://127.0.0.1:9000/ ") == "http://127.0.0.1:9000"
+    assert connect.config.normalize_directory_url("") == ""
+    assert connect.config.derived_environment_id("5f83cc436df7020351134edac574d8c97a53e3e31fdea628c374ee15887002fa") == "env_5f83cc436df7"
+    assert connect.config.derived_environment_id("abc") == "env_abc"
+    match connect.config.parse_duration_ms("30s") {
+        .Some(v) => assert v == 30_000u64,
+        .None => assert false,
+    }
+    match connect.config.parse_duration_ms("5m") {
+        .Some(v) => assert v == 300_000u64,
+        .None => assert false,
+    }
+    match connect.config.parse_duration_ms("1h") {
+        .Some(v) => assert v == 3_600_000u64,
+        .None => assert false,
+    }
+    match connect.config.parse_duration_ms("7d") {
+        .Some(v) => assert v == 604_800_000u64,
+        .None => assert false,
+    }
+    assert connect.config.parse_duration_ms("0s") is .None
+    assert connect.config.parse_duration_ms("5x") is .None
+    assert connect.config.parse_duration_ms("m") is .None
+    assert connect.config.parse_duration_ms("") is .None
+}
+
+test "config reads the environment contract and rejects invalid values" {
+    let m = env_map([
+        ("T3_CONNECT_RELAY_URLS".clone(), "ws://127.0.0.1:1/ws, wss://relay.example/ws".clone()),
+        ("T3_CONNECT_DIRECTORY_URL".clone(), "http://127.0.0.1:9000/".clone()),
+        ("T3_CONNECT_ENVIRONMENT_ID".clone(), "env_custom".clone()),
+        ("T3_CONNECT_LABEL".clone(), "laptop".clone()),
+        ("T3_CONNECT_HOME".clone(), "/tmp/t3-connect-home".clone()),
+        ("T3_CONNECT_HEARTBEAT_MS".clone(), "500".clone()),
+        ("T3_CONNECT_REGISTRATION_TTL_MS".clone(), "2000".clone()),
+        ("T3_CONNECT_RELAY_KEEPALIVE_MS".clone(), "400".clone()),
+        ("T3_CONNECT_BACKOFF_MIN_MS".clone(), "100".clone()),
+        ("T3_CONNECT_BACKOFF_MAX_MS".clone(), "800".clone()),
+        ("T3_CONNECT_PAIR_TTL_SECS".clone(), "120".clone()),
+        ("T3_CONNECT_CONNECT_TTL_SECS".clone(), "240".clone()),
+        ("T3_CONNECT_REQUIRE_APPROVAL".clone(), "1".clone()),
+    ])
+    provide { std.sys.Env.Fixed(move m) } {
+        let cfg = connect.config.from_env("abc".clone())?
+        assert cfg.relay_urls.len() == 2u64
+        assert cfg.directory_url == "http://127.0.0.1:9000"
+        assert cfg.environment_id == "env_custom"
+        assert cfg.label == "laptop"
+        assert cfg.home_dir == "/tmp/t3-connect-home"
+        assert cfg.heartbeat_ms == 500u64
+        assert cfg.registration_ttl_ms == 2000u64
+        assert cfg.relay_keepalive_ms == 400u64
+        assert cfg.backoff_min_ms == 100u64
+        assert cfg.backoff_max_ms == 800u64
+        assert cfg.pair_ttl_secs == 120u64
+        assert cfg.connect_ttl_secs == 240u64
+        assert cfg.require_approval
+        assert connect.config.RelayConfig.primary_relay(cfg.clone()) == "ws://127.0.0.1:1/ws"
+        let ep = connect.config.endpoint_config(cfg.clone(), [7u8; 32], false, "")
+        assert ep.live_relay
+        assert !ep.udp
+        assert ep.keepalive_ms == 400u64
+        assert ep.relay_urls.len() == 2u64
+    }
+
+    let fallback = env_map([
+        ("P2P_RELAY_URL".clone(), "ws://legacy.example/ws".clone()),
+        ("HOME".clone(), "/home/tester".clone()),
+    ])
+    provide { std.sys.Env.Fixed(move fallback) } {
+        let cfg = connect.config.from_env("5f83cc436df7020351134edac574d8c97a53e3e31fdea628c374ee15887002fa".clone())?
+        assert cfg.relay_urls.len() == 1u64
+        assert cfg.relay_urls[0] == "ws://legacy.example/ws"
+        assert cfg.directory_url == ""
+        assert cfg.environment_id == "env_5f83cc436df7"
+        assert cfg.label == "t3code"
+        assert cfg.home_dir == "/home/tester/.t3code/connect"
+        assert cfg.heartbeat_ms == connect.config.DEFAULT_HEARTBEAT_MS
+        assert cfg.registration_ttl_ms == connect.config.DEFAULT_REGISTRATION_TTL_MS
+        assert !cfg.require_approval
+    }
+
+    let empty = env_map([("HOME".clone(), "/home/tester".clone())])
+    provide { std.sys.Env.Fixed(move empty) } {
+        match connect.config.from_env("abc".clone()) {
+            .Err(.MissingRelay) => (),
+            _ => assert false,
+        }
+        let lenient = connect.config.from_env_lenient("abc".clone())
+        assert lenient.relay_urls.len() == 0u64
+        assert lenient.environment_id == "env_abc"
+    }
+
+    let bad_number = env_map([
+        ("T3_CONNECT_RELAY_URL".clone(), "ws://127.0.0.1:1/ws".clone()),
+        ("T3_CONNECT_HEARTBEAT_MS".clone(), "soon".clone()),
+    ])
+    provide { std.sys.Env.Fixed(move bad_number) } {
+        match connect.config.from_env("abc".clone()) {
+            .Err(.InvalidNumber { name, .. }) => assert name == "T3_CONNECT_HEARTBEAT_MS",
+            _ => assert false,
+        }
+    }
+
+    let bad_ttl = env_map([
+        ("T3_CONNECT_RELAY_URL".clone(), "ws://127.0.0.1:1/ws".clone()),
+        ("T3_CONNECT_HEARTBEAT_MS".clone(), "5000".clone()),
+        ("T3_CONNECT_REGISTRATION_TTL_MS".clone(), "5000".clone()),
+    ])
+    provide { std.sys.Env.Fixed(move bad_ttl) } {
+        match connect.config.from_env("abc".clone()) {
+            .Err(.InvalidTtl) => (),
+            _ => assert false,
+        }
+    }
+
+    let bad_dir = env_map([
+        ("T3_CONNECT_RELAY_URL".clone(), "ws://127.0.0.1:1/ws".clone()),
+        ("T3_CONNECT_DIRECTORY_URL".clone(), "ftp://dir.example".clone()),
+    ])
+    provide { std.sys.Env.Fixed(move bad_dir) } {
+        match connect.config.from_env("abc".clone()) {
+            .Err(.InvalidDirectoryUrl { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+// ── Directory state ─────────────────────────────────────────────────────────────────────────
+
+test "directory registers, heartbeats, expires, re-registers, and unlinks" {
+    let peer = std.text.repeat("a", 64u64)
+    let other = std.text.repeat("b", 64u64)
+    let st = connect.directory.DirectoryState.new()
+    match connect.directory.register(mut st, sample_registration("env_1".clone(), peer.clone()), 1_000u64) {
+        .Ok(ack) => {
+            assert ack.ok
+            assert ack.seq == 1u64
+            assert ack.expires_at_ms == 2_000u64
+            assert ack.ttl_ms == 1000u64
+        },
+        .Err(_) => assert false,
+    }
+    assert connect.directory.count_online(st, 1_500u64) == 1u64
+    match connect.directory.lookup(st, "env_1".clone(), 1_500u64) {
+        .Some(v) => {
+            assert v.online
+            assert v.peer_key == peer
+            assert v.seq == 1u64
+            assert v.label == "host"
+        },
+        .None => assert false,
+    }
+    assert connect.directory.lookup(st, "env_missing".clone(), 1_500u64) is .None
+    assert connect.directory.lookup_by_peer(st, peer.clone(), 1_500u64) is .Some(_)
+    assert connect.directory.lookup_by_peer(st, other.clone(), 1_500u64) is .None
+
+    match connect.directory.register(mut st, sample_registration("env_1".clone(), other.clone()), 1_200u64) {
+        .Err(.PeerMismatch) => (),
+        _ => assert false,
+    }
+    match connect.directory.register(mut st, sample_registration("env_1".clone(), peer.clone()), 1_500u64) {
+        .Ok(ack) => {
+            assert ack.seq == 2u64
+            assert ack.expires_at_ms == 2_500u64
+        },
+        .Err(_) => assert false,
+    }
+    assert st.registrations_total == 2u64
+
+    let hb = connect.directory.HeartbeatRequest {
+        environment_id: "env_1".clone(),
+        peer_key: peer.clone(),
+        now_ms: 2_000u64,
+        ttl_ms: 1000u64,
+    }
+    match connect.directory.heartbeat(mut st, hb.clone(), 2_000u64) {
+        .Ok(ack) => {
+            assert ack.ok && ack.online
+            assert ack.expires_at_ms == 3_000u64
+            assert ack.seq == 2u64
+        },
+        .Err(_) => assert false,
+    }
+    assert st.heartbeats_total == 1u64
+    match connect.directory.heartbeat(mut st, connect.directory.HeartbeatRequest {
+        environment_id: "env_1".clone(),
+        peer_key: other.clone(),
+        now_ms: 2_000u64,
+        ttl_ms: 1000u64,
+    }, 2_000u64) {
+        .Err(.PeerMismatch) => (),
+        _ => assert false,
+    }
+    match connect.directory.heartbeat(mut st, connect.directory.HeartbeatRequest {
+        environment_id: "env_missing".clone(),
+        peer_key: peer.clone(),
+        now_ms: 2_000u64,
+        ttl_ms: 1000u64,
+    }, 2_000u64) {
+        .Err(.NotFound) => (),
+        _ => assert false,
+    }
+
+    // TTL elapsed: lookup hides the entry, sweep removes it, heartbeat reports NotFound.
+    assert connect.directory.lookup(st, "env_1".clone(), 3_000u64) is .None
+    assert connect.directory.list(st, 3_000u64, false).len() == 1u64
+    assert connect.directory.list(st, 3_000u64, true).len() == 0u64
+    assert connect.directory.count_online(st, 3_000u64) == 0u64
+    assert connect.directory.sweep_expired(mut st, 3_000u64) == 1u64
+    assert connect.directory.sweep_expired(mut st, 3_000u64) == 0u64
+    match connect.directory.heartbeat(mut st, hb.clone(), 3_000u64) {
+        .Err(.NotFound) => (),
+        _ => assert false,
+    }
+    // A different peer can reclaim an expired environment id.
+    match connect.directory.register(mut st, sample_registration("env_1".clone(), other.clone()), 3_000u64) {
+        .Ok(ack) => assert ack.seq == 1u64,
+        .Err(_) => assert false,
+    }
+    // Registering invalid payloads is rejected.
+    let mut_bad = sample_registration("".clone(), peer.clone())
+    match connect.directory.register(mut st, mut_bad, 3_000u64) {
+        .Err(.InvalidRequest { .. }) => (),
+        _ => assert false,
+    }
+    match connect.directory.register(mut st, sample_registration("env_2".clone(), "short".clone()), 3_000u64) {
+        .Err(.InvalidRequest { .. }) => (),
+        _ => assert false,
+    }
+
+    match connect.directory.unlink(mut st, connect.directory.UnlinkRequest { environment_id: "env_1".clone(), peer_key: peer.clone() }) {
+        .Err(.PeerMismatch) => (),
+        _ => assert false,
+    }
+    match connect.directory.unlink(mut st, connect.directory.UnlinkRequest { environment_id: "env_1".clone(), peer_key: other.clone() }) {
+        .Ok(ack) => {
+            assert ack.ok && ack.removed
+        },
+        .Err(_) => assert false,
+    }
+    assert st.unlinks_total == 1u64
+    assert connect.directory.lookup(st, "env_1".clone(), 3_100u64) is .None
+    match connect.directory.unlink(mut st, connect.directory.UnlinkRequest { environment_id: "env_1".clone(), peer_key: other.clone() }) {
+        .Ok(ack) => assert !ack.removed,
+        .Err(_) => assert false,
+    }
+}
+
+// ── Devices ─────────────────────────────────────────────────────────────────────────────────
+
+test "devices verification codes, credentials, and repair helpers mirror t3code" {
+    let thumb = "5f83cc436df7020351134edac574d8c97a53e3e31fdea628c374ee15887002fa".clone()
+    assert connect.devices.verification_code(thumb.clone()) == "TZWR-WWSR"
+    assert connect.devices.normalize_verification_code("tzwr wwsr") == "TZWRWWSR"
+    assert connect.devices.normalize_verification_code("TZWR-WWSR") == "TZWRWWSR"
+    assert connect.devices.normalize_verification_code("") == ""
+    assert connect.devices.normalize_credential("exvu-kh6s-pqdv") == "EXVUKH6SPQDV"
+    assert connect.devices.normalize_credential(" EXVUKH6SPQDV ") == "EXVUKH6SPQDV"
+    assert connect.devices.normalize_credential("opaque_token") == "opaque_token"
+    assert connect.devices.format_pairing_code("EXVUKH6SPQDV".clone()) == "EXVU-KH6S-PQDV"
+    assert connect.devices.format_pairing_code("short".clone()) == "short"
+
+    provide { std.sys.Random.Live } {
+        let tok = connect.devices.random_pairing_token()?
+        assert tok.len() == connect.devices.PAIRING_CODE_LENGTH
+        for i in 0u64..tok.len() {
+            let b = tok.byte(i)
+            let found = false
+            for j in 0u64..connect.devices.PAIRING_CODE_ALPHABET.len() {
+                if connect.devices.PAIRING_CODE_ALPHABET.byte(j) == b { found = true }
+            }
+            assert found
+        }
+    }
+
+    assert connect.devices.repair_from_close(p2p.close.info(p2p_conn.CloseReason.Revoked)) is .Revoked
+    assert connect.devices.repair_from_close(p2p.close.info(p2p_conn.CloseReason.IdentityMismatch)) is .IdentityRepair
+    assert connect.devices.repair_from_close(p2p.close.info(p2p_conn.CloseReason.PolicyDenied)) is .PolicyDenied
+    assert connect.devices.repair_from_close(p2p.close.info(p2p_conn.CloseReason.WrongRole)) is .Protocol
+    assert connect.devices.repair_from_close(p2p.close.info(p2p_conn.CloseReason.Transient)) is .Retry
+    assert connect.devices.repair_from_close(p2p.close.info(p2p_conn.CloseReason.LocalClose)) is .Healthy
+    assert connect.devices.repair_can_dial(.Healthy)
+    assert connect.devices.repair_can_dial(.Retry)
+    assert !connect.devices.repair_can_dial(.Revoked)
+    assert !connect.devices.repair_can_dial(.IdentityRepair)
+    assert !connect.devices.repair_can_dial(.PolicyDenied)
+    assert !connect.devices.repair_can_dial(.Protocol)
+    assert connect.devices.repair_after_pair(.Revoked) is .Healthy
+    assert connect.devices.repair_after_pair(.IdentityRepair) is .Healthy
+    assert connect.devices.repair_after_pair(.PolicyDenied) is .PolicyDenied
+    assert connect.devices.repair_after_pair(.Protocol) is .Protocol
+    assert connect.devices.repair_label(.Healthy) == "healthy"
+    assert connect.devices.repair_label(.IdentityRepair) == "identity_repair"
+}
+
+test "devices one-time pairing token enrolls a scoped session and is single use" {
+    provide { std.sys.Random.Live } {
+        let auth = connect.devices.ConnectAuthority.new()
+        let peer = "1111111111111111111111111111111111111111111111111111111111111111".clone()
+        let client = connect.devices.ClientInfo.with_label("Laptop".clone())
+        let issued = connect.devices.issue_pairing(mut auth, input_defaults(), 1_000u64)?
+        assert issued.id.starts_with("pl_")
+        assert issued.credential.len() == 12u64
+        assert issued.subject == connect.devices.SUBJECT_ONE_TIME
+        assert !issued.requires_approval
+        assert issued.verification_code == ""
+        assert issued.expires_at_ms == 1_000u64 + connect.devices.PAIR_TTL_DEFAULT_MS
+        assert issued.scopes.len() == p2p.session.standard_client_scopes().len()
+
+        let listed = connect.devices.list_active_links(auth.clone(), 1_100u64)
+        assert listed.len() == 1u64
+        assert listed[0].id == issued.id
+        assert listed[0].requires_connect_approval == false
+
+        // Formatted (lowercase, dashed) token normalizes to the same credential.
+        let formatted = connect.devices.format_pairing_code(issued.credential.clone())
+        let lowered = lower_ascii(formatted.clone())
+        let outcome = connect.devices.claim_pair_token(mut auth, lowered.clone(), peer.clone(), .Some(client.clone()), 2_000u64)?
+        match outcome {
+            .Enrolled { session, device, pairing_link_id } => {
+                assert pairing_link_id == issued.id
+                assert session.peer_key_hex == peer
+                assert session.session_id.starts_with("ses_")
+                assert session.scopes.len() == issued.scopes.len()
+                assert device.proof_key_thumbprint == peer
+                match device.client {
+                    .Some(c) => assert c.label == .Some("Laptop"),
+                    .None => assert false,
+                }
+                let principal = connect.devices.authenticate_stream(mut auth, session.token.clone(), peer.clone(), 2_100u64 * 1_000_000u64)?
+                assert principal.session_id == session.session_id
+                assert principal.scopes.len() == issued.scopes.len()
+                assert connect.devices.is_trusted_device(auth.clone(), peer.clone())
+                let status = connect.devices.identity_status(auth.clone(), "host".clone(), 2_100u64 * 1_000_000u64)
+                assert status.trusted_devices == 1u64
+                assert status.active_sessions == 1u64
+                assert status.active_pairing_links == 0u64
+                assert !status.revoked
+            },
+            .Pending { .. } => assert false,
+        }
+        // Single use: the same token is rejected now.
+        match connect.devices.claim_pair_token(mut auth, issued.credential.clone(), peer.clone(), .None, 2_200u64) {
+            .Err(.UnknownToken) => (),
+            _ => assert false,
+        }
+        // Unknown token, bad peer key, and expired token are rejected.
+        match connect.devices.claim_pair_token(mut auth, "NOPE".clone(), peer.clone(), .None, 2_200u64) {
+            .Err(.UnknownToken) => (),
+            _ => assert false,
+        }
+        match connect.devices.claim_pair_token(mut auth, "NOPE".clone(), "abc".clone(), .None, 2_200u64) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+        let expiring = connect.devices.issue_pairing(mut auth, connect.devices.IssuePairingInput {
+            ttl_ms: 100u64,
+            scopes: [],
+            subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+            label: .None,
+            proof_key_thumbprint: .None,
+            requires_connect_approval: false,
+        }, 3_000u64)?
+        match connect.devices.claim_pair_token(mut auth, expiring.credential.clone(), peer.clone(), .None, 3_200u64) {
+            .Err(.Expired) => (),
+            _ => assert false,
+        }
+        // Invalid scope is rejected at issuance.
+        match connect.devices.issue_pairing(mut auth, connect.devices.IssuePairingInput {
+            ttl_ms: 0u64,
+            scopes: ["bogus:scope".clone()],
+            subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+            label: .None,
+            proof_key_thumbprint: .None,
+            requires_connect_approval: false,
+        }, 3_000u64) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "devices approval flow gates connect credentials and reuses the pending request" {
+    provide { std.sys.Random.Live } {
+        let auth = connect.devices.ConnectAuthority.new()
+        let peer = "2222222222222222222222222222222222222222222222222222222222222222".clone()
+        let client = connect.devices.ClientInfo.with_label("Phone".clone())
+        // Untrusted + require_approval: 10 minute pending request with a verification code.
+        let cred = connect.devices.issue_connect_credential(mut auth, peer.clone(), true, 10_000u64)?
+        assert cred.requires_approval
+        assert cred.pending_approval
+        assert cred.expires_at_ms == 10_000u64 + connect.devices.CONNECT_TTL_MS
+        assert cred.verification_code == connect.devices.verification_code(peer.clone())
+        assert cred.pairing_link_id.starts_with("pl_")
+        // Retrying reuses the same link/credential/code.
+        let retry = connect.devices.issue_connect_credential(mut auth, peer.clone(), true, 11_000u64)?
+        assert retry.credential == cred.credential
+        assert retry.pairing_link_id == cred.pairing_link_id
+        assert auth.links.len() == 1u64
+
+        let first = connect.devices.claim_pair_token(mut auth, cred.credential.clone(), peer.clone(), .Some(client.clone()), 12_000u64)?
+        match first {
+            .Pending { pairing_link_id, verification_code } => {
+                assert pairing_link_id == cred.pairing_link_id
+                assert verification_code == cred.verification_code
+            },
+            .Enrolled { .. } => assert false,
+        }
+        // Pending claim records the client once and leaves the device untrusted.
+        let links = connect.devices.list_active_links(auth.clone(), 12_100u64)
+        assert links.len() == 1u64
+        assert links[0].requires_connect_approval
+        match links[0].client.clone() {
+            .Some(c) => assert c.label == .Some("Phone"),
+            .None => assert false,
+        }
+        assert !connect.devices.is_trusted_device(auth.clone(), peer.clone())
+        assert connect.devices.pending_approval_count(auth.clone(), 12_100u64) == 1u64
+        let second = connect.devices.claim_pair_token(mut auth, cred.credential.clone(), peer.clone(), .None, 12_200u64)?
+        match second {
+            .Pending { verification_code, .. } => assert verification_code == cred.verification_code,
+            .Enrolled { .. } => assert false,
+        }
+
+        // Approve by code: case/separators ignored.
+        let spelled = "tzwr wwsr".clone()
+        let _ = spelled
+        let approve_target = lower_ascii(connect.devices.format_pairing_code(cred.verification_code.replace("-", "").clone()))
+        match connect.devices.approve_by_code(mut auth, approve_target.clone(), 13_000u64) {
+            .Ok(dev) => {
+                assert dev.proof_key_thumbprint == peer
+                match dev.client.clone() {
+                    .Some(c) => assert c.label == .Some("Phone"),
+                    .None => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+        assert connect.devices.is_trusted_device(auth.clone(), peer.clone())
+        // Approving again is idempotent.
+        match connect.devices.approve_by_link_id(mut auth, cred.pairing_link_id.clone(), 13_100u64) {
+            .Ok(dev) => assert dev.proof_key_thumbprint == peer,
+            .Err(_) => assert false,
+        }
+        // Unknown code / invalid code length.
+        match connect.devices.approve_by_code(mut auth, "ZZZZ-ZZZZ".clone(), 13_200u64) {
+            .Err(.NoPendingRequest) => (),
+            _ => assert false,
+        }
+        match connect.devices.approve_by_code(mut auth, "short".clone(), 13_200u64) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+        // Approved pending requests cannot be revoked (mirrors t3code).
+        assert !connect.devices.revoke_pairing_link(mut auth, cred.pairing_link_id.clone(), 13_300u64)
+        assert connect.devices.list_active_links(auth.clone(), 13_300u64).len() == 0u64
+
+        // Retry claim after approval enrolls and consumes the link.
+        let enrolled = connect.devices.claim_pair_token(mut auth, cred.credential.clone(), peer.clone(), .Some(client.clone()), 14_000u64)?
+        match enrolled {
+            .Enrolled { session, pairing_link_id, .. } => {
+                assert pairing_link_id == cred.pairing_link_id
+                assert session.peer_key_hex == peer
+                assert connect.devices.list_active_links(auth.clone(), 14_100u64).len() == 0u64
+                assert connect.devices.claim_pair_token(mut auth, cred.credential.clone(), peer.clone(), .None, 14_200u64) is .Err(.UnknownToken)
+            },
+            .Pending { .. } => assert false,
+        }
+        // Trusted device requesting a connect credential gets a short-lived non-approval link.
+        let trusted_cred = connect.devices.issue_connect_credential(mut auth, peer.clone(), true, 15_000u64)?
+        assert !trusted_cred.requires_approval
+        assert !trusted_cred.pending_approval
+        assert trusted_cred.verification_code == ""
+        assert trusted_cred.expires_at_ms == 15_000u64 + connect.devices.CONNECT_SHORT_TTL_MS
+        // Empty proof key is rejected.
+        match connect.devices.issue_connect_credential(mut auth, "".clone(), true, 15_000u64) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+    }
+}
+
+test "devices revoke, revoke-others, forget, repair state, and outage renewal policy" {
+    provide { std.sys.Random.Live } {
+        let auth = connect.devices.ConnectAuthority.new()
+        let peer_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
+        let peer_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone()
+        let peer_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".clone()
+        let tok_a = connect.devices.issue_pairing(mut auth, input_defaults(), 1_000u64)?
+        let tok_b = connect.devices.issue_pairing(mut auth, input_defaults(), 1_000u64)?
+        let session_a = match connect.devices.claim_pair_token(mut auth, tok_a.credential.clone(), peer_a.clone(), .None, 2_000u64)? {
+            .Enrolled { session, .. } => session,
+            .Pending { .. } => return,
+        }
+        let session_b = match connect.devices.claim_pair_token(mut auth, tok_b.credential.clone(), peer_b.clone(), .None, 2_000u64)? {
+            .Enrolled { session, .. } => session,
+            .Pending { .. } => return,
+        }
+        // A fresh pairing for peer_c stays pending (unspent link).
+        let pending_c = connect.devices.issue_connect_credential(mut auth, peer_c.clone(), true, 2_100u64)?
+        let _ = connect.devices.claim_pair_token(mut auth, pending_c.credential.clone(), peer_c.clone(), .None, 2_200u64)?
+        assert connect.devices.pending_approval_count(auth.clone(), 2_200u64) == 1u64
+
+        // Wrong peer key cannot use another device's session.
+        match connect.devices.authenticate_stream(mut auth, session_a.token.clone(), peer_b.clone(), 2_300u64 * 1_000_000u64) {
+            .Err(.Session { .. }) => (),
+            _ => assert false,
+        }
+        // Revoking peer_a removes trust, revokes its sessions, and marks it revoked.
+        let summary = connect.devices.revoke_device(mut auth, peer_a.clone(), 3_000u64)
+        assert summary.device_removed
+        assert summary.sessions_revoked == 1u64
+        assert connect.devices.is_revoked_peer(auth.clone(), peer_a.clone())
+        assert !connect.devices.is_trusted_device(auth.clone(), peer_a.clone())
+        match connect.devices.authenticate_stream(mut auth, session_a.token.clone(), peer_a.clone(), 3_100u64 * 1_000_000u64) {
+            .Err(.Unavailable) => (),
+            _ => assert false,
+        }
+        assert auth.repair is .Revoked
+        assert !connect.devices.repair_can_dial(auth.repair)
+
+        // Revoke others keeps peer_b (and its session), removes peer_c's pending link.
+        let others = connect.devices.revoke_other_devices(mut auth, peer_b.clone(), 3_200u64)
+        assert others.links_revoked == 1u64
+        assert !connect.devices.is_trusted_device(auth.clone(), peer_c.clone())
+        assert connect.devices.pending_approval_count(auth.clone(), 3_200u64) == 0u64
+        assert connect.devices.is_trusted_device(auth.clone(), peer_b.clone())
+        assert connect.devices.authenticate_stream(mut auth, session_b.token.clone(), peer_b.clone(), 3_300u64 * 1_000_000u64) is .Ok(_)
+        // Revoked peer's unspent link is rejected as unavailable.
+        match connect.devices.claim_pair_token(mut auth, pending_c.credential.clone(), peer_c.clone(), .None, 3_400u64) {
+            .Err(.Unavailable) => (),
+            _ => assert false,
+        }
+
+        // A fresh pairing clears the revoked/identity repair state for the re-paired key.
+        let reissue = connect.devices.issue_pairing(mut auth, input_defaults(), 4_000u64)?
+        let re_enrolled = connect.devices.claim_pair_token(mut auth, reissue.credential.clone(), peer_a.clone(), .None, 4_100u64)?
+        assert re_enrolled is .Enrolled { .. }
+        assert !connect.devices.is_revoked_peer(auth.clone(), peer_a.clone())
+        assert connect.devices.is_trusted_device(auth.clone(), peer_a.clone())
+        assert auth.repair is .Healthy
+
+        // Revoke a single pairing link without touching devices.
+        let link = connect.devices.issue_pairing(mut auth, input_defaults(), 5_000u64)?
+        assert connect.devices.revoke_pairing_link(mut auth, link.id.clone(), 5_100u64)
+        assert !connect.devices.revoke_pairing_link(mut auth, link.id.clone(), 5_200u64)
+        match connect.devices.claim_pair_token(mut auth, link.credential.clone(), peer_c.clone(), .None, 5_300u64) {
+            .Err(.Unavailable) => (),
+            _ => assert false,
+        }
+        assert !connect.devices.revoke_pairing_link(mut auth, "pl_missing".clone(), 5_300u64)
+
+        // forget_all_authorization clears devices, links, and sessions.
+        let forgot = connect.devices.forget_all_authorization(mut auth, 6_000u64)
+        assert forgot.device_removed
+        assert forgot.sessions_revoked >= 2u64
+        assert auth.devices.len() == 0u64
+        assert p2p.session.SessionRegistry.count_active(auth.sessions, 6_100u64 * 1_000_000u64) == 0u64
+        assert connect.devices.is_revoked_peer(auth.clone(), peer_b.clone())
+
+        // Outage renewal policy: trusted device may renew while relay is down within 23h.
+        let now = 100_000_000u64
+        let d1 = connect.devices.outage_renewal_decision(false, true, false, now - connect.devices.OUTAGE_RENEWAL_CAP_MS, now)
+        assert d1.allow
+        assert d1.reason == "relay_outage"
+        let d2 = connect.devices.outage_renewal_decision(false, true, false, now - connect.devices.OUTAGE_RENEWAL_CAP_MS - 1u64, now)
+        assert !d2.allow
+        assert d2.reason == "outage_cap_exceeded"
+        let d3 = connect.devices.outage_renewal_decision(false, false, false, now, now)
+        assert !d3.allow
+        assert d3.reason == "device_not_trusted"
+        let d4 = connect.devices.outage_renewal_decision(true, true, true, now, now)
+        assert !d4.allow
+        assert d4.reason == "session_revoked"
+        let d5 = connect.devices.outage_renewal_decision(true, true, false, 0u64, now)
+        assert d5.allow
+        assert d5.reason == "relay_online"
+        let d6 = connect.devices.outage_renewal_decision(false, true, false, 0u64, now)
+        assert !d6.allow
+        assert d6.reason == "no_last_connection"
+    }
+}
+
+// ── Registry ────────────────────────────────────────────────────────────────────────────────
+
+test "registration state machine registers, heartbeats, fails over, and reconnects" {
+    let st = connect.registry.HostRegistration.new(
+        "env_1".clone(),
+        "host".clone(),
+        std.text.repeat("a", 64u64),
+        ["ws://127.0.0.1:28080/ws".clone()],
+        "http://127.0.0.1:9000".clone(),
+        [],
+        "0.1.0".clone(),
+        1_000u64,
+        400u64,
+        100u64,
+        400u64,
+        true,
+    )
+    assert st.phase(0u64) == connect.registry.PHASE_WAITING_RELAY
+    assert connect.registry.on_tick(mut st, 0u64) is .None
+    connect.registry.on_relay_state(mut st, true, 10u64)
+    assert st.phase(10u64) == connect.registry.PHASE_REGISTERING
+    match connect.registry.on_tick(mut st, 10u64) {
+        .Register { seq } => assert seq == 1u64,
+        _ => assert false,
+    }
+    assert connect.registry.on_tick(mut st, 10u64) is .None
+    connect.registry.on_register_ok(mut st, 20u64, 1_020u64)
+    assert st.registered
+    assert st.phase(30u64) == connect.registry.PHASE_REGISTERED
+    assert st.reconnects == 0u64
+    assert st.register_acks == 1u64
+    let snap = st.snapshot(30u64)
+    assert snap.online && snap.registered && !snap.outage
+    assert snap.expires_at_ms == 1_020u64
+    assert snap.environment_id == "env_1"
+    assert snap.server_version == "0.1.0"
+    // Heartbeat is not due until heartbeat_ms elapsed.
+    assert connect.registry.on_tick(mut st, 419u64) is .None
+    match connect.registry.on_tick(mut st, 420u64) {
+        .Heartbeat { seq } => assert seq == 1u64,
+        _ => assert false,
+    }
+    assert st.heartbeats_sent == 1u64
+    // The next tick before the ack returns None (heartbeat is driven by the caller).
+    assert connect.registry.on_tick(mut st, 420u64) is .None
+    connect.registry.on_heartbeat_ok(mut st, 430u64, 1_430u64)
+    assert st.expires_at_ms == 1_430u64
+    assert st.attempts == 0u64
+
+    // Transient heartbeat error backs off and only enters outage once the TTL expires.
+    connect.registry.on_heartbeat_err(mut st, 830u64, "transport".clone(), "down".clone())
+    assert !st.outage
+    assert st.attempts == 1u64
+    assert st.last_error_code == "transport"
+    assert st.next_action_ms == 830u64 + 100u64
+    assert connect.registry.on_tick(mut st, 900u64) is .None
+    // Directory forgot us: re-register immediately.
+    connect.registry.on_heartbeat_err(mut st, 930u64, "not_found".clone(), "gone".clone())
+    assert !st.registered
+    assert st.next_action_ms == 930u64
+    match connect.registry.on_tick(mut st, 930u64) {
+        .Register { seq } => assert seq == 2u64,
+        _ => assert false,
+    }
+    // Registration error backs off exponentially (capped).
+    connect.registry.on_register_err(mut st, 940u64, "transport".clone(), "down".clone())
+    assert st.next_action_ms == 940u64 + 100u64
+    assert connect.registry.on_tick(mut st, 940u64) is .None
+    match connect.registry.on_tick(mut st, 1_040u64) {
+        .Register { seq } => assert seq == 3u64,
+        _ => assert false,
+    }
+    connect.registry.on_register_err(mut st, 1_050u64, "transport".clone(), "down".clone())
+    assert st.next_action_ms == 1_050u64 + 200u64
+    connect.registry.on_register_err(mut st, 1_060u64, "transport".clone(), "down".clone())
+    assert st.next_action_ms == 1_060u64 + 400u64
+    connect.registry.on_register_err(mut st, 1_070u64, "transport".clone(), "down".clone())
+    assert st.next_action_ms == 1_070u64 + 400u64
+    connect.registry.on_register_ok(mut st, 1_080u64, 2_080u64)
+    assert st.registered
+    assert st.attempts == 0u64
+
+    // Relay loss enters outage immediately and schedules a re-register on reconnect.
+    connect.registry.on_relay_state(mut st, false, 1_500u64)
+    assert st.outage
+    assert st.outage_since_ms == 1_500u64
+    assert st.outage_count == 1u64
+    assert !st.registered
+    assert st.phase(1_500u64) == connect.registry.PHASE_OUTAGE
+    assert connect.registry.on_tick(mut st, 1_600u64) is .None
+    connect.registry.on_relay_state(mut st, true, 1_700u64)
+    match connect.registry.on_tick(mut st, 1_700u64) {
+        .Register { seq } => assert seq == 4u64,
+        _ => assert false,
+    }
+    connect.registry.on_register_ok(mut st, 1_710u64, 2_710u64)
+    assert !st.outage
+    assert st.outage_since_ms == 0u64
+    assert st.reconnects == 1u64
+    assert st.outage_count == 1u64
+
+    // TTL expiry without heartbeats enters outage and re-registers on the same relay.
+    connect.registry.on_register_ok(mut st, 2_000u64, 2_500u64)
+    assert connect.registry.on_tick(mut st, 2_399u64) is .None
+    match connect.registry.on_tick(mut st, 2_400u64) {
+        .Heartbeat { seq } => assert seq == 4u64,
+        _ => assert false,
+    }
+    connect.registry.on_heartbeat_err(mut st, 2_400u64, "transport".clone(), "down".clone())
+    assert !st.outage
+    assert st.next_action_ms == 2_400u64 + 100u64
+    let reconnected_before = st.reconnects
+    match connect.registry.on_tick(mut st, 2_500u64) {
+        .Register { seq } => assert seq == 5u64,
+        _ => assert false,
+    }
+    assert st.outage
+    assert st.outage_count == 2u64
+    assert st.was_outage
+    connect.registry.on_register_ok(mut st, 2_510u64, 3_510u64)
+    assert st.reconnects == reconnected_before + 1u64
+    assert !st.outage
+
+    // Payload builders mirror registration state.
+    let reg_payload = connect.registry.registration_payload(st.clone())
+    assert reg_payload.environment_id == "env_1"
+    assert reg_payload.peer_key == std.text.repeat("a", 64u64)
+    assert reg_payload.ttl_ms == 1_000u64
+    let hb_payload = connect.registry.heartbeat_payload(st.clone(), 2_600u64)
+    assert hb_payload.environment_id == "env_1"
+    assert hb_payload.now_ms == 2_600u64
+    assert hb_payload.ttl_ms == 1_000u64
+    let unlink_payload = connect.registry.unlink_payload(st.clone())
+    assert unlink_payload.environment_id == "env_1"
+
+    // Unlink request is sent once and clears linked state on ack.
+    match connect.registry.request_unlink(mut st, 2_700u64) {
+        .Unlink => (),
+        _ => assert false,
+    }
+    assert st.phase(2_700u64) == connect.registry.PHASE_UNLINKING
+    match connect.registry.on_tick(mut st, 2_700u64) {
+        .Unlink => (),
+        _ => assert false,
+    }
+    assert connect.registry.on_tick(mut st, 2_700u64) is .None
+    connect.registry.on_unlink_err(mut st, 2_700u64, "transport".clone(), "down".clone())
+    assert st.next_action_ms == 2_700u64 + 100u64
+    match connect.registry.on_tick(mut st, 2_800u64) {
+        .Unlink => (),
+        _ => assert false,
+    }
+    connect.registry.on_unlink_ok(mut st)
+    assert !st.linked
+    assert st.phase(2_800u64) == connect.registry.PHASE_UNLINKED
+    assert connect.registry.on_tick(mut st, 9_999u64) is .None
+    let stopped = st.snapshot(2_800u64)
+    assert stopped.phase == connect.registry.PHASE_UNLINKED
+    assert !stopped.online
+
+    // Backoff helper doubles and caps.
+    assert connect.registry.backoff_ms(1u64, 250u64, 16_000u64) == 250u64
+    assert connect.registry.backoff_ms(2u64, 250u64, 16_000u64) == 500u64
+    assert connect.registry.backoff_ms(3u64, 250u64, 16_000u64) == 1_000u64
+    assert connect.registry.backoff_ms(20u64, 250u64, 16_000u64) == 16_000u64
+    assert connect.registry.backoff_ms(1u64, 0u64, 0u64) == 250u64
+    assert connect.registry.backoff_ms(5u64, 1_000u64, 500u64) == 1_000u64
+}
+
+// ── Pairing protocol ────────────────────────────────────────────────────────────────────────
+
+test "pairing url roundtrips and claim/result messages encode with framing" {
+    let peer = "5f83cc436df7020351134edac574d8c97a53e3e31fdea628c374ee15887002fa".clone()
+    let url = connect.pairing_protocol.build_pair_url(
+        ["ws://127.0.0.1:28080/ws".clone(), "wss://relay.example/ws".clone()],
+        peer.clone(),
+        "EXVUKH6SPQDV".clone(),
+        "env_5f83cc436df7".clone(),
+        "My Laptop".clone(),
+        1_700_000_000_000u64,
+    )
+    assert url.starts_with("t3code://pair?")
+    let target = connect.pairing_protocol.parse_pair_url(url.clone())?
+    assert target.relay_urls.len() == 2u64
+    assert target.relay_urls[0] == "ws://127.0.0.1:28080/ws"
+    assert target.relay_urls[1] == "wss://relay.example/ws"
+    assert target.peer_key == peer
+    assert target.token == "EXVUKH6SPQDV"
+    assert target.environment_id == "env_5f83cc436df7"
+    assert target.label == "My Laptop"
+    assert target.expires_at_ms == 1_700_000_000_000u64
+
+    let minimal = connect.pairing_protocol.build_pair_url(["ws://127.0.0.1:1/ws".clone()], peer.clone(), "ABC".clone(), "", "", 0u64)
+    let min_target = connect.pairing_protocol.parse_pair_url(minimal)?
+    assert min_target.environment_id == ""
+    assert min_target.label == ""
+    assert min_target.expires_at_ms == 0u64
+
+    assert connect.pairing_protocol.parse_pair_url("https://example.com".clone()) is .Err(.BadUrl)
+    assert connect.pairing_protocol.parse_pair_url("t3code://pair".clone()) is .Err(.BadUrl)
+    match connect.pairing_protocol.parse_pair_url("t3code://pair?peer=${peer}&token=X".clone()) {
+        .Err(.MissingParam { name }) => assert name == "relays",
+        _ => assert false,
+    }
+    match connect.pairing_protocol.parse_pair_url("t3code://pair?relays=ws%3A%2F%2Fa.example%2Fws&token=X".clone()) {
+        .Err(.MissingParam { name }) => assert name == "peer",
+        _ => assert false,
+    }
+    match connect.pairing_protocol.parse_pair_url("t3code://pair?relays=ws%3A%2F%2Fa.example%2Fws&peer=zz&token=X".clone()) {
+        .Err(.BadHex) => (),
+        _ => assert false,
+    }
+    match connect.pairing_protocol.parse_pair_url("t3code://pair?relays=ws%3A%2F%2Fa.example%2Fws&peer=${peer}&token=".clone()) {
+        .Err(.MissingParam { name }) => assert name == "token",
+        _ => assert false,
+    }
+    match connect.pairing_protocol.parse_pair_url("t3code://pair?relays=http%3A%2F%2Fa.example&peer=${peer}&token=X".clone()) {
+        .Err(.BadUrl) => (),
+        _ => assert false,
+    }
+    assert connect.pairing_protocol.percent_encode("a b/c?d=e") == "a%20b%2Fc%3Fd%3De"
+    assert connect.pairing_protocol.percent_decode("a%20b%2Fc%3Fd%3De") == "a b/c?d=e"
+    assert connect.pairing_protocol.percent_decode("plain-text_~.") == "plain-text_~."
+
+    let client = connect.devices.ClientInfo.with_label("Phone".clone())
+    let claim = connect.pairing_protocol.make_claim("EXVUKH6SPQDV".clone(), .Some(client.clone()))
+    assert claim.tag == connect.pairing_protocol.PAIR_CLAIM_TAG
+    assert claim.version == connect.pairing_protocol.PAIR_PROTOCOL_VERSION
+    let claim_text = connect.pairing_protocol.encode_claim(claim.clone())
+    let decoded_claim = connect.pairing_protocol.decode_claim(claim_text.clone())?
+    assert decoded_claim.token == "EXVUKH6SPQDV"
+    match decoded_claim.client {
+        .Some(c) => assert c.label == .Some("Phone"),
+        .None => assert false,
+    }
+    match connect.pairing_protocol.decode_claim("{\"_tag\":\"Other\",\"version\":1,\"token\":\"x\"}".clone()) {
+        .Err(.WrongTag) => (),
+        _ => assert false,
+    }
+    match connect.pairing_protocol.decode_claim("{\"_tag\":\"T3PairClaim\",\"version\":2,\"token\":\"x\"}".clone()) {
+        .Err(.WrongVersion) => (),
+        _ => assert false,
+    }
+    match connect.pairing_protocol.decode_claim("not json".clone()) {
+        .Err(.BadJson) => (),
+        _ => assert false,
+    }
+
+    let enrolled = connect.pairing_protocol.enrolled_result(
+        "tok_abc".clone(), "ses_1".clone(), ["access:read".clone()], peer.clone(), "pl_1".clone(),
+    )
+    assert enrolled.ok
+    assert enrolled.status == connect.pairing_protocol.STATUS_ENROLLED
+    let enrolled_text = connect.pairing_protocol.encode_result(enrolled.clone())
+    let decoded_enrolled = connect.pairing_protocol.decode_result(enrolled_text.clone())?
+    assert decoded_enrolled.session_token == "tok_abc"
+    assert decoded_enrolled.session_id == "ses_1"
+    assert decoded_enrolled.peer_key == peer
+    assert decoded_enrolled.pairing_link_id == "pl_1"
+    assert decoded_enrolled.scopes.len() == 1u64
+
+    let pending = connect.pairing_protocol.pending_result("pl_2".clone(), "TZWR-WWSR".clone())
+    assert pending.ok
+    assert pending.status == connect.pairing_protocol.STATUS_PENDING
+    assert pending.verification_code == "TZWR-WWSR"
+    let decoded_pending = connect.pairing_protocol.decode_result(connect.pairing_protocol.encode_result(pending)) ?
+    assert decoded_pending.verification_code == "TZWR-WWSR"
+    assert decoded_pending.pairing_link_id == "pl_2"
+
+    let err = connect.pairing_protocol.error_result("unknown_token".clone(), "bad token".clone())
+    assert !err.ok
+    assert err.status == connect.pairing_protocol.STATUS_ERROR
+    let decoded_err = connect.pairing_protocol.decode_result(connect.pairing_protocol.encode_result(err))?
+    assert decoded_err.error_code == "unknown_token"
+    assert decoded_err.message == "bad token"
+
+    // Framed encoding roundtrips through the stream frame reassembler.
+    let big_text = std.text.repeat("0123456789abcdef", 1200u64)
+    let frames = connect.pairing_protocol.encode_framed(big_text.clone())?
+    assert frames.len() >= 1u64
+    let reassembler = p2p.streams.FrameReassembler.new()
+    let got: Vec<Vec<u8>> = []
+    for chunk in frames {
+        let fed: Result<Vec<Vec<u8>>, p2p.streams.FrameError> = try { .Ok(reassembler.feed(chunk.view_of())?) } catch { e => .Err(e) }
+        match fed {
+            .Ok(list) => {
+                for i in 0u64..list.len() { got.push(list[i].clone()) }
+            },
+            .Err(_) => assert false,
+        }
+    }
+    assert got.len() == 1u64
+    let back = std.text.from_utf8_slice(got[0].view_of())?
+    assert back == big_text
+}
+
+// ── File state ──────────────────────────────────────────────────────────────────────────────
+
+test "file state roundtrips identity, authority, cli state, and device session" {
+    provide { crypto.Unaudited, std.sys.Host } {
+        let home = "/tmp/t3-connect-state-unit-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(home.clone()) catch { _ => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(home.clone()) catch { _ => () }
+        }
+        let id1 = connect.state.load_identity(home.clone())?
+        let id2 = connect.state.load_identity(home.clone())?
+        assert p2p.identity.Identity.public_key(id1.clone()) == p2p.identity.Identity.public_key(id2.clone())
+        let peer_hex = p2p.identity.Identity.peer_hex(id1.clone())
+
+        let st = connect.state.load_cli_state(home.clone(), "env_default".clone(), "t3code".clone())
+        assert st.environment_id == "env_default"
+        assert st.label == "t3code"
+        assert st.linked
+        assert st.last_seq == 0u64
+        assert connect.state.save_cli_state(home.clone(), connect.state.CliState {
+            environment_id: "env_saved".clone(),
+            label: "host-a".clone(),
+            linked: false,
+            last_seq: 7u64,
+        })
+        let loaded_state = connect.state.load_cli_state(home.clone(), "env_default".clone(), "t3code".clone())
+        assert loaded_state.environment_id == "env_saved"
+        assert loaded_state.label == "host-a"
+        assert !loaded_state.linked
+        assert loaded_state.last_seq == 7u64
+
+        assert connect.state.load_device_session(home.clone()) is .None
+        let rec = connect.state.DeviceSessionRecord {
+            relay_urls: ["ws://127.0.0.1:28080/ws".clone()],
+            peer_key: peer_hex.clone(),
+            session_token: "tok_saved".clone(),
+            session_id: "ses_saved".clone(),
+            scopes: ["access:read".clone(), "orchestration:read".clone()],
+            saved_at_ms: 123_456u64,
+            environment_id: "env_saved".clone(),
+            label: "host-a".clone(),
+        }
+        assert connect.state.save_device_session(home.clone(), rec.clone())
+        match connect.state.load_device_session(home.clone()) {
+            .Some(back) => {
+                assert back.session_token == "tok_saved"
+                assert back.session_id == "ses_saved"
+                assert back.peer_key == peer_hex
+                assert back.scopes.len() == 2u64
+                assert back.saved_at_ms == 123_456u64
+                assert back.environment_id == "env_saved"
+            },
+            .None => assert false,
+        }
+        assert connect.state.delete_device_session(home.clone())
+        assert !connect.state.delete_device_session(home.clone())
+        assert connect.state.load_device_session(home.clone()) is .None
+
+        // Authority roundtrip preserves links, devices, sessions, revoked peers, repair.
+        let mut_auth = connect.devices.ConnectAuthority.new()
+        let device_peer = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".clone()
+        let issued = connect.devices.issue_pairing(mut mut_auth, input_defaults(), 1_000u64)?
+        let session = match connect.devices.claim_pair_token(mut mut_auth, issued.credential.clone(), device_peer.clone(), .Some(connect.devices.ClientInfo.with_label("Laptop".clone())), 2_000u64)? {
+            .Enrolled { session, .. } => session,
+            .Pending { .. } => return,
+        }
+        mut_auth.repair = .Revoked
+        let other_peer = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".clone()
+        let other_link = connect.devices.issue_pairing(mut mut_auth, input_defaults(), 3_000u64)?
+        let _ = connect.devices.claim_pair_token(mut mut_auth, other_link.credential.clone(), other_peer.clone(), .None, 3_100u64)?
+        let revoked_other = connect.devices.revoke_device(mut mut_auth, other_peer.clone(), 3_200u64)
+        assert revoked_other.device_removed
+        assert revoked_other.sessions_revoked == 1u64
+        mut_auth.repair = .Revoked
+        assert connect.state.save_authority(home.clone(), mut_auth.clone())
+        let loaded = connect.state.load_authority(home.clone())
+        assert loaded.links.len() == 2u64
+        assert loaded.devices.len() == 1u64
+        assert loaded.devices[0].proof_key_thumbprint == device_peer
+        assert loaded.revoked_peers.len() == 1u64
+        assert loaded.revoked_peers[0] == other_peer
+        assert loaded.repair is .Revoked
+        assert loaded.counter == mut_auth.counter
+        assert loaded.inactivity_ms == mut_auth.inactivity_ms
+        let principal = connect.devices.authenticate_stream(mut loaded, session.token.clone(), device_peer.clone(), 4_000u64 * 1_000_000u64)?
+        assert principal.session_id == session.session_id
+        // Missing/corrupt authority file yields a fresh authority.
+        let fresh_home = "${home}/fresh"
+        assert connect.state.load_authority(fresh_home.clone()).links.len() == 0u64
+        let _ = std.sys.Fs.make_dir_all(fresh_home.clone()) catch { _ => () }
+        std.sys.write_text("${fresh_home}/authority.json".clone(), "{not json".clone())?
+        assert connect.state.load_authority(fresh_home).devices.len() == 0u64
+    }
+}

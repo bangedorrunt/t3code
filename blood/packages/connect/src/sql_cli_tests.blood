@@ -1,0 +1,643 @@
+/// Tests for the SQL-backed auth wiring (`connect.sql_auth` over `t3.server.persistence`) and
+/// the `t3 connect` / `t3 pair` CLI skeleton (`connect.cli.run_cli`).
+namespace connect.sql_cli_tests
+
+fn pairing_input(ttl_ms: u64, proof: Option<str>, requires_approval: bool) -> connect.devices.IssuePairingInput {
+    connect.devices.IssuePairingInput {
+        ttl_ms,
+        scopes: [],
+        subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+        label: .None,
+        proof_key_thumbprint: proof.clone(),
+        requires_connect_approval: requires_approval,
+    }
+}
+
+fn cli_env(home: str) -> std.sys.EnvMap {
+    let res: Result<std.sys.EnvMap, std.Malformed> = try {
+        .Ok(std.sys.EnvMap.from([
+            ("HOME".clone(), home.clone()),
+            ("T3_CONNECT_HOME".clone(), "${home}/.t3code/connect".clone()),
+        ])?)
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(m) => m,
+        .Err(_) => std.sys.EnvMap.empty(),
+    }
+}
+
+fn lower_ascii(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lo)
+    }
+    out
+}
+
+// ── SQL auth wiring ─────────────────────────────────────────────────────────────────────────
+
+test "sql auth pairing link enrolls device and session rows and enforces single use" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let now = 1_800_000_000_000u64
+        let peer = "1111111111111111111111111111111111111111111111111111111111111111".clone()
+        let other = "2222222222222222222222222222222222222222222222222222222222222222".clone()
+        assert connect.sql_auth.iso_from_ms(now) == "2027-01-15T08:00:00Z"
+        assert connect.sql_auth.ms_from_iso(connect.sql_auth.iso_from_ms(now)) == now
+        assert connect.sql_auth.ms_from_iso("not-a-date".clone()) == 0u64
+
+        let issued = connect.sql_auth.sql_issue_pairing(mut db, pairing_input(0u64, .None, false), now)?
+        assert issued.id.starts_with("pl_")
+        assert issued.credential.len() == 12u64
+        assert issued.subject == connect.devices.SUBJECT_ONE_TIME
+        assert !issued.requires_approval
+        assert issued.verification_code == ""
+        assert issued.expires_at_ms == now + connect.devices.PAIR_TTL_DEFAULT_MS
+        assert issued.scopes.len() == p2p.session.standard_client_scopes().len()
+        let active = connect.sql_auth.sql_list_active_links(mut db, now + 1_000u64)?
+        assert active.len() == 1u64
+        assert active[0].id == issued.id
+        assert active[0].requires_connect_approval == false
+        assert active[0].verification_code is .None
+
+        // Claim with the formatted/lowercased token enrolls the peer key and creates rows.
+        let formatted = lower_ascii(connect.devices.format_pairing_code(issued.credential.clone()))
+        let client = connect.devices.ClientInfo.with_label("Laptop".clone())
+        let claim = connect.sql_auth.sql_claim_pairing(mut db, formatted.clone(), peer.clone(), .Some(client.clone()), now + 2_000u64, 0u64)?
+        let session_id = match claim {
+            .Enrolled { session_id, pairing_link_id, scopes, peer_key_hex } => {
+                assert pairing_link_id == issued.id
+                assert peer_key_hex == peer
+                assert session_id.starts_with("ses_")
+                assert scopes.len() == issued.scopes.len()
+                session_id
+            },
+            .Pending { .. } => {
+                assert false
+                "".clone()
+            },
+        }
+        let devices = connect.sql_auth.sql_list_devices(mut db)?
+        assert devices.len() == 1u64
+        assert devices[0].proof_key_thumbprint == peer
+        assert devices[0].verification_code == connect.devices.verification_code(peer.clone())
+        assert devices[0].approved_at_ms == now + 2_000u64
+        match devices[0].client.clone() {
+            .Some(c) => assert c.label == .Some("Laptop"),
+            .None => assert false,
+        }
+        let sessions = connect.sql_auth.sql_list_active_sessions(mut db, now + 3_000u64)?
+        assert sessions.len() == 1u64
+        assert sessions[0].session_id == session_id
+        assert sessions[0].subject == connect.devices.SUBJECT_ONE_TIME
+        assert sessions[0].method == "dpop-access-token"
+        assert sessions[0].proof_key_thumbprint == .Some(peer.clone())
+        assert sessions[0].revoked_at is .None
+        assert sessions[0].client.label == .Some("Laptop")
+        assert connect.sql_auth.ms_from_iso(sessions[0].issued_at.clone()) == now + 2_000u64
+        assert connect.sql_auth.ms_from_iso(sessions[0].expires_at.clone()) == now + 2_000u64 + connect.sql_auth.SESSION_DEFAULT_TTL_MS
+        assert connect.sql_auth.sql_session_revoked(mut db, session_id.clone())? == false
+        assert connect.sql_auth.sql_session_revoked(mut db, "ses_missing".clone())? == true
+        connect.sql_auth.sql_touch_session(mut db, session_id.clone(), now + 4_000u64)?
+        let touched = connect.sql_auth.sql_list_active_sessions(mut db, now + 4_100u64)?
+        match touched[0].last_connected_at.clone() {
+            .Some(v) => assert connect.sql_auth.ms_from_iso(v) == now + 4_000u64,
+            .None => assert false,
+        }
+        // Single use.
+        match connect.sql_auth.sql_claim_pairing(mut db, issued.credential.clone(), peer.clone(), .None, now + 5_000u64, 0u64) {
+            .Err(.UnknownToken) => (),
+            _ => assert false,
+        }
+        // Unknown token, bad peer key, expired token, revoked link, invalid issuance.
+        match connect.sql_auth.sql_claim_pairing(mut db, "NOPE".clone(), peer.clone(), .None, now + 5_000u64, 0u64) {
+            .Err(.UnknownToken) => (),
+            _ => assert false,
+        }
+        match connect.sql_auth.sql_claim_pairing(mut db, issued.credential.clone(), "short".clone(), .None, now + 5_000u64, 0u64) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+        let expiring = connect.sql_auth.sql_issue_pairing(mut db, pairing_input(1_000u64, .None, false), now)?
+        match connect.sql_auth.sql_claim_pairing(mut db, expiring.credential.clone(), peer.clone(), .None, now + 2_000u64, 0u64) {
+            .Err(.Expired) => (),
+            _ => assert false,
+        }
+        let revoked = connect.sql_auth.sql_issue_pairing(mut db, pairing_input(0u64, .None, false), now)?
+        assert connect.sql_auth.sql_revoke_pairing_link(mut db, revoked.id.clone(), now + 100u64)?
+        assert !connect.sql_auth.sql_revoke_pairing_link(mut db, revoked.id.clone(), now + 200u64)?
+        match connect.sql_auth.sql_claim_pairing(mut db, revoked.credential.clone(), peer.clone(), .None, now + 300u64, 0u64) {
+            .Err(.Unavailable) => (),
+            _ => assert false,
+        }
+        match connect.sql_auth.sql_issue_pairing(mut db, connect.devices.IssuePairingInput {
+            ttl_ms: 0u64,
+            scopes: ["bogus:scope".clone()],
+            subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+            label: .None,
+            proof_key_thumbprint: .None,
+            requires_connect_approval: false,
+        }, now) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+        match connect.sql_auth.sql_issue_pairing(mut db, pairing_input(0u64, .None, true), now) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+        let bound = connect.sql_auth.sql_issue_pairing(mut db, pairing_input(0u64, .Some(other.clone()), false), now)?
+        match connect.sql_auth.sql_claim_pairing(mut db, bound.credential.clone(), peer.clone(), .None, now + 1_000u64, 0u64) {
+            .Err(.ProofKeyMismatch) => (),
+            _ => assert false,
+        }
+        match connect.sql_auth.sql_claim_pairing(mut db, bound.credential.clone(), other.clone(), .None, now + 1_000u64, 0u64) {
+            .Ok(.Enrolled { .. }) => (),
+            _ => assert false,
+        }
+        let error_codes = connect.sql_auth.sql_auth_error_code(.Store { msg: "x".clone() })
+        assert error_codes == "store_error"
+        assert connect.sql_auth.sql_auth_error_code(.ApprovalPending { pairing_link_id: "pl".clone(), verification_code: "X".clone() }) == "connect_approval_pending"
+    }
+}
+
+test "sql auth approval flow, credential reuse, revoke, and revoke-others" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let now = 1_800_000_000_000u64
+        let peer_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone()
+        let peer_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone()
+        let peer_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".clone()
+
+        // Untrusted + require approval: one pending 10-minute request, reused on retry.
+        let cred = connect.sql_auth.sql_issue_connect_credential(mut db, peer_a.clone(), true, now)?
+        assert cred.requires_approval
+        assert cred.pending_approval
+        assert cred.expires_at_ms == now + connect.devices.CONNECT_TTL_MS
+        assert cred.verification_code == connect.devices.verification_code(peer_a.clone())
+        assert cred.pairing_link_id.starts_with("pl_")
+        let retry = connect.sql_auth.sql_issue_connect_credential(mut db, peer_a.clone(), true, now + 1_000u64)?
+        assert retry.credential == cred.credential
+        assert retry.pairing_link_id == cred.pairing_link_id
+        assert retry.expires_at_ms == cred.expires_at_ms
+        let active = connect.sql_auth.sql_list_active_links(mut db, now + 1_000u64)?
+        assert active.len() == 1u64
+        assert active[0].requires_connect_approval
+        assert active[0].verification_code == .Some(cred.verification_code.clone())
+
+        // First claim returns Pending and records the requested client.
+        let client = connect.devices.ClientInfo.with_label("Phone".clone())
+        let pending = connect.sql_auth.sql_claim_pairing(mut db, cred.credential.clone(), peer_a.clone(), .Some(client.clone()), now + 2_000u64, 0u64)?
+        match pending {
+            .Pending { pairing_link_id, verification_code } => {
+                assert pairing_link_id == cred.pairing_link_id
+                assert verification_code == cred.verification_code
+            },
+            .Enrolled { .. } => assert false,
+        }
+        let listed = connect.sql_auth.sql_list_active_links(mut db, now + 2_100u64)?
+        assert listed.len() == 1u64
+        match listed[0].client.clone() {
+            .Some(c) => assert c.label == .Some("Phone"),
+            .None => assert false,
+        }
+        assert connect.sql_auth.sql_list_devices(mut db)?.len() == 0u64
+        // Repeated claim stays pending; the client is recorded once.
+        let again = connect.sql_auth.sql_claim_pairing(mut db, cred.credential.clone(), peer_a.clone(), .Some(connect.devices.ClientInfo.with_label("Other".clone())), now + 2_200u64, 0u64)?
+        match again {
+            .Pending { verification_code, .. } => assert verification_code == cred.verification_code,
+            .Enrolled { .. } => assert false,
+        }
+        let listed2 = connect.sql_auth.sql_list_active_links(mut db, now + 2_300u64)?
+        match listed2[0].client.clone() {
+            .Some(c) => assert c.label == .Some("Phone"),
+            .None => assert false,
+        }
+
+        // Approve by formatted/lowercased code trusts the device key.
+        let approve_target = lower_ascii(connect.devices.format_pairing_code(cred.verification_code.replace("-", "").clone()))
+        assert connect.sql_auth.sql_approve_by_code(mut db, approve_target.clone(), now + 3_000u64)?
+        assert !connect.sql_auth.sql_approve_by_code(mut db, "ZZZZ-ZZZZ".clone(), now + 3_100u64)?
+        assert connect.sql_auth.sql_approve_by_code(mut db, cred.verification_code.clone(), now + 3_200u64)?
+        let devices = connect.sql_auth.sql_list_devices(mut db)?
+        assert devices.len() == 1u64
+        assert devices[0].proof_key_thumbprint == peer_a
+        match devices[0].client.clone() {
+            .Some(c) => assert c.label == .Some("Phone"),
+            .None => assert false,
+        }
+        // Approved requests disappear from the active list and cannot be revoked as pending.
+        assert connect.sql_auth.sql_list_active_links(mut db, now + 3_300u64)?.len() == 0u64
+        assert !connect.sql_auth.sql_revoke_pairing_link(mut db, cred.pairing_link_id.clone(), now + 3_300u64)?
+
+        // Retry claim now enrolls and consumes the link.
+        let enrolled = connect.sql_auth.sql_claim_pairing(mut db, cred.credential.clone(), peer_a.clone(), .Some(client.clone()), now + 4_000u64, 0u64)?
+        let session_a = match enrolled {
+            .Enrolled { session_id, pairing_link_id, .. } => {
+                assert pairing_link_id == cred.pairing_link_id
+                session_id
+            },
+            .Pending { .. } => {
+                assert false
+                "".clone()
+            },
+        }
+        assert connect.sql_auth.sql_list_active_links(mut db, now + 4_100u64)?.len() == 0u64
+        match connect.sql_auth.sql_claim_pairing(mut db, cred.credential.clone(), peer_a.clone(), .None, now + 4_200u64, 0u64) {
+            .Err(.UnknownToken) => (),
+            _ => assert false,
+        }
+        // Trusted device requesting approval gets a short-lived non-approval link.
+        let short = connect.sql_auth.sql_issue_connect_credential(mut db, peer_a.clone(), true, now + 5_000u64)?
+        assert !short.requires_approval
+        assert !short.pending_approval
+        assert short.verification_code == ""
+        assert short.expires_at_ms == now + 5_000u64 + connect.devices.CONNECT_SHORT_TTL_MS
+        match connect.sql_auth.sql_issue_connect_credential(mut db, "".clone(), true, now + 5_000u64) {
+            .Err(.InvalidRequest { .. }) => (),
+            _ => assert false,
+        }
+
+        // Enroll peer_b via a plain token and start a pending request for peer_c.
+        let plain_b = connect.sql_auth.sql_issue_pairing(mut db, pairing_input(0u64, .None, false), now)?
+        let session_b = match connect.sql_auth.sql_claim_pairing(mut db, plain_b.credential.clone(), peer_b.clone(), .None, now + 6_000u64, 0u64)? {
+            .Enrolled { session_id, .. } => session_id,
+            .Pending { .. } => {
+                assert false
+                "".clone()
+            },
+        }
+        let pending_c = connect.sql_auth.sql_issue_connect_credential(mut db, peer_c.clone(), true, now + 6_100u64)?
+        let _ = connect.sql_auth.sql_claim_pairing(mut db, pending_c.credential.clone(), peer_c.clone(), .None, now + 6_200u64, 0u64)?
+        assert connect.sql_auth.sql_list_devices(mut db)?.len() == 2u64
+
+        // Revoke peer_a: trust removed, its sessions revoked, its short link revoked.
+        let revoked_a = connect.sql_auth.sql_revoke_device(mut db, peer_a.clone(), now + 7_000u64)?
+        assert revoked_a.device_removed
+        assert revoked_a.sessions_revoked == 1u64
+        assert revoked_a.links_revoked == 1u64
+        assert connect.sql_auth.sql_session_revoked(mut db, session_a.clone())?
+        assert !connect.sql_auth.sql_session_revoked(mut db, session_b.clone())?
+        let active_sessions = connect.sql_auth.sql_list_active_sessions(mut db, now + 7_100u64)?
+        assert active_sessions.len() == 1u64
+        assert active_sessions[0].session_id == session_b
+        let remaining_devices = connect.sql_auth.sql_list_devices(mut db)?
+        assert remaining_devices.len() == 1u64
+        assert remaining_devices[0].proof_key_thumbprint == peer_b
+        // Revoked peer's link cannot be claimed.
+        match connect.sql_auth.sql_claim_pairing(mut db, short.credential.clone(), peer_a.clone(), .None, now + 7_200u64, 0u64) {
+            .Err(.Unavailable) => (),
+            _ => assert false,
+        }
+
+        // Revoke others keeps peer_b and its session; peer_c's pending link is revoked.
+        let others = connect.sql_auth.sql_revoke_other_devices(mut db, peer_b.clone(), now + 8_000u64)?
+        assert !others.device_removed
+        assert others.sessions_revoked == 0u64
+        assert others.links_revoked == 1u64
+        assert connect.sql_auth.sql_list_devices(mut db)?.len() == 1u64
+        assert connect.sql_auth.sql_session_revoked(mut db, session_b.clone())? == false
+        match connect.sql_auth.sql_claim_pairing(mut db, pending_c.credential.clone(), peer_c.clone(), .None, now + 8_100u64, 0u64) {
+            .Err(.Unavailable) => (),
+            _ => assert false,
+        }
+        // Revoke all (empty keep key) removes the remaining device and session.
+        let all = connect.sql_auth.sql_revoke_other_devices(mut db, "".clone(), now + 9_000u64)?
+        assert all.device_removed
+        assert all.sessions_revoked == 1u64
+        assert connect.sql_auth.sql_list_devices(mut db)?.len() == 0u64
+        assert connect.sql_auth.sql_session_revoked(mut db, session_b.clone())?
+        // Explicit session revoke/touch errors.
+        assert !connect.sql_auth.sql_revoke_session(mut db, session_b.clone(), now + 9_100u64)?
+        assert !connect.sql_auth.sql_revoke_session(mut db, "ses_missing".clone(), now + 9_100u64)?
+        connect.sql_auth.sql_touch_session(mut db, "ses_missing".clone(), now + 9_200u64)?
+        // Direct trust + refresh keeps the original approved_at.
+        connect.sql_auth.sql_trust_device(mut db, peer_c.clone(), .Some(connect.devices.ClientInfo.with_label("Tablet".clone())), now + 10_000u64)?
+        connect.sql_auth.sql_trust_device(mut db, peer_c.clone(), .None, now + 10_500u64)?
+        let trusted = connect.sql_auth.sql_list_devices(mut db)?
+        assert trusted.len() == 1u64
+        assert trusted[0].proof_key_thumbprint == peer_c
+        assert trusted[0].approved_at_ms == now + 10_000u64
+        match trusted[0].client.clone() {
+            .Some(c) => assert c.label == .Some("Tablet"),
+            .None => assert false,
+        }
+        // Error code helper.
+        assert connect.sql_auth.sql_auth_error_code(.UnknownToken) == "unknown_token"
+        assert connect.sql_auth.sql_auth_error_code(.Expired) == "expired"
+        assert connect.sql_auth.sql_auth_error_code(.InvalidRequest { msg: "x".clone() }) == "invalid_request"
+    }
+}
+
+// ── CLI skeleton ────────────────────────────────────────────────────────────────────────────
+
+test "cli connect status, pair create/list/status, and argument validation" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+        provide { std.sys.Host } {
+        let root = "/tmp/t3-connect-cli-unit-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        }
+        let home = "${root}/host".clone()
+        provide { std.sys.Env.Fixed(cli_env(root.clone())) } {
+        provide {
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            let status = connect.cli.run_cli(["connect".clone(), "status".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert status.code == 0u8
+            let view = std.json.decode<connect.cli.ConnectStatusView>(status.text.clone())?
+            assert view.environment_id.starts_with("env_")
+            assert view.label == "t3code"
+            assert view.peer_key.len() == 64u64
+            assert view.relay_urls.len() == 0u64
+            assert view.directory_url == ""
+            assert view.linked
+            assert !view.configured
+            assert view.identity.trusted_devices == 0u64
+            assert view.device_session is .None
+
+            let text_status = connect.cli.run_cli(["connect".clone(), "status".clone(), "--home".clone(), home.clone()])
+            assert text_status.code == 0u8
+            assert text_status.text.contains("identity: healthy")
+            assert text_status.text.contains("relay: not configured")
+            assert text_status.text.contains(view.peer_key.clone())
+
+            // Pair create requires a relay and a valid ws(s) URL.
+            let no_relay = connect.cli.run_cli(["pair".clone(), "create".clone(), "--home".clone(), home.clone()])
+            assert no_relay.code == 1u8
+            assert no_relay.text.contains("relay URL not configured")
+            let bad_relay = connect.cli.run_cli(["pair".clone(), "create".clone(), "--home".clone(), home.clone(), "--relay".clone(), "http://127.0.0.1:1".clone()])
+            assert bad_relay.code == 1u8
+            assert bad_relay.text.contains("ws:// or wss://")
+            let bad_ttl = connect.cli.run_cli(["pair".clone(), "create".clone(), "--home".clone(), home.clone(), "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(), "--ttl".clone(), "5x".clone()])
+            assert bad_ttl.code == 1u8
+            assert bad_ttl.text.contains("--ttl")
+            let bad_ttl_ms = connect.cli.run_cli(["pair".clone(), "create".clone(), "--home".clone(), home.clone(), "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(), "--ttl-ms".clone(), "soon".clone()])
+            assert bad_ttl_ms.code == 1u8
+            assert bad_ttl_ms.text.contains("--ttl-ms")
+
+            let created = connect.cli.run_cli([
+                "pair".clone(), "create".clone(), "--home".clone(), home.clone(),
+                "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(),
+                "--label".clone(), "laptop".clone(), "--ttl".clone(), "5m".clone(), "--json".clone(),
+            ])
+            assert created.code == 0u8
+            let created_view = std.json.decode<connect.cli.PairCreateView>(created.text.clone())?
+            assert created_view.id.starts_with("pl_")
+            assert created_view.token.len() == 12u64
+            assert created_view.formatted_token.len() == 14u64
+            assert created_view.requires_approval == false
+            assert created_view.subject == connect.devices.SUBJECT_ONE_TIME
+            assert created_view.relay_urls.len() == 1u64
+            assert created_view.relay_urls[0] == "ws://127.0.0.1:28080/ws"
+            assert created_view.peer_key == view.peer_key
+            assert created_view.environment_id == view.environment_id
+            assert created_view.label == "laptop"
+            assert created_view.qr_payload.starts_with("t3code://pair?")
+            let qr_target = connect.pairing_protocol.parse_pair_url(created_view.qr_payload.clone())?
+            assert qr_target.peer_key == view.peer_key
+            assert qr_target.token == created_view.token
+            assert qr_target.expires_at_ms == created_view.expires_at_ms
+            assert qr_target.label == "laptop"
+
+            let created_text = connect.cli.run_cli([
+                "pair".clone(), "create".clone(), "--home".clone(), home.clone(),
+                "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(),
+            ])
+            assert created_text.code == 0u8
+            assert created_text.text.contains("pairing link: pl_")
+            assert created_text.text.contains("qr payload: t3code://pair?")
+
+            let list = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert list.code == 0u8
+            let list_view = std.json.decode<connect.cli.PairListView>(list.text.clone())?
+            assert list_view.links.len() == 2u64
+            assert list_view.devices.len() == 0u64
+            assert list_view.sessions.len() == 0u64
+            let list_text = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), home.clone()])
+            assert list_text.code == 0u8
+            assert list_text.text.contains("pairing links (2):")
+            assert list_text.text.contains("trusted devices (0):")
+
+            let pstatus = connect.cli.run_cli(["pair".clone(), "status".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert pstatus.code == 0u8
+            let id_status = std.json.decode<connect.devices.IdentityStatus>(pstatus.text.clone())?
+            assert id_status.peer_key == view.peer_key
+            assert id_status.repair is .Healthy
+            assert id_status.active_pairing_links == 2u64
+            assert id_status.pending_approvals == 0u64
+            assert !id_status.revoked
+            let pstatus_text = connect.cli.run_cli(["pair".clone(), "status".clone(), "--home".clone(), home.clone()])
+            assert pstatus_text.code == 0u8
+            assert pstatus_text.text.contains("repair: healthy")
+
+            // Help/version/unknown/usage errors.
+            let help = connect.cli.run_cli(["help".clone()])
+            assert help.code == 0u8
+            assert help.text.contains("usage: t3 connect")
+            let version = connect.cli.run_cli(["--version".clone()])
+            assert version.code == 0u8
+            assert version.text.contains("t3 connect 0.1.0")
+            let unknown = connect.cli.run_cli(["frobnicate".clone()])
+            assert unknown.code == 1u8
+            assert unknown.text.contains("unknown command")
+            let unknown_connect = connect.cli.run_cli(["connect".clone(), "frobnicate".clone()])
+            assert unknown_connect.code == 1u8
+            let unknown_pair = connect.cli.run_cli(["pair".clone(), "frobnicate".clone()])
+            assert unknown_pair.code == 1u8
+            let join_missing = connect.cli.run_cli(["pair".clone(), "join".clone(), "--home".clone(), home.clone()])
+            assert join_missing.code == 1u8
+            assert join_missing.text.contains("usage: t3 pair join")
+            let join_bad_url = connect.cli.run_cli(["pair".clone(), "join".clone(), "t3code://pair".clone(), "--home".clone(), home.clone()])
+            assert join_bad_url.code == 1u8
+            assert join_bad_url.text.contains("bad_pair_url")
+            let join_missing_flags = connect.cli.run_cli(["pair".clone(), "join".clone(), "EXVUKH6SPQDV".clone(), "--home".clone(), home.clone()])
+            assert join_missing_flags.code == 1u8
+            assert join_missing_flags.text.contains("missing_param")
+            let serve_no_relay = connect.cli.run_cli(["connect".clone(), "serve".clone(), "--home".clone(), home.clone()])
+            assert serve_no_relay.code == 1u8
+            assert serve_no_relay.text.contains("relay URL not configured")
+            let approve_missing = connect.cli.run_cli(["pair".clone(), "approve".clone(), "--home".clone(), home.clone()])
+            assert approve_missing.code == 1u8
+            assert approve_missing.text.contains("usage: t3 pair approve")
+            let revoke_missing = connect.cli.run_cli(["pair".clone(), "revoke".clone(), "--home".clone(), home.clone()])
+            assert revoke_missing.code == 1u8
+            assert revoke_missing.text.contains("usage: t3 pair revoke")
+            let revoke_unknown = connect.cli.run_cli(["pair".clone(), "revoke".clone(), "ZZZZZZZZZZZZ".clone(), "--home".clone(), home.clone()])
+            assert revoke_unknown.code == 1u8
+            assert revoke_unknown.text.contains("no device, pairing link")
+            let disconnect_none = connect.cli.run_cli(["connect".clone(), "disconnect".clone(), "--home".clone(), home.clone()])
+            assert disconnect_none.code == 0u8
+            assert disconnect_none.text.contains("no saved device session")
+            let unlink_local = connect.cli.run_cli(["connect".clone(), "unlink".clone(), "--home".clone(), home.clone()])
+            assert unlink_local.code == 0u8
+            assert unlink_local.text.contains("unlinked locally")
+            let unlink_local_json = connect.cli.run_cli(["connect".clone(), "unlink".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert unlink_local_json.code == 0u8
+        }
+        }
+        }
+    }
+}
+
+test "cli approval, revoke, logout, and unlink flows persist to the home directory" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+        provide { std.sys.Host } {
+        let root = "/tmp/t3-connect-cli-approval-${std.sys.Process.pid()}"
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        }
+        let home = "${root}/host".clone()
+        provide { std.sys.Env.Fixed(cli_env(root.clone())) } {
+        provide {
+            http.LiteralLookup,
+            http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        } {
+            let peer = "3333333333333333333333333333333333333333333333333333333333333333".clone()
+            let code = connect.devices.verification_code(peer.clone())
+            let created = connect.cli.run_cli([
+                "pair".clone(), "create".clone(), "--home".clone(), home.clone(),
+                "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(),
+                "--for".clone(), peer.clone(), "--require-approval".clone(), "--json".clone(),
+            ])
+            assert created.code == 0u8
+            let created_view = std.json.decode<connect.cli.PairCreateView>(created.text.clone())?
+            assert created_view.requires_approval
+            assert created_view.verification_code == code
+            assert created_view.subject == connect.devices.SUBJECT_CLOUD_CONNECT
+
+            let pending = connect.cli.run_cli(["pair".clone(), "status".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert pending.code == 0u8
+            let pending_status = std.json.decode<connect.devices.IdentityStatus>(pending.text.clone())?
+            assert pending_status.pending_approvals == 1u64
+            assert pending_status.trusted_devices == 0u64
+            let pending_list = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            let pending_view = std.json.decode<connect.cli.PairListView>(pending_list.text.clone())?
+            assert pending_view.links.len() == 1u64
+            assert pending_view.links[0].verification_code == .Some(code.clone())
+
+            // Approve with a lowercased, formatted code.
+            let approve_target = lower_ascii(connect.devices.format_pairing_code(code.replace("-", "").clone()))
+            let approved = connect.cli.run_cli(["pair".clone(), "approve".clone(), approve_target.clone(), "--home".clone(), home.clone()])
+            assert approved.code == 0u8
+            assert approved.text.contains("approved device: ${peer}")
+            assert approved.text.contains(code.clone())
+            let after_approve = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            let after_view = std.json.decode<connect.cli.PairListView>(after_approve.text.clone())?
+            assert after_view.devices.len() == 1u64
+            assert after_view.devices[0].proof_key_thumbprint == peer
+            assert after_view.devices[0].verification_code == code
+            assert after_view.links.len() == 0u64
+            // Approving an unknown code fails; approving the same code is idempotent.
+            let approve_unknown = connect.cli.run_cli(["pair".clone(), "approve".clone(), "ZZZZ-ZZZZ".clone(), "--home".clone(), home.clone()])
+            assert approve_unknown.code == 1u8
+            assert approve_unknown.text.contains("no_pending_request")
+            let approve_again = connect.cli.run_cli(["pair".clone(), "approve".clone(), code.clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert approve_again.code == 0u8
+            let approved_device = std.json.decode<connect.devices.ConnectDevice>(approve_again.text.clone())?
+            assert approved_device.proof_key_thumbprint == peer
+
+            // Revoke by verification code removes the device.
+            let revoked = connect.cli.run_cli(["pair".clone(), "revoke".clone(), code.clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert revoked.code == 0u8
+            let revoked_view = std.json.decode<connect.devices.RevokedSummary>(revoked.text.clone())?
+            assert revoked_view.device_removed
+            let after_revoke = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            let after_revoke_view = std.json.decode<connect.cli.PairListView>(after_revoke.text.clone())?
+            assert after_revoke_view.devices.len() == 0u64
+            let revoke_text = connect.cli.run_cli(["pair".clone(), "revoke".clone(), peer.clone(), "--home".clone(), home.clone()])
+            assert revoke_text.code == 0u8
+            assert revoke_text.text.contains("revoked: device_removed=false")
+
+            // Revoke by link id.
+            let link = connect.cli.run_cli([
+                "pair".clone(), "create".clone(), "--home".clone(), home.clone(),
+                "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(), "--json".clone(),
+            ])
+            let link_view = std.json.decode<connect.cli.PairCreateView>(link.text.clone())?
+            let revoke_link = connect.cli.run_cli(["pair".clone(), "revoke".clone(), link_view.id.clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert revoke_link.code == 0u8
+            let revoke_link_view = std.json.decode<connect.devices.RevokedSummary>(revoke_link.text.clone())?
+            assert revoke_link_view.links_revoked == 1u64
+            assert !revoke_link_view.device_removed
+
+            // Revoke --all clears links, devices, sessions.
+            let link2 = connect.cli.run_cli([
+                "pair".clone(), "create".clone(), "--home".clone(), home.clone(),
+                "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(), "--json".clone(),
+            ])
+            let _ = link2
+            let revoke_all = connect.cli.run_cli(["pair".clone(), "revoke".clone(), "--all".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert revoke_all.code == 0u8
+            let all_view = std.json.decode<connect.devices.RevokedSummary>(revoke_all.text.clone())?
+            assert all_view.links_revoked == 1u64
+            let empty_list = connect.cli.run_cli(["pair".clone(), "list".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            let empty_view = std.json.decode<connect.cli.PairListView>(empty_list.text.clone())?
+            assert empty_view.links.len() == 0u64
+            assert empty_view.devices.len() == 0u64
+
+            // Logout clears authority and state, removes saved session.
+            let logout = connect.cli.run_cli(["connect".clone(), "logout".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            assert logout.code == 0u8
+            let logged_out = connect.state.load_authority(home.clone())
+            assert logged_out.devices.len() == 0u64
+            assert logged_out.links.len() == 3u64
+            for l in logged_out.links {
+                assert l.revoked_at_ms is .Some(_)
+            }
+            assert connect.devices.list_active_links(logged_out.clone(), std.sys.Clock.now() / 1_000_000u64).len() == 0u64
+            let after_logout = connect.state.load_cli_state(home.clone(), "env_default".clone(), "t3code".clone())
+            assert !after_logout.linked
+            let status_after = connect.cli.run_cli(["connect".clone(), "status".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            let status_view = std.json.decode<connect.cli.ConnectStatusView>(status_after.text.clone())?
+            assert !status_view.linked
+            assert status_view.device_session is .None
+
+            // Status reflects a saved device session and disconnect removes it.
+            let session = connect.state.DeviceSessionRecord {
+                relay_urls: ["ws://127.0.0.1:28080/ws".clone()],
+                peer_key: peer.clone(),
+                session_token: "tok_cli".clone(),
+                session_id: "ses_cli".clone(),
+                scopes: ["access:read".clone()],
+                saved_at_ms: 1_000u64,
+                environment_id: "env_host".clone(),
+                label: "host".clone(),
+            }
+            assert connect.state.save_device_session(home.clone(), session)
+            let status_session = connect.cli.run_cli(["connect".clone(), "status".clone(), "--home".clone(), home.clone(), "--json".clone()])
+            let status_session_view = std.json.decode<connect.cli.ConnectStatusView>(status_session.text.clone())?
+            match status_session_view.device_session {
+                .Some(s) => {
+                    assert s.session_id == "ses_cli"
+                    assert s.peer_key == peer
+                    assert s.environment_id == "env_host"
+                },
+                .None => assert false,
+            }
+            let status_session_text = connect.cli.run_cli(["connect".clone(), "status".clone(), "--home".clone(), home.clone()])
+            assert status_session_text.text.contains("device session: ses_cli -> host ${peer}")
+            let disconnect = connect.cli.run_cli(["connect".clone(), "disconnect".clone(), "--home".clone(), home.clone()])
+            assert disconnect.code == 0u8
+            assert disconnect.text.contains("disconnected: removed saved device session")
+            let disconnect_again = connect.cli.run_cli(["connect".clone(), "disconnect".clone(), "--home".clone(), home.clone()])
+            assert disconnect_again.text.contains("no saved device session")
+
+            // Unlink with a configured but unreachable directory reports a transport error.
+            let unlink_err = connect.cli.run_cli([
+                "connect".clone(), "unlink".clone(), "--home".clone(), home.clone(),
+                "--directory".clone(), "http://127.0.0.1:1".clone(), "--relay".clone(), "ws://127.0.0.1:28080/ws".clone(),
+            ])
+            assert unlink_err.code == 1u8
+            assert unlink_err.text.contains("unlink failed")
+        }
+        }
+        }
+    }
+}
