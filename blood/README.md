@@ -36,10 +36,10 @@ blood/
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
-    web/                       t3code web client (C1 slice 1; see apps/web/README.md)
+    web/                       t3code web client (C1 slice 2; see apps/web/README.md)
       contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props
       client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
-      ui/                      t3web.ui: shell, thread list/view, Settings Appearance, diagnostics, /ui-kit demo
+      ui/                      t3web.ui: shell, thread list/view + rich timeline (markdown/code/math/mermaid), Settings Appearance, diagnostics, /ui-kit demo
       wasm/                    t3web.wasm: zero-import island cdylib
       server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend
       public/                  app.css + fonts
@@ -594,11 +594,12 @@ blood check
 blood test
 ```
 
-`blood test` runs **504** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **527** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 8 in `packages/i18n`,
-5 in `packages/ui-kit`, 3 in `packages/web-host`, 9 in `apps/web/ui`, 75 in
-`apps/server/persistence`, 158 in `apps/server/orchestration-v2`, 75 in
-`packages/provider-core`, and 11 in `packages/provider-testing`). The
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 21 in `apps/web/ui`, 6 in `apps/web/server`
+(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 158 in
+`apps/server/orchestration-v2`, 75 in `packages/provider-core`, and 11 in
+`packages/provider-testing`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
 table parity (both tables, including the telemetry strip list), shell wire policy parity, shell

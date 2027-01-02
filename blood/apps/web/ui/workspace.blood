@@ -39,6 +39,8 @@ pub struct MessageRow {
     pub text: str
     pub created_at: str
     pub pending: bool
+    pub streaming: bool
+    pub attachments: Vec<t3web.timeline.AttachmentRow>
 }
 
 @derive(Eq, Show, web.Wire)
@@ -103,6 +105,10 @@ pub struct Workspace {
     pub thread_error: str
     pub thread_req: u64
     pub thread_req_id: str
+    pub timeline: Vec<t3web.timeline.Row>
+    pub timeline_window: u64
+    pub stick_bottom: bool
+    pub at_bottom: bool
     pub pending_messages: Vec<PendingMessage>
     pub jobs: Vec<DispatchJob>
     pub active_job: Option<u64>
@@ -118,6 +124,8 @@ pub struct Workspace {
 pub const SHELL_KEY: str = "shell"
 pub const ENVIRONMENT_ID: str = "local"
 pub const FALLBACK_MS: i64 = 1_798_761_600_000i64
+pub const TIMELINE_WINDOW_DEFAULT: u64 = 40u64
+pub const TIMELINE_WINDOW_STEP: u64 = 40u64
 
 pub fn Workspace.new() -> Workspace {
     Workspace {
@@ -147,6 +155,10 @@ pub fn Workspace.new() -> Workspace {
         thread_error: "",
         thread_req: 0u64,
         thread_req_id: "",
+        timeline: [],
+        timeline_window: TIMELINE_WINDOW_DEFAULT,
+        stick_bottom: true,
+        at_bottom: true,
         pending_messages: [],
         jobs: [],
         active_job: .None,
@@ -551,6 +563,10 @@ pub fn Workspace.ensure_thread<M>(mut w: Workspace, id: str, mut c: web.Cmds<M>)
     }
     w.thread_id = id.clone()
     w.messages = []
+    w.timeline = []
+    w.timeline_window = TIMELINE_WINDOW_DEFAULT
+    w.stick_bottom = true
+    w.at_bottom = true
     w.thread_loaded = false
     w.thread_loading = true
     w.thread_error = ""
@@ -607,6 +623,7 @@ pub fn Workspace.retry_thread<M>(mut w: Workspace, mut c: web.Cmds<M>) {
     w.runtime.query.invalidate(thread_key(id.clone()))
     w.thread_loaded = false
     w.messages = []
+    w.timeline = []
     w.fetch_thread(id, false, mut c)
 }
 
@@ -616,6 +633,10 @@ pub fn Workspace.leave_thread(mut w: Workspace) {
     let _ = w.runtime.subs.unsubscribe(thread_sub_key(id), w.now_u64())
     w.thread_id = ""
     w.messages = []
+    w.timeline = []
+    w.timeline_window = TIMELINE_WINDOW_DEFAULT
+    w.stick_bottom = true
+    w.at_bottom = true
     w.thread_loaded = false
     w.thread_loading = false
     w.thread_error = ""
@@ -700,19 +721,26 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
     let tid = str_field(thread.clone(), "id")
     let title = str_field(thread.clone(), "title")
     let status = str_field(thread.clone(), "status")
+    let resolved_status = if status.is_empty() {
+        for i in 0..w.rows.len() {
+            if w.rows[i].id == tid { break w.rows[i].status.clone() }
+        } else { "".clone() }
+    } else { status.clone() }
     let branch = str_field(thread.clone(), "branch")
     let project_id = str_field(thread, "projectId")
     let project = project_title_for(w.projects.clone(), project_id)
     let server_rows: Vec<MessageRow> = []
-    let messages = list_field(projection, "messages")
+    let messages = list_field(projection.clone(), "messages")
     for i in 0..messages.len() {
         let m = messages[i].clone()
         server_rows.push(MessageRow {
             id: str_field(m.clone(), "id"),
             role: str_field(m.clone(), "role"),
             text: str_field(m.clone(), "text"),
-            created_at: str_field(m, "createdAt"),
+            created_at: str_field(m.clone(), "createdAt"),
             pending: false,
+            streaming: contracts.json_value.get(m.clone(), "streaming") is .Some(x) && contracts.json_value.as_bool(x) == .Some(true),
+            attachments: t3web.timeline.parse_attachments(m),
         })
     }
     let kept_pending: Vec<PendingMessage> = []
@@ -730,10 +758,11 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
     w.pending_messages = kept_pending.clone()
     if w.thread_id == tid {
         w.thread_title = title.clone()
-        w.thread_status = status.clone()
+        w.thread_status = resolved_status.clone()
         w.thread_branch = branch.clone()
         w.thread_project = project.clone()
         let rows = server_rows.clone()
+        let timeline_rows = t3web.timeline.parse_projection(projection.clone())
         for i in 0..kept_pending.len() {
             let p = kept_pending[i].clone()
             if p.thread_id != tid { continue }
@@ -747,10 +776,14 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
                     text: p.text.clone(),
                     created_at: p.created_at.clone(),
                     pending: true,
+                    streaming: false,
+                    attachments: [],
                 })
+                timeline_rows.push(t3web.timeline.pending_row(p.message_id.clone(), p.text.clone(), p.created_at.clone()))
             }
         }
         w.messages = rows
+        w.timeline = timeline_rows
         w.thread_loaded = true
         w.thread_loading = false
         w.thread_error = ""
@@ -758,7 +791,7 @@ pub fn Workspace.apply_thread_projection(mut w: Workspace, projection: std.json.
     for i in 0..w.rows.len() {
         if w.rows[i].id == tid {
             w.rows[i].title = title.clone()
-            w.rows[i].status = status.clone()
+            if !status.is_empty() { w.rows[i].status = status.clone() }
             w.rows[i].branch = branch.clone()
             w.rows[i].project_id = project_id.clone()
             w.rows[i].project_title = project.clone()
@@ -804,12 +837,15 @@ pub fn Workspace.send_message<M>(mut w: Workspace, text: str, mut c: web.Cmds<M>
     } else { false }
     if !seen {
         w.messages.push(MessageRow {
-            id: message_id,
+            id: message_id.clone(),
             role: "user".clone(),
-            text: body,
-            created_at: iso,
+            text: body.clone(),
+            created_at: iso.clone(),
             pending: true,
+            streaming: false,
+            attachments: [],
         })
+        w.timeline.push(t3web.timeline.pending_row(message_id.clone(), body.clone(), iso.clone()))
     }
     w.send_error = ""
     w.rebuild_rows()
@@ -940,6 +976,11 @@ pub fn Workspace.handle_command_reply<M>(mut w: Workspace, rep: RpcReply, mut c:
                 if w.messages[i].id != job.message_id { kept_messages.push(w.messages[i].clone()) }
             }
             w.messages = kept_messages
+            let kept_timeline: Vec<t3web.timeline.Row> = []
+            for i in 0..w.timeline.len() {
+                if w.timeline[i].id != job.message_id { kept_timeline.push(w.timeline[i].clone()) }
+            }
+            w.timeline = kept_timeline
         }
         w.rebuild_rows()
         w.start_next_command(mut c)
@@ -963,6 +1004,43 @@ pub fn rpc_error(rep: RpcReply) -> str {
     if !rep.error.is_empty() { return rep.error.clone() }
     if rep.status > 0u16 { return "http_${rep.status}" }
     "request_failed".clone()
+}
+
+// ── timeline windowing + stick-to-bottom ────────────────────────────────────────────────────
+
+pub fn Workspace.load_earlier(mut w: Workspace) {
+    let total = w.timeline.len()
+    let next = w.timeline_window + TIMELINE_WINDOW_STEP
+    w.timeline_window = if next > total && total > 0u64 { total } else { next }
+}
+
+pub fn Workspace.on_scroll(mut w: Workspace, ev: web.ScrollEvent) {
+    let at = if ev.scroll_h <= ev.client_h + 4.0 {
+        true
+    } else {
+        ev.top + ev.client_h >= ev.scroll_h - 64.0
+    }
+    w.at_bottom = at
+    w.stick_bottom = at
+}
+
+pub fn Workspace.maybe_stick<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    if !w.stick_bottom || !w.thread_loaded || w.timeline.len() == 0u64 { return }
+    c.scroll_into_view(web.Target.Select("#timeline-bottom"), web.ScrollIntoViewOptions {
+        block: .End,
+        inline: .Nearest,
+        smooth: false,
+    })
+}
+
+pub fn Workspace.jump_to_latest<M>(mut w: Workspace, mut c: web.Cmds<M>) {
+    w.stick_bottom = true
+    w.at_bottom = true
+    c.scroll_into_view(web.Target.Select("#timeline-bottom"), web.ScrollIntoViewOptions {
+        block: .End,
+        inline: .Nearest,
+        smooth: false,
+    })
 }
 
 pub fn Workspace.filtered_rows(w: Workspace) -> Vec<ThreadRow> {
