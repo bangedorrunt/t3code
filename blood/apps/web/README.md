@@ -1,7 +1,7 @@
 # `blood/apps/web` — t3code web client (C1 slice 2)
 
 Real web client shell for t3code on `anomalyco/blood-web` pinned at
-`9c1cdb0d2d75698029ccb1a8493283bfba56f726`, wired as `.Git` dependencies in each package's
+`902671ab369fa9dabde4d755c5154a99b82f4a38`, wired as `.Git` dependencies in each package's
 `package.blood` plus the committed workspace `blood/package.lock`. Shared host helpers live in
 `blood/packages/web-host` (`webhost` package).
 
@@ -32,10 +32,10 @@ backend gains a seeded `thread-showcase` timeline covering every row kind.
 
 ```sh
 cd blood
-export PATH="$HOME/.blood/toolchains/v0.0.28:$PATH"          # pin 0.0.28 (default ~/.blood/bin/blood is 0.0.23)
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"          # pin 0.0.30 (default ~/.blood/bin/blood is 0.0.23)
 export BLOOD_WASM_LD="$HOME/.rustup/toolchains/1.99.1-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld"
 blood check --all-errors
-blood test --engine native            # 268 workspace tests, all green
+blood test --engine native            # 657 workspace tests, all green
 blood test 't3web.ui' --engine native              # 21 shell/thread/timeline/markdown/appearance/route tests
 blood test 't3web.mock_tests' --engine native      # 6 mock backend contract + showcase timeline tests
 blood test 't3web.client.wire_impl_tests' --engine native  # 5 Wire round-trip tests

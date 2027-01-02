@@ -1,7 +1,7 @@
 # `blood/packages/web-host` — shared web-host helpers
 
 Package `webhost` (`caps: [.Fs]`, `test_caps: [.Fs]`), one `.Git` dependency on
-`anomalyco/blood-web` `pkg/web` pinned at `9c1cdb0d2d75698029ccb1a8493283bfba56f726`.
+`anomalyco/blood-web` `pkg/web` pinned at `902671ab369fa9dabde4d755c5154a99b82f4a38`.
 
 | Function | Purpose |
 | --- | --- |
