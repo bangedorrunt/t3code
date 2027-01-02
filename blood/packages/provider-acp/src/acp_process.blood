@@ -1,0 +1,247 @@
+namespace provider_acp.acp_process
+
+// Process-backed ACP agent transport on Blood's std.sys full-duplex pipes:
+// spawn with the caller's environment and process-group isolation, NDJSON line writes,
+// bounded stdout reads, stderr tail capture, exit status mapping and teardown.
+
+pub const FORCE_KILL_GRACE_NS: u64 = 1_000_000_000u64
+
+@derive(std.Show)
+pub struct AcpSpawnInput {
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub cwd: Option<str> = Option.None,
+    pub env: Option<Vec<(str, str)>> = Option.None,
+    pub extend_env: Option<bool> = Option.None,
+    pub shell: bool = false,
+}
+
+/// A provided env is the complete child environment unless `extendEnv` is set.
+pub fn spawn_extends_env(spawn: AcpSpawnInput) -> bool {
+    match spawn.extend_env {
+        .Some(value) => value,
+        .None => spawn.env.is_none(),
+    }
+}
+
+/// Resolves the executable and argument vector. `shell` launches `/bin/sh -c "<command> <args>"`.
+pub fn resolve_spawn_command(spawn: AcpSpawnInput) -> (str, Vec<str>) {
+    if !spawn.shell {
+        return (spawn.command.clone(), spawn.args.clone())
+    }
+    let script: str = ""
+    std.text.push(mut script, spawn.command.clone())
+    for i in 0..spawn.args.len() {
+        std.text.push(mut script, " ".clone())
+        std.text.push(mut script, spawn.args[i].clone())
+    }
+    ("/bin/sh".clone(), ["-c".clone(), script])
+}
+
+fn env_merge(base: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = base.clone()
+    for i in 0..overrides.len() {
+        let key: str = overrides[i].0.clone()
+        let value: str = overrides[i].1.clone()
+        let found: Option<u64> = Option.None
+        for j in 0..out.len() {
+            if out[j].0 == key { found = .Some(j) }
+        }
+        match found {
+            .Some(index) => out[index] = (key, value),
+            .None => out.push((key, value)),
+        }
+    }
+    out
+}
+
+/// Full environment for the child: inherited (when extending) overlaid with the provided entries.
+pub fn spawn_environment(spawn: AcpSpawnInput) -> Vec<(str, str)> needs { std.sys.Env } {
+    let base: Vec<(str, str)> = if spawn_extends_env(spawn.clone()) { std.sys.Env.vars() } else { [] }
+    match spawn.env {
+        .Some(entries) => env_merge(base, entries),
+        .None => base,
+    }
+}
+
+pub fn env_strings(entries: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..entries.len() {
+        if entries[i].0.len == 0u64 { continue }
+        let line: str = "${entries[i].0}=${entries[i].1}"
+        out.push(line)
+    }
+    out
+}
+
+pub struct AcpExitInfo {
+    pub code: Option<i64> = Option.None,
+    pub signal: Option<str> = Option.None,
+}
+
+pub fn signal_name(number: u8) -> str {
+    match number {
+        1u8 => "SIGHUP".clone(),
+        2u8 => "SIGINT".clone(),
+        3u8 => "SIGQUIT".clone(),
+        6u8 => "SIGABRT".clone(),
+        9u8 => "SIGKILL".clone(),
+        11u8 => "SIGSEGV".clone(),
+        13u8 => "SIGPIPE".clone(),
+        14u8 => "SIGALRM".clone(),
+        15u8 => "SIGTERM".clone(),
+        _ => "SIG${number}",
+    }
+}
+
+pub fn exit_info(exit: std.sys.Exit) -> AcpExitInfo {
+    match exit {
+        .Code { code } => AcpExitInfo { code: .Some(code.to_i64()), signal: Option.None },
+        .Signal { number } => AcpExitInfo { code: Option.None, signal: .Some(signal_name(number)) },
+        .Unknown => AcpExitInfo { code: Option.None, signal: Option.None },
+    }
+}
+
+pub enum AcpStdoutRead {
+    Data { bytes: Vec<u8> },
+    Timeout,
+    Empty,
+    Failed { detail: str },
+}
+
+pub struct AcpAgentProcess {
+    pub child: std.sys.IoChild,
+    pub pid: u32,
+    pub teardown: bool,
+    pub command: str,
+}
+
+/// Spawns the agent with piped stdin/stdout/stderr and its own process group.
+pub fn AcpAgentProcess.spawn(
+    spawn: AcpSpawnInput,
+    default_cwd: str,
+) -> Result<AcpAgentProcess, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let resolved: (str, Vec<str>) = resolve_spawn_command(spawn.clone())
+    let program: str = resolved.0
+    let args: Vec<str> = resolved.1
+    let cmd = std.sys.command(program.clone())
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i].clone())
+    }
+    let cwd: str = match spawn.cwd.clone() {
+        .Some(value) => value,
+        .None => default_cwd.clone(),
+    }
+    if cwd.len > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let environment: Vec<(str, str)> = spawn_environment(spawn.clone())
+    if environment.len() > 0u64 {
+        cmd.env = .Some(env_strings(environment))
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, options)?) } catch { _ => Option.None }
+    match spawned {
+        .Some(child) => {
+            let pid: u32 = child.pid()
+            .Ok(AcpAgentProcess { child: child, pid: pid, teardown: false, command: spawn.command.clone() })
+        },
+        .None => .Err(effect_acp.errors.AcpError.Spawn { command: .Some(spawn.command.clone()) }),
+    }
+}
+
+pub fn AcpAgentProcess.write_line(mut this: AcpAgentProcess, line: str) -> Result<(), effect_acp.errors.AcpError> {
+    let bytes: Vec<u8> = std.text.into_bytes(line.clone()).into_vec()
+    let written: Result<(), std.sys.IoError> = try { .Ok(this.child.write_all(bytes)?) } catch { e => .Err(e) }
+    match written {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(effect_acp.client_runtime.transport_error(
+            .Some("write-stdio".clone()),
+            Option.None,
+            "Could not write to the ACP agent (${error.kind.message()}).".clone(),
+        )),
+    }
+}
+
+pub fn AcpAgentProcess.read_stdout(mut this: AcpAgentProcess, timeout_ns: u64) -> AcpStdoutRead {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read: Result<u64, std.sys.IoError> = try { .Ok(this.child.read_stdout_within(mut buffer, timeout_ns)?) } catch { e => .Err(e) }
+    match read {
+        .Ok(0u64) => AcpStdoutRead.Empty,
+        .Ok(_n) => AcpStdoutRead.Data { bytes: std.bytes.Bytes.into_vec(move buffer) },
+        .Err(error) => match error.kind {
+            .TimedOut => AcpStdoutRead.Timeout,
+            _ => AcpStdoutRead.Failed { detail: "Could not read from the ACP agent (${error.kind.message()}).".clone() },
+        },
+    }
+}
+
+pub fn AcpAgentProcess.read_stderr_some(mut this: AcpAgentProcess) -> Option<str> {
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read: Result<u64, std.sys.IoError> = try { .Ok(this.child.read_stderr_within(mut buffer, 0u64)?) } catch { e => .Err(e) }
+    match read {
+        .Ok(0u64) => Option.None,
+        .Ok(_n) => .Some(std.bytes.Bytes.into_str_lossy(move buffer)),
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn AcpAgentProcess.try_wait(mut this: AcpAgentProcess) -> Option<std.sys.Exit> {
+    let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try { .Ok(this.child.try_wait()?) } catch { e => .Err(e) }
+    match waited {
+        .Ok(value) => value,
+        .Err(_) => Option.None,
+    }
+}
+
+pub fn AcpAgentProcess.close_stdin(mut this: AcpAgentProcess) needs { std.sys.Process } {
+    this.child.close_stdin()
+}
+
+/// Sends SIGTERM to the agent process (its group receives termination via abort on teardown).
+pub fn AcpAgentProcess.signal_terminate(mut this: AcpAgentProcess) needs { std.sys.Process } {
+    let _ = try { std.sys.Process.kill(this.pid.to_u64(), 15i32)? } catch { _ => () }
+}
+
+/// Marks the coming exit as T3's own teardown rather than an unexpected crash.
+pub fn AcpAgentProcess.begin_teardown(mut this: AcpAgentProcess) {
+    this.teardown = true
+}
+
+/// Terminates and reaps the process tree. Graceful teardown sends SIGTERM and waits up to
+/// `grace_ns`; force teardown or an ignored signal kills the process group immediately.
+pub fn AcpAgentProcess.terminate(move this: AcpAgentProcess, force: bool, grace_ns: u64) needs { std.sys.Process } {
+    let pid: u32 = this.pid
+    let child: std.sys.IoChild = this.child
+    if force {
+        child.abort()
+        return
+    }
+    let _ = try { std.sys.Process.kill(pid.to_u64(), 15i32)? } catch { _ => () }
+    let waited: Option<std.sys.Exit> = try { child.wait_within(grace_ns)? } catch { _ => Option.None }
+    let _ = waited
+    child.abort()
+}
+
+pub fn AcpAgentProcess.dispose(move this: AcpAgentProcess) needs { std.sys.Process } {
+    this.terminate(true, 0u64)
+}
+
+/// Sanitized stderr excerpt for AcpProcessExitedError messages.
+pub fn stderr_excerpt(tail: str) -> str needs { std.sys.Env } {
+    let environment: Vec<(str, str)> = std.sys.Env.vars()
+    let home: str = match provider_core.support.env_get(environment.clone(), "HOME".clone()) {
+        .Some(value) => value,
+        .None => match provider_core.support.env_get(environment.clone(), "USERPROFILE".clone()) {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+    }
+    provider_acp.stderr.sanitize_acp_stderr_excerpt(tail.clone(), home, environment)
+}
