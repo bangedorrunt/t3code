@@ -4,7 +4,7 @@
 
 Verdict: **PASS**
 
-- Compiler: blood 0.0.28 (#43475fb3, store vintage #b6a0044a)
+- Compiler: blood 0.0.30 (#76630ce8, store vintage #0a10e4f8)
 - Cases: 109/109
 - Original command: `'node' './blood/orchestration_v2_position_input/.blood-anything/harness/driver.mjs' './orchestration_v2_position_input.mts' 'positionInput'`
 - Cutover: ready (`blood-anything enable`)
@@ -19,7 +19,7 @@ Verdict: **PASS**
 | cases | PASS | 109 recorded cases |
 | recording | PASS | recording verified (109 cases, source tree 2 files sha256 3842711ceed6) |
 | literals | PASS | no copied answer table detected (0 matched literal(s), 0 unexcused) |
-| compiler | PASS | blood 0.0.28 (#43475fb3, store vintage #b6a0044a) |
+| compiler | PASS | blood 0.0.30 (#76630ce8, store vintage #0a10e4f8) |
 | blood_check | PASS | blood check passed |
 | blood_build | PASS | ./blood/orchestration_v2_position_input/target/orchestration_v2_position_input (sha256 26bc43919fa5) |
 | replay | PASS | 109/109 cases matched |

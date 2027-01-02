@@ -589,7 +589,7 @@ SQLite persistence stay deferred. Telemetry is stripped. **37 new tests** (7 new
 ## Orchestration-v2 persistence integration slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
 
 Additive persistence integration of the orchestration-v2 stores over the existing
-`t3.server.persistence` SQLite layer (`bsqlite` 0.0.28). The new modules keep the pure traits and
+`t3.server.persistence` SQLite layer (`bsqlite`; verified on Blood 0.0.28 and 0.0.30). The new modules keep the pure traits and
 in-memory mirrors from slices 1–3 and add SQL-backed plain functions over `mut db: bsqlite.Database`
 plus `service`/`layer` pairs (`...Memory` / `...Live(path)`) mirroring the TS Effect Service+Layer
 shape. **27 new tests** (7 new test files, 34 test files in the package, **185 tests total** in
@@ -1438,7 +1438,8 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
   and JS `JSON.stringify` number formatting for pass-through values. `recorded-from.json` records
   the 109-case digest and 2-file source fingerprint (`orchestration_v2_position_input.mts` +
   `manual_cases.jsonl`).
-- Each unit pins `toolchain: "0.0.28"`. See
+- Each unit pins its toolchain (`0.0.28`; `orchestration_v2_position_input` pins `0.0.30`, verified
+  on both). See
   `parity/agent_tools/blood/agent_tools/REPORT.md`,
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
