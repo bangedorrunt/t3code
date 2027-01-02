@@ -1,0 +1,803 @@
+namespace provider_acp.diff_patch
+
+// Port of the jsdiff 8.0.3 subset used by packages/provider-acp/src/server/adapter.ts:
+// line tokenization, Myers line diff (maxEditLength bounded), structuredPatch with context 3,
+// formatPatch with file headers only, and acpToolCallDiffPatch itself.
+
+pub const ACP_V1_DIFF_MAX_EDITS: i64 = 1_000i64
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn json_quote(text: str) -> str { std.json.encode(s(text)) }
+
+struct DiffComponent {
+    added: bool,
+    removed: bool,
+    value: str,
+}
+
+struct MyersNode {
+    count: i64,
+    added: bool,
+    removed: bool,
+    previous: Option<u64>,
+}
+
+struct MyersPath {
+    old_pos: i64,
+    last: Option<u64>,
+}
+
+struct PatchHunk {
+    old_start: i64,
+    old_lines: i64,
+    new_start: i64,
+    new_lines: i64,
+    lines: Vec<str>,
+}
+
+struct StructuredPatch {
+    old_file_name: str,
+    new_file_name: str,
+    hunks: Vec<PatchHunk>,
+}
+
+fn tokenize_lines(value: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = value.len
+    while i < n {
+        let b: u8 = value.byte(i)
+        if b == 0x0au8 {
+            tokens.push(value[start..i + 1u64].clone())
+            i = i + 1u64
+            start = i
+        } else if b == 0x0du8 && i + 1u64 < n && value.byte(i + 1u64) == 0x0au8 {
+            tokens.push(value[start..i + 2u64].clone())
+            i = i + 2u64
+            start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if start < n {
+        tokens.push(value[start..n].clone())
+    }
+    let non_empty: Vec<str> = []
+    for j in 0..tokens.len() {
+        if tokens[j].len > 0u64 {
+            non_empty.push(tokens[j].clone())
+        }
+    }
+    non_empty
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let parts: Vec<str> = std.text.split(text.clone(), "\n".clone())
+    let lines: Vec<str> = []
+    for i in 0..parts.len() {
+        let line: str = ""
+        std.text.push(mut line, parts[i].clone())
+        std.text.push(mut line, "\n".clone())
+        lines.push(line)
+    }
+    if text.ends_with("\n".clone()) {
+        let _popped: str = try { lines.pop()? } catch { _ => "".clone() }
+        return lines
+    }
+    let last: str = try { lines.pop()? } catch { _ => "".clone() }
+    let trimmed: str = last[0u64..last.len - 1u64].clone()
+    lines.push(trimmed)
+    lines
+}
+
+fn join_tokens(tokens: Vec<str>, start: i64, count: i64) -> str {
+    let out: str = ""
+    let i: i64 = 0i64
+    while i < count {
+        let index: i64 = start + i
+        if index >= 0i64 && index.to_u64() < tokens.len() {
+            std.text.push(mut out, tokens[index.to_u64()].clone())
+        }
+        i = i + 1i64
+    }
+    out
+}
+
+fn push_node(mut arena: Vec<MyersNode>, path: MyersPath, added: bool, removed: bool, old_pos_inc: i64) -> MyersPath {
+    let last_index: Option<u64> = path.last.clone()
+    let mut_prev: Option<u64> = Option.None
+    let mut_count: i64 = 1i64
+    match last_index.clone() {
+        .Some(idx) => {
+            let last_node: MyersNode = arena[idx].clone()
+            if last_node.added == added && last_node.removed == removed {
+                mut_prev = last_node.previous.clone()
+                mut_count = last_node.count + 1i64
+            } else {
+                mut_prev = .Some(idx)
+            }
+        },
+        .None => (),
+    }
+    let new_index: u64 = arena.len()
+    arena.push(MyersNode { count: mut_count, added: added, removed: removed, previous: mut_prev })
+    MyersPath { old_pos: path.old_pos + old_pos_inc, last: .Some(new_index) }
+}
+
+fn extract_common(
+    mut arena: Vec<MyersNode>,
+    path: MyersPath,
+    old_tokens: Vec<str>,
+    new_tokens: Vec<str>,
+    diagonal: i64,
+) -> (MyersPath, i64) {
+    let old_len: i64 = old_tokens.len().to_i64()
+    let new_len: i64 = new_tokens.len().to_i64()
+    let mut_old_pos: i64 = path.old_pos
+    let mut_new_pos: i64 = mut_old_pos - diagonal
+    let mut_common: i64 = 0i64
+    while mut_new_pos + 1i64 < new_len
+        && mut_old_pos + 1i64 < old_len
+        && old_tokens[(mut_old_pos + 1i64).to_u64()] == new_tokens[(mut_new_pos + 1i64).to_u64()] {
+        mut_new_pos = mut_new_pos + 1i64
+        mut_old_pos = mut_old_pos + 1i64
+        mut_common = mut_common + 1i64
+    }
+    let mut_last: Option<u64> = path.last.clone()
+    if mut_common > 0i64 {
+        let idx: u64 = arena.len()
+        arena.push(MyersNode { count: mut_common, added: false, removed: false, previous: mut_last.clone() })
+        mut_last = .Some(idx)
+    }
+    (MyersPath { old_pos: mut_old_pos, last: mut_last }, mut_new_pos)
+}
+
+fn build_values(
+    arena: Vec<MyersNode>,
+    last: Option<u64>,
+    old_tokens: Vec<str>,
+    new_tokens: Vec<str>,
+) -> Vec<DiffComponent> {
+    let chain: Vec<MyersNode> = []
+    let cursor: Option<u64> = last.clone()
+    while cursor.is_some() {
+        let idx: u64 = cursor.unwrap_or(0u64)
+        let node: MyersNode = arena[idx].clone()
+        chain.push(node.clone())
+        cursor = node.previous.clone()
+    }
+    // Reverse into forward order.
+    let components: Vec<DiffComponent> = []
+    let k: i64 = chain.len().to_i64() - 1i64
+    while k >= 0i64 {
+        let node: MyersNode = chain[k.to_u64()].clone()
+        components.push(DiffComponent { added: node.added, removed: node.removed, value: "".clone() })
+        k = k - 1i64
+    }
+    let mut_new_pos: i64 = 0i64
+    let mut_old_pos: i64 = 0i64
+    for i in 0..components.len() {
+        let node: MyersNode = chain[components.len() - 1u64 - i].clone()
+        if !node.removed {
+            let value: str = join_tokens(new_tokens.clone(), mut_new_pos, node.count)
+            components[i].value = value
+            mut_new_pos = mut_new_pos + node.count
+            if !node.added {
+                mut_old_pos = mut_old_pos + node.count
+            }
+        } else {
+            let value: str = join_tokens(old_tokens.clone(), mut_old_pos, node.count)
+            components[i].value = value
+            mut_old_pos = mut_old_pos + node.count
+        }
+    }
+    components
+}
+
+fn diff_lines(old_tokens: Vec<str>, new_tokens: Vec<str>, max_edit_limit: Option<i64>) -> Option<Vec<DiffComponent>> {
+    let old_len: i64 = old_tokens.len().to_i64()
+    let new_len: i64 = new_tokens.len().to_i64()
+    let mut_max_edit: i64 = old_len + new_len
+    match max_edit_limit {
+        .Some(limit) => if limit < mut_max_edit { mut_max_edit = limit },
+        .None => (),
+    }
+    let arena: Vec<MyersNode> = []
+    let offset: i64 = mut_max_edit + 1i64
+    let size: u64 = (mut_max_edit * 2i64 + 3i64).to_u64()
+    let best_path: Vec<Option<MyersPath>> = []
+    for _ in 0..size {
+        best_path.push(Option.None)
+    }
+    let initial: MyersPath = MyersPath { old_pos: -1i64, last: Option.None }
+    let extracted = extract_common(mut arena, initial.clone(), old_tokens.clone(), new_tokens.clone(), 0i64)
+    let path0: MyersPath = extracted.0
+    let new_pos: i64 = extracted.1
+    if path0.old_pos + 1i64 >= old_len && new_pos + 1i64 >= new_len {
+        return .Some(build_values(arena, path0.last.clone(), old_tokens, new_tokens))
+    }
+    best_path[offset.to_u64()] = .Some(path0.clone())
+    let min_diagonal: i64 = -mut_max_edit - 2i64
+    let max_diagonal: i64 = mut_max_edit + 2i64
+    let edit_length: i64 = 1i64
+    while edit_length <= mut_max_edit {
+        let diagonal: i64 = std.num.max(min_diagonal, -edit_length)
+        let upper: i64 = std.num.min(max_diagonal, edit_length)
+        while diagonal <= upper {
+            let remove_index: i64 = diagonal - 1i64
+            let add_index: i64 = diagonal + 1i64
+            let remove_path: Option<MyersPath> = if remove_index >= -mut_max_edit && remove_index <= mut_max_edit {
+                best_path[(remove_index + offset).to_u64()].clone()
+            } else {
+                Option.None
+            }
+            if remove_path.is_some() && remove_index >= -mut_max_edit && remove_index <= mut_max_edit {
+                best_path[(remove_index + offset).to_u64()] = Option.None
+            }
+            let add_path: Option<MyersPath> = if add_index >= -mut_max_edit && add_index <= mut_max_edit {
+                best_path[(add_index + offset).to_u64()].clone()
+            } else {
+                Option.None
+            }
+            let can_add: bool = false
+            let add_old_pos: i64 = 0i64
+            match add_path.clone() {
+                .Some(ap) => {
+                    let add_path_new_pos: i64 = ap.old_pos - diagonal
+                    can_add = add_path_new_pos >= 0i64 && add_path_new_pos < new_len
+                    add_old_pos = ap.old_pos
+                },
+                .None => (),
+            }
+            let can_remove: bool = false
+            let remove_old_pos: i64 = 0i64
+            match remove_path.clone() {
+                .Some(rp) => {
+                    can_remove = rp.old_pos + 1i64 < old_len
+                    remove_old_pos = rp.old_pos
+                },
+                .None => (),
+            }
+            if !can_add && !can_remove {
+                best_path[(diagonal + offset).to_u64()] = Option.None
+                diagonal = diagonal + 2i64
+                continue
+            }
+            let base_path: MyersPath = if !can_remove || (can_add && remove_old_pos < add_old_pos) {
+                push_node(mut arena, add_path.unwrap_or(initial.clone()), true, false, 0i64)
+            } else {
+                push_node(mut arena, remove_path.unwrap_or(initial.clone()), false, true, 1i64)
+            }
+            let extracted2 = extract_common(mut arena, base_path, old_tokens.clone(), new_tokens.clone(), diagonal)
+            let next_path: MyersPath = extracted2.0
+            new_pos = extracted2.1
+            if next_path.old_pos + 1i64 >= old_len && new_pos + 1i64 >= new_len {
+                return .Some(build_values(arena, next_path.last.clone(), old_tokens, new_tokens))
+            }
+            best_path[(diagonal + offset).to_u64()] = .Some(next_path.clone())
+            if next_path.old_pos + 1i64 >= old_len {
+                max_diagonal = std.num.min(max_diagonal, diagonal - 1i64)
+            }
+            if new_pos + 1i64 >= new_len {
+                min_diagonal = std.num.max(min_diagonal, diagonal + 1i64)
+            }
+            diagonal = diagonal + 2i64
+        }
+        edit_length = edit_length + 1i64
+    }
+    Option.None
+}
+
+struct DiffLine {
+    added: bool,
+    removed: bool,
+    lines: Vec<str>,
+}
+
+fn structured_patch(
+    old_file_name: str,
+    new_file_name: str,
+    old_str: str,
+    new_str: str,
+    context: i64,
+    max_edit_limit: Option<i64>,
+) -> Option<StructuredPatch> {
+    let old_tokens: Vec<str> = tokenize_lines(old_str.clone())
+    let new_tokens: Vec<str> = tokenize_lines(new_str.clone())
+    let diff: Vec<DiffComponent> = match diff_lines(old_tokens, new_tokens, max_edit_limit) {
+        .Some(d) => d,
+        .None => return Option.None,
+    }
+    let items: Vec<DiffLine> = []
+    for i in 0..diff.len() {
+        items.push(DiffLine {
+            added: diff[i].added,
+            removed: diff[i].removed,
+            lines: split_lines(diff[i].value.clone()),
+        })
+    }
+    items.push(DiffLine { added: false, removed: false, lines: [] })
+
+    let hunks: Vec<PatchHunk> = []
+    let mut_old_range_start: i64 = 0i64
+    let mut_new_range_start: i64 = 0i64
+    let mut_cur_range: Vec<str> = []
+    let mut_old_line: i64 = 1i64
+    let mut_new_line: i64 = 1i64
+    for i in 0..items.len() {
+        let current: DiffLine = items[i].clone()
+        if current.added || current.removed {
+            if mut_old_range_start == 0i64 {
+                let mut_prev_lines: Vec<str> = []
+                if i > 0u64 {
+                    mut_prev_lines = items[i - 1u64].lines.clone()
+                }
+                mut_old_range_start = mut_old_line
+                mut_new_range_start = mut_new_line
+                if i > 0u64 {
+                    mut_cur_range = []
+                    if context > 0i64 {
+                        let start: u64 = if mut_prev_lines.len().to_i64() > context {
+                            (mut_prev_lines.len().to_i64() - context).to_u64()
+                        } else {
+                            0u64
+                        }
+                        for j in start..mut_prev_lines.len() {
+                            let line: str = " "
+                            std.text.push(mut line, mut_prev_lines[j].clone())
+                            mut_cur_range.push(line)
+                        }
+                    }
+                    mut_old_range_start = mut_old_range_start - mut_cur_range.len().to_i64()
+                    mut_new_range_start = mut_new_range_start - mut_cur_range.len().to_i64()
+                }
+            }
+            for j in 0..current.lines.len() {
+                let prefix: str = if current.added { "+".clone() } else { "-".clone() }
+                let line: str = ""
+                std.text.push(mut line, prefix)
+                std.text.push(mut line, current.lines[j].clone())
+                mut_cur_range.push(line)
+            }
+            if current.added {
+                mut_new_line = mut_new_line + current.lines.len().to_i64()
+            } else {
+                mut_old_line = mut_old_line + current.lines.len().to_i64()
+            }
+        } else {
+            if mut_old_range_start != 0i64 {
+                if current.lines.len().to_i64() <= context * 2i64 && i < items.len() - 2u64 {
+                    for j in 0..current.lines.len() {
+                        let line: str = " "
+                        std.text.push(mut line, current.lines[j].clone())
+                        mut_cur_range.push(line)
+                    }
+                } else {
+                    let context_size: i64 = std.num.min(current.lines.len().to_i64(), context)
+                    for j in 0..context_size.to_u64() {
+                        let line: str = " "
+                        std.text.push(mut line, current.lines[j].clone())
+                        mut_cur_range.push(line)
+                    }
+                    hunks.push(PatchHunk {
+                        old_start: mut_old_range_start,
+                        old_lines: mut_old_line - mut_old_range_start + context_size,
+                        new_start: mut_new_range_start,
+                        new_lines: mut_new_line - mut_new_range_start + context_size,
+                        lines: mut_cur_range.clone(),
+                    })
+                    mut_old_range_start = 0i64
+                    mut_new_range_start = 0i64
+                    mut_cur_range = []
+                }
+            }
+            mut_old_line = mut_old_line + current.lines.len().to_i64()
+            mut_new_line = mut_new_line + current.lines.len().to_i64()
+        }
+    }
+    // Remove trailing newlines and add the no-newline marker where needed.
+    let cleaned_hunks: Vec<PatchHunk> = []
+    for h in 0..hunks.len() {
+        let hunk: PatchHunk = hunks[h].clone()
+        let lines: Vec<str> = []
+        let mut_i: i64 = 0i64
+        while mut_i < hunk.lines.len().to_i64() {
+            let line: str = hunk.lines[mut_i.to_u64()].clone()
+            if line.ends_with("\n".clone()) {
+                lines.push(line[0u64..line.len - 1u64].clone())
+                mut_i = mut_i + 1i64
+            } else {
+                lines.push(line)
+                lines.push("\\ No newline at end of file".clone())
+                mut_i = mut_i + 1i64
+            }
+        }
+        cleaned_hunks.push(PatchHunk {
+            old_start: hunk.old_start,
+            old_lines: hunk.old_lines,
+            new_start: hunk.new_start,
+            new_lines: hunk.new_lines,
+            lines: lines,
+        })
+    }
+    .Some(StructuredPatch {
+        old_file_name: old_file_name.clone(),
+        new_file_name: new_file_name.clone(),
+        hunks: cleaned_hunks,
+    })
+}
+
+fn format_patch_file_headers_only(patch: StructuredPatch) -> str {
+    let ret: Vec<str> = []
+    let old_header: str = "--- "
+    std.text.push(mut old_header, patch.old_file_name.clone())
+    ret.push(old_header)
+    let new_header: str = "+++ "
+    std.text.push(mut new_header, patch.new_file_name.clone())
+    ret.push(new_header)
+    for i in 0..patch.hunks.len() {
+        let hunk: PatchHunk = patch.hunks[i].clone()
+        let mut_old_start: i64 = hunk.old_start
+        let mut_new_start: i64 = hunk.new_start
+        if hunk.old_lines == 0i64 {
+            mut_old_start = mut_old_start - 1i64
+        }
+        if hunk.new_lines == 0i64 {
+            mut_new_start = mut_new_start - 1i64
+        }
+        ret.push("@@ -${mut_old_start},${hunk.old_lines} +${mut_new_start},${hunk.new_lines} @@".clone())
+        for j in 0..hunk.lines.len() {
+            ret.push(hunk.lines[j].clone())
+        }
+    }
+    let joined: str = std.text.join(ret, "\n".clone())
+    let out: str = ""
+    std.text.push(mut out, joined)
+    std.text.push(mut out, "\n".clone())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// acpToolCallDiffPatch and tool-call diff helpers
+// ---------------------------------------------------------------------------
+
+pub fn acp_diff_line_count(text: str) -> i64 {
+    let count: i64 = if text.ends_with("\n".clone()) { 0i64 } else { 1i64 }
+    let mut_n: i64 = count
+    let n: u64 = text.len
+    for i in 0..n {
+        if text.byte(i) == 0x0au8 {
+            mut_n = mut_n + 1i64
+        }
+    }
+    mut_n
+}
+
+pub fn acp_tool_call_diff_unpreviewable(content: std.json.Value) -> bool {
+    let entries: Vec<std.json.Value> = match contracts.json_value.list_items(content) {
+        .Some(items) => items,
+        .None => return false,
+    }
+    for i in 0..entries.len() {
+        match provider_acp.support.get(entries[i].clone(), "patch".clone()) {
+            .Some(patch_value) => match provider_acp.client_policy.unknown_record(patch_value) {
+                .Some(patch) => match provider_acp.support.get_str(patch, "format".clone()) {
+                    .Some(format) => if format == "omitted" || format == "snippet" { return true },
+                    .None => (),
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    false
+}
+
+pub fn acp_tool_call_diffs(content: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let entries: Vec<std.json.Value> = match contracts.json_value.list_items(content) {
+        .Some(items) => items,
+        .None => return out,
+    }
+    for i in 0..entries.len() {
+        match provider_acp.client_policy.unknown_record(entries[i].clone()) {
+            .Some(entry) => {
+                if provider_acp.support.get_str(entry, "type".clone()) == .Some("diff".clone()) {
+                    out.push(entries[i].clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+struct PatchPiece {
+    text: str,
+    path: Option<str>,
+}
+
+pub fn acp_tool_call_diff_patch(content: std.json.Value) -> Option<str> {
+    if !provider_acp.support.is_list(content.clone()) || acp_tool_call_diff_unpreviewable(content.clone()) {
+        return Option.None
+    }
+    let diffs: Vec<std.json.Value> = acp_tool_call_diffs(content)
+    let patches: Vec<PatchPiece> = []
+    for i in 0..diffs.len() {
+        let diff: std.json.Value = diffs[i].clone()
+        let diff_record: std.json.Value = match provider_acp.client_policy.unknown_record(diff.clone()) {
+            .Some(r) => r,
+            .None => continue,
+        }
+        let patch_record: Option<std.json.Value> = match provider_acp.support.get(diff_record.clone(), "patch".clone()) {
+            .Some(pv) => provider_acp.client_policy.unknown_record(pv),
+            .None => Option.None,
+        }
+        let patch_text: Option<str> = match patch_record.clone() {
+            .Some(p) => provider_acp.support.get_str(p, "text".clone()),
+            .None => Option.None,
+        }
+        match patch_text.clone() {
+            .Some(text) => {
+                let mut_handled: bool = false
+                let changes_items: Vec<std.json.Value> = provider_acp.support.get_list(diff_record.clone(), "changes".clone())
+                let mut_change: Option<std.json.Value> = Option.None
+                if changes_items.len() == 1u64 {
+                    mut_change = provider_acp.client_policy.unknown_record(changes_items[0].clone())
+                }
+                let patch_format: Option<str> = match patch_record.clone() {
+                    .Some(p) => provider_acp.support.get_str(p, "format".clone()),
+                    .None => Option.None,
+                }
+                let trimmed_text: str = shared.text.js_trim_start(text.clone())
+                if patch_format == .Some("git_patch".clone())
+                    && trimmed_text.starts_with("@@ ".clone()) {
+                    match mut_change.clone() {
+                        .Some(change) => match provider_acp.support.get_str(change.clone(), "path".clone()) {
+                            .Some(change_path) => {
+                                let old_path: str = match provider_acp.support.get_str(change.clone(), "oldPath".clone()) {
+                                    .Some(op) => op,
+                                    .None => change_path.clone(),
+                                }
+                                let operation: str = provider_acp.support.get_str(change, "operation".clone()) ?? "".clone()
+                                let before: str = if operation == "add" { "/dev/null".clone() } else { json_quote("a/${old_path}") }
+                                let after: str = if operation == "delete" { "/dev/null".clone() } else { json_quote("b/${change_path}") }
+                                let piece: str = "diff --git ${json_quote("a/${old_path}")} ${json_quote("b/${change_path}")}\n--- ${before}\n+++ ${after}\n${trimmed_text}"
+                                patches.push(PatchPiece { text: piece, path: Option.None })
+                                mut_handled = true
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+                if !mut_handled {
+                    patches.push(PatchPiece { text: text, path: Option.None })
+                }
+            },
+            .None => {
+                let diff_path: Option<str> = provider_acp.support.get_str(diff_record.clone(), "path".clone())
+                let new_text: Option<str> = provider_acp.support.get_str(diff_record.clone(), "newText".clone())
+                match (diff_path.clone(), new_text.clone()) {
+                    (.Some(path), .Some(new_str)) => {
+                        let old_text: Option<str> = provider_acp.support.get_str(diff_record.clone(), "oldText".clone())
+                        let both_non_empty: bool = match old_text.clone() {
+                            .Some(old_str) => old_str.len > 0u64 && new_str.len > 0u64,
+                            .None => false,
+                        }
+                        let max_edit_length: Option<i64> = if both_non_empty { .Some(ACP_V1_DIFF_MAX_EDITS) } else { Option.None }
+                        let old_string: str = match old_text.clone() {
+                            .Some(v) => v,
+                            .None => "".clone(),
+                        }
+                        let mut_skip: bool = false
+                        match old_text.clone() {
+                            .Some(old_str) => {
+                                if both_non_empty {
+                                    let max_len: i64 = std.num.max(old_str.len.to_i64(), new_str.len.to_i64())
+                                    let raw_diff: i64 = acp_diff_line_count(old_str) - acp_diff_line_count(new_str.clone())
+                                    let line_diff: i64 = if raw_diff < 0i64 { -raw_diff } else { raw_diff }
+                                    if max_len > ACP_V1_DIFF_MAX_EDITS && line_diff > ACP_V1_DIFF_MAX_EDITS {
+                                        mut_skip = true
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !mut_skip {
+                            let old_file_name: str = match old_text.clone() {
+                                .Some(_) => path.clone(),
+                                .None => "/dev/null".clone(),
+                            }
+                            match structured_patch(old_file_name, path.clone(), old_string, new_str.clone(), 3i64, max_edit_length) {
+                                .Some(structured) => {
+                                    if structured.hunks.len() > 0u64 {
+                                        let text: str = format_patch_file_headers_only(structured)
+                                        match old_text.clone() {
+                                            .None => {
+                                                let piece: str = "diff --git ${json_quote("a/${path}")} ${json_quote("b/${path}")}\nnew file mode 100644\n${text}"
+                                                patches.push(PatchPiece { text: piece, path: Option.None })
+                                            },
+                                            .Some(_) => patches.push(PatchPiece { text: text, path: .Some(path.clone()) }),
+                                        }
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    if patches.len() == 0u64 {
+        return Option.None
+    }
+    let mut_has_git_header: bool = false
+    for i in 0..patches.len() {
+        let text: str = patches[i].text.clone()
+        // /^diff --git /m
+        if text.starts_with("diff --git ".clone()) {
+            mut_has_git_header = true
+        } else {
+            let mut_pos: u64 = 0u64
+            while mut_pos < text.len {
+                if text.byte(mut_pos) == 0x0au8 && mut_pos + 1u64 < text.len {
+                    if std.text.matches_at(text.clone(), mut_pos + 1u64, "diff --git ".clone()) {
+                        mut_has_git_header = true
+                        break
+                    }
+                }
+                mut_pos = mut_pos + 1u64
+            }
+        }
+    }
+    let out: str = ""
+    for i in 0..patches.len() {
+        if i > 0u64 {
+            std.text.push(mut out, "\n".clone())
+        }
+        let piece: PatchPiece = patches[i].clone()
+        match (mut_has_git_header, piece.path.clone()) {
+            (true, .Some(path)) => {
+                std.text.push(mut out, "diff --git ${json_quote("a/${path}")} ${json_quote("b/${path}")}\n".clone())
+                std.text.push(mut out, piece.text.clone())
+            },
+            _ => std.text.push(mut out, piece.text.clone()),
+        }
+    }
+    .Some(out)
+}
+
+/// structuredFileChanges from adapter.ts: diff change records for file_change turn items.
+pub fn structured_file_changes(tool_call: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let data: std.json.Value = provider_acp.support.get(tool_call.clone(), "data".clone()) ?? std.json.Value.Null
+    let content: std.json.Value = provider_acp.support.get(data, "content".clone()) ?? std.json.Value.Null
+    let content_items: Vec<std.json.Value> = match contracts.json_value.list_items(content) {
+        .Some(items) => items,
+        .None => return out,
+    }
+    for i in 0..content_items.len() {
+        let diff: std.json.Value = match provider_acp.client_policy.unknown_record(content_items[i].clone()) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if provider_acp.support.get_str(diff.clone(), "type".clone()) != .Some("diff".clone()) {
+            continue
+        }
+        let changes: Vec<std.json.Value> = match provider_acp.support.get(diff, "changes".clone()) {
+            .Some(v) => match contracts.json_value.list_items(v) {
+                .Some(items) => items,
+                .None => continue,
+            },
+            .None => continue,
+        }
+        for j in 0..changes.len() {
+            let change: std.json.Value = match provider_acp.client_policy.unknown_record(changes[j].clone()) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let operation: str = provider_acp.support.trim(provider_acp.support.get_str(change.clone(), "operation".clone()) ?? "".clone())
+            let path: str = provider_acp.support.trim(provider_acp.support.get_str(change.clone(), "path".clone()) ?? "".clone())
+            if operation.len == 0u64 || path.len == 0u64 { continue }
+            let old_path: str = provider_acp.support.trim(provider_acp.support.get_str(change.clone(), "oldPath".clone()) ?? "".clone())
+            let file_type: str = provider_acp.support.trim(provider_acp.support.get_str(change.clone(), "fileType".clone()) ?? "".clone())
+            let mime_type: str = provider_acp.support.trim(provider_acp.support.get_str(change, "mimeType".clone()) ?? "".clone())
+            let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+            o.append("operation", s(operation))
+            o.append("path", s(path))
+            if old_path.len > 0u64 { o.append("oldPath", s(old_path)) }
+            if file_type.len > 0u64 { o.append("fileType", s(file_type)) }
+            if mime_type.len > 0u64 { o.append("mimeType", s(mime_type)) }
+            out.push(o.to_value())
+        }
+    }
+    out
+}
+
+pub fn acp_diff_operation(diff: Option<std.json.Value>, file_name: str) -> Option<str> {
+    match diff {
+        .Some(value) => {
+            let record: std.json.Value = match provider_acp.client_policy.unknown_record(value) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let path: Option<str> = provider_acp.support.get_str(record.clone(), "path".clone())
+            match path {
+                .Some(p) => {
+                    if provider_acp.support.trim(p) != file_name { return Option.None }
+                },
+                .None => return Option.None,
+            }
+            if provider_acp.support.get_str(record.clone(), "newText".clone()).is_none() { return Option.None }
+            if provider_acp.support.get(record.clone(), "patch".clone()).is_some() {
+                // A truthy patch value suppresses the operation.
+                match provider_acp.support.get(record, "patch".clone()) {
+                    .Some(pv) => if !provider_acp.support.is_null(pv) { return Option.None },
+                    .None => (),
+                }
+            }
+            match provider_acp.support.get(record, "oldText".clone()) {
+                .Some(v) => if provider_acp.support.is_null(v) { .Some("create".clone()) } else { .Some("edit".clone()) },
+                .None => .Some("create".clone()),
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// `{ oldStr, newStr }` for a snippet patch whose recorded text has no line numbers.
+pub fn acp_tool_call_snippet_edit(diff: Option<std.json.Value>) -> Option<(str, str)> {
+    let record: std.json.Value = match diff {
+        .Some(value) => match provider_acp.client_policy.unknown_record(value) {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    let patch: std.json.Value = match provider_acp.support.get(record.clone(), "patch".clone()) {
+        .Some(pv) => match provider_acp.client_policy.unknown_record(pv) {
+            .Some(v) => v,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    if provider_acp.support.get_str(patch, "format".clone()) != .Some("snippet".clone()) {
+        return Option.None
+    }
+    match (provider_acp.support.get_str(record.clone(), "oldText".clone()), provider_acp.support.get_str(record, "newText".clone())) {
+        (.Some(old_text), .Some(new_text)) => .Some((old_text, new_text)),
+        _ => Option.None,
+    }
+}
+
+fn str_list_json(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        out.push(s(items[i].clone()))
+    }
+    provider_acp.support.list_from(out)
+}
+
+pub fn diff_patch_to_json(patch: StructuredPatch) -> std.json.Value {
+    let hunks: Vec<std.json.Value> = []
+    for i in 0..patch.hunks.len() {
+        let hunk: PatchHunk = patch.hunks[i].clone()
+        hunks.push(obj([
+            ("oldStart".clone(), std.json.Value.from_i64(hunk.old_start)),
+            ("oldLines".clone(), std.json.Value.from_i64(hunk.old_lines)),
+            ("newStart".clone(), std.json.Value.from_i64(hunk.new_start)),
+            ("newLines".clone(), std.json.Value.from_i64(hunk.new_lines)),
+            ("lines".clone(), str_list_json(hunk.lines.clone())),
+        ]))
+    }
+    obj([
+        ("oldFileName".clone(), s(patch.old_file_name)),
+        ("newFileName".clone(), s(patch.new_file_name)),
+        ("hunks".clone(), provider_acp.support.list_from(hunks)),
+    ])
+}
