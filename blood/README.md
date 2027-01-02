@@ -71,6 +71,7 @@ blood/
     managed_policy/            agnogad blood-anything parity unit (not a workspace member)
     markdown_frontmatter/      agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2/          agnogad blood-anything parity unit (not a workspace member)
+    orchestration_v2_cjk_search/  agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_core/     agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_notification_mailbox/  agnogad blood-anything parity unit (not a workspace member)
     orchestration_v2_was_cut_owing_output/  agnogad blood-anything parity unit (not a workspace member)
@@ -85,6 +86,7 @@ packages (`parity/acp_unnamed/blood/acp_unnamed/`, `parity/agent_tools/blood/age
 `parity/managed_policy/blood/managed_policy/`,
 `parity/markdown_frontmatter/blood/markdown_frontmatter/`,
 `parity/orchestration_v2/blood/orchestration_v2/`,
+`parity/orchestration_v2_cjk_search/blood/orchestration_v2_cjk_search/`,
 `parity/orchestration_v2_core/blood/orchestration_v2_core/`,
 `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/`,
 `parity/orchestration_v2_was_cut_owing_output/blood/orchestration_v2_was_cut_owing_output/`,
@@ -715,6 +717,64 @@ expose services + layers instead because Blood trait `impl` ops cannot declare `
   event sequences, so the golden cross-check is L1 canonical `DomainEventJson` roundtrip through
   the SQL store plus the L5 migration-head schema used by every SQL test.
 
+## Orchestration-v2 persistence integration slice 2 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive persistence integration of the remaining orchestration-v2 persistence surfaces over
+`t3.server.persistence` SQLite (`bsqlite`; verified on Blood 0.0.30): the SQL-backed
+`ProjectionStore` apply/reads/recovery/settlement, `EffectOutbox`, `ProjectionMaintenance`
+prune/rebuild/verify, the `CommandOutputHub` live tail/subscribers/frame throttling, and
+`EventSink` commit/replay/stream wiring. **33 new tests** (4 new test files plus the extended
+`command_output_hub_tests.blood`; 38 test files in the package, **218 tests total** in
+`apps/server/orchestration-v2`). Telemetry remains stripped.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `EffectOutbox.ts` | `src/sql_effect_outbox.blood` | SQL effect rows + `enqueue`, `get`, `list_by_command_id`, `cancel_unsettled`, `succeed`, `retry`, `fail`, `prune_settled`, `next_claimable_at`, `set_resend_waiting`, `claim_next` (lane serialization, housekeeping/unknown-effect failure, deleted-cleanup priority), `reschedule_after_clock_set_back`, `reconcile_after_process_loss`, steer/checkpoint/restart read helpers; `SqlEffectOutboxV2` service + Memory/Live(path) layers |
+| `ProjectionStore.ts` | `src/sql_projection_store.blood` | `apply_event` across projection tables (threads, runs, attempts, nodes, subagents, provider sessions/bindings/threads/turns/runtime requests, messages, plans, turn items, checkpoint scopes/checkpoints, context handoffs/transfers), `thread_touch`, `finish_progress`, `apply_stored_events`, `load_projection`, `get_thread`/`find_thread`/`get_thread_projection`/`get_thread_snapshot`/`get_run`/`get_turn_item`/`get_runtime_request`/`get_messages_by_id`/`get_next_turn_item_ordinal`/`get_thread_records`, `get_held_queued_runs`, `get_inherited_background_turn_items`, `get_running_turn_context`, `get_provider_control_context`/`get_thread_provider_context`/`get_runtime_response_context`, `get_thread_shell`/`get_shell_snapshot`, `count_threads`/`list_thread_ids`, `is_node_stored`, live-fork helpers, `get_settlement_candidates`, `get_recovery_thread_ids` (6 kinds), `end_deleted_thread_provider_work`, `get_unreadable_thread_ids`, `cjk_search_pairs`, `is_inline_work_output`; `SqlProjectionStoreV2` service + Memory/Live(path) layers |
+| `CommandOutputHub.ts` | `src/command_output_hub.blood` (extended) | Live hub state: bounded tails (64 live / 16 finished), subscribers, `hub_append`, `hub_finish`, `hub_with_live_output`, `hub_subscribe`, `hub_next_frame` (replace/append/pending/ended frames), 100 ms frame / 500 ms replace throttling, event polling through `sql_event_store.read`, initial-item validation (`No such command.`), snapshot-only streams, finished-tail fallback and eviction recovery; `CommandOutputHubV2` service + Memory/Live(path) layers |
+| `EventSink.ts` | `src/sql_event_sink.blood`, `src/event_sink.blood` (helpers exposed `pub`) | `write`/`write_with_effects`, `commit_command` (idempotent receipt replay, project command conflict, fork/merge-back source deleted/missing rejection, background-work settle `keep_stored_goal`, delegated completion update, normalized events, one `BEGIN IMMEDIATE` transaction across event log + outbox + receipts + projection apply + `turn_item_positions`, rollback restores the `EventLogState` snapshot), `commit_rejected_command`, `commit_project_command`, `commit_rejected_project_command`, `stream` (reactor/lifecycle filters), `latest_sequence`, `read_by_command_id`; `SqlEventSinkV2` service + Memory/Live(path) layers |
+| `ProjectionMaintenance.ts`, `StepRetention.ts`, `ProjectionReplay.ts` | `src/sql_projection_maintenance.blood` | `purge_deleted_thread` (tombstone payload/lifecycle/head, content-table deletes, stream/outbox/legacy cleanup, fork-source cascade), `prune_event_store` (metadata marks, 1-day retained history, prompt-sequence anchors, stream heads, running `run.updated`, legacy v1 events/receipts, reclaimable bytes), `rebuild_projections` (17 tables + positions, 500-event pages), `verify_projections` (expected/actual thread ids, unreadable threads, schema/sequence vs `latest_sequence`); `SqlProjectionMaintenanceV2` service + Memory/Live(path) layers |
+
+### Wired vs remaining
+
+Wired (SQL-backed + tests): effect outbox enqueue/idempotency, claim serialization/lanes and
+housekeeping unknown-effect failure, deleted cleanup priority, retries, clock set back,
+process-loss reconciliation, pruning and steer/checkpoint/restart helpers; projection apply of
+all domain event types with FTS trigger fallback, CJK bigrams, control reads, reconstruction,
+shell/snapshot, record filters, held queued runs, inherited background items, settlement
+candidates, live-fork handling, six recovery kinds, deleted-thread provider cleanup and
+unreadable threads; command output hub live append/finish/subscribe/frames, throttling,
+snapshot-only/ended/evicted fallbacks and restart persistence; event sink atomic command commit,
+idempotent replay, rollback on failing effect, planned fork rejection, project/rejected command
+receipts, stream filters and live restart visibility; projection maintenance purge tombstone and
+content cleanup, fork retention/cascade, covered-history pruning with marks/anchors/heads/legacy
+cleanup, rebuild/verify parity and corruption repair.
+
+Remaining (not in this slice): the remaining `ProjectionStore.ts` reads outside the surface
+above; EventSink guarded conditional writes (`write_if_run_current`,
+`write_if_provider_thread_owner`, unchanged-row guards) and provider batching/live pubsub stay on
+the in-memory sink; FTS virtual tables cannot be queried through bsqlite, so tests assert
+projection rows and the CJK bigram column instead of `MATCH` queries.
+
+### bsqlite / Blood notes
+
+- bsqlite 0.0.30 lacks `WITH RECURSIVE` and correlated subqueries, so the outbox claim/prune
+  decisions, maintenance shown-thread closure, fork-source cascade, prune scans and rebuild
+  pages are evaluated iteratively in Blood over simple indexed queries and written back by key.
+- `CommandOutputHub` live streams are modelled with explicit subscription handles and
+  `hub_next_frame(sub_id, now_ms)` polling the SQL event log; the caller supplies the clock for
+  the 100 ms/500 ms throttle instead of Effect streams/queues.
+- `SqlEventSinkV2` runs normalization/guards against a `MemoryProjectionStore` loaded from the
+  projection tables, then projects and writes events/outbox/receipts inside one transaction.
+- FTS virtual-table queries are unsupported via bsqlite; `search_text` is stored `NULL` so the
+  schema triggers fall back to the payload text, and CJK bigrams are computed in Blood.
+- `cjk_search_pairs` matches the TS `cjkSearchPairs` implementation; the
+  `orchestration_v2_cjk_search` agnogad parity unit passes its gate (40/40 replay, 16/16
+  held-out differential, 30/30 fuzz), including JS `String()` coercion for non-string protocol
+  arguments.
+
 ## Running checks
 
 ```sh
@@ -724,11 +784,11 @@ blood check
 blood test
 ```
 
-`blood test` runs **847** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **880** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
 `apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
-(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 185 in
+(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 218 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, 26 in
 `packages/provider-testing`, 20 in `packages/effect-acp`, 78 in `packages/provider-acp`, and 22
 in `packages/provider-acp-registry`). The
@@ -754,7 +814,7 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (185 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1)
+The orchestration-v2 suite (218 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1 + 33 from persistence integration slice 2)
 covers the effect outbox/worker, event sink/receipts, projection store/settlement, maintenance
 pruning, startup recovery, queued-run ordering, dispatch-mode limits, command policy, project
 commands, guest-share decisions, thread fork/deletion planning, shell change logs/stream
@@ -763,7 +823,9 @@ pending settle scripts, run outcome accounting, subagent projection, runtime-pol
 run-output schema/command helpers, restart background notes, imported-history/thread-import
 planning, thread-management run/provenance helpers, thread tags, and the persistence-backed event
 store, command receipts, project store, pending settle scripts, turn item positions, run metrics
-lineage, and persisted command output.
+lineage, persisted command output, SQL projection store apply/reads/recovery, SQL effect outbox,
+command output hub live tail/frames, SQL event sink commit/replay/stream, and projection
+maintenance purge/prune/rebuild/verify.
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
@@ -1250,7 +1312,7 @@ verified, `blood check`, `blood build` and `blood test` passed; `drift` 28/28 un
 
 `blood/packages/{effect-acp,provider-acp,provider-acp-registry}` port the generic ACP runtime
 surface to Blood 0.0.30 (additive under `blood/`, no upstream TS changes). The workspace baseline
-was 727 tests; the three new packages add **120** tests (20 + 78 + 22), bringing the workspace to 847.
+was 760 tests; the three new packages add **120** tests (20 + 78 + 22), bringing the workspace to 880.
 
 ### `effect-acp` (20 tests)
 
@@ -1404,9 +1466,9 @@ self-improvement workflow (`server.prepareTriage`) and provider usage/limits vie
 The generator fails if the strip list names a method that disappears upstream, and the Blood
 test asserts each stripped wire is absent from `WS_METHODS` and does not parse.
 
-## agnogad parity harness (`parity/acp_unnamed`, `parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_position_input`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
+## agnogad parity harness (`parity/acp_unnamed`, `parity/agent_tools`, `parity/cli_args`, `parity/managed_policy`, `parity/markdown_frontmatter`, `parity/orchestration_v2`, `parity/orchestration_v2_cjk_search`, `parity/orchestration_v2_core`, `parity/orchestration_v2_notification_mailbox`, `parity/orchestration_v2_position_input`, `parity/orchestration_v2_was_cut_owing_output`, `parity/persistence_migrations`, `parity/rpc_definitions`, `parity/scheduled_task`)
 
-Thirteen pure units are verified with agnogad/blood-anything's `json-function` gate against the
+Fourteen pure units are verified with agnogad/blood-anything's `json-function` gate against the
 original TS oracle. Each unit is a scoped directory (agnogad's recording provenance hashes the
 cwd, so keep each isolated):
 
@@ -1449,6 +1511,12 @@ $AG gate orchestration_v2 --json # PASS: 172/172 replay, 16/16 held-out differen
 $AG drift orchestration_v2       # OK: 172/172 recorded cases unchanged
 $AG canary orchestration_v2      # 172/172 accepted; altered outputs/exits rejected
 $AG fuzz orchestration_v2 --iterations 30 --seed 42   # 30/30 matched
+
+cd blood/parity/orchestration_v2_cjk_search
+$AG gate orchestration_v2_cjk_search --json # PASS: 40/40 replay, 16/16 held-out differential
+$AG drift orchestration_v2_cjk_search       # OK: 40/40 recorded cases unchanged
+$AG canary orchestration_v2_cjk_search      # 40/40 accepted; altered outputs/exits rejected
+$AG fuzz orchestration_v2_cjk_search --iterations 30 --seed 42   # 30/30 matched
 
 cd blood/parity/orchestration_v2_core
 $AG gate orchestration_v2_core --json # PASS: 54/54 replay, 16/16 held-out differential
@@ -1540,6 +1608,14 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
   `orchestration_v2.mts` oracle driver and merged into `cases/cases.jsonl`, with
   `recorded-from.json` updated to the resulting case digest and source-tree fingerprint (source
   tree = `orchestration_v2.mts` + `manual_cases.jsonl`; verified by `gate` and `drift`).
+- **`orchestration_v2_cjk_search`**: `cjkSearchPairs` from `messageSearchIndex.ts`; 40 manual
+  cases (`manual_cases.jsonl`) covering ASCII/empty, single and repeated Han runs, dedup,
+  compatibility ideographs, Ext-A, decomposed Hangul/kana NFC composition, prolonged marks,
+  halfwidth kana, punctuation/newline splits, surrogate/Ext-B non-letters and range boundaries.
+  The port mirrors JS `String()` coercion and `MAY_HOLD_CJK`/`text.normalize` TypeError behavior
+  for non-string protocol arguments (`$undefined`, `$num`, `$set`, `$bytes`, arrays, objects,
+  markers). `recorded-from.json` records the 40-case digest and 2-file source fingerprint
+  (`orchestration_v2_cjk_search.mts` + `manual_cases.jsonl`).
 - **`orchestration_v2_core`**: default function `isSnoozed` from `ProjectionStore.ts`; the
   port also dispatches `threadHasQueuedTurnStart`, `isAutoSettlementCandidate`, and
   `lanesForEffects` (EffectOutbox.ts) for manual cases. 54 cases = 17 generated edge cases +
@@ -1604,13 +1680,14 @@ $AG fuzz orchestration_v2_position_input --iterations 30 --seed 42   # 30/30 mat
   and JS `JSON.stringify` number formatting for pass-through values. `recorded-from.json` records
   the 109-case digest and 2-file source fingerprint (`orchestration_v2_position_input.mts` +
   `manual_cases.jsonl`).
-- Each unit pins its toolchain (`0.0.28`; `orchestration_v2_position_input` pins `0.0.30`, verified
-  on both). See
+- Each unit pins its toolchain (`0.0.28`; `orchestration_v2_cjk_search` pins `0.0.30`, and
+  `orchestration_v2_position_input` pins `0.0.30`, verified on both). See
   `parity/agent_tools/blood/agent_tools/REPORT.md`,
   `parity/cli_args/blood/cli_args/REPORT.md`,
   `parity/managed_policy/blood/managed_policy/REPORT.md`,
   `parity/markdown_frontmatter/blood/markdown_frontmatter/REPORT.md`,
   `parity/orchestration_v2/blood/orchestration_v2/REPORT.md`,
+  `parity/orchestration_v2_cjk_search/blood/orchestration_v2_cjk_search/REPORT.md`,
   `parity/orchestration_v2_core/blood/orchestration_v2_core/REPORT.md`,
   `parity/orchestration_v2_notification_mailbox/blood/orchestration_v2_notification_mailbox/REPORT.md`,
   `parity/orchestration_v2_position_input/blood/orchestration_v2_position_input/REPORT.md`,

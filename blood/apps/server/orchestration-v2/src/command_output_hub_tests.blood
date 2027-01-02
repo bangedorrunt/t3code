@@ -137,3 +137,413 @@ test "persisted command output reads settled command rows from the projection ta
         assert orchestration_v2.command_output_hub.read_persisted_command_output(mut db, "thread:read".clone(), "item:missing".clone())? is .None
     }
 }
+
+// ---------------------------------------------------------------------------
+// Live hub tests ported from CommandOutputHub.test.ts
+// ---------------------------------------------------------------------------
+
+const HUB_THREAD: str = "thread:command-output"
+const HUB_PROJECT: str = "project:command-output"
+const HUB_ITEM: str = "turn-item:command"
+const HUB_DRIVER: str = "codex"
+
+fn hub_obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+fn hub_s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn hub_n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn hub_b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn hub_null() -> std.json.Value { std.json.Value.Null }
+
+fn hub_field(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => orchestration_v2.command_output_hub_tests.hub_null(),
+    }
+}
+
+fn hub_text(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key.clone()) ?? ""
+}
+
+fn hub_bool_of(v: std.json.Value, key: str) -> bool {
+    orchestration_v2.support.get_bool(v, key.clone()) ?? false
+}
+
+fn hub_temp_path(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-orch-hub-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    "${dir}/statev2.sqlite"
+}
+
+fn hub_remove_dir_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+fn hub_event_id() -> str needs { std.sys.Random } {
+    let suffix = match (try persistence.db_util.random_hex(8)) {
+        .Ok(v) => v,
+        .Err(_) => "0".clone(),
+    }
+    "event:${suffix}"
+}
+
+fn hub_thread_payload(now_iso: str) -> std.json.Value {
+    orchestration_v2.command_output_hub_tests.hub_obj([
+        ("createdBy".clone(), orchestration_v2.command_output_hub_tests.hub_s("user".clone())),
+        ("creationSource".clone(), orchestration_v2.command_output_hub_tests.hub_s("web".clone())),
+        ("id".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_THREAD.clone())),
+        ("projectId".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_PROJECT.clone())),
+        ("title".clone(), orchestration_v2.command_output_hub_tests.hub_s("Command output".clone())),
+        ("providerInstanceId".clone(), orchestration_v2.command_output_hub_tests.hub_s("codex".clone())),
+        ("modelSelection".clone(), orchestration_v2.command_output_hub_tests.hub_obj([
+            ("instanceId".clone(), orchestration_v2.command_output_hub_tests.hub_s("codex".clone())),
+            ("model".clone(), orchestration_v2.command_output_hub_tests.hub_s("gpt-5.4".clone())),
+        ])),
+        ("runtimeMode".clone(), orchestration_v2.command_output_hub_tests.hub_s("full-access".clone())),
+        ("interactionMode".clone(), orchestration_v2.command_output_hub_tests.hub_s("default".clone())),
+        ("branch".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("worktreePath".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("activeProviderThreadId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("lineage".clone(), orchestration_v2.command_output_hub_tests.hub_obj([
+            ("parentThreadId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+            ("relationshipToParent".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+            ("rootThreadId".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_THREAD.clone())),
+        ])),
+        ("forkedFrom".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("createdAt".clone(), orchestration_v2.command_output_hub_tests.hub_s(now_iso.clone())),
+        ("updatedAt".clone(), orchestration_v2.command_output_hub_tests.hub_s(now_iso.clone())),
+        ("archivedAt".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("settledOverride".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("settledAt".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("lastVisitedAt".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("deletedAt".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+    ])
+}
+
+fn hub_seed_thread() -> () needs { std.sys.Fs, std.sys.Random, std.sys.Clock, orchestration_v2.sql_event_store.SqlEventStoreV2, orchestration_v2.sql_projection_store.SqlProjectionStoreV2 } fails { orchestration_v2.event_store.EventStoreError, orchestration_v2.projection_store.ProjectionStoreError } {
+    let now_ms = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+    let now_iso = orchestration_v2.support.format_iso(now_ms)
+    let event = orchestration_v2.command_output_hub_tests.hub_obj([
+        ("id".clone(), orchestration_v2.command_output_hub_tests.hub_s(orchestration_v2.command_output_hub_tests.hub_event_id())),
+        ("type".clone(), orchestration_v2.command_output_hub_tests.hub_s("thread.created".clone())),
+        ("threadId".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_THREAD.clone())),
+        ("occurredAt".clone(), orchestration_v2.command_output_hub_tests.hub_s(now_iso.clone())),
+        ("payload".clone(), orchestration_v2.command_output_hub_tests.hub_thread_payload(now_iso.clone())),
+    ])
+    let stored = orchestration_v2.sql_event_store.SqlEventStoreV2.append(Option.None, [event])?
+    orchestration_v2.sql_projection_store.SqlProjectionStoreV2.apply(stored[0].event.clone())?
+}
+
+fn hub_command_item(now_ms: i64, status: str, output: Option<str>, exit_code: Option<i64>, saved_output_path: Option<str>) -> std.json.Value {
+    let iso = orchestration_v2.support.format_iso(now_ms)
+    let settled = status != "running"
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_ITEM.clone())),
+        ("threadId".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_THREAD.clone())),
+        ("runId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("nodeId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("providerThreadId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("providerTurnId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("nativeItemRef".clone(), orchestration_v2.command_output_hub_tests.hub_obj([
+            ("driver".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_DRIVER.clone())),
+            ("nativeId".clone(), orchestration_v2.command_output_hub_tests.hub_s("tool-1".clone())),
+            ("strength".clone(), orchestration_v2.command_output_hub_tests.hub_s("strong".clone())),
+        ])),
+        ("parentItemId".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("ordinal".clone(), orchestration_v2.command_output_hub_tests.hub_n(1i64)),
+        ("title".clone(), orchestration_v2.command_output_hub_tests.hub_null()),
+        ("startedAt".clone(), orchestration_v2.command_output_hub_tests.hub_s(iso.clone())),
+        ("completedAt".clone(), if settled { orchestration_v2.command_output_hub_tests.hub_s(iso.clone()) } else { orchestration_v2.command_output_hub_tests.hub_null() }),
+        ("updatedAt".clone(), orchestration_v2.command_output_hub_tests.hub_s(iso.clone())),
+        ("type".clone(), orchestration_v2.command_output_hub_tests.hub_s("command_execution".clone())),
+        ("input".clone(), orchestration_v2.command_output_hub_tests.hub_s("yes | head -n 1000000".clone())),
+        ("status".clone(), orchestration_v2.command_output_hub_tests.hub_s(status.clone())),
+    ]
+    match output {
+        .Some(v) => fields.push(("output".clone(), orchestration_v2.command_output_hub_tests.hub_s(v.clone()))),
+        .None => (),
+    }
+    match exit_code {
+        .Some(v) => fields.push(("exitCode".clone(), orchestration_v2.command_output_hub_tests.hub_n(v))),
+        .None => (),
+    }
+    match saved_output_path {
+        .Some(v) => fields.push(("savedOutputPath".clone(), orchestration_v2.command_output_hub_tests.hub_s(v.clone()))),
+        .None => (),
+    }
+    orchestration_v2.support.obj_with(fields)
+}
+
+fn hub_write_item(now_ms: i64, status: str, output: Option<str>, exit_code: Option<i64>, saved_output_path: Option<str>) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Clock, orchestration_v2.sql_event_store.SqlEventStoreV2, orchestration_v2.sql_projection_store.SqlProjectionStoreV2 } fails { orchestration_v2.event_store.EventStoreError, orchestration_v2.projection_store.ProjectionStoreError } {
+    let iso = orchestration_v2.support.format_iso(now_ms)
+    let event = orchestration_v2.command_output_hub_tests.hub_obj([
+        ("id".clone(), orchestration_v2.command_output_hub_tests.hub_s(orchestration_v2.command_output_hub_tests.hub_event_id())),
+        ("type".clone(), orchestration_v2.command_output_hub_tests.hub_s("turn-item.updated".clone())),
+        ("threadId".clone(), orchestration_v2.command_output_hub_tests.hub_s(HUB_THREAD.clone())),
+        ("occurredAt".clone(), orchestration_v2.command_output_hub_tests.hub_s(iso.clone())),
+        ("payload".clone(), orchestration_v2.command_output_hub_tests.hub_command_item(now_ms, status.clone(), output.clone(), exit_code, saved_output_path)),
+    ])
+    let stored = orchestration_v2.sql_event_store.SqlEventStoreV2.append(Option.None, [event])?
+    orchestration_v2.sql_projection_store.SqlProjectionStoreV2.apply(stored[0].event.clone())?
+}
+
+fn hub_apply_frame(state: shared.terminal_output.TerminalOutputState, frame: std.json.Value) -> shared.terminal_output.TerminalOutputState {
+    let text = orchestration_v2.command_output_hub_tests.hub_text(frame.clone(), "text".clone())
+    let truncated = orchestration_v2.command_output_hub_tests.hub_bool_of(frame.clone(), "truncated".clone())
+    if orchestration_v2.command_output_hub_tests.hub_text(frame.clone(), "kind".clone()) == "replace" {
+        let empty = shared.terminal_output.empty_terminal_output()
+        let reset = shared.terminal_output.TerminalOutputState {
+            text: empty.text.clone(),
+            pending: empty.pending.clone(),
+            truncated: truncated,
+            line_pen: empty.line_pen.clone(),
+        }
+        shared.terminal_output.append_terminal_output(reset, text.clone(), shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS)
+    } else {
+        shared.terminal_output.append_terminal_output(state, text.clone(), shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS)
+    }
+}
+
+fn hub_frame(sub: u64, now_ms: i64) -> std.json.Value needs { std.sys.Fs, orchestration_v2.command_output_hub.CommandOutputHubV2 } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    orchestration_v2.command_output_hub.CommandOutputHubV2.next_frame(sub, now_ms)?
+}
+
+fn hub_iso(ms: i64) -> str {
+    orchestration_v2.support.format_iso(ms)
+}
+
+test "live hub sends a late subscriber the running tail, live appends, then the final output" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("late".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "running".clone(), Option.None, Option.None, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "\u{1b}[32mbuilding\u{1b}[0m\n10%".clone(), false, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "\r55%\u{1b}[3".clone(), false, Option.None)?
+                    let sub = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let first = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(first.clone(), "kind".clone()) == "replace"
+                    assert orchestration_v2.command_output_hub_tests.hub_bool_of(first.clone(), "running".clone())
+                    let client = orchestration_v2.command_output_hub_tests.hub_apply_frame(shared.terminal_output.empty_terminal_output(), first.clone())
+                    assert client.text == "\u{1b}[32mbuilding\u{1b}[0m\n55%"
+
+                    // Within the 100 ms frame window a dirty subscriber waits.
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "1m".clone(), false, Option.None)?
+                    let throttled = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 50i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(throttled, "kind".clone()) == "pending"
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "\r100%\u{1b}[0m\ndone\n".clone(), false, Option.None)?
+                    let append = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(append.clone(), "kind".clone()) == "append"
+                    assert orchestration_v2.command_output_hub_tests.hub_text(append.clone(), "text".clone()) == "1m\r100%\u{1b}[0m\ndone\n"
+                    let client2 = orchestration_v2.command_output_hub_tests.hub_apply_frame(client, append)
+                    let expected = shared.terminal_output.normalize_terminal_output("\u{1b}[32mbuilding\u{1b}[0m\n10%\r55%\u{1b}[31m\r100%\u{1b}[0m\ndone\n".clone(), shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS)
+                    assert client2.text == expected.text
+
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0 + 2000i64, "completed".clone(), Option.Some("building\n100%\ndone\n".clone()), Option.Some(0i64), Option.Some("/logs/output.txt".clone()))?
+                    let final = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 2000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "kind".clone()) == "replace"
+                    assert orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "text".clone()) == "building\n100%\ndone\n"
+                    assert orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "savedOutputPath".clone()) == "/logs/output.txt"
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(final.clone(), "truncated".clone())
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(final.clone(), "running".clone())
+                    let ended = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 3000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(ended, "kind".clone()) == "ended"
+                }
+            }
+        }
+    }
+}
+
+test "live hub sends a finished command only its bounded final output" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("final".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    let huge = ""
+                    for i in 0..40000 {
+                        if i > 0u64 { std.text.push(mut huge, "\n".clone()) }
+                        std.text.push(mut huge, "line ${i}".clone())
+                    }
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "failed".clone(), Option.Some(huge.clone()), Option.Some(1i64), Option.None)?
+                    let sub = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let final = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "kind".clone()) == "replace"
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(final.clone(), "running".clone())
+                    assert orchestration_v2.command_output_hub_tests.hub_bool_of(final.clone(), "truncated".clone())
+                    assert shared.text.utf16_len(orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "text".clone())) <= shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS
+                    assert std.text.ends_with(orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "text".clone()), "line 39999".clone())
+                    let ended = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(ended, "kind".clone()) == "ended"
+                }
+            }
+        }
+    }
+}
+
+test "live hub streams providers that only report output in item snapshots" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("snapshot".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "running".clone(), Option.Some("step 1\n".clone()), Option.None, Option.None)?
+                    let sub = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let first = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(first.clone(), "text".clone()) == "step 1\n"
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0 + 1000i64, "running".clone(), Option.Some("step 1\nstep 2\n".clone()), Option.None, Option.None)?
+                    let update = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(update.clone(), "kind".clone()) == "replace"
+                    assert orchestration_v2.command_output_hub_tests.hub_text(update.clone(), "text".clone()) == "step 1\nstep 2\n"
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(update.clone(), "truncated".clone())
+                    assert orchestration_v2.command_output_hub_tests.hub_bool_of(update, "running".clone())
+                }
+            }
+        }
+    }
+}
+
+test "live hub ends an interrupted command with the output it printed" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("interrupted".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "running".clone(), Option.None, Option.None, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "waiting for server\n".clone(), false, Option.None)?
+                    let sub = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let first = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(first.clone(), "text".clone()) == "waiting for server\n"
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.finish(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0 + 1000i64, "interrupted".clone(), Option.None, Option.None, Option.None)?
+                    let final = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "kind".clone()) == "replace"
+                    assert orchestration_v2.command_output_hub_tests.hub_text(final.clone(), "text".clone()) == "waiting for server\n"
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(final.clone(), "truncated".clone())
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(final.clone(), "running".clone())
+                    let ended = orchestration_v2.command_output_hub_tests.hub_frame(sub, t0 + 2000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(ended, "kind".clone()) == "ended"
+                }
+            }
+        }
+    }
+}
+
+test "live hub replacing delta resets a stale live tail without duplicating output" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("replace".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "running".clone(), Option.None, Option.None, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "retained\n".clone(), false, Option.None)?
+                    let existing = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let first = orchestration_v2.command_output_hub_tests.hub_frame(existing, t0)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(first, "text".clone()) == "retained\n"
+                    // Queue a throttled append so replace must clear pendingAppend before flushing.
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "stale\n".clone(), false, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "retained\nmore\n".clone(), true, Option.None)?
+                    let replaced = orchestration_v2.command_output_hub_tests.hub_frame(existing, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(replaced.clone(), "kind".clone()) == "replace"
+                    assert orchestration_v2.command_output_hub_tests.hub_text(replaced.clone(), "text".clone()) == "retained\nmore\n"
+                    assert !orchestration_v2.command_output_hub_tests.hub_bool_of(replaced.clone(), "truncated".clone())
+                    assert orchestration_v2.command_output_hub_tests.hub_bool_of(replaced, "running".clone())
+                    let late = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let late_first = orchestration_v2.command_output_hub_tests.hub_frame(late, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(late_first, "text".clone()) == "retained\nmore\n"
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "".clone(), true, Option.None)?
+                    let cleared = orchestration_v2.command_output_hub_tests.hub_frame(existing, t0 + 2000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(cleared, "text".clone()) == ""
+                    let late_cleared = orchestration_v2.command_output_hub_tests.hub_frame(late, t0 + 2000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(late_cleared, "text".clone()) == ""
+                }
+            }
+        }
+    }
+}
+
+test "live hub recovers an evicted tail for existing and late viewers on the next append" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("evict".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "running".clone(), Option.None, Option.None, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "start".clone(), true, Option.None)?
+                    let existing = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let first = orchestration_v2.command_output_hub_tests.hub_frame(existing, t0)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(first, "text".clone()) == "start"
+                    // A live tail ignores the snapshot callback.
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), " middle".clone(), false, Option.Some("start middle end".clone()))?
+                    for i in 0..64i64 {
+                        orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), "other-${i}".clone(), "busy".clone(), false, Option.None)?
+                    }
+                    // Evicted: the next append rebuilds the tail from the snapshot.
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), " end".clone(), false, Option.Some("start middle end".clone()))?
+                    let recovered = orchestration_v2.command_output_hub_tests.hub_frame(existing, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(recovered, "text".clone()) == "start middle end"
+                    let late = orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let late_first = orchestration_v2.command_output_hub_tests.hub_frame(late, t0 + 1000i64)?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(late_first, "text".clone()) == "start middle end"
+                }
+            }
+        }
+    }
+}
+
+test "live hub item reads use a running command's live tail and reject non-command rows" {
+    provide { std.sys.Host } {
+        let path = orchestration_v2.command_output_hub_tests.hub_temp_path("liveout".clone())?
+        defer orchestration_v2.command_output_hub_tests.hub_remove_dir_quiet(path.clone())
+        let t0 = orchestration_v2.support.parse_iso("2027-01-01T00:00:00.000Z".clone()) ?? 0i64
+        provide { orchestration_v2.sql_event_store.SqlEventStoreV2Live(path.clone()) } {
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                provide { orchestration_v2.command_output_hub.CommandOutputHubV2Live(path.clone()) } {
+                    orchestration_v2.command_output_hub_tests.hub_seed_thread()?
+                    let running = orchestration_v2.command_output_hub_tests.hub_command_item(t0, "running".clone(), Option.Some("first\n".clone()), Option.None, Option.None)
+                    orchestration_v2.command_output_hub_tests.hub_write_item(t0, "running".clone(), Option.Some("first\n".clone()), Option.None, Option.None)?
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.append(HUB_THREAD.clone(), HUB_ITEM.clone(), "first\nready\n".clone(), false, Option.None)?
+                    let live = orchestration_v2.command_output_hub.CommandOutputHubV2.with_live_output(running.clone())?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(live.clone(), "output".clone()) == "first\nready\n"
+                    orchestration_v2.command_output_hub.CommandOutputHubV2.finish(HUB_THREAD.clone(), HUB_ITEM.clone())?
+                    let after_finish = orchestration_v2.command_output_hub.CommandOutputHubV2.with_live_output(running.clone())?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(after_finish.clone(), "output".clone()) == "first\nready\n"
+                    let settled = orchestration_v2.support.set_key(running.clone(), "status".clone(), orchestration_v2.command_output_hub_tests.hub_s("completed".clone()))
+                    let settled = orchestration_v2.support.set_key(settled, "output".clone(), orchestration_v2.command_output_hub_tests.hub_s("done\n".clone()))
+                    let unchanged = orchestration_v2.command_output_hub.CommandOutputHubV2.with_live_output(settled.clone())?
+                    assert orchestration_v2.command_output_hub_tests.hub_text(unchanged, "output".clone()) == "done\n"
+
+                    let missing: Result<u64, orchestration_v2.command_output_hub.CommandOutputError> = try {
+                        .Ok(orchestration_v2.command_output_hub.CommandOutputHubV2.subscribe(HUB_THREAD.clone(), "turn-item:missing".clone())?)
+                    } catch { e => .Err(e) }
+                    match missing {
+                        .Ok(_) => assert false,
+                        .Err(e) => assert e.message == "No such command.",
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,512 @@
+namespace orchestration_v2.sql_effect_outbox_tests
+
+// SQL-backed EffectOutboxV2 tests adapted from apps/server/src/orchestration-v2/EffectOutbox.test.ts
+// (claim serialization, lanes, deleted-cleanup priority, retries, clock set back, process-loss
+// reconciliation, pruning and the steer/checkpoint read helpers).
+
+const T0: i64 = 1_788_000_000_000i64
+const MINUTE: i64 = 60_000i64
+const HOUR: i64 = 3_600_000i64
+const DAY: i64 = 86_400_000i64
+
+fn str_val(s: str) -> std.json.Value { orchestration_v2.support.str_val(s.clone()) }
+
+fn obj_val(entries: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(entries) }
+
+fn request(request_type: str) -> std.json.Value {
+    orchestration_v2.sql_effect_outbox_tests.obj_val([
+        ("type".clone(), orchestration_v2.sql_effect_outbox_tests.str_val(request_type.clone())),
+    ])
+}
+
+fn turn_start_request(run_id: str) -> std.json.Value {
+    orchestration_v2.sql_effect_outbox_tests.obj_val([
+        ("type".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-turn.start".clone())),
+        ("runId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val(run_id.clone())),
+    ])
+}
+
+fn steer_request(message_id: str) -> std.json.Value {
+    orchestration_v2.sql_effect_outbox_tests.obj_val([
+        ("type".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-turn.steer".clone())),
+        ("providerSessionId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("session:steer".clone())),
+        ("providerThreadId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-thread:steer".clone())),
+        ("providerTurnId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-turn:steer".clone())),
+        ("messageId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val(message_id.clone())),
+    ])
+}
+
+fn rollback_request() -> std.json.Value {
+    orchestration_v2.sql_effect_outbox_tests.obj_val([
+        ("type".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-thread.rollback".clone())),
+        ("providerThreadId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-thread:rollback".clone())),
+        ("checkpointId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("checkpoint:rollback".clone())),
+        ("scopeId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("scope:rollback".clone())),
+    ])
+}
+
+fn pending(id: str, command_id: str, thread_id: str, req: std.json.Value) -> orchestration_v2.effect_outbox.PendingEffect {
+    orchestration_v2.effect_outbox.pending_effect(id.clone(), command_id.clone(), thread_id.clone(), req)
+}
+
+fn pending_at(id: str, command_id: str, thread_id: str, req: std.json.Value, available_at: i64) -> orchestration_v2.effect_outbox.PendingEffect {
+    orchestration_v2.effect_outbox.PendingEffect {
+        id: id.clone(),
+        command_id: command_id.clone(),
+        thread_id: thread_id.clone(),
+        request: req.clone(),
+        available_at: .Some(available_at),
+    }
+}
+
+fn record_id(record: Option<std.json.Value>) -> str {
+    match record {
+        .Some(v) => orchestration_v2.support.get_str(v, "id".clone()) ?? "",
+        .None => "",
+    }
+}
+
+fn record_type(record: std.json.Value) -> str {
+    let req = orchestration_v2.support.get(record, "request".clone()) ?? std.json.Value.Null
+    orchestration_v2.support.get_str(req, "type".clone()) ?? ""
+}
+
+fn record_status(record: Option<std.json.Value>) -> str {
+    match record {
+        .Some(v) => orchestration_v2.support.get_str(v, "status".clone()) ?? "",
+        .None => "",
+    }
+}
+
+fn insert_raw(
+    mut db: bsqlite.Database,
+    effect_id: str,
+    thread_id: str,
+    effect_type: str,
+    payload_json: str,
+    status: str,
+    available_at: str,
+    created_at: str,
+    updated_at: str,
+    completed_at: Option<str>,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, available_at, created_at, updated_at, completed_at) VALUES (?, 'command:raw', ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            persistence.db_util.text(effect_id.clone()),
+            persistence.db_util.text(thread_id.clone()),
+            persistence.db_util.text(effect_type.clone()),
+            persistence.db_util.text(payload_json.clone()),
+            persistence.db_util.text(status.clone()),
+            persistence.db_util.text(available_at.clone()),
+            persistence.db_util.text(created_at.clone()),
+            persistence.db_util.text(updated_at.clone()),
+            persistence.db_util.opt_text(completed_at),
+        ],
+    )?
+}
+
+test "enqueue is idempotent per effect id and lists by command in creation order" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let effects: Vec<orchestration_v2.effect_outbox.PendingEffect> = [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:1", "command:1", "thread:1", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:1")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:2", "command:1", "thread:1", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+        ]
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, effects.clone(), T0)?
+        // A retried command re-enqueues the same ids; rows stay single.
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, effects.clone(), T0 + MINUTE)?
+        let listed = orchestration_v2.sql_effect_outbox.list_by_command_id(mut db, "command:1".clone())?
+        assert listed.len() == 2u64
+        assert orchestration_v2.support.get_str(listed[0].clone(), "id".clone()) == .Some("effect:1".clone())
+        assert orchestration_v2.support.get_str(listed[0].clone(), "status".clone()) == .Some("pending".clone())
+        assert orchestration_v2.support.get_i64(listed[0].clone(), "attemptCount".clone()) == .Some(0i64)
+        assert orchestration_v2.support.get_str(listed[0].clone(), "availableAt".clone()) == .Some(orchestration_v2.support.format_iso(T0))
+        assert orchestration_v2.support.get(listed[0].clone(), "leaseOwner".clone()) == .Some(std.json.Value.Null)
+        let found = orchestration_v2.sql_effect_outbox.get(mut db, "effect:2".clone())?
+        assert orchestration_v2.sql_effect_outbox_tests.record_type(found ?? std.json.Value.Null) == "terminal.cleanup"
+        assert orchestration_v2.sql_effect_outbox.get(mut db, "effect:missing".clone())? == .None
+    }
+}
+
+test "claim serializes effects within a thread and lets distinct threads run concurrently" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:a1", "command:a", "thread:a", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:a")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:a2", "command:a", "thread:a", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:b1", "command:b", "thread:b", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:b")),
+        ], T0)?
+        let (first, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker-a".clone(), .None, false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(first.clone()) == "effect:a1"
+        // worker-b can take the other thread while worker-a still holds a1.
+        let (second, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker-b".clone(), .None, false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(second.clone()) == "effect:b1"
+        // Same thread stays blocked until a1 settles.
+        let (blocked, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker-c".clone(), .None, false, T0 + 1000i64)?
+        assert blocked == .None
+        assert orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:a1".clone(), "worker-a".clone(), T0 + 2000i64)?
+        let (next, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker-c".clone(), .None, false, T0 + 2000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(next.clone()) == "effect:a2"
+        // A worker that does not own the lease cannot settle it.
+        assert !orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:a2".clone(), "worker-a".clone(), T0 + 3000i64)?
+        assert orchestration_v2.sql_effect_outbox.fail(mut db, "effect:a2".clone(), "worker-c".clone(), "boom".clone(), T0 + 3000i64)?
+        let failed = orchestration_v2.sql_effect_outbox.get(mut db, "effect:a2".clone())?
+        assert orchestration_v2.sql_effect_outbox_tests.record_status(failed.clone()) == "failed"
+        assert orchestration_v2.support.get_str(failed ?? std.json.Value.Null, "lastError".clone()) == .Some("boom".clone())
+    }
+}
+
+test "lane filters claim only their own effects and housekeeping fails unknown types" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:turn", "command:t", "thread:t", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:t")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:title", "command:ti", "thread:ti", orchestration_v2.sql_effect_outbox_tests.request("thread-title.generate")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:cleanup", "command:c", "thread:c", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:control", "command:co", "thread:co", orchestration_v2.sql_effect_outbox_tests.request("provider-turn.interrupt")),
+        ], T0)?
+        // A title is claimed by the titles lane only.
+        let (title, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "titles-worker".clone(), .Some(.Titles), false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(title.clone()) == "effect:title"
+        // A wedged turn start does not block the control lane.
+        let (turn, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "turns-worker".clone(), .Some(.Turns), false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(turn.clone()) == "effect:turn"
+        let (control, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "control-worker".clone(), .Some(.Control), false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(control.clone()) == "effect:control"
+        let (housekeeping, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "house-worker".clone(), .Some(.Housekeeping), false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(housekeeping.clone()) == "effect:cleanup"
+        // A type this build does not know is claimed by housekeeping and failed, never left running.
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(
+            mut db,
+            "effect:unknown-type".clone(),
+            "thread:unknown".clone(),
+            "future.effect".clone(),
+            "{\"type\":\"future.effect\"}".clone(),
+            "pending".clone(),
+            orchestration_v2.support.format_iso(T0),
+            orchestration_v2.support.format_iso(T0),
+            orchestration_v2.support.format_iso(T0),
+            .None,
+        )?
+        let (unknown, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "unknown-worker".clone(), .Some(.Housekeeping), false, T0 + 1000i64)?
+        assert unknown == .None
+        let rows = (try db.query("SELECT status, last_error FROM orchestration_v2_effect_outbox WHERE effect_id = 'effect:unknown-type'"))?
+        assert persistence.sql_util.cell_text(rows, 0u64, 0u64) == .Some("failed".clone())
+        assert persistence.sql_util.cell_text(rows, 0u64, 1u64) == .Some("This server build cannot decode the future.effect effect.".clone())
+    }
+}
+
+test "deleted thread cleanup runs after other threads' work" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:cleanup:0", "command:del", "thread:deleted", orchestration_v2.sql_effect_outbox_tests.request("scheduled-tasks.cleanup")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:cleanup:1", "command:del", "thread:deleted", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:cleanup:2", "command:del", "thread:deleted", orchestration_v2.sql_effect_outbox_tests.request("thread-content.purge")),
+        ], T0)?
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:archive-cleanup", "command:archive", "thread:archived", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:live-turn", "command:turn", "thread:live", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:live")),
+        ], T0)?
+        let claimed: Vec<str> = []
+        let clock = T0 + 1000i64
+        while true {
+            let (next, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker".clone(), .None, false, clock)?
+            if next == .None { break }
+            let id = orchestration_v2.sql_effect_outbox_tests.record_id(next.clone())
+            claimed.push(id.clone())
+            assert orchestration_v2.sql_effect_outbox.succeed(mut db, id.clone(), "worker".clone(), clock)?
+        }
+        assert claimed.len() == 5u64
+        assert claimed[0] == "effect:archive-cleanup"
+        assert claimed[1] == "effect:live-turn"
+        assert claimed[2] == "effect:cleanup:0"
+        assert claimed[3] == "effect:cleanup:1"
+        assert claimed[4] == "effect:cleanup:2"
+    }
+}
+
+test "retries keep later thread effects behind the earlier effect and report next claimable time" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:z-rollback", "command:rollback", "thread:retry", orchestration_v2.sql_effect_outbox_tests.rollback_request()),
+        ], T0)?
+        let (rollback, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker".clone(), .None, false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(rollback.clone()) == "effect:z-rollback"
+        assert orchestration_v2.sql_effect_outbox.retry(mut db, "effect:z-rollback".clone(), "worker".clone(), "rollback failed once".clone(), 60_000i64, T0 + 1000i64)?
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:a-start", "command:start", "thread:retry", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:retry")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:b-title", "command:title", "thread:retry", orchestration_v2.sql_effect_outbox_tests.request("thread-title.generate")),
+        ], T0 + 2000i64)?
+        // The title has its own slot and is not blocked by the retrying rollback.
+        let (title, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker".clone(), .None, false, T0 + 2000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(title.clone()) == "effect:b-title"
+        // The turn start stays behind the retrying rollback.
+        let (blocked, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker".clone(), .None, false, T0 + 2000i64)?
+        assert blocked == .None
+        let next_at = orchestration_v2.sql_effect_outbox.next_claimable_at(mut db, .None, T0 + 2000i64)?
+        let rollback_row = orchestration_v2.sql_effect_outbox.get(mut db, "effect:z-rollback".clone())?
+        let available = orchestration_v2.support.get_str(rollback_row ?? std.json.Value.Null, "availableAt".clone()) ?? ""
+        assert next_at == orchestration_v2.support.parse_iso(available.clone())
+        assert orchestration_v2.support.format_iso(next_at ?? 0i64) == orchestration_v2.support.format_iso(T0 + 1000i64 + 60_000i64)
+        // Cancelling the rollback unblocks the turn start.
+        let cancelled = orchestration_v2.sql_effect_outbox.cancel_unsettled(mut db, "thread:retry".clone(), [], ["provider-thread.rollback".clone()], "Test cleanup.".clone(), T0 + 3000i64)?
+        assert cancelled.len() == 1u64 && cancelled[0] == "effect:z-rollback"
+        let (start, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker".clone(), .None, false, T0 + 3000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(start.clone()) == "effect:a-start"
+        assert orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:a-start".clone(), "worker".clone(), T0 + 3000i64)?
+        assert orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:b-title".clone(), "worker".clone(), T0 + 3000i64)?
+        assert orchestration_v2.sql_effect_outbox.next_claimable_at(mut db, .None, T0 + 3000i64)? == .None
+    }
+}
+
+test "clock set back keeps each effect's own retry delay and reschedules waiting work" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        // Enqueued two hours ahead, retried with a 10.25s delay.
+        let late = T0 + 2i64 * HOUR
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:retry-a", "command:ra", "thread:ra", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:ra")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:retry-b", "command:rb", "thread:rb", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:rb")),
+        ], late)?
+        for id in ["effect:retry-a".clone(), "effect:retry-b".clone()] {
+            let (claimed, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "worker".clone(), .None, false, late)?
+            assert orchestration_v2.sql_effect_outbox_tests.record_id(claimed) == id
+            assert orchestration_v2.sql_effect_outbox.retry(mut db, id.clone(), "worker".clone(), "failed once".clone(), 10_250i64, late)?
+        }
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:due", "command:due", "thread:due", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:due")),
+        ], late)?
+        // Clock is set back to T0: due is claimable now, retried effects keep their own delay.
+        let (due, last) = orchestration_v2.sql_effect_outbox.claim_next(mut db, late, "worker".clone(), .None, false, T0)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(due.clone()) == "effect:due"
+        let (early, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, last, "worker".clone(), .None, false, T0 + 10_249i64)?
+        assert early == .None
+        let (a, last2) = orchestration_v2.sql_effect_outbox.claim_next(mut db, last, "worker".clone(), .None, false, T0 + 10_250i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(a.clone()) == "effect:retry-a"
+        let (b, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, last2, "worker".clone(), .None, false, T0 + 10_250i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(b.clone()) == "effect:retry-b"
+
+        // A fresh process (lastClaimMs 0) finds waiting work after nextClaimableAt reschedules it.
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:restart", "command:restart", "thread:restart", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:restart")),
+        ], late)?
+        let (none, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "restart-worker".clone(), .None, false, T0)?
+        assert none == .None
+        let next_at = orchestration_v2.sql_effect_outbox.next_claimable_at(mut db, .None, T0)?
+        assert next_at == .Some(T0)
+        let (restart, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "restart-worker".clone(), .None, false, T0)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(restart.clone()) == "effect:restart"
+    }
+}
+
+test "process-loss reconciliation cancels process-bound effects and requeues replay-safe ones" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:bound-running", "command:1", "thread:1", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:1")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:bound-pending", "command:2", "thread:2", orchestration_v2.sql_effect_outbox_tests.request("provider-turn.interrupt")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:safe-running", "command:3", "thread:3", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:safe-pending", "command:4", "thread:4", orchestration_v2.sql_effect_outbox_tests.request("checkpoint.capture")),
+        ], T0)?
+        let claimed: Vec<str> = []
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let (next, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "w".clone(), .None, false, T0 + 1000i64)?
+            claimed.push(orchestration_v2.sql_effect_outbox_tests.record_id(next))
+            k += 1u64
+        }
+        assert claimed.len() == 4u64
+        assert orchestration_v2.support.contains_str(claimed.clone(), "effect:bound-running".clone())
+        assert orchestration_v2.support.contains_str(claimed.clone(), "effect:safe-running".clone())
+        let (requeued, cancelled) = orchestration_v2.sql_effect_outbox.reconcile_after_process_loss(mut db, T0 + 2000i64)?
+        assert cancelled == 2u64
+        assert requeued == 2u64
+        let bound_running = orchestration_v2.sql_effect_outbox.get(mut db, "effect:bound-running".clone())?
+        assert orchestration_v2.sql_effect_outbox_tests.record_status(bound_running.clone()) == "cancelled"
+        assert orchestration_v2.support.get_str(bound_running ?? std.json.Value.Null, "lastError".clone()) == .Some("Cancelled because the server process ended before the effect completed.".clone())
+        let bound_pending = orchestration_v2.sql_effect_outbox.get(mut db, "effect:bound-pending".clone())?
+        assert orchestration_v2.sql_effect_outbox_tests.record_status(bound_pending) == "cancelled"
+        let safe_running = orchestration_v2.sql_effect_outbox.get(mut db, "effect:safe-running".clone())?
+        assert orchestration_v2.sql_effect_outbox_tests.record_status(safe_running.clone()) == "pending"
+        assert orchestration_v2.support.get_str(safe_running.clone() ?? std.json.Value.Null, "leaseOwner".clone()) == .None
+        assert orchestration_v2.support.get_str(safe_running ?? std.json.Value.Null, "lastError".clone()) == .Some("Requeued after the previous server process ended.".clone())
+        let safe_pending = orchestration_v2.sql_effect_outbox.get(mut db, "effect:safe-pending".clone())?
+        assert orchestration_v2.sql_effect_outbox_tests.record_status(safe_pending) == "pending"
+    }
+}
+
+test "pruneSettled deletes old settled rows in batches and keeps recent, failed, active and live continuations" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let now = T0 + 10i64 * DAY
+        let old = orchestration_v2.support.format_iso(now - (7i64 * DAY + MINUTE))
+        let recent = orchestration_v2.support.format_iso(now - (7i64 * DAY - MINUTE))
+        let created = orchestration_v2.support.format_iso(T0)
+        // 1,201 old succeeded rows exercise the 500-row batch loop.
+        let i: u64 = 1u64
+        while i <= 1201u64 {
+            orchestration_v2.sql_effect_outbox_tests.insert_raw(
+                mut db,
+                "succeeded-old:${i}".clone(),
+                "thread:prune".clone(),
+                "terminal.cleanup".clone(),
+                "{\"type\":\"terminal.cleanup\"}".clone(),
+                "succeeded".clone(),
+                old.clone(),
+                created.clone(),
+                created.clone(),
+                .Some(old.clone()),
+            )?
+            i += 1u64
+        }
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "cancelled-old:1".clone(), "thread:prune".clone(), "terminal.cleanup".clone(), "{\"type\":\"terminal.cleanup\"}".clone(), "cancelled".clone(), old.clone(), created.clone(), created.clone(), .Some(old.clone()))?
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "cancelled-old:2".clone(), "thread:prune".clone(), "terminal.cleanup".clone(), "{\"type\":\"terminal.cleanup\"}".clone(), "cancelled".clone(), old.clone(), created.clone(), created.clone(), .Some(old.clone()))?
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "succeeded-recent:1".clone(), "thread:prune".clone(), "terminal.cleanup".clone(), "{\"type\":\"terminal.cleanup\"}".clone(), "succeeded".clone(), recent.clone(), created.clone(), created.clone(), .Some(recent.clone()))?
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "failed-old:1".clone(), "thread:prune".clone(), "terminal.cleanup".clone(), "{\"type\":\"terminal.cleanup\"}".clone(), "failed".clone(), old.clone(), created.clone(), created.clone(), .Some(old.clone()))?
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "pending:1".clone(), "thread:prune".clone(), "terminal.cleanup".clone(), "{\"type\":\"terminal.cleanup\"}".clone(), "pending".clone(), created.clone(), created.clone(), created.clone(), .None)?
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "running:1".clone(), "thread:prune".clone(), "terminal.cleanup".clone(), "{\"type\":\"terminal.cleanup\"}".clone(), "running".clone(), created.clone(), created.clone(), created.clone(), .None)?
+        // A live restart continuation keeps its preceding continue row.
+        orchestration_v2.sql_effect_outbox_tests.insert_raw(mut db, "continue-old:1".clone(), "thread:live".clone(), "provider-runtime.continue".clone(), "{\"type\":\"provider-runtime.continue\",\"sourceRunId\":\"run:source\"}".clone(), "succeeded".clone(), old.clone(), created.clone(), created.clone(), .Some(old.clone()))?
+        let _ = db.exec_params(
+            "INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json) VALUES ('run:recovery', 'thread:live', 2, 'codex', 'queued', ?, ?)",
+            [
+                persistence.db_util.text(created.clone()),
+                persistence.db_util.text("{\"id\":\"run:recovery\",\"threadId\":\"thread:live\",\"restartContinuationOfRunId\":\"run:source\"}".clone()),
+            ],
+        )?
+        let pruned = orchestration_v2.sql_effect_outbox.prune_settled(mut db, now)?
+        assert pruned == 1203u64
+        let remaining = orchestration_v2.sql_effect_outbox.list_by_command_id(mut db, "command:raw".clone())?
+        let ids: Vec<str> = []
+        for i in 0..remaining.len() {
+            ids.push(orchestration_v2.support.get_str(remaining[i].clone(), "id".clone()) ?? "")
+        }
+        assert ids.len() == 5u64
+        assert orchestration_v2.support.contains_str(ids.clone(), "failed-old:1".clone())
+        assert orchestration_v2.support.contains_str(ids.clone(), "pending:1".clone())
+        assert orchestration_v2.support.contains_str(ids.clone(), "running:1".clone())
+        assert orchestration_v2.support.contains_str(ids.clone(), "succeeded-recent:1".clone())
+        assert orchestration_v2.support.contains_str(ids.clone(), "continue-old:1".clone())
+        assert orchestration_v2.sql_effect_outbox.prune_settled(mut db, now)? == 0u64
+    }
+}
+
+test "steer, checkpoint and restart read helpers filter unsettled rows" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_effect_outbox.enqueue(mut db, [
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:steer:1", "command:s", "thread:helpers", orchestration_v2.sql_effect_outbox_tests.steer_request("message:1")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:steer:2", "command:s", "thread:helpers", orchestration_v2.sql_effect_outbox_tests.steer_request("message:2")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:capture", "command:c", "thread:helpers", orchestration_v2.sql_effect_outbox_tests.request("checkpoint.capture")),
+            orchestration_v2.sql_effect_outbox_tests.pending("effect:continue", "command:r", "thread:helpers", orchestration_v2.sql_effect_outbox_tests.obj_val([
+                ("type".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("provider-runtime.continue".clone())),
+                ("sourceRunId".clone(), orchestration_v2.sql_effect_outbox_tests.str_val("run:source".clone())),
+            ])),
+        ], T0)?
+        assert orchestration_v2.sql_effect_outbox.has_unsettled_checkpoint_capture(mut db, "thread:helpers".clone())?
+        assert orchestration_v2.sql_effect_outbox.has_pending_restart_continuation(mut db, "thread:helpers".clone())?
+        let steers = orchestration_v2.sql_effect_outbox.list_unsettled_steer_effect_ids(mut db, "thread:helpers".clone(), .None)?
+        assert steers.len() == 2u64
+        assert steers[0] == "effect:steer:1" && steers[1] == "effect:steer:2"
+        let only_one = orchestration_v2.sql_effect_outbox.list_unsettled_steer_effect_ids(mut db, "thread:helpers".clone(), .Some("message:2".clone()))?
+        assert only_one.len() == 1u64 && only_one[0] == "effect:steer:2"
+        let first = orchestration_v2.sql_effect_outbox.first_steers(mut db, "thread:helpers".clone(), ["message:1".clone(), "message:2".clone()])?
+        assert first.len() == 2u64
+        assert orchestration_v2.support.get_str(first[0].clone(), "id".clone()) == .Some("effect:steer:1".clone())
+        assert orchestration_v2.sql_effect_outbox.first_steers(mut db, "thread:helpers".clone(), [])?.len() == 0u64
+        // Earlier pending rows serialize the thread: the two steers go before the capture.
+        let (steer1, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "w".clone(), .None, false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(steer1.clone()) == "effect:steer:1"
+        assert orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:steer:1".clone(), "w".clone(), T0 + 1000i64)?
+        let (steer2, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "w".clone(), .None, false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(steer2.clone()) == "effect:steer:2"
+        assert orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:steer:2".clone(), "w".clone(), T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox.list_unsettled_steer_effect_ids(mut db, "thread:helpers".clone(), .None)?.len() == 0u64
+        let (capture, _) = orchestration_v2.sql_effect_outbox.claim_next(mut db, 0i64, "w".clone(), .None, false, T0 + 1000i64)?
+        assert orchestration_v2.sql_effect_outbox_tests.record_id(capture) == "effect:capture"
+        assert orchestration_v2.sql_effect_outbox.succeed(mut db, "effect:capture".clone(), "w".clone(), T0 + 1000i64)?
+        assert !orchestration_v2.sql_effect_outbox.has_unsettled_checkpoint_capture(mut db, "thread:helpers".clone())?
+        let cancelled = orchestration_v2.sql_effect_outbox.cancel_unsettled(mut db, "thread:helpers".clone(), [], ["provider-runtime.continue".clone()], "stopped".clone(), T0 + 2000i64)?
+        assert cancelled.len() == 1u64 && cancelled[0] == "effect:continue"
+        assert !orchestration_v2.sql_effect_outbox.has_pending_restart_continuation(mut db, "thread:helpers".clone())?
+    }
+}
+
+test "service layer enqueues, claims and settles over its own database" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2Memory } {
+            orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.enqueue([
+                orchestration_v2.sql_effect_outbox_tests.pending("effect:svc:1", "command:svc", "thread:svc", orchestration_v2.sql_effect_outbox_tests.turn_start_request("run:svc")),
+            ])?
+            let listed = orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.list_by_command_id("command:svc".clone())?
+            assert listed.len() == 1u64
+            let claimed = orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.claim_next("svc-worker".clone(), .None, false)?
+            assert orchestration_v2.sql_effect_outbox_tests.record_id(claimed.clone()) == "effect:svc:1"
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.claim_next("svc-worker".clone(), .None, false)? == .None
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.set_resend_waiting("effect:svc:1".clone(), "svc-worker".clone(), true)?
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.set_resend_waiting("effect:svc:1".clone(), "svc-worker".clone(), false)?
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.succeed("effect:svc:1".clone(), "svc-worker".clone())?
+            assert orchestration_v2.sql_effect_outbox_tests.record_status(orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.get("effect:svc:1".clone())?) == "succeeded"
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.reconcile_after_process_loss()? == (0u64, 0u64)
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.prune_settled()? == 0u64
+        }
+    }
+}
+
+fn temp_dir(label: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.os.Errno, std.sys.IoError } {
+    let suffix = persistence.db_util.random_hex(4)?
+    let dir = "/tmp/t3-orch-sql-${label}-${suffix}"
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+fn remove_dir_quiet(dir: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(dir)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+test "live outbox layer persists effects across restarts" {
+    provide { std.sys.Host } {
+        let dir = orchestration_v2.sql_effect_outbox_tests.temp_dir("outbox".clone())?
+        defer orchestration_v2.sql_effect_outbox_tests.remove_dir_quiet(dir.clone())
+        let path = "${dir}/statev2.sqlite"
+        provide { orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2Live(path.clone()) } {
+            orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.enqueue([
+                orchestration_v2.sql_effect_outbox_tests.pending("effect:live:1", "command:live", "thread:live", orchestration_v2.sql_effect_outbox_tests.request("terminal.cleanup")),
+            ])?
+            let claimed = orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.claim_next("live-worker".clone(), .None, false)?
+            assert orchestration_v2.sql_effect_outbox_tests.record_id(claimed) == "effect:live:1"
+        }
+        provide { orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2Live(path.clone()) } {
+            let row = orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.get("effect:live:1".clone())?
+            assert orchestration_v2.sql_effect_outbox_tests.record_status(row.clone()) == "running"
+            // Process loss requeues the replay-safe cleanup.
+            let (requeued, cancelled) = orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.reconcile_after_process_loss()?
+            assert requeued == 1u64 && cancelled == 0u64
+            let claimed = orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.claim_next("live-worker-2".clone(), .None, false)?
+            assert orchestration_v2.sql_effect_outbox_tests.record_id(claimed) == "effect:live:1"
+            assert orchestration_v2.sql_effect_outbox.SqlEffectOutboxV2.succeed("effect:live:1".clone(), "live-worker-2".clone())?
+        }
+        let db = persistence.sqlite.open_database(path.clone())?
+        defer bsqlite.Database.close(move db)
+        let rows = (try db.query("SELECT status, attempt_count FROM orchestration_v2_effect_outbox WHERE effect_id = 'effect:live:1'"))?
+        assert persistence.sql_util.cell_text(rows, 0u64, 0u64) == .Some("succeeded".clone())
+        assert persistence.sql_util.cell_i64(rows, 0u64, 1u64) == .Some(2i64)
+    }
+}
+
+
