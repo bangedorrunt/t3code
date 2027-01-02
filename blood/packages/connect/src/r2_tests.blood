@@ -1,0 +1,442 @@
+/// Remote R2 slice 2 tests: durable SQL directory (direct + HTTP across restarts + pruning),
+/// shared SQL auth state across OS processes, and directory CLI operations.
+namespace connect.r2_tests
+
+fn r2_lower_ascii(text: str) -> str {
+    let out = ""
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        std.text.push_byte(mut out, lo)
+    }
+    out
+}
+
+fn r2_peer_hex(pair: str) -> str {
+    std.text.repeat(pair, 32u64)
+}
+
+fn r2_registration(env_id: str, peer_key: str, ttl_ms: u64) -> connect.directory.EnvironmentRegistration {
+    connect.directory.EnvironmentRegistration {
+        environment_id: env_id.clone(),
+        label: "r2-host".clone(),
+        peer_key: peer_key.clone(),
+        relay_urls: ["ws://127.0.0.1:28080/ws".clone()],
+        endpoints: ["127.0.0.1:40000".clone()],
+        server_version: "r2".clone(),
+        ttl_ms,
+    }
+}
+
+test "sql directory store persists registrations, sweeps expiry, prunes stale rows, and serves HTTP across restarts" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Host,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let root = "/tmp/t3-connect-r2-dir-${std.sys.Process.pid()}".clone()
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        }
+        let db_path = "${root}/dir/statev2.sqlite".clone()
+        let now = std.sys.Clock.now() / 1_000_000u64
+        let peer_a = r2_peer_hex("a1".clone())
+        let peer_b = r2_peer_hex("b2".clone())
+
+        // Direct SQL store: register/update/mismatch/heartbeat/expiry/sweep/list/stats.
+        {
+            let db = connect.store.open_shared_db(db_path.clone())?
+            defer bsqlite.Database.close(move db)
+            let ack1 = connect.directory_sql.register(mut db, r2_registration("env_a".clone(), peer_a.clone(), 3_600_000u64), now)?
+            assert ack1.seq == 1u64
+            assert ack1.environment_id == "env_a"
+            let ack2 = connect.directory_sql.register(mut db, r2_registration("env_a".clone(), peer_a.clone(), 3_600_000u64), now + 1_000u64)?
+            assert ack2.seq == 2u64
+            match connect.directory_sql.register(mut db, r2_registration("env_a".clone(), peer_b.clone(), 3_600_000u64), now + 2_000u64) {
+                .Err(.PeerMismatch) => (),
+                _ => assert false,
+            }
+            let hb = connect.directory_sql.heartbeat(mut db, connect.directory.HeartbeatRequest {
+                environment_id: "env_a".clone(),
+                peer_key: peer_a.clone(),
+                now_ms: now + 3_000u64,
+                ttl_ms: 3_600_000u64,
+            }, now + 3_000u64)?
+            assert hb.ok && hb.seq == 2u64
+            let b_ack = connect.directory_sql.register(mut db, r2_registration("env_b".clone(), peer_b.clone(), 1_000u64), now)?
+            assert b_ack.seq == 1u64
+            // env_b expires; lookup hides it, sweep removes it, list online-only hides it.
+            match connect.directory_sql.lookup(mut db, "env_b".clone(), now + 2_000u64)? {
+                .None => (),
+                .Some(_) => assert false,
+            }
+            let swept = connect.directory_sql.sweep_expired(mut db, now + 2_000u64)?
+            assert swept == 1u64
+            assert connect.directory_sql.count_online(mut db, now + 2_000u64)? == 1u64
+            let online = connect.directory_sql.list(mut db, now + 2_000u64, true)?
+            assert online.len() == 1u64
+            assert online[0].environment_id == "env_a"
+            match connect.directory_sql.lookup_by_peer(mut db, peer_a.clone(), now + 2_000u64)? {
+                .Some(v) => assert v.environment_id == "env_a",
+                .None => assert false,
+            }
+            let st = connect.directory_sql.stats(mut db)?
+            assert st.registrations_total == 3u64
+            assert st.heartbeats_total == 1u64
+            assert st.sweeps_total >= 1u64
+
+            // Expired links and sessions/token rows are pruned with retention 0.
+            let expired_link = connect.sql_auth.sql_issue_pairing(mut db, connect.devices.IssuePairingInput {
+                ttl_ms: 1_000u64,
+                scopes: [],
+                subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+                label: .None,
+                proof_key_thumbprint: .None,
+                requires_connect_approval: false,
+            }, now - 10_000u64)?
+            let _ = expired_link
+            let live_link = connect.sql_auth.sql_issue_pairing(mut db, connect.devices.IssuePairingInput {
+                ttl_ms: 200_000u64,
+                scopes: [],
+                subject: connect.devices.SUBJECT_ONE_TIME.clone(),
+                label: .None,
+                proof_key_thumbprint: .None,
+                requires_connect_approval: false,
+            }, now - 100_000u64)?
+            let peer_c = r2_peer_hex("c3".clone())
+            let claimed = connect.sql_auth.sql_claim_pairing_session(mut db, live_link.credential.clone(), peer_c.clone(), .None, now - 90_000u64, 1_000u64)?
+            match claimed {
+                .Enrolled { session, .. } => {
+                    assert session.session_id.starts_with("ses_")
+                    let tok_rows = db.query_params("SELECT session_id FROM connect_session_tokens WHERE session_id = ?", [persistence.db_util.text(session.session_id.clone())])?
+                    assert tok_rows.len() == 1u64
+                },
+                .Pending { .. } => assert false,
+            }
+            let exp_env = connect.directory_sql.register(mut db, r2_registration("env_exp".clone(), peer_b.clone(), 1_000u64), now - 5_000u64)?
+            assert exp_env.seq == 1u64
+            let report = connect.directory_sql.prune_stale(mut db, now, 0u64)?
+            assert report.environments_removed >= 1u64
+            assert report.links_removed >= 1u64
+            assert report.sessions_removed >= 1u64
+            assert report.tokens_removed >= 1u64
+        }
+
+        // HTTP server phase 1: register env_http through DirectoryExchange.Sql.
+        let (srv1, handle1): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle1.release()
+        let port1 = srv1.port()
+        let h1: http.ServerHandle = handle1.share()
+        defer h1.release()
+        let base1 = "http://127.0.0.1:${port1}".clone()
+        let phase1 = scope {
+            let t_driver: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok = false
+                match connect.directory.register_remote(base1.clone(), r2_registration("env_http".clone(), peer_a.clone(), 60_000u64)) {
+                    .Ok(ack) => {
+                        if ack.seq == 1u64 {
+                            match connect.directory.lookup_remote(base1.clone(), "env_http".clone()) {
+                                .Ok(.Some(view)) => {
+                                    if view.online && view.endpoints.len() == 1u64 && view.endpoints[0] == "127.0.0.1:40000" && view.peer_key == peer_a {
+                                        ok = true
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    .Err(_) => (),
+                }
+                h1.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide {
+                connect.directory.DirectoryExchange.Sql(db_path.clone()),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                let r: Option<()> = try srv1.run()
+                r
+            }
+            let srv_ok = srv_res is .Some(())
+            let driver_ok = std.tasks.Task.join_ok<bool>(move t_driver)
+            srv_ok && driver_ok
+        }
+        assert phase1
+
+        // Restart: a fresh HTTP server on the same SQLite file still sees env_http; heartbeat,
+        // list, and unlink work.
+        let (srv2, handle2): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle2.release()
+        let port2 = srv2.port()
+        let h2: http.ServerHandle = handle2.share()
+        defer h2.release()
+        let base2 = "http://127.0.0.1:${port2}".clone()
+        let phase2 = scope {
+            let t_driver: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let ok = false
+                match connect.directory.lookup_remote(base2.clone(), "env_http".clone()) {
+                    .Ok(.Some(view)) => {
+                        if view.online && view.peer_key == peer_a {
+                            match connect.directory.heartbeat_remote(base2.clone(), connect.directory.HeartbeatRequest {
+                                environment_id: "env_http".clone(),
+                                peer_key: peer_a.clone(),
+                                now_ms: std.sys.Clock.now() / 1_000_000u64,
+                                ttl_ms: 60_000u64,
+                            }) {
+                                .Ok(hb) => {
+                                    if hb.ok {
+                                        match connect.directory.list_remote(base2.clone()) {
+                                            .Ok(items) => {
+                                                let found = false
+                                                for item in items {
+                                                    if item.environment_id == "env_http" && item.online { found = true }
+                                                }
+                                                if found {
+                                                    match connect.directory.unlink_remote(base2.clone(), connect.directory.UnlinkRequest {
+                                                        environment_id: "env_http".clone(),
+                                                        peer_key: peer_a.clone(),
+                                                    }) {
+                                                        .Ok(u) => if u.removed {
+                                                            match connect.directory.lookup_remote(base2.clone(), "env_http".clone()) {
+                                                                .Ok(.None) => ok = true,
+                                                                _ => (),
+                                                            }
+                                                        },
+                                                        .Err(_) => (),
+                                                    }
+                                                }
+                                            },
+                                            .Err(_) => (),
+                                        }
+                                    }
+                                },
+                                .Err(_) => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+                h2.shutdown()
+                ok
+            }
+            let srv_res: Option<()> = provide {
+                connect.directory.DirectoryExchange.Sql(db_path.clone()),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                let r: Option<()> = try srv2.run()
+                r
+            }
+            let srv_ok = srv_res is .Some(())
+            let driver_ok = std.tasks.Task.join_ok<bool>(move t_driver)
+            srv_ok && driver_ok
+        }
+        assert phase2
+
+        // Reopen after both servers stopped: env_a survives, stats accumulated.
+        let db2 = connect.store.open_shared_db(db_path.clone())?
+        defer bsqlite.Database.close(move db2)
+        match connect.directory_sql.lookup(mut db2, "env_a".clone(), now + 10_000u64)? {
+            .Some(v) => assert v.peer_key == peer_a,
+            .None => assert false,
+        }
+        let st2 = connect.directory_sql.stats(mut db2)?
+        assert st2.registrations_total >= 4u64
+        assert st2.unlinks_total >= 1u64
+    }
+    }
+}
+
+// ── Cross-process CLI shared SQL state ──────────────────────────────────────────────────────
+
+fn blood_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("T3_BLOOD_BIN") {
+        .Some(v) => if v.len() > 0u64 && (std.sys.Fs.exists(v.clone()) catch { _ => false }) { return .Some(v) },
+        .None => (),
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            let p = "${home}/.blood/bin/blood".clone()
+            if std.sys.Fs.exists(p.clone()) catch { _ => false } { return .Some(p) }
+        },
+        .None => (),
+    }
+    .None
+}
+
+fn workspace_dir() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("workspace.blood".clone()) catch { _ => false } { return ".".clone() }
+    if std.sys.Fs.exists("../workspace.blood".clone()) catch { _ => false } { return "..".clone() }
+    ".".clone()
+}
+
+fn run_blood_cli(bin: str, cwd: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(bin.clone())
+    std.sys.arg(mut cmd, "run".clone())
+    std.sys.arg(mut cmd, "connect.cli.main".clone())
+    std.sys.arg(mut cmd, "--".clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    let home = std.sys.Env.var("HOME") ?? "/tmp".clone()
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin".clone()
+    let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp".clone()
+    cmd.env = .Some([
+        "HOME=${home}".clone(),
+        "PATH=${path}".clone(),
+        "TMPDIR=${tmpdir}".clone(),
+    ])
+    let res: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+    res
+}
+
+fn exit_code(out: std.sys.Output) -> u8 {
+    match out.status {
+        .Code { code } => code,
+        _ => 255u8,
+    }
+}
+
+test "cli shared SQL auth state is visible across OS processes and directory CLI stats/prune work" {
+    provide { tls.Unaudited, crypto.Unaudited } {
+    provide {
+        std.sys.Host,
+        http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let bin = match blood_bin() {
+            .Some(b) => b,
+            .None => return,
+        }
+        let cwd = workspace_dir()
+        let root = "/tmp/t3-connect-r2-xproc-${std.sys.Process.pid()}".clone()
+        let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        defer {
+            let _ = std.sys.Fs.remove_tree(root.clone()) catch { _ => () }
+        }
+        let host_home = "${root}/host".clone()
+        let db_path = "${host_home}/statev2.sqlite".clone()
+        let peer = r2_peer_hex("44".clone())
+        let code = connect.devices.verification_code(peer.clone())
+        let relay = "ws://127.0.0.1:28080/ws".clone()
+
+        // Process 1: create an approval-aware credential bound to `peer`.
+        let created_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "pair".clone(), "create".clone(), "--home".clone(), host_home.clone(),
+            "--relay".clone(), relay.clone(), "--for".clone(), peer.clone(), "--require-approval".clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(created_out.clone()) == 0u8
+        let created = std.json.decode<connect.cli.PairCreateView>(created_out.stdout.clone())?
+        assert created.requires_approval
+        assert created.verification_code == code
+        assert std.sys.Fs.exists(db_path.clone()) catch { _ => false }
+
+        // Process 2: list sees the link created by process 1.
+        let list_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "pair".clone(), "list".clone(), "--home".clone(), host_home.clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(list_out.clone()) == 0u8
+        let listed = std.json.decode<connect.cli.PairListView>(list_out.stdout.clone())?
+        assert listed.links.len() == 1u64
+        assert listed.links[0].id == created.id
+        assert listed.devices.len() == 0u64
+
+        // Process 3: approve by lowercased formatted code.
+        let approve_target = r2_lower_ascii(connect.devices.format_pairing_code(code.replace("-", "").clone()))
+        let approve_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "pair".clone(), "approve".clone(), approve_target.clone(), "--home".clone(), host_home.clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(approve_out.clone()) == 0u8
+        let approved = std.json.decode<connect.devices.ConnectDevice>(approve_out.stdout.clone())?
+        assert approved.proof_key_thumbprint == peer
+
+        // Current process reads the approval written by process 3 from the shared DB.
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        let auth = connect.store.load_authority(host_home.clone(), now_ms)
+        assert auth.devices.len() == 1u64
+        assert auth.devices[0].proof_key_thumbprint == peer
+
+        // Process 4: list sees the trusted device and no active links.
+        let list2_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "pair".clone(), "list".clone(), "--home".clone(), host_home.clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(list2_out.clone()) == 0u8
+        let listed2 = std.json.decode<connect.cli.PairListView>(list2_out.stdout.clone())?
+        assert listed2.devices.len() == 1u64
+        assert listed2.links.len() == 0u64
+
+        // Process 5: logout revokes everything; process 6 sees an empty authority.
+        let logout_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "connect".clone(), "logout".clone(), "--home".clone(), host_home.clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(logout_out.clone()) == 0u8
+        let after = connect.store.load_authority(host_home.clone(), now_ms + 1_000u64)
+        assert after.devices.len() == 0u64
+        assert connect.devices.list_active_links(after.clone(), now_ms + 1_000u64).len() == 0u64
+        let list3_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "pair".clone(), "list".clone(), "--home".clone(), host_home.clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(list3_out.clone()) == 0u8
+        let listed3 = std.json.decode<connect.cli.PairListView>(list3_out.stdout.clone())?
+        assert listed3.devices.len() == 0u64
+        assert listed3.links.len() == 0u64
+
+        // Directory CLI stats/prune over a separate DB.
+        let dir_db = "${root}/dir/statev2.sqlite".clone()
+        let dir_now = std.sys.Clock.now() / 1_000_000u64
+        {
+            let db = connect.store.open_shared_db(dir_db.clone())?
+            defer bsqlite.Database.close(move db)
+            let _ = connect.directory_sql.register(mut db, r2_registration("env_cli".clone(), peer.clone(), 1_000u64), dir_now - 10_000u64)?
+        }
+        let stats_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "directory".clone(), "stats".clone(), "--db".clone(), dir_db.clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(stats_out.clone()) == 0u8
+        let stats_view = std.json.decode<connect.directory_sql.DirectoryStats>(stats_out.stdout.clone())?
+        assert stats_view.registrations_total == 1u64
+        let prune_out = match run_blood_cli(bin.clone(), cwd.clone(), [
+            "directory".clone(), "prune".clone(), "--db".clone(), dir_db.clone(), "--retention".clone(), "1s".clone(), "--json".clone(),
+        ]) {
+            .Some(o) => o,
+            .None => return,
+        }
+        assert exit_code(prune_out.clone()) == 0u8
+        let report = std.json.decode<connect.directory_sql.PruneReport>(prune_out.stdout.clone())?
+        assert report.environments_removed == 1u64
+        let db = connect.store.open_shared_db(dir_db.clone())?
+        defer bsqlite.Database.close(move db)
+        assert connect.directory_sql.count_online(mut db, dir_now)? == 0u64
+    }
+    }
+}

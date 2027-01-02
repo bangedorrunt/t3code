@@ -667,33 +667,44 @@ Loopback throughput recorded on 0.0.30 (Mikasa, loopback, DTLS/SCTP inside):
   replacement, peer/guest services, routes/identity UI integration, and TS server wiring.
 
 
-## Self-hosted T3 Connect replacement (`packages/connect`, Remote R2 slice 1)
+## Self-hosted T3 Connect replacement (`packages/connect`, Remote R2 slices 1–2)
 
 Additive replacement core for t3code's hosted T3 Connect control plane: a self-hosted `p2p-relay`
-(pinned blood-p2p rev `86eaf73502f3d351ded9b5ffea060f25c247b1b5`) plus a stateless directory HTTP
+(pinned blood-p2p rev `86eaf73502f3d351ded9b5ffea060f25c247b1b5`) plus a durable SQL directory HTTP
 service, host runtime, keys-only device authority, pairing protocol, scoped WS stream auth, and the
-`t3 connect` / `t3 pair` CLI skeleton. Cloudflare Worker, Clerk, T3 Chat billing, Axiom telemetry
-and install identity are not ported — no telemetry is emitted.
+`t3 connect` / `t3 pair` / `t3 directory` CLI. Slice 2 adds the durable SQL directory store, shared
+SQL auth state across CLI/client processes, direct-vs-relay upgrade probes + loopback numbers, a
+pluggable host stream-handler seam with graceful shutdown/unlink cleanup, and relay/directory
+deploy manifests + ops docs under `packages/connect/deploy/`. Cloudflare Worker, Clerk, T3 Chat
+billing, Axiom telemetry and install identity are not ported — no telemetry is emitted.
 
 | Source | Symbols / behavior |
 | --- | --- |
 | `src/config.blood` | `RelayConfig` from CLI flags / `T3_CONNECT_*` env (`from_env`, `from_env_lenient`), URL validation/normalization, endpoint config, `default_home_dir` |
-| `src/state.blood` | JSON file persistence under `T3_CONNECT_HOME` (`identity.seed`, `authority.json`, `state.json`, `session.json`) for authority/links/devices/sessions, host registration state, device session, repair state |
-| `src/directory.blood` | Stateless in-memory directory service and HTTP client: `GET /health`, `POST /v1/environments/register`, `POST /v1/environments/heartbeat`, `POST /v1/environments/unlink`, `GET /v1/environments`, `GET /v1/environments/{id}`; TTL expiry, seq bump, `DirectoryExchange.Live` layer |
-| `src/registry.blood` | Host registration state machine (`waiting_relay` → `registering` → `registered` → `outage` / `unlinking` → `unlinked`), heartbeat cadence, TTL expiry, backoff, register/heartbeat payloads, `HostStatus` snapshot |
-| `src/devices.blood` | Keys-only `ConnectAuthority`: pairing links (one-time token, approval-aware connect credential, trusted-device link), claim/pending/approve-by-code, device trust, scoped sessions, stream authentication, revoke/revoke-other/logout, unlink semantics, outage renewal decision (23 h cap), verification codes |
+| `src/state.blood` | JSON file persistence under `T3_CONNECT_HOME` (`identity.seed`, `authority.json`, `state.json`, `session.json`) used as the file backend / fallback when SQL is unavailable |
+| `src/schema.blood` | Connect-owned SQLite schema migrations (`connect_schema_migrations`, `connect_environments`, `connect_kv`, `connect_revoked_peers`, `connect_session_tokens`, `connect_directory_stats`), schema version checks, kv and revoked-peer helpers |
+| `src/store.blood` | Shared store layer: DB path resolution (`T3_CONNECT_DB`, `T3CODE_HOME`, default `~/.t3code/userdata/statev2.sqlite`, `--home` isolation), `T3_CONNECT_STORE=file|sql|auto`, `open_shared_db`/`open_memory_db`, CLI state/device-session kvs, and SQL-or-file authority operations (load/save, status, list, issue, approve, revoke, logout) |
+| `src/auth_sql.blood` | Shared SQL authority over persistence auth stores + connect tables: load/sync authority, approve-by-code/link-id, identity status, session list, forget-all, `authenticate_stream` (token hash, revoked peers, expiry/inactivity, touch), touch session |
+| `src/directory.blood` | In-memory directory service + HTTP client and shared router: `GET /health`, `POST /v1/environments/register`, `POST /v1/environments/heartbeat`, `POST /v1/environments/unlink`, `GET /v1/environments`, `GET /v1/environments/{id}`; TTL expiry, seq bump; `DirectoryExchange.Live` (memory) and `DirectoryExchange.Sql(db_path)` (durable, per-request connection) |
+| `src/directory_sql.blood` | Durable SQLite directory store: register/heartbeat/unlink/list/lookup/lookup_by_peer/sweep_expired/count_online/prune_stale/stats and `serve_request` HTTP handler (sweeps expired rows on register/list/lookup; prunes expired links/sessions/token rows beyond retention) |
+| `src/registry.blood` | Host registration state machine (`waiting_relay` → `registering` → `registered` → `outage` / `unlinking` → `unlinked`), heartbeat cadence, TTL expiry, backoff, register/heartbeat payloads (incl. local UDP endpoints), `HostStatus` snapshot |
+| `src/devices.blood` | Keys-only `ConnectAuthority`: pairing links (one-time token, approval-aware connect credential, trusted-device link), claim/pending/approve-by-code, device trust, scoped sessions, stream authentication, revoke/revoke-other/logout, unlink semantics, outage renewal decision (23 h cap), verification codes, `session_valid_for_peer` |
 | `src/pairing_protocol.blood` | `t3code://pair` QR payload encode/parse, pair claim/result framing, enrolled/pending/error results, verification code formatting |
-| `src/client.blood` | Device-side `PairProbe` (`join_pair`) and `DeviceProbe` (WS stream auth + text roundtrip) over the pinned endpoint runtime |
-| `src/host.blood` | `HostRuntime` reactor: relay auth → directory register/heartbeat, outage/reconnect, pair-link claim handling (single-use conn, aborted after result), stream open/auth/text/binary, device revoke closing active conns with `CloseReason.Revoked`, unlink |
-| `src/sql_auth.blood` | Persistence-backed auth wiring over `t3.server.persistence` (`AuthPairingLinks`, `AuthConnectDevices`, `AuthSessions`): approve-by-code, link/device/session sync, issue connect credential, credential verification |
-| `src/cli.blood` | `connect.cli.main` / `run_cli`: `t3 connect status|serve|unlink|logout`, `t3 pair create|list|status|approve|revoke|join|disconnect`, `--json`, `--version`, `--help`, flag/env resolution |
-| `src/loopback_tests.blood` | 3 real-relay loopback tests (see below) |
+| `src/client.blood` | Device-side `PairProbe` (`join_pair`) and `DeviceProbe` (WS stream auth + text roundtrip) over the pinned endpoint runtime; UDP direct-upgrade probes (`pair_probe_new_udp`, `device_probe_new_udp`, `JoinOptions.udp`/`stun_addr`) and path tracking (`path_mode`, `path_rtt_ms`, `path_changes`, `path_mode_label`, `*_is_direct`) |
+| `src/host.blood` | `HostRuntime` reactor: relay auth → directory register/heartbeat, outage/reconnect, pair-link claim handling (single-use conn, aborted after result), stream open/auth/text/binary, device revoke closing active conns with `CloseReason.Revoked`, unlink cleanup, graceful `host_shutdown` (`CloseReason.Shutdown`), SQL auth branches + 250 ms `host_sql_sync` (external revokes close conns), `HostEvent.Connected/PathChanged/ExternalRevoke/Shutdown`, pluggable `HostStreamHandler` trait + `host_step_with` seam (default `EventStreamHandler` preserves `Stream*` events; custom handlers return `HostReply` text/binary/close) |
+| `src/sql_auth.blood` | Persistence-backed auth wiring over `t3.server.persistence` (`AuthPairingLinks`, `AuthConnectDevices`, `AuthSessions`): approve-by-code/link-id, link/device/session sync, issue connect credential, credential claim into token-hash-bound sessions (`sql_claim_pairing_session`), revoke/revoke-others/logout with revoked-peer bookkeeping, credential verification |
+| `src/cli.blood` | `connect.cli.main` / `run_cli`: `t3 connect status|serve|unlink|disconnect|logout`, `t3 pair create|list|status|approve|revoke|join|disconnect`, `t3 directory serve|prune|stats`, `--json`, `--version`, `--help`, flag/env resolution; shared-store state/auth; SIGTERM graceful shutdown on `connect serve`; UDP join by default with `--no-udp`/`--stun` |
+| `src/loopback_tests.blood` | 5 real-relay loopback tests (see below) |
+| `src/r2_tests.blood` | 2 SQL/CLI tests: durable SQL directory (direct store + HTTP restart + pruning) and cross-process shared SQL auth state + directory CLI stats/prune |
+| `deploy/` | Relay/directory deploy manifests and ops guide: systemd units + env examples, prune timer, Dockerfiles + compose, TLS edge, health checks, backup/restore, restart/upgrade, troubleshooting |
 
 ### Relay and directory recipe
 
-The directory is served in-process by `connect.directory.DirectoryExchange.Live`; the relay is the
-pinned `p2p-relay` binary from `anomalyco/blood-p2p` (build from the pinned rev; the loopback tests
-look for `P2P_RELAY_BIN`, then `/tmp/t3code-p2p-relay-bin`, then
+The directory is served either in-process by `connect.directory.DirectoryExchange.Live` (memory,
+used by the loopback tests) or durably by `t3 directory serve --listen HOST:PORT --db PATH`
+(`DirectoryExchange.Sql(db_path)`; see `packages/connect/deploy/README.md` for systemd/Docker/TLS
+ops). The relay is the pinned `p2p-relay` binary from `anomalyco/blood-p2p` (build from the pinned
+rev; the loopback tests look for `P2P_RELAY_BIN`, then `/tmp/t3code-p2p-relay-bin`, then
 `$HOME/.capy/work/blood-p2p-study/blood-p2p/.build/p2p-relay`).
 
 `p2p-relay` environment contract used by the loopback tests:
@@ -719,7 +730,11 @@ Host/CLI configuration (CLI flags override env):
 | `T3_CONNECT_DIRECTORY_URL` / `--directory` | `https://connect.t3code.dev` (normalized; loopback http allowed by tests) | Directory base URL |
 | `T3_CONNECT_ENVIRONMENT_ID` / `--env-id` | derived from peer key (`env_<hash>`) | Environment registration id |
 | `T3_CONNECT_LABEL` / `--label` | `t3code` | Environment label |
-| `T3_CONNECT_HOME` / `--home` | `$HOME/.t3code/connect` | CLI state dir (`identity.seed`, `authority.json`, `state.json`, `session.json`) |
+| `T3_CONNECT_HOME` / `--home` | `$HOME/.t3code/connect` | CLI state dir (`identity.seed`; SQL DB resolves to `~/.t3code/userdata/statev2.sqlite` for the default home, or `<home>/statev2.sqlite` for an explicit non-default home) |
+| `T3_CONNECT_DB` / `--db` | resolved from home | Shared `statev2.sqlite` path (directory CLI `--db` overrides) |
+| `T3_CONNECT_STORE` | `auto` | `auto` = SQL with file fallback, `sql` = require SQL (surface errors), `file` = JSON files |
+| `T3_CONNECT_STUN_ADDR` / `--stun` | none | Optional STUN server for srflx candidates (UDP direct upgrade) |
+| `T3_CONNECT_DIRECTORY_LISTEN` / `--listen` | `127.0.0.1:8787` | Directory HTTP bind address (`127.0.0.1` or `0.0.0.0`; `:0` picks an ephemeral port) |
 | `T3_CONNECT_HEARTBEAT_MS` | 15000 | Heartbeat interval |
 | `T3_CONNECT_REGISTRATION_TTL_MS` | 45000 | Directory registration TTL |
 | `T3_CONNECT_RELAY_KEEPALIVE_MS` | 15000 | Relay keepalive |
@@ -730,10 +745,10 @@ Host/CLI configuration (CLI flags override env):
 
 ### Tests and loopback measurements
 
-`blood test packages/connect` runs 17 tests: 10 pure unit tests (`unit_tests.blood`), 2 SQL/CLI
-tests (`sql_cli_tests.blood`), and 3 real-relay loopback tests (`loopback_tests.blood`, skipped
-when no relay binary is available). The loopback suite starts the real `p2p-relay` and an
-in-process directory server and covers:
+`blood test packages/connect` runs 21 tests: 10 pure unit tests (`unit_tests.blood`), 4 SQL/CLI
+tests (`sql_cli_tests.blood`), 2 SQL directory/cross-process tests (`r2_tests.blood`), and 5
+real-relay loopback tests (`loopback_tests.blood`, skipped when no relay binary is available).
+The suite covers:
 
 1. registration, heartbeat refresh, relay outage → TTL expiry, relay restart → reconnect and
    re-registration, trusted device session surviving the outage;
@@ -743,7 +758,21 @@ in-process directory server and covers:
    revoked pairing link rejection (`unavailable`), and unlink;
 3. CLI end-to-end: `t3 pair create` → `t3 connect serve` registers with the directory →
    `t3 pair join` enrolls and saves the device session → `connect status` / `pair disconnect` →
-   serve shutdown → `connect unlink` → `connect logout` clears devices.
+   serve shutdown → `connect unlink` → `connect logout` clears devices;
+4. durable SQL directory: direct store operations (seq bump, peer mismatch, heartbeat, expiry
+   sweep, list/lookup, stats), pruning of expired links/sessions/token rows, and
+   `DirectoryExchange.Sql` HTTP register/lookup/heartbeat/list/unlink across a server restart on
+   the same `statev2.sqlite`;
+5. shared SQL auth state across OS processes: `blood run connect.cli.main` processes create,
+   list, approve, logout, and read each other's SQL rows (`pair create` → `pair list` →
+   `pair approve` → device visible in another process → `connect logout` → empty), plus
+   `t3 directory stats` / `t3 directory prune --retention 1s`;
+6. direct-vs-relay upgrade with the real relay: relay-only probe stays `PathMode.Relay`, UDP
+   probe upgrades to a direct mode after stream auth, 128 KiB text both directions on each path;
+7. pluggable `HostStreamHandler` seam (custom echo handler replies with `HostReply.Text` and
+   suppresses `StreamText` events), graceful `host_shutdown` closing the active connection with
+   `CloseReason.Shutdown`, and `host_unlink` closing a fresh connection with
+   `CloseReason.Revoked` (host SQL auth branches exercised through `host.db_path`).
 
 Loopback measurements recorded on 0.0.30 (Mikasa, real `p2p-relay`, loopback):
 
@@ -754,31 +783,76 @@ Loopback measurements recorded on 0.0.30 (Mikasa, real `p2p-relay`, loopback):
 | outage detect | 0 | 5.7 ms | — |
 | outage → directory TTL expiry | 0 | 1.50 s | — |
 | outage → reconnect + re-register | 0 | 152 ms | — |
-| pair claim | 0 | 41.9 ms | — |
-| WS stream auth | 0 | 32.5 ms | — |
-| WS text device → host | 32,768 | 10.5 ms | ~3.1 MB/s |
-| WS text host → device | 32,768 | 10.6 ms | ~3.1 MB/s |
+| pair claim (relay-only) | 0 | 41.9 ms | — |
+| WS stream auth (relay-only) | 0 | 32.5 ms | — |
+| WS text device → host (32 KiB, relay-only) | 32,768 | 10.5 ms | ~3.1 MB/s |
+| WS text host → device (32 KiB, relay-only) | 32,768 | 10.6 ms | ~3.1 MB/s |
 | approval pending / enroll | 0 | 41.7 / 41.6 ms | — |
 
-Measurements are appended to `/tmp/t3code-connect-bench.txt` on each run.
+Slice 2 direct-vs-relay loopback measurements (128 KiB WS text, real `p2p-relay`, 3 runs):
 
-### R2 slice 1 decisions and gaps
+| Flow | Path | Bytes | Time | Throughput |
+| --- | --- | --- | --- | --- |
+| pair claim (relay-only probe) | Relay | 0 | 42–55 ms | — |
+| pair claim (UDP probe) | Relay→Direct | 0 | 42–47 ms | — |
+| WS stream auth (relay-only) | Relay | 0 | 32–39 ms | — |
+| WS stream auth (UDP) | Direct | 0 | 34–37 ms | — |
+| direct upgrade after auth | Relay→DirectLan | 0 | 44–50 ms | — |
+| WS text device → host | Relay | 131,072 | 10–17 ms | ~7.4–12.6 MB/s |
+| WS text device → host | DirectLan | 131,072 | 15–25 ms | ~5.2–8.7 MB/s |
+| WS text host → device | Relay | 131,072 | 10–13 ms | ~9.7–13.0 MB/s |
+| WS text host → device | DirectLan | 131,072 | 18–25 ms | ~5.2–7.1 MB/s |
+
+The UDP probe upgrades to `DirectLan` on loopback after ~45 ms; on this single-host loopback
+setup the relay hop is local so 128 KiB single-stream text throughput is comparable/slightly
+faster over the relay (bursty UDP retransmits), while the direct path removes the relay from the
+data path for real networks. Measurements are appended to `/tmp/t3code-connect-bench.txt` on each
+run (`relay-*`, `direct-*`, `direct-upgrade` labels).
+
+### R2 slice 2 decisions and gaps
 
 - Keys-only identity: the p2p Ed25519 peer key (64 hex) is the proof key; there is no account,
   billing, or hosted control plane. Relay and directory are self-hosted.
-- The directory is stateless in-memory for slice 1 (restart loses registrations; hosts
-  re-register via heartbeat/backoff).
-- CLI state is JSON files under `T3_CONNECT_HOME`; cross-process live sharing with the SQL auth
-  stores (`connect.sql_auth`) and the desktop/web clients is slice 2 work.
+- Directory is durable SQLite (`connect_environments` + stats) served by `DirectoryExchange.Sql`
+  / `t3 directory serve`; `DirectoryExchange.Live` remains the in-memory test layer. Registrations
+  survive restarts; expired rows sweep on register/heartbeat/list/lookup, and
+  `t3 directory prune --retention 7d` removes expired links/sessions/token rows.
+- CLI, host runtime, directory, and server/desktop auth share one `statev2.sqlite` via
+  `connect.store` / `connect.auth_sql` / `connect.sql_auth`. The default connect home maps to
+  `~/.t3code/userdata/statev2.sqlite`; explicit `--home` maps to `<home>/statev2.sqlite`;
+  `T3_CONNECT_STORE=file` forces the JSON file backend. Session tokens are stored only as SHA-256
+  hashes in `connect_session_tokens`; raw tokens are returned once to the device.
+- The host runtime keeps an in-memory authority mirror plus `db_path`: auth operations run against
+  SQL per call and a 250 ms sync reloads the authority, closing connections whose session/peer was
+  revoked externally (`HostEvent.ExternalRevoke`).
+- Direct-vs-relay: host registers its local UDP candidate endpoints (`ip:port`, plus srflx when
+  configured); `pair join`/probes enable UDP by default (`--no-udp` opts out); probes expose
+  `path_mode`/`path_rtt_ms`/`path_changes` and `HostEvent.Connected`/`PathChanged` report the
+  host-side path. No `p2p_conn` changes were needed for direct upgrade.
+- Pluggable host seam: `HostStreamHandler` (`on_authed`/`on_text`/`on_binary`/`on_close`) returns
+  `HostReply` text/binary/close frames; `host_step_with` dispatches to it and `host_step` uses the
+  default `EventStreamHandler` (unchanged `Stream*` events). Handler methods are pure because
+  Blood trait impls cannot declare `needs`.
+- Graceful shutdown/unlink: `host_shutdown` aborts active connections with `CloseReason.Shutdown`,
+  clears streams, emits `Shutdown`, and leaves directory unlink to the caller; `host_unlink`
+  closes active connections with `CloseReason.Revoked`; `connect serve` handles SIGTERM and
+  `directory serve` exits cleanly on SIGTERM.
 - `pair create` defaults to a single-use token with no approval; `--require-approval` / `--for HEX`
   issues an approval-aware 10-minute pending connect credential that is reused on retry; trusted
-  devices get a 2-minute non-approval link; approved pending links cannot be revoked.
+  devices get a 2-minute non-approval link; approved pending links cannot be revoked singly
+  (matches t3code parity) — revoke the device or `logout`/`pair revoke --all` revokes all unspent
+  links including approved pending ones.
 - The host closes the pair-link connection right after sending the claim result; stale peer
   connections left open by a vanished client are cleared by the pinned endpoint's idle timeout
-  (or by revoke/unlink), so a reconnecting peer with a different protocol should retry `busy`
-  closes with backoff.
+  (or by revoke/unlink/shutdown), so a reconnecting peer with a different protocol should retry
+  `busy` closes with backoff.
 - Outage renewal (known trusted device during relay loss / TTL expiry) is allowed up to 23 hours
   (`OUTAGE_RENEWAL_CAP_MS = 82_800_000`).
+- Deploy manifests and ops guide live in `packages/connect/deploy/` (systemd, Docker, TLS edge,
+  health checks, backup/restore, restart/upgrade, troubleshooting). The directory endpoints are
+  unauthenticated JSON over HTTP (peer keys asserted in payload, not signed); terminate TLS at the
+  edge and rate-limit at the proxy. The directory HTTP server binds loopback by default; binding
+  `0.0.0.0` is explicit via `--listen`.
 
 ## Orchestration-v2 persistence integration slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
 

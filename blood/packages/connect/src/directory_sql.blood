@@ -1,0 +1,558 @@
+/// Durable SQL-backed directory store (bsqlite): environment registrations, expiry sweeps,
+/// pruning of stale environments and auth rows, and the `DirectoryExchange.Sql` HTTP layer.
+namespace connect.directory_sql;
+
+@derive(Eq, Show, std.Json)
+pub struct DirectoryStats {
+    @std.Json(rename: "registrationsTotal")
+    pub registrations_total: u64
+    @std.Json(rename: "heartbeatsTotal")
+    pub heartbeats_total: u64
+    @std.Json(rename: "unlinksTotal")
+    pub unlinks_total: u64
+    @std.Json(rename: "sweepsTotal")
+    pub sweeps_total: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PruneReport {
+    @std.Json(rename: "environmentsRemoved")
+    pub environments_removed: u64
+    @std.Json(rename: "linksRemoved")
+    pub links_removed: u64
+    @std.Json(rename: "sessionsRemoved")
+    pub sessions_removed: u64
+    @std.Json(rename: "tokensRemoved")
+    pub tokens_removed: u64
+}
+
+const SELECT_COLUMNS: str = "SELECT environment_id, label, peer_key, relay_urls_json, endpoints_json, server_version, updated_at_ms, expires_at_ms, ttl_ms, seq FROM connect_environments";
+
+fn encode_str_list(items: Vec<str>) -> str {
+    let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for s in items {
+        b.push(std.json.Value.Str { value: s.clone() })
+    }
+    std.json.Value.encode(std.json.Value.List { items: b })
+}
+
+fn decode_str_list(text: str) -> Vec<str> {
+    let parsed = try { std.json.Value.parse(text.clone())? } catch { _ => return [] }
+    if !parsed.is_array() { return [] }
+    let out: Vec<str> = []
+    for i in 0u64..parsed.len() {
+        let item = try { parsed.at(i)? } catch { _ => continue }
+        match item.as_str() {
+            .Some(s) => out.push(s),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn decode_record(rows: bsqlite.RowSet, row: u64) -> Option<connect.directory.RegistrationRecord> {
+    let environment_id = persistence.db_util.row_text(rows, row, 0u64) ?? return .None
+    let label = persistence.db_util.row_text(rows, row, 1u64) ?? return .None
+    let peer_key = persistence.db_util.row_text(rows, row, 2u64) ?? return .None
+    let relay_urls_json = persistence.db_util.row_text(rows, row, 3u64) ?? return .None
+    let endpoints_json = persistence.db_util.row_text(rows, row, 4u64) ?? return .None
+    let server_version = persistence.db_util.row_text(rows, row, 5u64) ?? return .None
+    let updated_at_ms = persistence.db_util.row_i64(rows, row, 6u64) ?? return .None
+    let expires_at_ms = persistence.db_util.row_i64(rows, row, 7u64) ?? return .None
+    let ttl_ms = persistence.db_util.row_i64(rows, row, 8u64) ?? return .None
+    let seq = persistence.db_util.row_i64(rows, row, 9u64) ?? return .None
+    .Some(connect.directory.RegistrationRecord {
+        environment_id,
+        label,
+        peer_key,
+        relay_urls: decode_str_list(relay_urls_json),
+        endpoints: decode_str_list(endpoints_json),
+        server_version,
+        updated_at_ms: if updated_at_ms < 0i64 { 0u64 } else { updated_at_ms.to_u64() },
+        expires_at_ms: if expires_at_ms < 0i64 { 0u64 } else { expires_at_ms.to_u64() },
+        ttl_ms: if ttl_ms < 0i64 { 0u64 } else { ttl_ms.to_u64() },
+        seq: if seq < 0i64 { 0u64 } else { seq.to_u64() },
+    })
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn store_error(operation: str, e: bsqlite.Error) -> connect.directory.DirectoryError {
+    .Store { msg: "${operation}: ${e}" }
+}
+
+fn bump_stat(mut db: bsqlite.Database, column: str, delta: u64) -> Result<(), connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let sql = "UPDATE connect_directory_stats SET ${column} = ${column} + ? WHERE id = 1"
+    match (try db.exec_params(sql, [persistence.db_util.int(delta.to_i64())])) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(store_error("connect.directory_sql.bump_stat", e)),
+    }
+}
+
+pub fn stats(mut db: bsqlite.Database) -> Result<DirectoryStats, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query("SELECT registrations_total, heartbeats_total, unlinks_total, sweeps_total FROM connect_directory_stats WHERE id = 1")?
+    } catch { e => return .Err(store_error("connect.directory_sql.stats", e)) }
+    if rows.len() == 0u64 {
+        return .Ok(DirectoryStats { registrations_total: 0u64, heartbeats_total: 0u64, unlinks_total: 0u64, sweeps_total: 0u64 })
+    }
+    let reg: u64 = match persistence.db_util.row_i64(rows, 0u64, 0u64) { .Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() }, .None => 0u64 }
+    let hb: u64 = match persistence.db_util.row_i64(rows, 0u64, 1u64) { .Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() }, .None => 0u64 }
+    let ul: u64 = match persistence.db_util.row_i64(rows, 0u64, 2u64) { .Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() }, .None => 0u64 }
+    let sw: u64 = match persistence.db_util.row_i64(rows, 0u64, 3u64) { .Some(v) => if v < 0i64 { 0u64 } else { v.to_u64() }, .None => 0u64 }
+    .Ok(DirectoryStats {
+        registrations_total: reg,
+        heartbeats_total: hb,
+        unlinks_total: ul,
+        sweeps_total: sw,
+    })
+}
+
+fn select_by_env(mut db: bsqlite.Database, env_id: str) -> Result<Option<connect.directory.RegistrationRecord>, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${SELECT_COLUMNS} WHERE environment_id = ?", [persistence.db_util.text(env_id.clone())])?
+    } catch { e => return .Err(store_error("connect.directory_sql.select", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    .Ok(decode_record(rows, 0u64))
+}
+
+/// Registers or refreshes an environment atomically; expired rows are swept first so a
+/// re-paired host can reclaim its id. A different live peer key gets `PeerMismatch`.
+pub fn register(mut db: bsqlite.Database, reg: connect.directory.EnvironmentRegistration, at_ms: u64) -> Result<connect.directory.RegisterAck, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    if !connect.directory.valid_registration(reg.clone()) {
+        return .Err(.InvalidRequest { msg: "environmentId, 64-hex peerKey, relayUrls and ttlMs are required".clone() })
+    }
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error("connect.directory_sql.register:begin", e)),
+    }
+    let swept = match sweep_expired(mut db, at_ms) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    let _ = swept
+    let existing = match select_by_env(mut db, reg.environment_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    let expires_at = p2p_core.mc_sat_add(at_ms, reg.ttl_ms)
+    let next_seq: u64 = match existing.clone() {
+        .Some(rec) => {
+            if rec.peer_key != reg.peer_key {
+                persistence.db_util.rollback_quietly(mut db)
+                return .Err(.PeerMismatch)
+            }
+            p2p_core.mc_sat_add(rec.seq, 1u64)
+        },
+        .None => 1u64,
+    }
+    let relay_json = encode_str_list(reg.relay_urls.clone())
+    let endpoints_json = encode_str_list(reg.endpoints.clone())
+    let write: Result<i64, bsqlite.Error> = if existing is .Some(_) {
+        try {
+            .Ok(db.exec_params(
+                "UPDATE connect_environments SET label = ?, peer_key = ?, relay_urls_json = ?, endpoints_json = ?, server_version = ?, updated_at_ms = ?, expires_at_ms = ?, ttl_ms = ?, seq = ? WHERE environment_id = ?",
+                [
+                    persistence.db_util.text(reg.label.clone()),
+                    persistence.db_util.text(reg.peer_key.clone()),
+                    persistence.db_util.text(relay_json),
+                    persistence.db_util.text(endpoints_json),
+                    persistence.db_util.text(reg.server_version.clone()),
+                    persistence.db_util.int(at_ms.to_i64()),
+                    persistence.db_util.int(expires_at.to_i64()),
+                    persistence.db_util.int(reg.ttl_ms.to_i64()),
+                    persistence.db_util.int(next_seq.to_i64()),
+                    persistence.db_util.text(reg.environment_id.clone()),
+                ],
+            )?)
+        } catch { e => .Err(e) }
+    } else {
+        try {
+            .Ok(db.exec_params(
+                "INSERT INTO connect_environments (environment_id, label, peer_key, relay_urls_json, endpoints_json, server_version, updated_at_ms, expires_at_ms, ttl_ms, seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    persistence.db_util.text(reg.environment_id.clone()),
+                    persistence.db_util.text(reg.label.clone()),
+                    persistence.db_util.text(reg.peer_key.clone()),
+                    persistence.db_util.text(relay_json),
+                    persistence.db_util.text(endpoints_json),
+                    persistence.db_util.text(reg.server_version.clone()),
+                    persistence.db_util.int(at_ms.to_i64()),
+                    persistence.db_util.int(expires_at.to_i64()),
+                    persistence.db_util.int(reg.ttl_ms.to_i64()),
+                    persistence.db_util.int(next_seq.to_i64()),
+                ],
+            )?)
+        } catch { e => .Err(e) }
+    }
+    match write {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.register:write", e))
+        },
+    }
+    match bump_stat(mut db, "registrations_total".clone(), 1u64) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    match (try persistence.db_util.commit(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.register:commit", e))
+        },
+    }
+    .Ok(connect.directory.RegisterAck {
+        ok: true,
+        environment_id: reg.environment_id.clone(),
+        expires_at_ms: expires_at,
+        ttl_ms: reg.ttl_ms,
+        seq: next_seq,
+    })
+}
+
+pub fn heartbeat(mut db: bsqlite.Database, req: connect.directory.HeartbeatRequest, at_ms: u64) -> Result<connect.directory.HeartbeatAck, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error("connect.directory_sql.heartbeat:begin", e)),
+    }
+    match sweep_expired(mut db, at_ms) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    let existing = match select_by_env(mut db, req.environment_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    let .Some(rec) = existing else {
+        persistence.db_util.rollback_quietly(mut db)
+        return .Err(.NotFound)
+    }
+    if rec.peer_key != req.peer_key {
+        persistence.db_util.rollback_quietly(mut db)
+        return .Err(.PeerMismatch)
+    }
+    let ttl = if req.ttl_ms == 0u64 { rec.ttl_ms } else { req.ttl_ms }
+    let expires_at = p2p_core.mc_sat_add(at_ms, ttl)
+    match (try db.exec_params(
+        "UPDATE connect_environments SET updated_at_ms = ?, expires_at_ms = ?, ttl_ms = ? WHERE environment_id = ?",
+        [
+            persistence.db_util.int(at_ms.to_i64()),
+            persistence.db_util.int(expires_at.to_i64()),
+            persistence.db_util.int(ttl.to_i64()),
+            persistence.db_util.text(req.environment_id.clone()),
+        ],
+    )) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.heartbeat:write", e))
+        },
+    }
+    match bump_stat(mut db, "heartbeats_total".clone(), 1u64) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    match (try persistence.db_util.commit(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.heartbeat:commit", e))
+        },
+    }
+    .Ok(connect.directory.HeartbeatAck { ok: true, online: true, expires_at_ms: expires_at, seq: rec.seq })
+}
+
+pub fn unlink(mut db: bsqlite.Database, req: connect.directory.UnlinkRequest) -> Result<connect.directory.UnlinkAck, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error("connect.directory_sql.unlink:begin", e)),
+    }
+    let existing = match select_by_env(mut db, req.environment_id.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    let .Some(rec) = existing else {
+        persistence.db_util.rollback_quietly(mut db)
+        return .Ok(connect.directory.UnlinkAck { ok: true, removed: false })
+    }
+    if rec.peer_key != req.peer_key {
+        persistence.db_util.rollback_quietly(mut db)
+        return .Err(.PeerMismatch)
+    }
+    match (try db.exec_params("DELETE FROM connect_environments WHERE environment_id = ?", [persistence.db_util.text(req.environment_id.clone())])) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.unlink:delete", e))
+        },
+    }
+    match bump_stat(mut db, "unlinks_total".clone(), 1u64) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(e)
+        },
+    }
+    match (try persistence.db_util.commit(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.unlink:commit", e))
+        },
+    }
+    .Ok(connect.directory.UnlinkAck { ok: true, removed: true })
+}
+
+pub fn list(mut db: bsqlite.Database, at_ms: u64, online_only: bool) -> Result<Vec<connect.directory.RegistrationView>, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let rows = if online_only {
+        try { db.query_params("${SELECT_COLUMNS} WHERE expires_at_ms > ? ORDER BY environment_id", [persistence.db_util.int(at_ms.to_i64())])? } catch { e => return .Err(store_error("connect.directory_sql.list", e)) }
+    } else {
+        try { db.query("${SELECT_COLUMNS} ORDER BY environment_id")? } catch { e => return .Err(store_error("connect.directory_sql.list", e)) }
+    }
+    let out: Vec<connect.directory.RegistrationView> = []
+    for i in 0u64..rows.len() {
+        match decode_record(rows, i) {
+            .Some(rec) => out.push(rec.view(at_ms)),
+            .None => (),
+        }
+    }
+    .Ok(out)
+}
+
+pub fn lookup(mut db: bsqlite.Database, env_id: str, at_ms: u64) -> Result<Option<connect.directory.RegistrationView>, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let existing = select_by_env(mut db, env_id)?
+    match existing {
+        .Some(rec) => if at_ms >= rec.expires_at_ms { .Ok(.None) } else { .Ok(.Some(rec.view(at_ms))) },
+        .None => .Ok(.None),
+    }
+}
+
+pub fn lookup_by_peer(mut db: bsqlite.Database, peer_key: str, at_ms: u64) -> Result<Option<connect.directory.RegistrationView>, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("${SELECT_COLUMNS} WHERE peer_key = ? ORDER BY updated_at_ms DESC, environment_id LIMIT 1", [persistence.db_util.text(peer_key.clone())])?
+    } catch { e => return .Err(store_error("connect.directory_sql.lookup_by_peer", e)) }
+    if rows.len() == 0u64 { return .Ok(.None) }
+    match decode_record(rows, 0u64) {
+        .Some(rec) => if at_ms >= rec.expires_at_ms { .Ok(.None) } else { .Ok(.Some(rec.view(at_ms))) },
+        .None => .Ok(.None),
+    }
+}
+
+/// Removes environments whose TTL elapsed; returns how many rows were removed.
+pub fn sweep_expired(mut db: bsqlite.Database, at_ms: u64) -> Result<u64, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let rows = try {
+        db.returning_params("DELETE FROM connect_environments WHERE expires_at_ms <= ? RETURNING environment_id", [persistence.db_util.int(at_ms.to_i64())])?
+    } catch { e => return .Err(store_error("connect.directory_sql.sweep_expired", e)) }
+    let removed = rows.len()
+    if removed > 0u64 {
+        match bump_stat(mut db, "sweeps_total".clone(), removed) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(removed)
+}
+
+pub fn count_online(mut db: bsqlite.Database, at_ms: u64) -> Result<u64, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    let rows = try {
+        db.query_params("SELECT COUNT(*) FROM connect_environments WHERE expires_at_ms > ?", [persistence.db_util.int(at_ms.to_i64())])?
+    } catch { e => return .Err(store_error("connect.directory_sql.count_online", e)) }
+    match persistence.db_util.row_i64(rows, 0u64, 0u64) {
+        .Some(v) => .Ok(if v < 0i64 { 0u64 } else { v.to_u64() }),
+        .None => .Ok(0u64),
+    }
+}
+
+/// Prunes stale state: expired environments are removed immediately; expired pairing links and
+/// sessions (and their session-token rows) older than `retention_ms` are deleted. Returns the
+/// per-table removal counts.
+pub fn prune_stale(mut db: bsqlite.Database, at_ms: u64, retention_ms: u64) -> Result<PruneReport, connect.directory.DirectoryError> needs { std.sys.Fs } {
+    match (try persistence.db_util.begin_immediate(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(store_error("connect.directory_sql.prune:begin", e)),
+    }
+    let env_rows = match (try db.returning_params("DELETE FROM connect_environments WHERE expires_at_ms <= ? RETURNING environment_id", [persistence.db_util.int(at_ms.to_i64())])) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.prune:env", e))
+        },
+    }
+    let cutoff_ms = if at_ms > retention_ms { at_ms - retention_ms } else { 0u64 }
+    let cutoff_iso = connect.sql_auth.iso_from_ms(cutoff_ms)
+    let link_rows = match (try db.returning_params("DELETE FROM auth_pairing_links WHERE expires_at <= ? RETURNING id", [persistence.db_util.text(cutoff_iso.clone())])) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.prune:links", e))
+        },
+    }
+    let session_rows = match (try db.query_params("SELECT session_id FROM auth_sessions WHERE expires_at <= ?", [persistence.db_util.text(cutoff_iso.clone())])) {
+        .Ok(v) => v,
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.prune:sessions", e))
+        },
+    }
+    let session_ids: Vec<str> = []
+    for i in 0u64..session_rows.len() {
+        match persistence.db_util.row_text(session_rows, i, 0u64) {
+            .Some(v) => session_ids.push(v),
+            .None => (),
+        }
+    }
+    let tokens_removed: u64 = 0u64
+    let sessions_removed: u64 = 0u64
+    for sid in session_ids {
+        match (try db.exec_params("DELETE FROM auth_sessions WHERE session_id = ?", [persistence.db_util.text(sid.clone())])) {
+            .Ok(_) => sessions_removed += 1u64,
+            .Err(e) => {
+                persistence.db_util.rollback_quietly(mut db)
+                return .Err(store_error("connect.directory_sql.prune:session_delete", e))
+            },
+        }
+        match (try db.returning_params("DELETE FROM connect_session_tokens WHERE session_id = ? RETURNING session_id", [persistence.db_util.text(sid.clone())])) {
+            .Ok(rows) => tokens_removed += rows.len(),
+            .Err(e) => {
+                persistence.db_util.rollback_quietly(mut db)
+                return .Err(store_error("connect.directory_sql.prune:token_delete", e))
+            },
+        }
+    }
+    match (try persistence.db_util.commit(mut db)) {
+        .Ok(_) => (),
+        .Err(e) => {
+            persistence.db_util.rollback_quietly(mut db)
+            return .Err(store_error("connect.directory_sql.prune:commit", e))
+        },
+    }
+    .Ok(PruneReport {
+        environments_removed: env_rows.len(),
+        links_removed: link_rows.len(),
+        sessions_removed,
+        tokens_removed,
+    })
+}
+
+/// Handles one directory HTTP request against the SQL store (opens a connection per request so
+/// concurrent processes and restarts share the same durable rows).
+pub fn serve_request(db_path: str, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { std.sys.Clock, std.sys.Fs } {
+    let opened = connect.store.open_shared_db(db_path.clone())
+    let db = match opened {
+        .Ok(d) => d,
+        .Err(e) => return .Reply(connect.directory.error_response(500u16, connect.directory.ERR_STORE, connect.store.error_message(e))),
+    }
+    defer bsqlite.Database.close(move db)
+    let at_ms = now_ms()
+    let rid = meta.route_id
+    if rid == connect.directory.R_HEALTH {
+        return .Reply(connect.directory.json_response(200u16, "{\"ok\":true,\"service\":\"t3-connect-directory\",\"store\":\"sql\"}".clone()))
+    }
+    if rid == connect.directory.R_REGISTER {
+        let text = std.text.from_utf8_lossy(req.body_bytes())
+        let parsed = try { std.json.decode<connect.directory.EnvironmentRegistration>(text)? } catch { _ => {
+            return .Reply(connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, "invalid registration JSON".clone()))
+        } }
+        let res = register(mut db, parsed, at_ms)
+        return .Reply(match res {
+            .Ok(ack) => connect.directory.json_response(200u16, std.json.encode(ack)),
+            .Err(.PeerMismatch) => connect.directory.error_response(409u16, connect.directory.ERR_PEER_MISMATCH, "environment id is registered to another peer key".clone()),
+            .Err(.InvalidRequest { msg }) => connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, msg),
+            .Err(.Store { msg }) => connect.directory.error_response(500u16, connect.directory.ERR_STORE, msg),
+            .Err(_) => connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, "invalid registration".clone()),
+        })
+    }
+    if rid == connect.directory.R_HEARTBEAT {
+        let text = std.text.from_utf8_lossy(req.body_bytes())
+        let parsed = try { std.json.decode<connect.directory.HeartbeatRequest>(text)? } catch { _ => {
+            return .Reply(connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, "invalid heartbeat JSON".clone()))
+        } }
+        let res = heartbeat(mut db, parsed, at_ms)
+        return .Reply(match res {
+            .Ok(ack) => connect.directory.json_response(200u16, std.json.encode(ack)),
+            .Err(.NotFound) => connect.directory.error_response(404u16, connect.directory.ERR_NOT_FOUND, "environment is not registered".clone()),
+            .Err(.PeerMismatch) => connect.directory.error_response(409u16, connect.directory.ERR_PEER_MISMATCH, "peer key does not own this registration".clone()),
+            .Err(.Unlinked) => connect.directory.error_response(410u16, connect.directory.ERR_REVOKED, "environment was unlinked".clone()),
+            .Err(.InvalidRequest { msg }) => connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, msg),
+            .Err(.Store { msg }) => connect.directory.error_response(500u16, connect.directory.ERR_STORE, msg),
+        })
+    }
+    if rid == connect.directory.R_UNLINK {
+        let text = std.text.from_utf8_lossy(req.body_bytes())
+        let parsed = try { std.json.decode<connect.directory.UnlinkRequest>(text)? } catch { _ => {
+            return .Reply(connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, "invalid unlink JSON".clone()))
+        } }
+        let res = unlink(mut db, parsed)
+        return .Reply(match res {
+            .Ok(ack) => connect.directory.json_response(200u16, std.json.encode(ack)),
+            .Err(.PeerMismatch) => connect.directory.error_response(409u16, connect.directory.ERR_PEER_MISMATCH, "peer key does not own this registration".clone()),
+            .Err(.Store { msg }) => connect.directory.error_response(500u16, connect.directory.ERR_STORE, msg),
+            .Err(_) => connect.directory.error_response(400u16, connect.directory.ERR_INVALID_REQUEST, "invalid unlink request".clone()),
+        })
+    }
+    if rid == connect.directory.R_LIST {
+        let query: [u8] = http.Request.query(req)
+        let peer = match connect.directory.query_param(query, "peerKey") {
+            .Some(p) => p,
+            .None => "",
+        }
+        let online_only = match connect.directory.query_param(query, "online") {
+            .Some(v) => v == "1" || v == "true",
+            .None => false,
+        }
+        let _ = sweep_expired(mut db, at_ms)
+        let views = if !peer.is_empty() {
+            let out: Vec<connect.directory.RegistrationView> = []
+            match lookup_by_peer(mut db, peer.clone(), at_ms) {
+                .Ok(.Some(v)) => out.push(v),
+                _ => (),
+            }
+            out
+        } else {
+            match list(mut db, at_ms, online_only) {
+                .Ok(v) => v,
+                .Err(.Store { msg }) => return .Reply(connect.directory.error_response(500u16, connect.directory.ERR_STORE, msg)),
+                .Err(_) => [],
+            }
+        }
+        let body = connect.directory.EnvironmentList { ok: true, environments: views }
+        return .Reply(connect.directory.json_response(200u16, std.json.encode(body)))
+    }
+    if rid == connect.directory.R_LOOKUP {
+        let id = req.param(0u64) ?? ""
+        let _ = sweep_expired(mut db, at_ms)
+        let found = lookup(mut db, id.clone(), at_ms)
+        return .Reply(match found {
+            .Ok(.Some(view)) => connect.directory.json_response(200u16, std.json.encode(connect.directory.EnvironmentLookup { ok: true, online: view.online, environment: .Some(view) })),
+            .Ok(.None) => connect.directory.json_response(404u16, std.json.encode(connect.directory.EnvironmentLookup { ok: false, online: false, environment: .None })),
+            .Err(.Store { msg }) => connect.directory.error_response(500u16, connect.directory.ERR_STORE, msg),
+            .Err(_) => connect.directory.error_response(500u16, connect.directory.ERR_STORE, "lookup failed".clone()),
+        })
+    }
+    .Reply(http.Response.status(404u16))
+}

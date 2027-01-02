@@ -1,0 +1,574 @@
+/// Shared store layer for T3 Connect state. CLI commands, the host runtime, and the durable
+/// directory all use the same `statev2.sqlite` database (persistence auth stores
+/// `AuthPairingLinks`/`AuthSessions`/`AuthConnectDevices` + connect-owned tables) when SQLite is
+/// available; otherwise CLI state falls back to the JSON files under `T3_CONNECT_HOME`.
+namespace connect.store;
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Sql { msg: str }
+    Io { msg: str }
+    Unavailable { msg: str }
+}
+
+pub const ENV_DB: str = "T3_CONNECT_DB"
+pub const ENV_STORE: str = "T3_CONNECT_STORE"
+pub const STORE_FILE: str = "file"
+pub const STORE_SQL: str = "sql"
+pub const STORE_AUTO: str = "auto"
+
+pub const KV_CLI_STATE: str = "cli_state"
+pub const KV_DEVICE_SESSION: str = "device_session"
+pub const KV_REPAIR: str = "repair"
+pub const KV_COUNTER: str = "counter"
+pub const KV_INACTIVITY_MS: str = "inactivity_ms"
+
+pub fn error_message(e: StoreError) -> str {
+    match e {
+        .Sql { msg } => "store sql error: ${msg}",
+        .Io { msg } => "store io error: ${msg}",
+        .Unavailable { msg } => "store unavailable: ${msg}",
+    }
+}
+
+pub fn schema_error_message(e: connect.schema.SchemaError) -> str {
+    match e {
+        .Sql { operation, msg } => "${operation}: ${msg}",
+        .Unsupported { version } => "connect schema version ${version} is newer than this build",
+    }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn env_trimmed(name: str) -> str needs { std.sys.Env } {
+    (std.sys.Env.var(name) ?? "").trim().clone()
+}
+
+fn ensure_parent(db_path: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let parent_res = try { std.path.parent(db_path.clone())? } catch { _ => return .Ok(()) }
+    if parent_res.is_empty() || parent_res == "." || parent_res == "/" {
+        return .Ok(())
+    }
+    match (try std.sys.Fs.make_dir_all(parent_res.clone())) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(.Io { msg: "could not create database directory: ${e}" }),
+    }
+}
+
+/// Resolves the shared SQLite database path: explicit `T3_CONNECT_DB`, else the server state
+/// database under `T3CODE_HOME` (or `~/.t3code` when the connect home is the default), else a
+/// per-home `statev2.sqlite` (keeps `--home` isolated for tests and multiple identities).
+pub fn resolve_db_path(home_dir: str) -> str needs { std.sys.Env } {
+    let explicit = env_trimmed(ENV_DB)
+    if !explicit.is_empty() { return explicit.clone() }
+    let t3home = env_trimmed("T3CODE_HOME")
+    if !t3home.is_empty() {
+        let base = if t3home.ends_with("/") { t3home[0..t3home.len() - 1u64].clone() } else { t3home.clone() }
+        return "${base}/userdata/statev2.sqlite"
+    }
+    let normalized = if home_dir.ends_with("/") { home_dir[0..home_dir.len() - 1u64].clone() } else { home_dir.clone() }
+    let suffix = "/.t3code/connect"
+    if normalized.ends_with(suffix) {
+        let base = normalized[0..normalized.len() - suffix.len()].clone()
+        return "${base}/userdata/statev2.sqlite"
+    }
+    "${normalized}/statev2.sqlite"
+}
+
+pub fn store_preference() -> str needs { std.sys.Env } {
+    let raw = env_trimmed(ENV_STORE)
+    if raw == STORE_FILE { return STORE_FILE.clone() }
+    if raw == STORE_SQL { return STORE_SQL.clone() }
+    STORE_AUTO.clone()
+}
+
+fn init_shared_db(db_path: str) -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(db_path.clone())?)
+    } catch { e => .Err(e) }
+    let db = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Sql { msg: persistence.sqlite.error_message(e) }),
+    }
+    match connect.schema.migrate(mut db, now_ms()) {
+        .Ok(_) => .Ok(db),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            .Err(.Sql { msg: schema_error_message(e) })
+        },
+    }
+}
+
+/// Opens the shared `statev2.sqlite` database, creating the persistence schema (via the
+/// persistence migrations) and connect schema when missing. Safe to call per operation from
+/// multiple processes (WAL + `busy_timeout`).
+pub fn open_shared_db(db_path: str) -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    ensure_parent(db_path.clone())?
+    let exists: bool = try { std.sys.Fs.exists(db_path.clone())? } catch { e => return .Err(.Io { msg: "${e}" }) }
+    if !exists {
+        return init_shared_db(db_path)
+    }
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        .Ok(bsqlite.Database.open_rw(db_path.clone())?)
+    } catch { e => .Err(e) }
+    let db = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Sql { msg: "open: ${e}" }),
+    }
+    let has_auth: Result<bool, bsqlite.Error> = try {
+        .Ok(persistence.sql_util.table_exists(mut db, "auth_sessions".clone())?)
+    } catch { e => .Err(e) }
+    match has_auth {
+        .Ok(true) => (),
+        .Ok(false) => {
+            bsqlite.Database.close(move db)
+            return init_shared_db(db_path)
+        },
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            return .Err(.Sql { msg: "inspect: ${e}" })
+        },
+    }
+    match (try db.exec("PRAGMA busy_timeout = 5000")) {
+        .Ok(_) => (),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            return .Err(.Sql { msg: "busy_timeout: ${e}" })
+        },
+    }
+    match (try db.exec("PRAGMA foreign_keys = ON")) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    match connect.schema.migrate(mut db, now_ms()) {
+        .Ok(_) => .Ok(db),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            .Err(.Sql { msg: schema_error_message(e) })
+        },
+    }
+}
+
+/// Fresh in-memory persistence + connect schema (tests and pure store operations).
+pub fn open_memory_db() -> Result<bsqlite.Database, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    let db = match opened {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Sql { msg: persistence.sqlite.error_message(e) }),
+    }
+    match connect.schema.migrate(mut db, now_ms()) {
+        .Ok(_) => .Ok(db),
+        .Err(e) => {
+            bsqlite.Database.close(move db)
+            .Err(.Sql { msg: schema_error_message(e) })
+        },
+    }
+}
+
+/// Opens the SQL backend when enabled and reachable. Auto mode falls back to `None` (file
+/// backend) when SQLite cannot be opened; `T3_CONNECT_STORE=sql` surfaces the error instead.
+pub fn backend(home_dir: str) -> Result<Option<bsqlite.Database>, StoreError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let pref = store_preference()
+    if pref == STORE_FILE { return .Ok(.None) }
+    let db_path = resolve_db_path(home_dir)
+    match open_shared_db(db_path) {
+        .Ok(db) => .Ok(.Some(db)),
+        .Err(e) => {
+            if pref == STORE_SQL { .Err(e) } else { .Ok(.None) }
+        },
+    }
+}
+
+/// Resolved shared DB path when the SQL backend is active; `None` when the file backend is used.
+pub fn active_db_path(home_dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let pref = store_preference()
+    if pref == STORE_FILE { return .None }
+    let db_path = resolve_db_path(home_dir)
+    if pref == STORE_SQL { return .Some(db_path) }
+    match open_shared_db(db_path.clone()) {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            .Some(db_path)
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn backend_kind(home_dir: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir) {
+        .Ok(.Some(db)) => {
+            bsqlite.Database.close(move db)
+            STORE_SQL.clone()
+        },
+        .Ok(.None) => STORE_FILE.clone(),
+        .Err(_) => STORE_SQL.clone(),
+    }
+}
+
+// ── CLI state + device session (shared kv or JSON files) ─────────────────────────────────────
+
+pub fn load_cli_state(home_dir: str, default_env_id: str, default_label: str) -> connect.state.CliState needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.schema.kv_get(mut db, KV_CLI_STATE.clone())
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(.Some(text)) => {
+                    let parsed: Option<connect.state.CliState> = try { Option.Some(std.json.decode<connect.state.CliState>(text.clone())?) } catch { _ => Option.None }
+                    match parsed {
+                        .Some(s) => connect.state.CliState {
+                            environment_id: if s.environment_id.is_empty() { default_env_id } else { s.environment_id.clone() },
+                            label: if s.label.is_empty() { default_label } else { s.label.clone() },
+                            linked: s.linked,
+                            last_seq: s.last_seq,
+                        },
+                        .None => connect.state.CliState { environment_id: default_env_id.clone(), label: default_label.clone(), linked: true, last_seq: 0u64 },
+                    }
+                },
+                _ => connect.state.CliState { environment_id: default_env_id.clone(), label: default_label.clone(), linked: true, last_seq: 0u64 },
+            }
+        },
+        .Ok(.None) => connect.state.load_cli_state(home_dir.clone(), default_env_id.clone(), default_label.clone()),
+        .Err(_) => connect.state.load_cli_state(home_dir, default_env_id, default_label),
+    }
+}
+
+pub fn save_cli_state(home_dir: str, state: connect.state.CliState) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.schema.kv_set(mut db, KV_CLI_STATE.clone(), std.json.encode(state))
+            bsqlite.Database.close(move db)
+            res is .Ok(_)
+        },
+        .Ok(.None) => connect.state.save_cli_state(home_dir.clone(), state.clone()),
+        .Err(_) => connect.state.save_cli_state(home_dir, state),
+    }
+}
+
+pub fn load_device_session(home_dir: str) -> Option<connect.state.DeviceSessionRecord> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.schema.kv_get(mut db, KV_DEVICE_SESSION.clone())
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(.Some(text)) => {
+                    let parsed: Option<connect.state.DeviceSessionRecord> = try { Option.Some(std.json.decode<connect.state.DeviceSessionRecord>(text.clone())?) } catch { _ => Option.None }
+                    parsed
+                },
+                _ => .None,
+            }
+        },
+        .Ok(.None) => connect.state.load_device_session(home_dir.clone()),
+        .Err(_) => connect.state.load_device_session(home_dir),
+    }
+}
+
+pub fn save_device_session(home_dir: str, rec: connect.state.DeviceSessionRecord) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.schema.kv_set(mut db, KV_DEVICE_SESSION.clone(), std.json.encode(rec))
+            bsqlite.Database.close(move db)
+            res is .Ok(_)
+        },
+        .Ok(.None) => connect.state.save_device_session(home_dir.clone(), rec.clone()),
+        .Err(_) => connect.state.save_device_session(home_dir, rec),
+    }
+}
+
+pub fn delete_device_session(home_dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.schema.kv_delete(mut db, KV_DEVICE_SESSION.clone())
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+        },
+        .Ok(.None) => connect.state.delete_device_session(home_dir.clone()),
+        .Err(_) => connect.state.delete_device_session(home_dir),
+    }
+}
+
+// ── Authority operations (SQL auth stores, falling back to the JSON file) ────────────────────
+
+pub fn load_authority(home_dir: str, at_ms: u64) -> connect.devices.ConnectAuthority needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.load_authority(mut db, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(auth) => auth,
+                .Err(_) => connect.devices.ConnectAuthority.new(),
+            }
+        },
+        .Ok(.None) => connect.state.load_authority(home_dir.clone()),
+        .Err(_) => connect.state.load_authority(home_dir),
+    }
+}
+
+pub fn save_authority(home_dir: str, auth: connect.devices.ConnectAuthority, at_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.sync_authority(mut db, auth, at_ms)
+            bsqlite.Database.close(move db)
+            res is .Ok(_)
+        },
+        .Ok(.None) => connect.state.save_authority(home_dir.clone(), auth.clone()),
+        .Err(_) => connect.state.save_authority(home_dir, auth),
+    }
+}
+
+pub fn identity_status(home_dir: str, peer_key: str, now_ns: u64) -> connect.devices.IdentityStatus needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let at_ms = now_ns / 1_000_000u64
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.identity_status(mut db, peer_key.clone(), at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(status) => status,
+                .Err(_) => connect.devices.identity_status(connect.devices.ConnectAuthority.new(), peer_key, now_ns),
+            }
+        },
+        .Ok(.None) => connect.devices.identity_status(connect.state.load_authority(home_dir.clone()), peer_key.clone(), now_ns),
+        .Err(_) => connect.devices.identity_status(connect.state.load_authority(home_dir), peer_key, now_ns),
+    }
+}
+
+pub fn list_active_links(home_dir: str, at_ms: u64) -> Vec<connect.devices.PairingLinkView> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_list_active_links(mut db, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+        },
+        .Ok(.None) => connect.devices.list_active_links(connect.state.load_authority(home_dir.clone()), at_ms),
+        .Err(_) => connect.devices.list_active_links(connect.state.load_authority(home_dir), at_ms),
+    }
+}
+
+pub fn list_devices(home_dir: str) -> Vec<connect.devices.DeviceView> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_list_devices(mut db)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+        },
+        .Ok(.None) => connect.devices.list_devices(connect.state.load_authority(home_dir.clone())),
+        .Err(_) => connect.devices.list_devices(connect.state.load_authority(home_dir)),
+    }
+}
+
+pub fn list_sessions(home_dir: str) -> Vec<connect.devices.SessionView> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.list_sessions(mut db)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => v,
+                .Err(_) => [],
+            }
+        },
+        .Ok(.None) => connect.devices.list_sessions(connect.state.load_authority(home_dir.clone())),
+        .Err(_) => connect.devices.list_sessions(connect.state.load_authority(home_dir)),
+    }
+}
+
+pub fn issue_pairing(home_dir: str, input: connect.devices.IssuePairingInput, at_ms: u64) -> Result<connect.devices.IssuedPairing, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_issue_pairing(mut db, input, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+            }
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let res = connect.devices.issue_pairing(mut auth, input, at_ms)
+            match res {
+                .Ok(v) => {
+                    let _ = connect.state.save_authority(home_dir, auth)
+                    .Ok(v)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn issue_connect_credential(home_dir: str, proof_key: str, require_approval: bool, at_ms: u64) -> Result<connect.devices.ConnectCredential, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_issue_connect_credential(mut db, proof_key, require_approval, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+            }
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let res = connect.devices.issue_connect_credential(mut auth, proof_key, require_approval, at_ms)
+            match res {
+                .Ok(v) => {
+                    let _ = connect.state.save_authority(home_dir, auth)
+                    .Ok(v)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn approve_by_code(home_dir: str, code: str, at_ms: u64) -> Result<connect.devices.ConnectDevice, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.approve_by_code(mut db, code, at_ms)
+            bsqlite.Database.close(move db)
+            res
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let res = connect.devices.approve_by_code(mut auth, code, at_ms)
+            match res {
+                .Ok(dev) => {
+                    let _ = connect.state.save_authority(home_dir, auth)
+                    .Ok(dev)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn approve_by_link_id(home_dir: str, id: str, at_ms: u64) -> Result<connect.devices.ConnectDevice, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.approve_by_link_id(mut db, id, at_ms)
+            bsqlite.Database.close(move db)
+            res
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let res = connect.devices.approve_by_link_id(mut auth, id, at_ms)
+            match res {
+                .Ok(dev) => {
+                    let _ = connect.state.save_authority(home_dir, auth);
+                    .Ok(dev)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn revoke_device(home_dir: str, proof_key: str, at_ms: u64) -> Result<connect.devices.RevokedSummary, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_revoke_device(mut db, proof_key, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+            }
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let summary = connect.devices.revoke_device(mut auth, proof_key, at_ms)
+            let _ = connect.state.save_authority(home_dir, auth)
+            .Ok(summary)
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn revoke_other_devices(home_dir: str, keep_proof_key: str, at_ms: u64) -> Result<connect.devices.RevokedSummary, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_revoke_other_devices(mut db, keep_proof_key, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+            }
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let summary = connect.devices.revoke_other_devices(mut auth, keep_proof_key, at_ms)
+            let _ = connect.state.save_authority(home_dir, auth)
+            .Ok(summary)
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn forget_all(home_dir: str, at_ms: u64) -> Result<connect.devices.RevokedSummary, connect.devices.DeviceError> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.auth_sql.forget_all_authorization(mut db, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => .Ok(v),
+                .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+            }
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let summary = connect.devices.forget_all_authorization(mut auth, at_ms)
+            let _ = connect.state.save_authority(home_dir, auth)
+            .Ok(summary)
+        },
+        .Err(e) => .Err(.Store { msg: error_message(e) }),
+    }
+}
+
+pub fn revoke_pairing_link(home_dir: str, id: str, at_ms: u64) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match backend(home_dir.clone()) {
+        .Ok(.Some(db)) => {
+            let res = connect.sql_auth.sql_revoke_pairing_link(mut db, id, at_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+        },
+        .Ok(.None) => {
+            let auth = connect.state.load_authority(home_dir.clone())
+            let ok = connect.devices.revoke_pairing_link(mut auth, id, at_ms)
+            if ok {
+                let _ = connect.state.save_authority(home_dir, auth)
+            }
+            ok
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn device_error_of_sql(e: connect.sql_auth.SqlAuthError) -> connect.devices.DeviceError {
+    match e {
+        .Store { msg } => .Store { msg: msg.clone() },
+        .InvalidRequest { msg } => .InvalidRequest { msg: msg.clone() },
+        .UnknownToken => .UnknownToken,
+        .Expired => .Expired,
+        .Unavailable => .Unavailable,
+        .ProofKeyMismatch => .ProofKeyMismatch,
+        .ApprovalPending { pairing_link_id, verification_code } => .ApprovalPending { pairing_link_id: pairing_link_id.clone(), verification_code: verification_code.clone() },
+        .RandomUnavailable => .RandomUnavailable,
+    }
+}

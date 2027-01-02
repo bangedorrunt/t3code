@@ -20,6 +20,10 @@ pub enum HostEvent {
     StreamRejected { conn: p2p_core.ConnId, stream_id: u16, code: str }
     ConnClosed { conn: p2p_core.ConnId, reason: p2p_conn.CloseReason, retryable: bool, repair: connect.devices.RepairState }
     Revoked { peer_key: str, sessions_revoked: u64, links_revoked: u64, conns_closed: u64 }
+    Connected { conn: p2p_core.ConnId, mode: p2p_core.PathMode }
+    PathChanged { conn: p2p_core.ConnId, mode: p2p_core.PathMode, rtt_ms: u64 }
+    ExternalRevoke { peer_key: str, conns_closed: u64 }
+    Shutdown { conns_closed: u64 }
 }
 
 pub struct HostRuntime {
@@ -31,6 +35,8 @@ pub struct HostRuntime {
     pub streams: Vec<HostStream>,
     pub events: std.VecDeque<HostEvent>,
     pub server_version: str,
+    pub db_path: str,
+    pub last_sql_sync_ms: u64,
 }
 
 pub struct HostStream {
@@ -46,6 +52,87 @@ pub struct HostStream {
 }
 
 pub const MAX_STREAM_QUEUE_BYTES: u64 = 262_144u64
+
+/// Reply queued by a `HostStreamHandler`; `host_step_with` sends them after the callback returns.
+pub enum HostReply {
+    Text { conn: p2p_core.ConnId, stream_id: u16, text: str }
+    Binary { conn: p2p_core.ConnId, stream_id: u16, bytes: Vec<u8> }
+    Close { conn: p2p_core.ConnId, stream_id: u16, code: u16, reason: str }
+}
+
+/// Pluggable WS/HTTP stream seam. Methods are pure (trait impls cannot declare `needs`): mutate
+/// the runtime (push events, update stream state) and return replies for the reactor to send.
+pub trait HostStreamHandler {
+    fn on_authed(
+        mut this: Self,
+        mut rt: HostRuntime,
+        conn: p2p_core.ConnId,
+        stream_id: u16,
+        protocol: str,
+        session_id: str,
+        scopes: Vec<str>,
+    ) -> Vec<HostReply>
+    fn on_text(
+        mut this: Self,
+        mut rt: HostRuntime,
+        conn: p2p_core.ConnId,
+        stream_id: u16,
+        session_id: str,
+        text: str,
+    ) -> Vec<HostReply>
+    fn on_binary(
+        mut this: Self,
+        mut rt: HostRuntime,
+        conn: p2p_core.ConnId,
+        stream_id: u16,
+        session_id: str,
+        bytes: Vec<u8>,
+    ) -> Vec<HostReply>
+    fn on_close(
+        mut this: Self,
+        mut rt: HostRuntime,
+        conn: p2p_core.ConnId,
+        stream_id: u16,
+        session_id: str,
+    ) -> Vec<HostReply>
+}
+
+/// Default handler: preserves the slice-1 behavior by pushing `Stream*` events and sending nothing.
+pub struct EventStreamHandler {}
+
+impl HostStreamHandler for EventStreamHandler {
+    fn on_authed(mut _this: EventStreamHandler, mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u16, _protocol: str, session_id: str, scopes: Vec<str>) -> Vec<HostReply> {
+        host_push(mut rt, HostEvent.StreamAuthed { conn, stream_id, session_id: session_id.clone(), scopes: scopes.clone() })
+        []
+    }
+    fn on_text(mut _this: EventStreamHandler, mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u16, session_id: str, text: str) -> Vec<HostReply> {
+        host_push(mut rt, HostEvent.StreamText { conn, stream_id, session_id: session_id.clone(), text: text.clone() })
+        []
+    }
+    fn on_binary(mut _this: EventStreamHandler, mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u16, session_id: str, bytes: Vec<u8>) -> Vec<HostReply> {
+        host_push(mut rt, HostEvent.StreamBinary { conn, stream_id, session_id: session_id.clone(), bytes: bytes.clone() })
+        []
+    }
+    fn on_close(mut _this: EventStreamHandler, mut _rt: HostRuntime, _conn: p2p_core.ConnId, _stream_id: u16, _session_id: str) -> Vec<HostReply> {
+        []
+    }
+}
+
+fn flush_replies(mut rt: HostRuntime, replies: Vec<HostReply>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    for r in replies {
+        match r {
+            .Text { conn, stream_id, text } => {
+                let _ = host_send_text(mut rt, conn, stream_id, text, now_ns)
+            },
+            .Binary { conn, stream_id, bytes } => {
+                let _ = host_send_binary(mut rt, conn, stream_id, bytes, now_ns)
+            },
+            .Close { conn, stream_id, code, reason } => {
+                let _ = host_send_close(mut rt, conn, stream_id, code, reason, now_ns)
+            },
+        }
+    }
+}
 
 fn apply_directory_error(mut rt: HostRuntime, err: connect.directory.DirectoryClientError, now_ms: u64, is_heartbeat: bool) {
     let code = match err.clone() {
@@ -67,7 +154,7 @@ fn apply_directory_error(mut rt: HostRuntime, err: connect.directory.DirectoryCl
     }
 }
 
-fn handle_bridge_frames(mut rt: HostRuntime, stream_idx: u64, frames: Vec<Vec<u8>>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+fn handle_bridge_frames<H: HostStreamHandler + ?Discard>(mut rt: HostRuntime, mut handler: H, stream_idx: u64, frames: Vec<Vec<u8>>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     for frame in frames {
         if frame.len() == 0u64 { continue }
         let conn = rt.streams[stream_idx].conn
@@ -101,12 +188,29 @@ fn handle_bridge_frames(mut rt: HostRuntime, stream_idx: u64, frames: Vec<Vec<u8
                 },
             }
             let peer_hex = rt.streams[stream_idx].peer_hex.clone()
-            match connect.devices.authenticate_stream(mut rt.authority, env.session_token.clone(), peer_hex.clone(), now_ns) {
+            let auth_res: Result<p2p.session.StreamPrincipal, connect.devices.DeviceError> = if !rt.db_path.is_empty() {
+                match connect.store.open_shared_db(rt.db_path.clone()) {
+                    .Ok(db) => {
+                        let res = connect.auth_sql.authenticate_stream(mut db, env.session_token.clone(), peer_hex.clone(), now_ns)
+                        host_sql_refresh(mut rt, move db, now_ns / 1_000_000u64)
+                        match res {
+                            .Ok(p) => .Ok(p),
+                            .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+                        }
+                    },
+                    .Err(_) => connect.devices.authenticate_stream(mut rt.authority, env.session_token.clone(), peer_hex.clone(), now_ns),
+                }
+            } else {
+                connect.devices.authenticate_stream(mut rt.authority, env.session_token.clone(), peer_hex.clone(), now_ns)
+            }
+            match auth_res {
                 .Ok(principal) => {
                     rt.streams[stream_idx].authed = true
                     rt.streams[stream_idx].session_id = principal.session_id.clone()
                     rt.streams[stream_idx].scopes = principal.scopes.clone()
-                    host_push(mut rt, HostEvent.StreamAuthed { conn, stream_id, session_id: principal.session_id.clone(), scopes: principal.scopes.clone() })
+                    let protocol = rt.streams[stream_idx].protocol.clone()
+                    let replies = handler.on_authed(mut rt, conn, stream_id, protocol, principal.session_id.clone(), principal.scopes.clone())
+                    flush_replies(mut rt, replies, now_ns)
                 },
                 .Err(_) => {
                     rt.streams[stream_idx].closed = true
@@ -120,20 +224,26 @@ fn handle_bridge_frames(mut rt: HostRuntime, stream_idx: u64, frames: Vec<Vec<u8
         let session_id = rt.streams[stream_idx].session_id.clone()
         if kind == p2p.bridge.KIND_TEXT {
             match (try std.text.from_utf8_slice(frame[1..frame.len()])) {
-                .Ok(text) => host_push(mut rt, HostEvent.StreamText { conn, stream_id, session_id, text }),
+                .Ok(text) => {
+                    let replies = handler.on_text(mut rt, conn, stream_id, session_id, text)
+                    flush_replies(mut rt, replies, now_ns)
+                },
                 .Err(_) => (),
             }
         } else if kind == p2p.bridge.KIND_BINARY {
             let bytes: Vec<u8> = []
             if frame.len() > 1u64 { bytes.push_bytes(frame[1..frame.len()]) }
-            host_push(mut rt, HostEvent.StreamBinary { conn, stream_id, session_id, bytes })
+            let replies = handler.on_binary(mut rt, conn, stream_id, session_id, bytes)
+            flush_replies(mut rt, replies, now_ns)
         } else if kind == p2p.bridge.KIND_CLOSE {
             rt.streams[stream_idx].closed = true
+            let replies = handler.on_close(mut rt, conn, stream_id, session_id)
+            flush_replies(mut rt, replies, now_ns)
         }
     }
 }
 
-fn handle_pair_claim(mut rt: HostRuntime, stream_idx: u64, frame: Vec<u8>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, crypto.Crypto } {
+fn handle_pair_claim(mut rt: HostRuntime, stream_idx: u64, frame: Vec<u8>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     let conn = rt.streams[stream_idx].conn
     let stream_id = rt.streams[stream_idx].stream_id
     let peer_hex = rt.streams[stream_idx].peer_hex.clone()
@@ -155,7 +265,31 @@ fn handle_pair_claim(mut rt: HostRuntime, stream_idx: u64, frame: Vec<u8>, now_n
         },
     }
     let now_ms = now_ns / 1_000_000u64
-    let outcome = connect.devices.claim_pair_token(mut rt.authority, claim.token.clone(), peer_hex.clone(), claim.client.clone(), now_ms)
+    let outcome: Result<connect.devices.ClaimOutcome, connect.devices.DeviceError> = if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.sql_auth.sql_claim_pairing_session(mut db, claim.token.clone(), peer_hex.clone(), claim.client.clone(), now_ms, 0u64)
+                host_sql_refresh(mut rt, move db, now_ms)
+                match res {
+                    .Ok(.Pending { pairing_link_id, verification_code }) => .Ok(.Pending { pairing_link_id, verification_code }),
+                    .Ok(.Enrolled { session, pairing_link_id }) => .Ok(.Enrolled {
+                        session,
+                        device: connect.devices.ConnectDevice {
+                            proof_key_thumbprint: peer_hex.clone(),
+                            client: claim.client.clone(),
+                            approved_at_ms: now_ms,
+                            last_seen_ms: now_ms,
+                        },
+                        pairing_link_id,
+                    }),
+                    .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+                }
+            },
+            .Err(_) => connect.devices.claim_pair_token(mut rt.authority, claim.token.clone(), peer_hex.clone(), claim.client.clone(), now_ms),
+        }
+    } else {
+        connect.devices.claim_pair_token(mut rt.authority, claim.token.clone(), peer_hex.clone(), claim.client.clone(), now_ms)
+    }
     match outcome {
         .Ok(.Pending { pairing_link_id, verification_code }) => {
             host_push(mut rt, HostEvent.PairPending { pairing_link_id: pairing_link_id.clone(), verification_code: verification_code.clone() })
@@ -175,7 +309,7 @@ fn handle_pair_claim(mut rt: HostRuntime, stream_idx: u64, frame: Vec<u8>, now_n
     }
 }
 
-fn handle_stream_frame(mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u16, bytes: Vec<u8>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, crypto.Crypto } {
+fn handle_stream_frame<H: HostStreamHandler + ?Discard>(mut rt: HostRuntime, mut handler: H, conn: p2p_core.ConnId, stream_id: u16, bytes: Vec<u8>, now_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     let .Some(idx) = stream_index(rt, conn, stream_id) else { return }
     let frames: Result<Vec<Vec<u8>>, p2p.streams.FrameError> = try {
         .Ok(rt.streams[idx].reassembler.feed(bytes.view_of())?)
@@ -186,7 +320,7 @@ fn handle_stream_frame(mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u1
             if rt.streams[idx].protocol == p2p.streams.PROTOCOL_PAIR_LINK {
                 for frame in list { handle_pair_claim(mut rt, idx, frame, now_ns) }
             } else {
-                handle_bridge_frames(mut rt, idx, list, now_ns)
+                handle_bridge_frames(mut rt, mut handler, idx, list, now_ns)
             }
         },
         .Err(_) => {
@@ -204,12 +338,120 @@ fn host_allowed_protocols() -> Vec<str> {
     ]
 }
 
-pub fn host_approve_by_code(mut rt: HostRuntime, code: str, now_ms: u64) -> Result<connect.devices.ConnectDevice, connect.devices.DeviceError> {
+pub fn host_approve_by_code(mut rt: HostRuntime, code: str, now_ms: u64) -> Result<connect.devices.ConnectDevice, connect.devices.DeviceError> needs { std.sys.Fs, std.sys.Clock } {
+    if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.auth_sql.approve_by_code(mut db, code, now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                return res
+            },
+            .Err(_) => (),
+        }
+    }
     connect.devices.approve_by_code(mut rt.authority, code, now_ms)
 }
 
-pub fn host_approve_by_link_id(mut rt: HostRuntime, id: str, now_ms: u64) -> Result<connect.devices.ConnectDevice, connect.devices.DeviceError> {
+pub fn host_approve_by_link_id(mut rt: HostRuntime, id: str, now_ms: u64) -> Result<connect.devices.ConnectDevice, connect.devices.DeviceError> needs { std.sys.Fs, std.sys.Clock } {
+    if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.auth_sql.approve_by_link_id(mut db, id, now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                return res
+            },
+            .Err(_) => (),
+        }
+    }
     connect.devices.approve_by_link_id(mut rt.authority, id, now_ms)
+}
+
+/// Formats the endpoint's local UDP candidate addresses as `ip:port` strings for the directory.
+pub fn host_local_endpoints(ep: p2p.endpoint.Endpoint) -> Vec<str> {
+    let out: Vec<str> = []
+    let port = p2p.endpoint.ep_udp_port(ep)
+    if port != 0u16 {
+        for ip in p2p.endpoint.ep_local_addrs_v4(ep) {
+            out.push("${ip}:${port}")
+        }
+        match p2p.endpoint.ep_srflx(ep) {
+            .Some(s) => {
+                let line = "${s.ip}:${s.port}"
+                let exists = false
+                for e in out {
+                    if e == line { exists = true; break }
+                }
+                if !exists { out.push(line) }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Reloads the in-memory authority mirror from the shared SQL store and closes the connection.
+fn host_sql_refresh(mut rt: HostRuntime, move db: bsqlite.Database, now_ms: u64) needs { std.sys.Fs } {
+    match connect.auth_sql.load_authority(mut db, now_ms) {
+        .Ok(auth) => rt.authority = auth,
+        .Err(_) => (),
+    }
+    bsqlite.Database.close(move db)
+}
+
+/// Periodic SQL sync: reloads the authority from the shared store (so CLI approvals/revocations
+/// are observed live) and aborts connections whose session or peer was revoked or expired.
+pub fn host_sql_sync(mut rt: HostRuntime, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
+    if rt.db_path.is_empty() { return false }
+    let now_ms = now_ns / 1_000_000u64
+    if rt.last_sql_sync_ms > 0u64 && now_ms < p2p_core.mc_sat_add(rt.last_sql_sync_ms, 250u64) {
+        return false
+    }
+    rt.last_sql_sync_ms = now_ms
+    let loaded = match connect.store.open_shared_db(rt.db_path.clone()) {
+        .Ok(db) => {
+            let res = connect.auth_sql.load_authority(mut db, now_ms)
+            bsqlite.Database.close(move db)
+            res
+        },
+        .Err(_) => return false,
+    }
+    let auth = match loaded {
+        .Ok(a) => a,
+        .Err(_) => return false,
+    }
+    let conns: Vec<p2p_core.ConnId> = []
+    let peers: Vec<str> = []
+    for st in rt.streams {
+        let invalid = if st.authed {
+            !connect.devices.session_valid_for_peer(auth.clone(), st.session_id.clone(), st.peer_hex.clone(), now_ns)
+        } else if !st.peer_hex.is_empty() {
+            connect.devices.is_revoked_peer(auth.clone(), st.peer_hex.clone())
+        } else {
+            false
+        }
+        if !invalid { continue }
+        let known = false
+        for c in conns {
+            if c == st.conn { known = true; break }
+        }
+        if known { continue }
+        conns.push(st.conn)
+        peers.push(st.peer_hex.clone())
+    }
+    let closed: u64 = 0u64
+    let mut_progress = false
+    let i = 0u64
+    while i < conns.len() {
+        p2p.endpoint.ep_conn_abort(mut rt.ep, conns[i], p2p_conn.CloseReason.Revoked, now_ns)
+        remove_streams_for_conn(mut rt, conns[i])
+        host_push(mut rt, HostEvent.ExternalRevoke { peer_key: peers[i].clone(), conns_closed: 1u64 })
+        closed += 1u64
+        mut_progress = true
+        i += 1u64
+    }
+    let _ = closed
+    rt.authority = auth
+    mut_progress
 }
 
 /// Binds a host endpoint on the configured relay URLs and initializes registration state.
@@ -238,6 +480,7 @@ pub fn host_bind(
         authorize: .AllowProtocols { protocols: host_allowed_protocols() },
     }
     let ep = p2p.endpoint.ep_bind(move ep_cfg)?
+    let endpoints = host_local_endpoints(ep)
     let linked = !cfg.directory_url.is_empty()
     let reg = connect.registry.HostRegistration.new(
         cfg.environment_id.clone(),
@@ -245,7 +488,7 @@ pub fn host_bind(
         peer_hex,
         cfg.relay_urls.clone(),
         cfg.directory_url.clone(),
-        [],
+        endpoints,
         server_version.clone(),
         cfg.registration_ttl_ms,
         cfg.heartbeat_ms,
@@ -262,6 +505,8 @@ pub fn host_bind(
         streams: [],
         events: std.VecDeque.new(),
         server_version: server_version.clone(),
+        db_path: "",
+        last_sql_sync_ms: 0u64,
     })
 }
 
@@ -281,7 +526,7 @@ pub fn host_close(move rt: HostRuntime, now_ns: u64) needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
     http.HostLookup, tls.Tls, crypto.Crypto
 } {
-    let HostRuntime { ep, identity: _, config: _, reg: _, authority: _, streams: _, events: _, server_version: _ } = move rt
+    let HostRuntime { ep, identity: _, config: _, reg: _, authority: _, streams: _, events: _, server_version: _, db_path: _, last_sql_sync_ms: _ } = move rt
     p2p.endpoint.ep_close(move ep, .None, now_ns)
 }
 
@@ -294,12 +539,38 @@ pub fn host_drain_events(mut rt: HostRuntime) -> Vec<HostEvent> {
 }
 
 /// Issues a T3 Connect device credential for `proof_key` (approval-aware).
-pub fn host_issue_connect_credential(mut rt: HostRuntime, proof_key: str, require_approval: bool, now_ms: u64) -> Result<connect.devices.ConnectCredential, connect.devices.DeviceError> needs { std.sys.Random } {
+pub fn host_issue_connect_credential(mut rt: HostRuntime, proof_key: str, require_approval: bool, now_ms: u64) -> Result<connect.devices.ConnectCredential, connect.devices.DeviceError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.sql_auth.sql_issue_connect_credential(mut db, proof_key, require_approval, now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                return match res {
+                    .Ok(v) => .Ok(v),
+                    .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
     connect.devices.issue_connect_credential(mut rt.authority, proof_key, require_approval, now_ms)
 }
 
 /// Issues a pairing token for this host (defaults: 5-minute TTL, standard scopes).
-pub fn host_issue_pairing(mut rt: HostRuntime, input: connect.devices.IssuePairingInput, now_ms: u64) -> Result<connect.devices.IssuedPairing, connect.devices.DeviceError> needs { std.sys.Random } {
+pub fn host_issue_pairing(mut rt: HostRuntime, input: connect.devices.IssuePairingInput, now_ms: u64) -> Result<connect.devices.IssuedPairing, connect.devices.DeviceError> needs { std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.sql_auth.sql_issue_pairing(mut db, input, now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                return match res {
+                    .Ok(v) => .Ok(v),
+                    .Err(e) => .Err(connect.store.device_error_of_sql(e)),
+                }
+            },
+            .Err(_) => (),
+        }
+    }
     connect.devices.issue_pairing(mut rt.authority, input, now_ms)
 }
 
@@ -328,9 +599,23 @@ pub fn host_relay_authed(rt: HostRuntime) -> bool {
 
 /// Revokes a device: drops trust and sessions, revokes its unspent links, and closes any active
 /// connection from that peer key with `CloseReason.Revoked`.
-pub fn host_revoke_device(mut rt: HostRuntime, peer_key: str, now_ns: u64) -> connect.devices.RevokedSummary needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+pub fn host_revoke_device(mut rt: HostRuntime, peer_key: str, now_ns: u64) -> connect.devices.RevokedSummary needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     let now_ms = now_ns / 1_000_000u64
-    let summary = connect.devices.revoke_device(mut rt.authority, peer_key.clone(), now_ms)
+    let summary: connect.devices.RevokedSummary = if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.sql_auth.sql_revoke_device(mut db, peer_key.clone(), now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                match res {
+                    .Ok(v) => v,
+                    .Err(_) => connect.devices.revoke_device(mut rt.authority, peer_key.clone(), now_ms),
+                }
+            },
+            .Err(_) => connect.devices.revoke_device(mut rt.authority, peer_key.clone(), now_ms),
+        }
+    } else {
+        connect.devices.revoke_device(mut rt.authority, peer_key.clone(), now_ms)
+    }
     let conns_closed: u64 = 0u64
     match p2p.identity.parse_peer_hex(peer_key.clone()) {
         .Some(key) => {
@@ -349,9 +634,23 @@ pub fn host_revoke_device(mut rt: HostRuntime, peer_key: str, now_ns: u64) -> co
     summary
 }
 
-pub fn host_revoke_other_devices(mut rt: HostRuntime, keep_peer_key: str, now_ns: u64) -> connect.devices.RevokedSummary needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+pub fn host_revoke_other_devices(mut rt: HostRuntime, keep_peer_key: str, now_ns: u64) -> connect.devices.RevokedSummary needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, crypto.Crypto } {
     let now_ms = now_ns / 1_000_000u64
-    let summary = connect.devices.revoke_other_devices(mut rt.authority, keep_peer_key.clone(), now_ms)
+    let summary: connect.devices.RevokedSummary = if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.sql_auth.sql_revoke_other_devices(mut db, keep_peer_key.clone(), now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                match res {
+                    .Ok(v) => v,
+                    .Err(_) => connect.devices.revoke_other_devices(mut rt.authority, keep_peer_key.clone(), now_ms),
+                }
+            },
+            .Err(_) => connect.devices.revoke_other_devices(mut rt.authority, keep_peer_key.clone(), now_ms),
+        }
+    } else {
+        connect.devices.revoke_other_devices(mut rt.authority, keep_peer_key.clone(), now_ms)
+    }
     let conns_closed: u64 = 0u64
     let peers: Vec<str> = []
     for st in rt.streams {
@@ -377,7 +676,17 @@ pub fn host_revoke_other_devices(mut rt: HostRuntime, keep_peer_key: str, now_ns
     summary
 }
 
-pub fn host_revoke_pairing_link(mut rt: HostRuntime, id: str, now_ms: u64) -> bool {
+pub fn host_revoke_pairing_link(mut rt: HostRuntime, id: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !rt.db_path.is_empty() {
+        match connect.store.open_shared_db(rt.db_path.clone()) {
+            .Ok(db) => {
+                let res = connect.sql_auth.sql_revoke_pairing_link(mut db, id, now_ms)
+                host_sql_refresh(mut rt, move db, now_ms)
+                return res is .Ok(true)
+            },
+            .Err(_) => (),
+        }
+    }
     connect.devices.revoke_pairing_link(mut rt.authority, id, now_ms)
 }
 
@@ -430,15 +739,34 @@ pub fn host_send_text(mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u16
     host_send_frame(mut rt, conn, stream_id, payload.view_of(), now_ns)
 }
 
+/// Sends a WS-bridge binary frame (kind 0x02 + bytes) to a stream.
+pub fn host_send_binary(mut rt: HostRuntime, conn: p2p_core.ConnId, stream_id: u16, bytes: Vec<u8>, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let payload = std.bytes.Bytes.with_capacity(1u64 + bytes.len())
+    payload.push_byte(p2p.bridge.KIND_BINARY)
+    payload.push_bytes(bytes.view_of())
+    host_send_frame(mut rt, conn, stream_id, payload.view_of(), now_ns)
+}
+
 pub fn host_status(rt: HostRuntime, now_ns: u64) -> connect.registry.HostStatus {
     rt.reg.snapshot(now_ns / 1_000_000u64)
 }
 
-/// Runs one host reactor step: endpoint I/O/events, directory registration/heartbeat actions,
-/// and outage transitions. Returns true when anything progressed.
+/// Runs one host reactor step with the default event-emitting stream handler.
 pub fn host_step(mut rt: HostRuntime, max_wait_ms: u64, now_ns: u64) -> bool needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
-    http.HostLookup, tls.Tls, crypto.Crypto, http.Client
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Fs
+} {
+    let h = EventStreamHandler {}
+    host_step_with(mut rt, mut h, max_wait_ms, now_ns)
+}
+
+/// Runs one host reactor step: endpoint I/O/events, directory registration/heartbeat actions,
+/// outage transitions, and periodic SQL authority sync. Stream frames are dispatched to `handler`
+/// (the default `EventStreamHandler` preserves the `Stream*` event behavior). Returns true when
+/// anything progressed.
+pub fn host_step_with<H: HostStreamHandler + ?Discard>(mut rt: HostRuntime, mut handler: H, max_wait_ms: u64, now_ns: u64) -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, tls.Tls, crypto.Crypto, http.Client, std.sys.Fs
 } {
     let now_ms = now_ns / 1_000_000u64
     let was_outage = rt.reg.outage
@@ -476,7 +804,13 @@ pub fn host_step(mut rt: HostRuntime, max_wait_ms: u64, now_ns: u64) -> bool nee
                     closed: false,
                 })
             },
-            .Frame { conn, stream_id, bytes } => handle_stream_frame(mut rt, conn, stream_id, bytes, now_ns),
+            .Connected { conn, mode, peer_key: _, protocol: _ } => {
+                host_push(mut rt, HostEvent.Connected { conn, mode })
+            },
+            .PathChanged { conn, mode, rtt_ms } => {
+                host_push(mut rt, HostEvent.PathChanged { conn, mode, rtt_ms })
+            },
+            .Frame { conn, stream_id, bytes } => handle_stream_frame(mut rt, mut handler, conn, stream_id, bytes, now_ns),
             .Closed { conn, reason, retryable, peer_key: _, protocol: _ } => {
                 remove_streams_for_conn(mut rt, conn)
                 let info = p2p.close.info(reason)
@@ -525,6 +859,7 @@ pub fn host_step(mut rt: HostRuntime, max_wait_ms: u64, now_ns: u64) -> bool nee
             let res = connect.directory.unlink_remote(rt.config.directory_url.clone(), payload)
             match res {
                 .Ok(ack) => {
+                    let _ = close_all_conns(mut rt, p2p_conn.CloseReason.Revoked, now_ns)
                     connect.registry.on_unlink_ok(mut rt.reg)
                     host_push(mut rt, HostEvent.Unlinked { removed: ack.removed })
                 },
@@ -550,7 +885,38 @@ pub fn host_step(mut rt: HostRuntime, max_wait_ms: u64, now_ns: u64) -> bool nee
     if !was_outage && rt.reg.outage {
         host_push(mut rt, HostEvent.Outage { since_ms: rt.reg.outage_since_ms })
     }
+    let synced = host_sql_sync(mut rt, now_ns)
+    if synced { mut_progress = true }
     mut_progress
+}
+
+/// Closes every active connection with `reason` and drops its streams; returns how many unique
+/// connections were closed.
+fn close_all_conns(mut rt: HostRuntime, reason: p2p_conn.CloseReason, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let ids: Vec<p2p_core.ConnId> = []
+    for st in rt.streams {
+        let known = false
+        for c in ids {
+            if c == st.conn { known = true; break }
+        }
+        if !known { ids.push(st.conn) }
+    }
+    let closed: u64 = 0u64
+    for cid in ids {
+        p2p.endpoint.ep_conn_abort(mut rt.ep, cid, reason, now_ns)
+        remove_streams_for_conn(mut rt, cid)
+        closed += 1u64
+    }
+    closed
+}
+
+/// Graceful shutdown: closes active device connections with `CloseReason.Shutdown`, clears
+/// streams, and emits `Shutdown`. The caller still owns `host_close` (endpoint/socket release)
+/// and any directory unlink decision.
+pub fn host_shutdown(mut rt: HostRuntime, now_ns: u64) -> u64 needs { std.sys.Net, std.sys.Poll, crypto.Crypto } {
+    let closed = close_all_conns(mut rt, p2p_conn.CloseReason.Shutdown, now_ns)
+    host_push(mut rt, HostEvent.Shutdown { conns_closed: closed })
+    closed
 }
 
 /// Requests unlink (deregister from the directory) and sends it immediately when online.
@@ -561,6 +927,7 @@ pub fn host_unlink(mut rt: HostRuntime, now_ns: u64) -> bool needs {
     let now_ms = now_ns / 1_000_000u64
     let _ = connect.registry.request_unlink(mut rt.reg, now_ms)
     if rt.config.directory_url.is_empty() {
+        let _ = close_all_conns(mut rt, p2p_conn.CloseReason.Revoked, now_ns)
         connect.registry.on_unlink_ok(mut rt.reg)
         host_push(mut rt, HostEvent.Unlinked { removed: false })
         return true
@@ -569,6 +936,7 @@ pub fn host_unlink(mut rt: HostRuntime, now_ns: u64) -> bool needs {
     let res = connect.directory.unlink_remote(rt.config.directory_url.clone(), payload)
     match res {
         .Ok(ack) => {
+            let _ = close_all_conns(mut rt, p2p_conn.CloseReason.Revoked, now_ns)
             connect.registry.on_unlink_ok(mut rt.reg)
             host_push(mut rt, HostEvent.Unlinked { removed: ack.removed })
             true

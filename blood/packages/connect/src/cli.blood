@@ -107,9 +107,10 @@ pub struct ParsedArgs {
     pub flags: Vec<(str, str)>,
 }
 
-const VALUE_FLAGS: [str; 14] = [
+const VALUE_FLAGS: [str; 18] = [
     "--home", "--relay", "--directory", "--env-id", "--label", "--ttl", "--ttl-ms",
     "--timeout-ms", "--run-ms", "--scopes", "--for", "--keep", "--peer", "--token",
+    "--db", "--listen", "--retention", "--stun",
 ]
 
 fn cli_error(code: u8, move text: str) -> CliOutput {
@@ -117,13 +118,13 @@ fn cli_error(code: u8, move text: str) -> CliOutput {
 }
 
 fn cmd_connect_disconnect(parsed: ParsedArgs) -> CliOutput needs {
-    std.sys.Env, std.sys.Fs, std.sys.Random, crypto.Crypto
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, crypto.Crypto
 } {
     let home = match flag_value(parsed.clone(), "--home") {
         .Some(h) => h,
         .None => connect.config.default_home_dir(),
     }
-    let removed = connect.state.delete_device_session(home.clone())
+    let removed = connect.store.delete_device_session(home.clone())
     if removed {
         out(0u8, "disconnected: removed saved device session from ${home}\n".clone())
     } else {
@@ -138,14 +139,14 @@ fn cmd_connect_logout(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(c) => c,
         .Err(o) => return o,
     }
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
     let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ms)
     let summary = connect.devices.forget_all_authorization(mut authority, now_ms)
-    let _ = connect.state.save_authority(ctx.cfg.home_dir.clone(), authority.clone())
-    let _ = connect.state.delete_device_session(ctx.cfg.home_dir.clone())
+    let _ = connect.store.save_authority(ctx.cfg.home_dir.clone(), authority.clone(), now_ms)
+    let _ = connect.store.delete_device_session(ctx.cfg.home_dir.clone())
     let st = ctx.state.clone()
     st.linked = false
-    let _ = connect.state.save_cli_state(ctx.cfg.home_dir.clone(), st)
+    let _ = connect.store.save_cli_state(ctx.cfg.home_dir.clone(), st)
     if has_flag(parsed, "--json") {
         return out(0u8, std.json.encode(summary))
     }
@@ -154,7 +155,7 @@ fn cmd_connect_logout(parsed: ParsedArgs) -> CliOutput needs {
 
 fn cmd_connect_serve(parsed: ParsedArgs) -> CliOutput needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
-    std.sys.Dns, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto
+    std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, http.HostLookup, http.Client, tls.Tls, crypto.Crypto
 } {
     let ctx = match load_host_context(parsed.clone()) {
         .Ok(c) => c,
@@ -180,7 +181,13 @@ fn cmd_connect_serve(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(r) => r,
         .Err(_) => return cli_error(1u8, "error: could not bind the p2p endpoint\n".clone()),
     }
-    rt.authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
+    let serve_now_ms = std.sys.Clock.now() / 1_000_000u64
+    rt.authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), serve_now_ms)
+    match connect.store.active_db_path(ctx.cfg.home_dir.clone()) {
+        .Some(p) => rt.db_path = p,
+        .None => (),
+    }
+    let sql_mode = !rt.db_path.is_empty()
     rt.reg.environment_id = ctx.state.environment_id.clone()
     rt.reg.label = ctx.state.label.clone()
     rt.reg.linked = ctx.state.linked && !ctx.cfg.directory_url.is_empty()
@@ -195,7 +202,14 @@ fn cmd_connect_serve(parsed: ParsedArgs) -> CliOutput needs {
     let deadline = if run_ms > 0u64 { p2p_core.mc_sat_add(start_ms, run_ms) } else { 0u64 }
     let mut_auth_dirty = false
     let mut_state_dirty = false
+    let sig_watcher: Option<std.sys.SignalWatcher> = try { Option.Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?) } catch { _ => Option.None }
+    let stop_requested = false
     loop {
+        if sig_watcher is .Some(w) {
+            let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { _ => Option.None }
+            if got is .Some(_) { stop_requested = true }
+        }
+        if stop_requested { break }
         let now_ns = std.sys.Clock.now()
         let now_ms = now_ns / 1_000_000u64
         let _ = connect.host.host_step(mut rt, 5u64, now_ns)
@@ -233,23 +247,45 @@ fn cmd_connect_serve(parsed: ParsedArgs) -> CliOutput needs {
                     line(mut b, "revoked: peer=${peer_key} sessions=${sessions_revoked} links=${links_revoked} conns=${conns_closed}")
                     mut_auth_dirty = true
                 },
+                .Connected { conn: _, mode } => line(mut b, "connected: path=${connect.client.path_mode_label(mode)}"),
+                .PathChanged { conn: _, mode, rtt_ms } => line(mut b, "path changed: ${connect.client.path_mode_label(mode)} rtt=${rtt_ms}ms"),
+                .ExternalRevoke { peer_key, conns_closed } => line(mut b, "external revoke: peer=${peer_key} conns=${conns_closed}"),
+                .Shutdown { conns_closed } => line(mut b, "shutdown: conns_closed=${conns_closed}"),
             }
         }
         if mut_auth_dirty {
-            let _ = connect.state.save_authority(ctx.cfg.home_dir.clone(), rt.authority.clone())
+            if !sql_mode {
+                let _ = connect.store.save_authority(ctx.cfg.home_dir.clone(), rt.authority.clone(), now_ms)
+            }
             mut_auth_dirty = false
         }
         if mut_state_dirty {
             let st = ctx.state.clone()
             st.last_seq = rt.reg.seq
-            let _ = connect.state.save_cli_state(ctx.cfg.home_dir.clone(), st)
+            let _ = connect.store.save_cli_state(ctx.cfg.home_dir.clone(), st)
             mut_state_dirty = false
         }
         if deadline > 0u64 && now_ms >= deadline { break }
     }
+    match sig_watcher {
+        .Some(w) => {
+            let _ = try { std.sys.Signals.close(move w)?; true } catch { _ => false }
+        },
+        .None => (),
+    }
+    if stop_requested {
+        line(mut b, "stop signal received; shutting down")
+    }
+    let closed_conns = connect.host.host_shutdown(mut rt, std.sys.Clock.now())
+    if closed_conns > 0u64 {
+        line(mut b, "shutdown: closed ${closed_conns} active connection(s)")
+    }
     let status = rt.reg.snapshot(std.sys.Clock.now() / 1_000_000u64)
     line(mut b, "serve stopped: phase=${status.phase} registered=${status.registered} heartbeats=${status.heartbeats_sent} reconnects=${status.reconnects} outages=${status.outage_count}")
-    let _ = connect.state.save_authority(ctx.cfg.home_dir.clone(), rt.authority.clone())
+    if !sql_mode {
+        let end_ms = std.sys.Clock.now() / 1_000_000u64
+        let _ = connect.store.save_authority(ctx.cfg.home_dir.clone(), rt.authority.clone(), end_ms)
+    }
     connect.host.host_close(move rt, std.sys.Clock.now())
     if has_flag(parsed, "--json") {
         return out(0u8, std.json.encode(status))
@@ -264,10 +300,10 @@ fn cmd_connect_status(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(c) => c,
         .Err(o) => return o,
     }
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
     let now_ns = std.sys.Clock.now()
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ns / 1_000_000u64)
     let identity_status = connect.devices.identity_status(authority, ctx.peer_hex.clone(), now_ns)
-    let session = connect.state.load_device_session(ctx.cfg.home_dir.clone())
+    let session = connect.store.load_device_session(ctx.cfg.home_dir.clone())
     let session_summary: Option<DeviceSessionSummary> = match session {
         .Some(s) => .Some(DeviceSessionSummary {
             peer_key: s.peer_key.clone(),
@@ -319,14 +355,14 @@ fn cmd_connect_unlink(parsed: ParsedArgs) -> CliOutput needs {
     let st = ctx.state.clone()
     if ctx.cfg.directory_url.is_empty() {
         st.linked = false
-        let _ = connect.state.save_cli_state(ctx.cfg.home_dir.clone(), st)
+        let _ = connect.store.save_cli_state(ctx.cfg.home_dir.clone(), st)
         return out(0u8, "unlinked locally (no directory configured)\n".clone())
     }
     let req = connect.directory.UnlinkRequest { environment_id: ctx.cfg.environment_id.clone(), peer_key: ctx.peer_hex.clone() }
     match connect.directory.unlink_remote(ctx.cfg.directory_url.clone(), req) {
         .Ok(ack) => {
             st.linked = false
-            let _ = connect.state.save_cli_state(ctx.cfg.home_dir.clone(), st)
+            let _ = connect.store.save_cli_state(ctx.cfg.home_dir.clone(), st)
             out(0u8, "unlinked: removed=${ack.removed} (devices and sessions retained; run `t3 connect logout` to clear them)\n".clone())
         },
         .Err(err) => {
@@ -351,8 +387,8 @@ fn cmd_pair_approve(parsed: ParsedArgs) -> CliOutput needs {
     if target.is_empty() {
         return cli_error(1u8, "error: usage: t3 pair approve <code|link-id>\n".clone())
     }
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
     let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ms)
     let res: Result<connect.devices.ConnectDevice, connect.devices.DeviceError> = if target.starts_with("pl_") {
         connect.devices.approve_by_link_id(mut authority, target.clone(), now_ms)
     } else {
@@ -360,7 +396,7 @@ fn cmd_pair_approve(parsed: ParsedArgs) -> CliOutput needs {
     }
     match res {
         .Ok(device) => {
-            let _ = connect.state.save_authority(ctx.cfg.home_dir.clone(), authority.clone())
+            let _ = connect.store.save_authority(ctx.cfg.home_dir.clone(), authority.clone(), now_ms)
             if has_flag(parsed, "--json") {
                 return out(0u8, std.json.encode(device))
             }
@@ -411,8 +447,8 @@ fn cmd_pair_create(parsed: ParsedArgs) -> CliOutput needs {
         .None => (),
     }
     let require_approval = has_flag(parsed.clone(), "--require-approval")
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
     let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ms)
     let issued_res: Result<connect.devices.IssuedPairing, connect.devices.DeviceError> = match flag_value(parsed.clone(), "--for") {
         .Some(proof_key) => {
             let cred_res = connect.devices.issue_connect_credential(mut authority, proof_key.clone(), require_approval, now_ms)
@@ -442,7 +478,7 @@ fn cmd_pair_create(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(v) => v,
         .Err(e) => return cli_error(1u8, "error: ${connect.devices.device_error_code(e)}\n".clone()),
     }
-    let _ = connect.state.save_authority(ctx.cfg.home_dir.clone(), authority.clone())
+    let _ = connect.store.save_authority(ctx.cfg.home_dir.clone(), authority.clone(), now_ms)
     let qr = connect.pairing_protocol.build_pair_url(
         ctx.cfg.relay_urls.clone(),
         ctx.peer_hex.clone(),
@@ -531,6 +567,8 @@ fn cmd_pair_join(parsed: ParsedArgs) -> CliOutput needs {
         },
         .None => 15_000u64,
     }
+    let udp = !has_flag(parsed.clone(), "--no-udp")
+    let stun_addr = flag_value(parsed.clone(), "--stun") ?? (std.sys.Env.var("T3_CONNECT_STUN_ADDR") ?? "")
     let outcome = connect.client.join_pair(connect.client.JoinOptions {
         seed,
         relay_urls: target.relay_urls.clone(),
@@ -538,11 +576,13 @@ fn cmd_pair_join(parsed: ParsedArgs) -> CliOutput needs {
         token: target.token.clone(),
         client,
         timeout_ms,
+        udp,
+        stun_addr,
     })
     match outcome.clone() {
         .Enrolled { session_token, session_id, scopes, peer_key, pairing_link_id } => {
             let now_ms = std.sys.Clock.now() / 1_000_000u64
-            let _ = connect.state.save_device_session(home_probe.clone(), connect.state.DeviceSessionRecord {
+            let _ = connect.store.save_device_session(home_probe.clone(), connect.state.DeviceSessionRecord {
                 relay_urls: target.relay_urls.clone(),
                 peer_key: peer_key.clone(),
                 session_token: session_token.clone(),
@@ -592,8 +632,8 @@ fn cmd_pair_list(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(c) => c,
         .Err(o) => return o,
     }
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
     let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ms)
     let links = connect.devices.list_active_links(authority.clone(), now_ms)
     let devices = connect.devices.list_devices(authority.clone())
     let sessions = connect.devices.list_sessions(authority.clone())
@@ -635,13 +675,13 @@ fn cmd_pair_revoke(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(c) => c,
         .Err(o) => return o,
     }
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
     let now_ms = std.sys.Clock.now() / 1_000_000u64
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ms)
     let summary = match revoke_from_target(mut authority, parsed.clone(), now_ms) {
         .Ok(v) => v,
         .Err(msg) => return cli_error(1u8, "error: ${msg}\n".clone()),
     }
-    let _ = connect.state.save_authority(ctx.cfg.home_dir.clone(), authority.clone())
+    let _ = connect.store.save_authority(ctx.cfg.home_dir.clone(), authority.clone(), now_ms)
     if has_flag(parsed, "--json") {
         return out(0u8, std.json.encode(summary))
     }
@@ -657,8 +697,9 @@ fn cmd_pair_status(parsed: ParsedArgs) -> CliOutput needs {
         .Ok(c) => c,
         .Err(o) => return o,
     }
-    let authority = connect.state.load_authority(ctx.cfg.home_dir.clone())
-    let status = connect.devices.identity_status(authority, ctx.peer_hex.clone(), std.sys.Clock.now())
+    let now_ns = std.sys.Clock.now()
+    let authority = connect.store.load_authority(ctx.cfg.home_dir.clone(), now_ns / 1_000_000u64)
+    let status = connect.devices.identity_status(authority, ctx.peer_hex.clone(), now_ns)
     if has_flag(parsed, "--json") {
         return out(0u8, std.json.encode(status))
     }
@@ -723,7 +764,7 @@ fn line(mut b: std.text.Builder, text: str) {
 }
 
 fn load_host_context(parsed: ParsedArgs) -> Result<HostContext, CliOutput> needs {
-    std.sys.Env, std.sys.Fs, std.sys.Random, crypto.Crypto
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, crypto.Crypto
 } {
     let home_probe = match flag_value(parsed.clone(), "--home") {
         .Some(h) => h,
@@ -735,10 +776,150 @@ fn load_host_context(parsed: ParsedArgs) -> Result<HostContext, CliOutput> needs
     }
     let peer_hex = p2p.identity.Identity.peer_hex(identity.clone())
     let mut_cfg = resolve_config(peer_hex.clone(), parsed.clone())
-    let state = connect.state.load_cli_state(mut_cfg.home_dir.clone(), mut_cfg.environment_id.clone(), mut_cfg.label.clone())
+    let state = connect.store.load_cli_state(mut_cfg.home_dir.clone(), mut_cfg.environment_id.clone(), mut_cfg.label.clone())
     mut_cfg.environment_id = state.environment_id.clone()
     mut_cfg.label = state.label.clone()
     .Ok(HostContext { identity, peer_hex, cfg: mut_cfg, state })
+}
+
+fn directory_error_text(e: connect.directory.DirectoryError) -> str {
+    match e {
+        .InvalidRequest { msg } => msg.clone(),
+        .NotFound => "not found".clone(),
+        .PeerMismatch => "peer mismatch".clone(),
+        .Unlinked => "unlinked".clone(),
+        .Store { msg } => msg.clone(),
+    }
+}
+
+fn resolve_directory_db(parsed: ParsedArgs) -> str needs { std.sys.Env } {
+    match flag_value(parsed.clone(), "--db") {
+        .Some(p) => p,
+        .None => {
+            let home = match flag_value(parsed, "--home") {
+                .Some(h) => h,
+                .None => connect.config.default_home_dir(),
+            }
+            connect.store.resolve_db_path(home)
+        },
+    }
+}
+
+fn parse_listen_addr(text: str) -> Result<(str, u32, u16), str> {
+    let t = text.trim()
+    let idx = t.find(":") catch { std.NotFound => return .Err("--listen must be HOST:PORT".clone()) }
+    let host = t[0..idx].clone()
+    let port_text = t[idx + 1u64..t.len()].clone()
+    let port_num: u64 = try { std.text.parse_u64(port_text)? } catch { _ => return .Err("--listen port must be a number".clone()) }
+    if port_num > 65535u64 { return .Err("--listen port must be 0-65535".clone()) }
+    let addr = if host == "127.0.0.1" || host == "localhost" {
+        http.LOOPBACK
+    } else if host == "0.0.0.0" {
+        http.ANY_ADDR
+    } else {
+        return .Err("--listen host must be 127.0.0.1 or 0.0.0.0".clone())
+    }
+    .Ok((host, addr, port_num.to_u16()))
+}
+
+fn cmd_directory_serve(parsed: ParsedArgs) -> CliOutput needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio
+} {
+    let db_path = resolve_directory_db(parsed.clone())
+    match connect.store.open_shared_db(db_path.clone()) {
+        .Ok(db) => bsqlite.Database.close(move db),
+        .Err(e) => return cli_error(1u8, "error: could not open directory database: ${connect.store.error_message(e)}\n".clone()),
+    }
+    let listen_text = match flag_value(parsed.clone(), "--listen") {
+        .Some(v) => v,
+        .None => std.sys.Env.var("T3_CONNECT_DIRECTORY_LISTEN") ?? "127.0.0.1:8787".clone(),
+    }
+    let listen = match parse_listen_addr(listen_text.clone()) {
+        .Ok(v) => v,
+        .Err(msg) => return cli_error(1u8, "error: ${msg}\n".clone()),
+    }
+    let host = listen.0
+    let addr = listen.1
+    let port = listen.2
+    let sig_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try { .Ok(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?) } catch { e => .Err(e) }
+    let sig = match sig_res {
+        .Ok(w) => w,
+        .Err(_) => return cli_error(1u8, "error: could not watch termination signals\n".clone()),
+    }
+    let bound_res: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try {
+        .Ok(http.BoundServer.bind(http.ServerConfig { addr, port, drain_ms: 5000u64 })?)
+    } catch { e => .Err(e) }
+    match bound_res {
+        .Ok((srv, handle)) => {
+            let actual_port = srv.port()
+            let banner = "directory: sql store ${db_path} listening on http://${host}:${actual_port}\n".clone()
+            let _ = try { std.sys.Stdio.write_out(banner.clone())?; true } catch { _ => false }
+            let run_res: Option<()> = provide {
+                connect.directory.DirectoryExchange.Sql(db_path.clone()),
+                http.Ticker.None,
+                http.SseHub.None,
+                http.WorkerLane.None,
+                http.PipeLane.None,
+            } {
+                let r: Option<()> = try srv.run_on_signals(sig)
+                r
+            }
+            let _ = try { std.sys.Signals.close(sig)?; true } catch { _ => false }
+            handle.release()
+            match run_res {
+                .Some(_) => out(0u8, "directory stopped: store ${db_path}\n".clone()),
+                .None => cli_error(1u8, "error: directory server stopped unexpectedly\n".clone()),
+            }
+        },
+        .Err(_) => {
+            let _ = try { std.sys.Signals.close(move sig)?; true } catch { _ => false }
+            cli_error(1u8, "error: could not bind ${listen_text}\n".clone())
+        },
+    }
+}
+
+fn cmd_directory_prune(parsed: ParsedArgs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let db_path = resolve_directory_db(parsed.clone())
+    let retention_ms: u64 = match flag_value(parsed.clone(), "--retention") {
+        .Some(v) => match connect.config.parse_duration_ms(v) {
+            .Some(ms) => ms,
+            .None => return cli_error(1u8, "error: --retention must look like 30s, 5m, 1h, or 7d\n".clone()),
+        },
+        .None => 7u64 * 86_400_000u64,
+    }
+    match connect.store.open_shared_db(db_path.clone()) {
+        .Ok(db) => {
+            let now_ms = std.sys.Clock.now() / 1_000_000u64
+            let res = connect.directory_sql.prune_stale(mut db, now_ms, retention_ms)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(report) => {
+                    if has_flag(parsed, "--json") { return out(0u8, std.json.encode(report)) }
+                    out(0u8, "pruned: environments=${report.environments_removed} links=${report.links_removed} sessions=${report.sessions_removed} tokens=${report.tokens_removed}\n".clone())
+                },
+                .Err(e) => cli_error(1u8, "error: prune failed: ${directory_error_text(e)}\n".clone()),
+            }
+        },
+        .Err(e) => cli_error(1u8, "error: could not open directory database: ${connect.store.error_message(e)}\n".clone()),
+    }
+}
+
+fn cmd_directory_stats(parsed: ParsedArgs) -> CliOutput needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let db_path = resolve_directory_db(parsed.clone())
+    match connect.store.open_shared_db(db_path.clone()) {
+        .Ok(db) => {
+            let res = connect.directory_sql.stats(mut db)
+            bsqlite.Database.close(move db)
+            match res {
+                .Ok(st) => {
+                    if has_flag(parsed, "--json") { return out(0u8, std.json.encode(st)) }
+                    out(0u8, "directory stats: registrations=${st.registrations_total} heartbeats=${st.heartbeats_total} unlinks=${st.unlinks_total} sweeps=${st.sweeps_total}\n".clone())
+                },
+                .Err(e) => cli_error(1u8, "error: stats failed: ${directory_error_text(e)}\n".clone()),
+            }
+        },
+        .Err(e) => cli_error(1u8, "error: could not open directory database: ${connect.store.error_message(e)}\n".clone()),
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
@@ -856,7 +1037,8 @@ fn revoke_from_target(mut authority: connect.devices.ConnectAuthority, parsed: P
 /// Dispatches one CLI invocation and returns its exit code and output text.
 pub fn run_cli(args: Vec<str>) -> CliOutput needs {
     std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
-    std.sys.Dns, std.sys.TlsRoots, http.HostLookup, http.Client, tls.Tls, crypto.Crypto
+    std.sys.Dns, std.sys.TlsRoots, std.sys.Signals, std.sys.Stdio,
+    http.HostLookup, http.Client, tls.Tls, crypto.Crypto
 } {
     let parsed = parse_args(args)
     if has_flag(parsed.clone(), "--version") || parsed.command == "version" {
@@ -873,6 +1055,12 @@ pub fn run_cli(args: Vec<str>) -> CliOutput needs {
         if parsed.subcommand == "logout" { return cmd_connect_logout(parsed) }
         return cli_error(1u8, "error: unknown connect subcommand `${parsed.subcommand}`\n${usage()}".clone())
     }
+    if parsed.command == "directory" {
+        if parsed.subcommand == "serve" { return cmd_directory_serve(parsed) }
+        if parsed.subcommand == "prune" { return cmd_directory_prune(parsed) }
+        if parsed.subcommand == "stats" { return cmd_directory_stats(parsed) }
+        return cli_error(1u8, "error: unknown directory subcommand `${parsed.subcommand}`\n${usage()}".clone())
+    }
     if parsed.command == "pair" {
         if parsed.subcommand == "create" { return cmd_pair_create(parsed) }
         if parsed.subcommand == "list" { return cmd_pair_list(parsed) }
@@ -887,12 +1075,13 @@ pub fn run_cli(args: Vec<str>) -> CliOutput needs {
 
 fn usage() -> str {
     let b = std.text.Builder.with_capacity(1024u64)
-    line(mut b, "t3 connect / t3 pair (Blood CLI skeleton, self-hosted T3 Connect replacement)")
+    line(mut b, "t3 connect / t3 pair / t3 directory (Blood CLI, self-hosted T3 Connect replacement)")
     line(mut b, "usage: t3 connect <status|serve|unlink|disconnect|logout> [flags]")
     line(mut b, "       t3 pair <create|list|approve|revoke|status|join> [flags]")
+    line(mut b, "       t3 directory <serve|prune|stats> [--db PATH] [--listen HOST:PORT] [--retention 7d]")
     line(mut b, "global flags: --home DIR --relay URL[,URL] --directory URL --env-id ID --label LABEL --json")
     line(mut b, "pair create: [--ttl 5m] [--label X] [--for PEER_HEX] [--require-approval] [--scopes a,b]")
-    line(mut b, "pair join: <t3code://pair?...> | <token> --relay URL --peer HEX [--timeout-ms N]")
-    line(mut b, "connect serve: [--run-ms N] [--no-udp]")
+    line(mut b, "pair join: <t3code://pair?...> | <token> --relay URL --peer HEX [--timeout-ms N] [--no-udp] [--stun HOST:PORT]")
+    line(mut b, "connect serve: [--run-ms N] [--no-udp] [--stun HOST:PORT]")
     b.to_str()
 }
