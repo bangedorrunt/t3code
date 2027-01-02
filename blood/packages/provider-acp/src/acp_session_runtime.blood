@@ -1,0 +1,2022 @@
+namespace provider_acp.acp_session_runtime
+
+// Live ACP session runtime (port of packages/provider-acp/src/server/AcpSessionRuntime.ts).
+// Drives one ACP agent process over NDJSON JSON-RPC on std.sys pipes, negotiating protocol
+// v1/v2, managing session setup/load replay gates, config options, modes, prompts and
+// cancellation. Inbound client requests (permission, elicitation, fs, mcp, terminals) are
+// dispatched synchronously to the host trait or the process-backed client terminals.
+
+pub const MAX_STARTUP_METADATA_UPDATES: u64 = 32u64
+pub const MAX_STDERR_CHUNK_LENGTH: u64 = 32_768u64
+pub const MAX_STDERR_DRAIN_READS: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Host seam
+// ---------------------------------------------------------------------------
+
+pub trait AcpSessionHost {
+    fn session_update(mut this: Self, notification: std.json.Value)
+    fn available_commands(mut this: Self, commands: Vec<std.json.Value>)
+    fn config_options(mut this: Self, config_options: Vec<std.json.Value>)
+    fn termination(mut this: Self, error: effect_acp.errors.AcpError)
+    fn stderr(mut this: Self, chunk: str)
+    fn request_permission(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn request_elicitation(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn read_text_file(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn write_text_file(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn mcp_connect(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn mcp_message(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn mcp_disconnect(mut this: Self, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn mcp_notification(mut this: Self, params: std.json.Value)
+    fn elicitation_complete(mut this: Self, params: std.json.Value)
+    fn unknown_request(mut this: Self, method: str, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError>
+    fn unknown_notification(mut this: Self, method: str, params: std.json.Value)
+}
+
+pub struct NullAcpSessionHost {}
+
+impl AcpSessionHost for NullAcpSessionHost {
+    fn session_update(mut this: NullAcpSessionHost, notification: std.json.Value) {}
+    fn available_commands(mut this: NullAcpSessionHost, commands: Vec<std.json.Value>) {}
+    fn config_options(mut this: NullAcpSessionHost, config_options: Vec<std.json.Value>) {}
+    fn termination(mut this: NullAcpSessionHost, error: effect_acp.errors.AcpError) {}
+    fn stderr(mut this: NullAcpSessionHost, chunk: str) {}
+    fn request_permission(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("session/request_permission".clone()))
+    }
+    fn request_elicitation(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("elicitation/create".clone()))
+    }
+    fn read_text_file(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("fs/read_text_file".clone()))
+    }
+    fn write_text_file(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("fs/write_text_file".clone()))
+    }
+    fn mcp_connect(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("mcp/connect".clone()))
+    }
+    fn mcp_message(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("mcp/message".clone()))
+    }
+    fn mcp_disconnect(mut this: NullAcpSessionHost, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found("mcp/disconnect".clone()))
+    }
+    fn mcp_notification(mut this: NullAcpSessionHost, params: std.json.Value) {}
+    fn elicitation_complete(mut this: NullAcpSessionHost, params: std.json.Value) {}
+    fn unknown_request(mut this: NullAcpSessionHost, method: str, params: std.json.Value) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> {
+        .Err(effect_acp.errors.method_not_found(method))
+    }
+    fn unknown_notification(mut this: NullAcpSessionHost, method: str, params: std.json.Value) {}
+}
+
+// ---------------------------------------------------------------------------
+// Options, events, results
+// ---------------------------------------------------------------------------
+
+pub struct AcpRuntimeOptions {
+    pub spawn: provider_acp.acp_process.AcpSpawnInput,
+    pub cwd: str,
+    pub resume_session_id: Option<str> = Option.None,
+    pub resume_method: Option<str> = Option.None,
+    pub cancel_behavior: Option<str> = Option.None,
+    pub interrupt_prompt_on_cancel: Option<bool> = Option.None,
+    pub client_capabilities: Option<std.json.Value> = Option.None,
+    pub client_info: std.json.Value,
+    pub auth_method_id: Option<str> = Option.None,
+    pub authenticate_eagerly: bool = false,
+    pub authenticate_on_auth_required: bool = true,
+    pub mcp_servers: Vec<std.json.Value> = [],
+    pub acp_mcp_servers: Vec<std.json.Value> = [],
+    pub http_mcp_servers: Vec<std.json.Value> = [],
+    pub accepts_unadvertised_http_mcp: bool = false,
+    pub additional_directories: Vec<str> = [],
+    pub extra_roots: Vec<str> = [],
+    pub session_meta: Option<std.json.Value> = Option.None,
+    pub custom_models: Vec<str> = [],
+    pub terminal_options: Option<provider_acp.client_terminals_runtime.AcpTerminalOptions> = Option.None,
+}
+
+pub fn AcpRuntimeOptions.new(
+    spawn: provider_acp.acp_process.AcpSpawnInput,
+    cwd: str,
+    client_info: std.json.Value,
+) -> AcpRuntimeOptions {
+    AcpRuntimeOptions {
+        spawn: spawn.clone(),
+        cwd: cwd.clone(),
+        client_info: client_info.clone(),
+    }
+}
+
+pub fn default_client_info(name: str, version: str) -> std.json.Value {
+    provider_acp.support.obj_with([
+        ("name".clone(), provider_acp.support.str_val(name)),
+        ("version".clone(), provider_acp.support.str_val(version)),
+    ])
+}
+
+pub struct AcpSessionActivationOptions {
+    pub mcp_servers: Option<Vec<std.json.Value>> = Option.None,
+    pub acp_mcp_servers: Option<Vec<std.json.Value>> = Option.None,
+    pub http_mcp_servers: Option<Vec<std.json.Value>> = Option.None,
+}
+
+pub fn AcpSessionActivationOptions.none() -> AcpSessionActivationOptions {
+    AcpSessionActivationOptions {}
+}
+
+pub struct AcpRuntimeStartResult {
+    pub session_id: str,
+    pub initialize_result: std.json.Value,
+    pub session_setup_result: std.json.Value,
+    pub model_config_id: Option<str>,
+    pub accepts_http_mcp_servers: bool,
+}
+
+@derive(std.Show)
+pub enum AcpRuntimeEvent {
+    AvailableCommandsUpdated { available_commands: Vec<std.json.Value> },
+    ConfigOptionsUpdated { config_options: Vec<std.json.Value> },
+    ConnectionTerminated { error: effect_acp.errors.AcpError },
+}
+
+pub struct AcpSessionRuntime<H: AcpSessionHost> {
+    pub options: AcpRuntimeOptions,
+    pub host: H,
+    pub process: provider_acp.acp_process.AcpAgentProcess,
+    pub terminals: provider_acp.client_terminals_runtime.AcpClientTerminals,
+    pub peer: effect_acp.client_runtime.AcpJsonRpcPeer,
+    pub line_splitter: provider_acp.shared_acp_process.AcpLineSplitter,
+    pub inbox_lines: Vec<str>,
+    pub stderr_tail: str,
+    pub events: Vec<AcpRuntimeEvent>,
+    pub config_options: Vec<std.json.Value>,
+    pub mode_state: Option<provider_acp.session_config.AcpSessionModeState>,
+    pub generation: i64,
+    pub initialized: Option<std.json.Value>,
+    pub initialize_result: Option<std.json.Value>,
+    pub session_id: Option<str>,
+    pub session_setup_result: Option<std.json.Value>,
+    pub model_config_id: Option<str>,
+    pub accepts_http_mcp: bool,
+    pub started: bool,
+    pub stopping: bool,
+    pub termination_error: Option<effect_acp.errors.AcpError>,
+    pub config_option_updates: u64,
+    pub startup_metadata: Vec<std.json.Value>,
+    pub loading_session_id: Option<str>,
+    pub loading_last_activity_ns: u64,
+    pub loading_candidate_config_options: Option<Vec<std.json.Value>>,
+    pub active_prompt_session_id: Option<str>,
+    pub prompt_idle_seen: bool,
+    pub prompt_idle_response: Option<std.json.Value>,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+fn i64_value(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+fn null_value() -> std.json.Value { std.json.Value.Null }
+
+fn request_error(error: effect_acp.errors.AcpRequestError) -> effect_acp.errors.AcpError {
+    effect_acp.errors.AcpError.Request { error: error.clone() }
+}
+
+fn join_strings(items: Vec<str>, separator: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 { std.text.push(mut out, separator.clone()) }
+        std.text.push(mut out, items[i].clone())
+    }
+    out
+}
+
+fn contains_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn remove_first_str(items: Vec<str>, index: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if i != index { out.push(items[i].clone()) }
+    }
+    out
+}
+
+fn str_list_value(items: Vec<str>) -> std.json.Value {
+    let values: Vec<std.json.Value> = []
+    for i in 0..items.len() { values.push(s(items[i].clone())) }
+    arr(values)
+}
+
+fn sanitized_stderr(tail: str) -> str needs { std.sys.Env } {
+    if tail.len == 0u64 { return "".clone() }
+    let environment: Vec<(str, str)> = std.sys.Env.vars()
+    let home: str = match provider_core.support.env_get(environment.clone(), "HOME".clone()) {
+        .Some(value) => value,
+        .None => match provider_core.support.env_get(environment.clone(), "USERPROFILE".clone()) {
+            .Some(value) => value,
+            .None => "".clone(),
+        },
+    }
+    provider_acp.stderr.sanitize_acp_stderr_excerpt(tail, home, environment)
+}
+
+fn has_non_null(value: Option<std.json.Value>) -> bool {
+    match value {
+        .Some(v) => !provider_acp.support.is_null(v),
+        .None => false,
+    }
+}
+
+fn clone_with_extra(base: std.json.Value, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match base.clone() {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n { o.set(keys[i].clone(), values[i].clone()) }
+        },
+        _ => (),
+    }
+    for i in 0..extra.len() { o.set(extra[i].0.clone(), extra[i].1.clone()) }
+    o.to_value()
+}
+
+fn to_v2_mcp_payload(payload: std.json.Value) -> std.json.Value {
+    let servers: Option<std.json.Value> = provider_acp.support.get(payload.clone(), "mcpServers".clone())
+    match servers {
+        .Some(value) => {
+            if provider_acp.support.is_null(value.clone()) { return payload.clone() }
+            let mapped: Vec<std.json.Value> = []
+            for item in provider_acp.support.get_list(payload.clone(), "mcpServers".clone()) {
+                mapped.push(effect_acp.client_normalize.to_v2_mcp_server(item))
+            }
+            clone_with_extra(payload, [("mcpServers".clone(), arr(mapped))])
+        },
+        .None => payload.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime construction and teardown
+// ---------------------------------------------------------------------------
+
+pub fn AcpSessionRuntime.new<H: AcpSessionHost>(
+    move options: AcpRuntimeOptions,
+    move host: H,
+) -> Result<AcpSessionRuntime<H>, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let default_cwd: str = options.cwd.clone();
+    let spawn: provider_acp.acp_process.AcpSpawnInput = options.spawn.clone();
+    let process = provider_acp.acp_process.AcpAgentProcess.spawn(spawn, default_cwd.clone())?;
+    let terminal_options: provider_acp.client_terminals_runtime.AcpTerminalOptions = match options.terminal_options.clone() {
+        .Some(value) => value,
+        .None => provider_acp.client_terminals_runtime.AcpTerminalOptions.new(default_cwd, "acp-session-runtime".clone()),
+    };
+    let terminals = provider_acp.client_terminals_runtime.AcpClientTerminals.new(terminal_options);
+    .Ok(AcpSessionRuntime {
+        options: options,
+        host: host,
+        process: process,
+        terminals: terminals,
+        peer: effect_acp.client_runtime.AcpJsonRpcPeer.new(),
+        line_splitter: provider_acp.shared_acp_process.AcpLineSplitter.new(),
+        inbox_lines: [],
+        stderr_tail: "".clone(),
+        events: [],
+        config_options: [],
+        mode_state: Option.None,
+        generation: 1i64,
+        initialized: Option.None,
+        initialize_result: Option.None,
+        session_id: Option.None,
+        session_setup_result: Option.None,
+        model_config_id: Option.None,
+        accepts_http_mcp: false,
+        started: false,
+        stopping: false,
+        termination_error: Option.None,
+        config_option_updates: 0u64,
+        startup_metadata: [],
+        loading_session_id: Option.None,
+        loading_last_activity_ns: 0u64,
+        loading_candidate_config_options: Option.None,
+        active_prompt_session_id: Option.None,
+        prompt_idle_seen: false,
+        prompt_idle_response: Option.None,
+    })
+}
+
+pub fn AcpSessionRuntime.dispose<H: AcpSessionHost>(move this: AcpSessionRuntime<H>) needs { std.sys.Process } {
+    this.process.dispose()
+    this.terminals.dispose_all()
+}
+
+pub fn AcpSessionRuntime.ensure_connected<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> Result<(), effect_acp.errors.AcpError> {
+    match this.termination_error.clone() {
+        .Some(error) => return .Err(error),
+        .None => (),
+    }
+    if this.stopping { return .Err(effect_acp.client_runtime.runtime_closed_error()) }
+    .Ok(())
+}
+
+pub fn AcpSessionRuntime.ensure_started<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> Result<(), effect_acp.errors.AcpError> {
+    this.ensure_connected()?;
+    if !this.started { return .Err(effect_acp.client_runtime.runtime_not_started_error()) }
+    .Ok(())
+}
+
+fn AcpSessionRuntime.sanitized_stderr_excerpt<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> str needs { std.sys.Env } {
+    sanitized_stderr(this.stderr_tail.clone())
+}
+
+fn AcpSessionRuntime.drain_stderr<H: AcpSessionHost>(mut this: AcpSessionRuntime<H>) {
+    let i: u64 = 0u64
+    while i < MAX_STDERR_DRAIN_READS {
+        match this.process.read_stderr_some() {
+            .Some(chunk) => {
+                let next_tail: str = provider_acp.stderr.append_acp_stderr_tail(this.stderr_tail.clone(), chunk.clone())
+                this.stderr_tail = next_tail
+                this.host.stderr(provider_acp.support.slice_utf16_tail(chunk, MAX_STDERR_CHUNK_LENGTH))
+            },
+            .None => break,
+        }
+        i = i + 1u64
+    }
+}
+
+fn AcpSessionRuntime.process_exit_error<H: AcpSessionHost>(mut this: AcpSessionRuntime<H>) -> effect_acp.errors.AcpError needs { std.sys.Env } {
+    let info: provider_acp.acp_process.AcpExitInfo = match this.process.try_wait() {
+        .Some(exit) => provider_acp.acp_process.exit_info(exit),
+        .None => provider_acp.acp_process.AcpExitInfo { code: Option.None, signal: Option.None },
+    }
+    let excerpt: str = this.sanitized_stderr_excerpt()
+    let stderr: Option<str> = if excerpt.len > 0u64 { .Some(excerpt) } else { Option.None }
+    effect_acp.client_runtime.process_exited_error(info.code, info.signal, .Some(this.process.pid.to_i64()), stderr)
+}
+
+fn AcpSessionRuntime.enrich_termination_error<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+    error: effect_acp.errors.AcpError,
+) -> effect_acp.errors.AcpError needs { std.sys.Env } {
+    match error.clone() {
+        .ProcessExited { error: exited } => {
+            let existing: str = match exited.stderr.clone() {
+                .Some(text) => text,
+                .None => "".clone(),
+            }
+            if provider_acp.support.trim(existing).len > 0u64 { return error.clone() }
+            let excerpt: str = this.sanitized_stderr_excerpt()
+            if excerpt.len == 0u64 { return error.clone() }
+            effect_acp.client_runtime.process_exited_error(exited.code, exited.signal, exited.pid, .Some(excerpt))
+        },
+        _ => error,
+    }
+}
+
+fn AcpSessionRuntime.record_termination<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    error: effect_acp.errors.AcpError,
+) needs { std.sys.Env } {
+    if this.stopping { return }
+    if this.termination_error.is_some() { return }
+    let enriched: effect_acp.errors.AcpError = this.enrich_termination_error(error)
+    this.termination_error = .Some(enriched.clone())
+    this.events.push(AcpRuntimeEvent.ConnectionTerminated { error: enriched.clone() })
+    this.host.termination(enriched)
+}
+
+fn AcpSessionRuntime.write_line<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    line: str,
+) -> Result<(), effect_acp.errors.AcpError> {
+    this.ensure_connected()?;
+    this.process.write_line(line)?;
+    .Ok(())
+}
+
+fn AcpSessionRuntime.read_next_line<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    timeout_ns: u64,
+) -> Result<Option<str>, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.inbox_lines.len() > 0u64 {
+        let line: str = this.inbox_lines[0].clone()
+        this.inbox_lines = remove_first_str(this.inbox_lines.clone(), 0u64)
+        return .Ok(.Some(line))
+    }
+    this.drain_stderr()
+    match this.process.read_stdout(timeout_ns) {
+        .Data { bytes } => {
+            let lines: Vec<str> = this.line_splitter.feed(bytes)
+            if lines.len() > 0u64 {
+                this.inbox_lines = lines
+                let line: str = this.inbox_lines[0].clone()
+                this.inbox_lines = remove_first_str(this.inbox_lines.clone(), 0u64)
+                .Ok(.Some(line))
+            } else {
+                .Ok(Option.None)
+            }
+        },
+        .Timeout => .Ok(Option.None),
+        .Empty => {
+            this.drain_stderr()
+            match this.process.try_wait() {
+                .Some(_exit) => {
+                    let error: effect_acp.errors.AcpError = this.process_exit_error()
+                    this.record_termination(error.clone())
+                    .Err(error)
+                },
+                .None => {
+                    let error: effect_acp.errors.AcpError = effect_acp.errors.AcpError.InputStreamEnded
+                    this.record_termination(error.clone())
+                    .Err(error)
+                },
+            }
+        },
+        .Failed { detail } => {
+            let error: effect_acp.errors.AcpError = effect_acp.client_runtime.transport_error(
+                .Some("read-stdio".clone()),
+                Option.None,
+                detail,
+            )
+            this.record_termination(error.clone())
+            .Err(error)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound request and notification dispatch
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.elicitation_mode_advertised<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+    mode: str,
+) -> bool {
+    match this.options.client_capabilities.clone() {
+        .Some(caps) => {
+            let elicitation: Option<std.json.Value> = provider_acp.support.get(caps, "elicitation".clone())
+            match elicitation {
+                .Some(value) => has_non_null(provider_acp.support.get(value, mode.clone())),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+fn AcpSessionRuntime.dispatch_request<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    id: effect_acp.errors.AcpRequestId,
+    method: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> needs { std.sys.Process, std.sys.Env } {
+    if method == "session/request_permission" {
+        let normalized: std.json.Value = if this.generation == 1i64 {
+            params.clone()
+        } else {
+            effect_acp.client_normalize.normalize_permission_request(
+                params.clone(),
+                effect_acp.errors.request_id_text(id),
+            )
+        }
+        return this.host.request_permission(normalized)
+    }
+    if method == "elicitation/create" {
+        let mode: str = provider_acp.support.get_str(params.clone(), "mode".clone()) ?? "".clone()
+        if (mode == "form" || mode == "url") && !this.elicitation_mode_advertised(mode.clone()) {
+            return .Err(effect_acp.errors.invalid_params(
+                "Elicitation mode '${mode}' was not advertised by the client.".clone(),
+                Option.None,
+            ))
+        }
+        return this.host.request_elicitation(params)
+    }
+    if method == "session/elicitation" || method == "_session/elicitation" {
+        let answer = this.host.request_elicitation(params)?;
+        let action: std.json.Value = match answer.clone() {
+            .Object { .. } => {
+                let stripped: contracts.json_value.Obj = provider_acp.support.obj_new()
+                match answer.clone() {
+                    .Object { keys, values } => {
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        for i in 0..n {
+                            if keys[i] != "_meta" { stripped.set(keys[i].clone(), values[i].clone()) }
+                        }
+                    },
+                    _ => (),
+                }
+                stripped.to_value()
+            },
+            _ => answer.clone(),
+        }
+        let wrapped: contracts.json_value.Obj = provider_acp.support.obj_new()
+        wrapped.append("action", action)
+        match provider_acp.support.get(answer, "_meta".clone()) {
+            .Some(meta) => wrapped.append("_meta", meta),
+            .None => (),
+        }
+        return .Ok(wrapped.to_value())
+    }
+    if method == "mcp/connect" { return this.host.mcp_connect(params) }
+    if method == "mcp/message" { return this.host.mcp_message(params) }
+    if method == "mcp/disconnect" { return this.host.mcp_disconnect(params) }
+    if method == "fs/read_text_file" { return this.host.read_text_file(params) }
+    if method == "fs/write_text_file" {
+        let result = this.host.write_text_file(params)?;
+        return .Ok(result)
+    }
+    if method == "terminal/create" { return this.terminals.create(params) }
+    if method == "terminal/output" { return this.terminals.output(params) }
+    if method == "terminal/wait_for_exit" { return this.terminals.wait_for_exit(params) }
+    if method == "terminal/kill" { return this.terminals.kill(params) }
+    if method == "terminal/release" { return this.terminals.release(params) }
+    this.host.unknown_request(method, params)
+}
+
+fn AcpSessionRuntime.dispatch_notification<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    method: str,
+    params: std.json.Value,
+) {
+    if method == "session/update" {
+        let normalized: std.json.Value = if this.generation == 1i64 {
+            effect_acp.client_normalize.normalize_v1_session_update(params.clone())
+        } else {
+            effect_acp.client_normalize.normalize_session_update(params.clone())
+        }
+        if effect_acp.client_runtime.is_idle_state_update(normalized.clone()) {
+            let session_id: str = provider_acp.support.get_str(normalized.clone(), "sessionId".clone()) ?? "".clone()
+            let matches_active: bool = match this.active_prompt_session_id.clone() {
+                .Some(active) => active == session_id,
+                .None => false,
+            }
+            if matches_active {
+                this.prompt_idle_seen = true
+                let update: std.json.Value = provider_acp.support.get(normalized.clone(), "update".clone()) ?? null_value()
+                this.prompt_idle_response = .Some(effect_acp.client_runtime.prompt_response_from_idle_state(update))
+            }
+        }
+        this.handle_session_update(normalized)
+        return
+    }
+    if method == "session/elicitation/complete" || method == "elicitation/complete" {
+        this.host.elicitation_complete(params)
+        return
+    }
+    if method == "mcp/notification" {
+        this.host.mcp_notification(params)
+        return
+    }
+    this.host.unknown_notification(method, params)
+}
+
+fn AcpSessionRuntime.handle_inbound_line<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    line: str,
+    wait_id: Option<effect_acp.errors.AcpRequestId>,
+) -> Result<Option<Result<std.json.Value, effect_acp.errors.AcpRequestError>>, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let decoded: Result<Vec<effect_acp.client_runtime.AcpPeerEvent>, effect_acp.errors.AcpError> =
+        effect_acp.client_runtime.decode_peer_line(line)
+    let events: Vec<effect_acp.client_runtime.AcpPeerEvent> = match decoded {
+        .Ok(items) => items,
+        .Err(error) => {
+            this.record_termination(error.clone())
+            return .Err(error)
+        },
+    }
+    let outcome: Option<Result<std.json.Value, effect_acp.errors.AcpRequestError>> = Option.None
+    for i in 0..events.len() {
+        match events[i].clone() {
+            .Request { id, method, params } => {
+                let response_line: str = match this.dispatch_request(id.clone(), method.clone(), params) {
+                    .Ok(result) => effect_acp.client_runtime.encode_success_response(id.clone(), result),
+                    .Err(error) => effect_acp.client_runtime.encode_error_response(id.clone(), error),
+                }
+                this.write_line(response_line)?
+            },
+            .Notification { method, params } => {
+                this.dispatch_notification(method, params)
+            },
+            .ResponseSuccess { id, result } => {
+                match wait_id.clone() {
+                    .Some(target) => if id == target { outcome = .Some(.Ok(result)) },
+                    .None => (),
+                }
+            },
+            .ResponseError { id, error } => {
+                match wait_id.clone() {
+                    .Some(target) => if id == target { outcome = .Some(.Err(error)) },
+                    .None => (),
+                }
+            },
+        }
+    }
+    .Ok(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// Session updates and config option state
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.process_session_update<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    notification: std.json.Value,
+) {
+    let update: std.json.Value = provider_acp.support.get(notification.clone(), "update".clone()) ?? obj([])
+    let kind: str = provider_acp.support.get_str(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if kind == "config_option_update" {
+        this.config_option_updates = this.config_option_updates + 1u64
+    }
+    this.handle_update(update, notification)
+}
+
+fn AcpSessionRuntime.handle_update<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    update: std.json.Value,
+    notification: std.json.Value,
+) {
+    let kind: str = provider_acp.support.get_str(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if kind == "available_commands_update" {
+        let commands: Vec<std.json.Value> = provider_acp.support.get_list(update, "availableCommands".clone())
+        this.events.push(AcpRuntimeEvent.AvailableCommandsUpdated { available_commands: commands.clone() })
+        this.host.available_commands(commands)
+        return
+    }
+    if kind == "config_option_update" {
+        let options: Vec<std.json.Value> = provider_acp.support.get_list(update.clone(), "configOptions".clone())
+        let mode_state: Option<provider_acp.session_config.AcpSessionModeState> =
+            provider_acp.session_config.parse_session_mode_state(obj([("configOptions".clone(), arr(options.clone()))]))
+        this.config_options = options
+        match mode_state {
+            .Some(state) => {
+                this.mode_state = .Some(state.clone())
+                this.config_options = provider_acp.session_runtime_pure.select_mode_option(
+                    this.config_options.clone(),
+                    state.current_mode_id.clone(),
+                )
+            },
+            .None => (),
+        }
+        this.events.push(AcpRuntimeEvent.ConfigOptionsUpdated { config_options: this.config_options.clone() })
+        this.host.config_options(this.config_options.clone())
+        return
+    }
+    if kind == "current_mode_update" {
+        let raw: str = provider_acp.support.get_str(update, "currentModeId".clone()) ?? "".clone()
+        let mode_id: str = provider_acp.support.trim(raw.clone())
+        if mode_id.len == 0u64 && raw.len > 0u64 { return }
+        match this.mode_state.clone() {
+            .Some(state) => this.mode_state = .Some(provider_acp.session_runtime_pure.update_mode_state(state, mode_id.clone())),
+            .None => (),
+        }
+        let before: str = provider_acp.support.json_text(arr(this.config_options.clone()))
+        this.config_options = provider_acp.session_runtime_pure.select_mode_option(this.config_options.clone(), mode_id)
+        let after: str = provider_acp.support.json_text(arr(this.config_options.clone()))
+        if before != after {
+            this.host.config_options(this.config_options.clone())
+        }
+        return
+    }
+    this.host.session_update(notification)
+}
+
+fn AcpSessionRuntime.handle_session_update<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    notification: std.json.Value,
+) {
+    if this.termination_error.is_some() { return }
+    let session_id: str = provider_acp.support.get_str(notification.clone(), "sessionId".clone()) ?? "".clone()
+    let update: std.json.Value = provider_acp.support.get(notification.clone(), "update".clone()) ?? obj([])
+    let loading: bool = match this.loading_session_id.clone() {
+        .Some(id) => id == session_id,
+        .None => false,
+    }
+    if loading {
+        this.loading_last_activity_ns = std.perf.now_ns()
+        if provider_acp.runtime_model.session_update_is_replay(notification.clone()) { return }
+        if (provider_acp.support.get_str(update.clone(), "sessionUpdate".clone()) ?? "".clone()) == "config_option_update" {
+            let options: Vec<std.json.Value> = provider_acp.support.get_list(update, "configOptions".clone())
+            this.loading_candidate_config_options = .Some(options)
+        }
+        return
+    }
+    if provider_acp.runtime_model.session_update_is_replay(notification.clone()) { return }
+    if !this.started {
+        if provider_acp.session_runtime_pure.is_startup_metadata_update(notification.clone()) {
+            let kind: str = provider_acp.support.get_str(update, "sessionUpdate".clone()) ?? "".clone()
+            let kept: Vec<std.json.Value> = []
+            for i in 0..this.startup_metadata.len() {
+                let existing: std.json.Value = this.startup_metadata[i].clone()
+                let existing_sid: str = provider_acp.support.get_str(existing.clone(), "sessionId".clone()) ?? "".clone()
+                let existing_update: std.json.Value = provider_acp.support.get(existing.clone(), "update".clone()) ?? obj([])
+                let existing_kind: str = provider_acp.support.get_str(existing_update, "sessionUpdate".clone()) ?? "".clone()
+                if existing_sid != session_id || existing_kind != kind { kept.push(existing) }
+            }
+            kept.push(notification.clone())
+            let capped: Vec<std.json.Value> = if kept.len() > MAX_STARTUP_METADATA_UPDATES {
+                let start: u64 = kept.len() - MAX_STARTUP_METADATA_UPDATES
+                let tail: Vec<std.json.Value> = []
+                for i in start..kept.len() { tail.push(kept[i].clone()) }
+                tail
+            } else { kept }
+            this.startup_metadata = capped
+        }
+        return
+    }
+    let current: str = match this.session_id.clone() {
+        .Some(id) => id,
+        .None => return,
+    }
+    if session_id != current { return }
+    this.process_session_update(notification)
+}
+
+fn AcpSessionRuntime.update_config_options<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    response: std.json.Value,
+) {
+    let options: Vec<std.json.Value> = provider_acp.session_runtime_pure.session_config_options_from_setup(.Some(response.clone()))
+    this.config_options = options.clone()
+    this.events.push(AcpRuntimeEvent.ConfigOptionsUpdated { config_options: options.clone() })
+    this.host.config_options(options)
+}
+
+// ---------------------------------------------------------------------------
+// RPC plumbing
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.wait_for_response<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    id: effect_acp.errors.AcpRequestId,
+    method: str,
+    deadline_ns: u64,
+    timeout_detail: str,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    loop {
+        if std.perf.now_ns() >= deadline_ns {
+            let _pending = this.peer.take_pending(id.clone())
+            return .Err(effect_acp.client_runtime.call_rpc_timeout_error(method.clone(), timeout_detail.clone()))
+        }
+        match this.read_next_line(effect_acp.client_runtime.POLL_SLICE_NS) {
+            .Ok(.Some(line)) => {
+                match this.handle_inbound_line(line, .Some(id.clone())) {
+                    .Err(error) => {
+                        let _pending = this.peer.take_pending(id.clone())
+                        return .Err(error)
+                    },
+                    .Ok(.Some(result)) => {
+                        let _pending = this.peer.take_pending(id.clone())
+                        return match result {
+                            .Ok(value) => .Ok(value),
+                            .Err(error) => .Err(effect_acp.client_runtime.request_error_from_wire(error, method.clone(), id.clone())),
+                        }
+                    },
+                    .Ok(Option.None) => (),
+                }
+            },
+            .Ok(Option.None) => (),
+            .Err(error) => {
+                let _pending = this.peer.take_pending(id.clone())
+                return .Err(error)
+            },
+        }
+    }
+}
+
+pub fn AcpSessionRuntime.request_with_timeout<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    method: str,
+    params: std.json.Value,
+    timeout_ns: u64,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    this.ensure_connected()?;
+    let begun: (effect_acp.errors.AcpRequestId, str) = this.peer.begin_request(method.clone(), params)
+    let id: effect_acp.errors.AcpRequestId = begun.0
+    let line: str = begun.1
+    this.write_line(line)?;
+    let deadline: u64 = std.perf.now_ns() + timeout_ns
+    this.wait_for_response(
+        id,
+        method.clone(),
+        deadline,
+        "${method} timed out waiting for RPC response".clone(),
+    )
+}
+
+pub fn AcpSessionRuntime.request<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    method: str,
+    params: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    this.request_with_timeout(method, params, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.notify<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    method: str,
+    params: std.json.Value,
+) -> Result<(), effect_acp.errors.AcpError> needs { std.sys.Process } {
+    this.ensure_connected()?;
+    let line: str = effect_acp.client_runtime.AcpJsonRpcPeer.begin_notification(method, params)
+    this.write_line(line)
+}
+
+// ---------------------------------------------------------------------------
+// Protocol-generation-aware agent calls
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.agent_initialize<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let negotiated: std.json.Value = effect_acp.client_normalize.to_negotiating_initialize_request(payload)
+    let result: std.json.Value = this.request_with_timeout(
+        "initialize".clone(),
+        negotiated,
+        effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS,
+    )?
+    let generation: i64 = effect_acp.client_runtime.negotiated_protocol_generation(result.clone())
+    let normalized: std.json.Value = if generation == 2i64 {
+        effect_acp.client_normalize.normalize_initialize_response(result)
+    } else {
+        result
+    }
+    this.generation = generation
+    .Ok(normalized)
+}
+
+fn AcpSessionRuntime.agent_authenticate<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    method_id: str,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let method: str = if this.generation == 1i64 { "authenticate".clone() } else { "auth/login".clone() }
+    this.request_with_timeout(method, obj([("methodId".clone(), s(method_id))]), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+fn AcpSessionRuntime.agent_logout<H: AcpSessionHost>(mut this: AcpSessionRuntime<H>) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let method: str = if this.generation == 1i64 { "logout".clone() } else { "auth/logout".clone() }
+    this.request_with_timeout(method, obj([]), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+fn AcpSessionRuntime.agent_session_new<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+    timeout_ns: u64,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation == 1i64 {
+        return this.request_with_timeout("session/new".clone(), payload, timeout_ns)
+    }
+    let request: std.json.Value = to_v2_mcp_payload(payload)
+    let response: std.json.Value = this.request_with_timeout("session/new".clone(), request, timeout_ns)?
+    .Ok(effect_acp.client_normalize.normalize_v2_session_setup_response(response))
+}
+
+fn AcpSessionRuntime.agent_load_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation == 1i64 {
+        return this.request_with_timeout("session/load".clone(), payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+    }
+    let request: std.json.Value = effect_acp.client_normalize.to_v2_resume_request(payload, Option.None)
+    let response: std.json.Value = this.request_with_timeout("session/resume".clone(), request, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)?
+    .Ok(effect_acp.client_normalize.normalize_v2_session_setup_response(response))
+}
+
+fn AcpSessionRuntime.agent_resume_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation == 1i64 {
+        return this.request_with_timeout("session/resume".clone(), payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+    }
+    let request: std.json.Value = effect_acp.client_normalize.to_v2_resume_request(payload, Option.None)
+    let response: std.json.Value = this.request_with_timeout("session/resume".clone(), request, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)?
+    .Ok(effect_acp.client_normalize.normalize_v2_session_setup_response(response))
+}
+
+fn AcpSessionRuntime.agent_fork_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation == 1i64 {
+        return this.request_with_timeout("session/fork".clone(), payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+    }
+    let request: std.json.Value = effect_acp.client_normalize.to_v2_fork_request(payload)
+    let response: std.json.Value = this.request_with_timeout("session/fork".clone(), request, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)?
+    .Ok(effect_acp.client_normalize.normalize_v2_session_setup_response(response))
+}
+
+fn AcpSessionRuntime.agent_set_config_option<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+    boolean_value: bool,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation == 1i64 {
+        return this.request_with_timeout("session/set_config_option".clone(), payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+    }
+    let request: std.json.Value = clone_with_extra(payload, [
+        ("type".clone(), s(if boolean_value { "boolean".clone() } else { "id".clone() })),
+    ])
+    let response: std.json.Value = this.request_with_timeout("session/set_config_option".clone(), request, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)?
+    let normalized: Option<std.json.Value> = provider_acp.support.get(response.clone(), "configOptions".clone())
+    match normalized {
+        .Some(options) => {
+            let mapped: Vec<std.json.Value> = match effect_acp.client_normalize.normalize_config_options(options) {
+                .Some(v) => provider_acp.support.list_items(v),
+                .None => [],
+            }
+            .Ok(clone_with_extra(response, [("configOptions".clone(), arr(mapped))]))
+        },
+        .None => .Ok(clone_with_extra(response, [("configOptions".clone(), arr([]))])),
+    }
+}
+
+fn AcpSessionRuntime.agent_set_session_model<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation != 1i64 {
+        return .Err(effect_acp.client_runtime.method_not_found_error("session/set_model".clone()))
+    }
+    this.request_with_timeout("session/set_model".clone(), payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+fn AcpSessionRuntime.agent_set_session_mode<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    if this.generation != 1i64 {
+        return .Err(effect_acp.client_runtime.method_not_found_error("session/set_mode".clone()))
+    }
+    this.request_with_timeout("session/set_mode".clone(), payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+// ---------------------------------------------------------------------------
+// Initialize / authenticate / start
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.initialize_client_capabilities<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+) -> std.json.Value {
+    let base_fs: std.json.Value = obj([
+        ("readTextFile".clone(), provider_acp.support.bool_val(false)),
+        ("writeTextFile".clone(), provider_acp.support.bool_val(false)),
+    ])
+    let base_session: std.json.Value = obj([
+        ("notices".clone(), obj([])),
+        ("compaction".clone(), obj([])),
+    ])
+    let override_value: Option<std.json.Value> = this.options.client_capabilities.clone()
+    let fs: std.json.Value = base_fs.clone()
+    let terminal: std.json.Value = provider_acp.support.bool_val(false)
+    let session: std.json.Value = base_session.clone()
+    let extras: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match override_value {
+        .Some(caps) => {
+            if provider_acp.support.is_object(caps.clone()) {
+                match provider_acp.support.get(caps.clone(), "fs".clone()) {
+                    .Some(v) => if provider_acp.support.is_object(v.clone()) {
+                        let merged: contracts.json_value.Obj = provider_acp.support.obj_new()
+                        for key in ["readTextFile", "writeTextFile"] {
+                            match provider_acp.support.get(v.clone(), key.clone()) {
+                                .Some(flag) => merged.set(key.clone(), flag),
+                                .None => merged.set(key.clone(), provider_acp.support.get(base_fs.clone(), key.clone()).unwrap_or(provider_acp.support.bool_val(false))),
+                            }
+                        }
+                        fs = merged.to_value()
+                    },
+                    .None => (),
+                }
+                match provider_acp.support.get(caps.clone(), "terminal".clone()) {
+                    .Some(v) => terminal = v,
+                    .None => (),
+                }
+                match provider_acp.support.get(caps.clone(), "session".clone()) {
+                    .Some(v) => if provider_acp.support.is_object(v.clone()) {
+                        let merged: contracts.json_value.Obj = provider_acp.support.obj_new()
+                        match v.clone() {
+                            .Object { keys, values } => {
+                                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                                for i in 0..n { merged.set(keys[i].clone(), values[i].clone()) }
+                            },
+                            _ => (),
+                        }
+                        if provider_acp.support.get(v.clone(), "notices".clone()).is_none() { merged.set("notices".clone(), obj([])) }
+                        if provider_acp.support.get(v.clone(), "compaction".clone()).is_none() { merged.set("compaction".clone(), obj([])) }
+                        session = merged.to_value()
+                    },
+                    .None => (),
+                }
+                for key in ["plan", "auth", "elicitation", "_meta"] {
+                    match provider_acp.support.get(caps.clone(), key.clone()) {
+                        .Some(v) => extras.set(key.clone(), v),
+                        .None => (),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    let result: contracts.json_value.Obj = provider_acp.support.obj_new()
+    result.append("fs", fs)
+    result.append("terminal", terminal)
+    result.append("session", session)
+    let extra_value: std.json.Value = extras.to_value()
+    match extra_value.clone() {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n { result.set(keys[i].clone(), values[i].clone()) }
+        },
+        _ => (),
+    }
+    result.to_value()
+}
+
+pub fn AcpSessionRuntime.initialize<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    this.ensure_connected()?;
+    match this.initialized.clone() {
+        .Some(value) => return .Ok(value),
+        .None => (),
+    }
+    let capabilities: std.json.Value = this.initialize_client_capabilities()
+    let payload: std.json.Value = obj([
+        ("protocolVersion".clone(), i64_value(effect_acp.meta.PROTOCOL_VERSION)),
+        ("clientCapabilities".clone(), capabilities),
+        ("clientInfo".clone(), this.options.client_info.clone()),
+    ])
+    let result: std.json.Value = this.agent_initialize(payload)?
+    this.initialized = .Some(result.clone())
+    this.initialize_result = .Some(result.clone())
+    .Ok(result)
+}
+
+pub fn AcpSessionRuntime.authenticate<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    method_id: str,
+) -> Result<(), effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let _initialized = this.initialize()?
+    let _result = this.agent_authenticate(method_id)?
+    .Ok(())
+}
+
+fn AcpSessionRuntime.session_mcp_servers<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+    initialize_result: std.json.Value,
+    activation: Option<AcpSessionActivationOptions>,
+) -> Vec<std.json.Value> {
+    let capabilities: std.json.Value = provider_acp.support.get(initialize_result.clone(), "agentCapabilities".clone()) ?? obj([])
+    let mcp_capabilities: std.json.Value = provider_acp.support.get(capabilities, "mcpCapabilities".clone()) ?? obj([])
+    let acp_flag: bool = provider_acp.support.get_bool(mcp_capabilities.clone(), "acp".clone()) == .Some(true)
+    let http_flag: bool = provider_acp.support.get_bool(mcp_capabilities, "http".clone()) == .Some(true)
+    let activation_value: AcpSessionActivationOptions = match activation {
+        .Some(value) => value.clone(),
+        .None => AcpSessionActivationOptions {}
+    }
+    let acp_servers: Vec<std.json.Value> = match activation_value.acp_mcp_servers.clone() {
+        .Some(v) => v,
+        .None => this.options.acp_mcp_servers.clone(),
+    }
+    let http_servers: Vec<std.json.Value> = match activation_value.http_mcp_servers.clone() {
+        .Some(v) => v,
+        .None => this.options.http_mcp_servers.clone(),
+    }
+    let default_servers: Vec<std.json.Value> = match activation_value.mcp_servers.clone() {
+        .Some(v) => v,
+        .None => this.options.mcp_servers.clone(),
+    }
+    let selected: Vec<std.json.Value> = if acp_flag && acp_servers.len() > 0u64 {
+        acp_servers
+    } else if http_flag && http_servers.len() > 0u64 {
+        http_servers
+    } else {
+        default_servers
+    }
+    if provider_acp.session_runtime_pure.accepts_http_mcp_servers(
+        initialize_result,
+        this.options.accepts_unadvertised_http_mcp,
+    ) {
+        return selected
+    }
+    let filtered: Vec<std.json.Value> = []
+    for i in 0..selected.len() {
+        let server_type: str = provider_acp.support.get_str(selected[i].clone(), "type".clone()) ?? "".clone()
+        if server_type != "http" { filtered.push(selected[i].clone()) }
+    }
+    filtered
+}
+
+fn AcpSessionRuntime.session_setup_fields<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+    initialize_result: std.json.Value,
+) -> (Vec<str>, Option<std.json.Value>) {
+    let directories: Vec<str> = this.options.additional_directories.clone()
+    let capabilities: std.json.Value = provider_acp.support.get(initialize_result, "agentCapabilities".clone()) ?? obj([])
+    let session_capabilities: Option<std.json.Value> = provider_acp.support.get(capabilities, "sessionCapabilities".clone())
+    let supports_additional: bool = match session_capabilities {
+        .Some(sc) => has_non_null(provider_acp.support.get(sc, "additionalDirectories".clone())),
+        .None => false,
+    }
+    if supports_additional {
+        for i in 0..this.options.extra_roots.len() { directories.push(this.options.extra_roots[i].clone()) }
+    }
+    (directories, this.options.session_meta.clone())
+}
+
+fn AcpSessionRuntime.build_session_payload<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+    initialize_result: std.json.Value,
+    activation: Option<AcpSessionActivationOptions>,
+    session_id: Option<str>,
+) -> std.json.Value {
+    let fields: (Vec<str>, Option<std.json.Value>) = this.session_setup_fields(initialize_result.clone())
+    let directories: Vec<str> = fields.0
+    let meta: Option<std.json.Value> = fields.1
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    match session_id {
+        .Some(id) => o.append("sessionId", s(id)),
+        .None => (),
+    }
+    o.append("cwd", s(this.options.cwd.clone()))
+    o.append("mcpServers", arr(this.session_mcp_servers(initialize_result, activation)))
+    if directories.len() > 0u64 { o.append("additionalDirectories", str_list_value(directories)) }
+    match meta {
+        .Some(value) => o.append("_meta", value),
+        .None => (),
+    }
+    o.to_value()
+}
+
+fn AcpSessionRuntime.configured_auth_method_id<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> Option<str> {
+    match this.options.auth_method_id.clone() {
+        .Some(value) => {
+            let trimmed: str = provider_acp.support.trim(value)
+            if trimmed.len > 0u64 { .Some(trimmed) } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+fn AcpSessionRuntime.authenticate_after_required<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    auth_required_error: effect_acp.errors.AcpError,
+    initialize_result: std.json.Value,
+) -> Result<(), effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let configured: Option<str> = this.configured_auth_method_id()
+    let methods_value: Option<std.json.Value> = provider_acp.support.get(initialize_result.clone(), "authMethods".clone())
+    let methods: Vec<std.json.Value> = match methods_value.clone() {
+        .Some(value) => provider_acp.support.get_list(initialize_result.clone(), "authMethods".clone()),
+        .None => [],
+    }
+    let selected: Option<std.json.Value> = provider_acp.session_runtime_pure.select_acp_agent_auth_method(methods.clone(), configured.clone())
+    match configured.clone() {
+        .Some(id) => {
+            if methods_value.is_some() && selected.is_none() {
+                return .Err(effect_acp.client_runtime.transport_error(
+                    Option.None,
+                    Option.None,
+                    "ACP agent did not advertise configured authentication method \"${id}\"".clone(),
+                ))
+            }
+        },
+        .None => (),
+    }
+    match selected.clone() {
+        .Some(method) => {
+            match provider_acp.support.get_str(method.clone(), "type".clone()) {
+                .Some(kind) => {
+                    if kind != "agent" {
+                        let method_id: str = provider_acp.support.get_str(method, "id".clone()) ?? "".clone()
+                        return .Err(effect_acp.client_runtime.transport_error(
+                            Option.None,
+                            Option.None,
+                            "ACP authentication method \"${method_id}\" requires ${kind} authentication, which cannot run inside a headless provider session".clone(),
+                        ))
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let method_id: Option<str> = match selected {
+        .Some(method) => provider_acp.support.get_str(method, "id".clone()),
+        .None => configured.clone(),
+    }
+    match method_id {
+        .Some(id) => {
+            let _result = this.agent_authenticate(id)?
+            .Ok(())
+        },
+        .None => .Err(auth_required_error.clone()),
+    }
+}
+
+fn AcpSessionRuntime.run_load_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let session_id: str = provider_acp.support.get_str(payload.clone(), "sessionId".clone()) ?? "".clone()
+    this.loading_session_id = .Some(session_id.clone())
+    this.loading_candidate_config_options = Option.None
+    this.loading_last_activity_ns = std.perf.now_ns()
+    let request_method: str = if this.generation == 1i64 { "session/load".clone() } else { "session/resume".clone() }
+    let request_payload: std.json.Value = if this.generation == 1i64 {
+        payload
+    } else {
+        effect_acp.client_normalize.to_v2_resume_request(payload, Option.None)
+    }
+    let begun: (effect_acp.errors.AcpRequestId, str) = this.peer.begin_request(request_method.clone(), request_payload)
+    let id: effect_acp.errors.AcpRequestId = begun.0
+    let line: str = begun.1
+    let write_result: Result<(), effect_acp.errors.AcpError> = this.write_line(line)
+    match write_result {
+        .Err(error) => {
+            this.loading_session_id = Option.None
+            return .Err(error)
+        },
+        .Ok(_) => (),
+    }
+    let result: Result<std.json.Value, effect_acp.errors.AcpError> = loop {
+        let idle_deadline: u64 = this.loading_last_activity_ns + effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS
+        if std.perf.now_ns() >= idle_deadline {
+            let _pending = this.peer.take_pending(id.clone())
+            break .Err(effect_acp.client_runtime.call_rpc_timeout_error(
+                "session/load".clone(),
+                "session/load timed out waiting for RPC response or replay idle gap".clone(),
+            ))
+        }
+        match this.read_next_line(effect_acp.client_runtime.POLL_SLICE_NS) {
+            .Ok(.Some(inbound)) => {
+                match this.handle_inbound_line(inbound, .Some(id.clone())) {
+                    .Err(error) => {
+                        let _pending = this.peer.take_pending(id.clone())
+                        break .Err(error)
+                    },
+                    .Ok(.Some(response)) => {
+                        let _pending = this.peer.take_pending(id.clone())
+                        break match response {
+                            .Ok(value) => .Ok(value),
+                            .Err(error) => .Err(effect_acp.client_runtime.request_error_from_wire(error, request_method.clone(), id.clone())),
+                        }
+                    },
+                    .Ok(Option.None) => (),
+                }
+            },
+            .Ok(Option.None) => (),
+            .Err(error) => {
+                let _pending = this.peer.take_pending(id.clone())
+                break .Err(error)
+            },
+        }
+    }
+    let candidate: Option<Vec<std.json.Value>> = this.loading_candidate_config_options.clone()
+    this.loading_session_id = Option.None
+    this.loading_candidate_config_options = Option.None
+    match result {
+        .Err(error) => .Err(error),
+        .Ok(response) => {
+            let response_has_options: bool = has_non_null(provider_acp.support.get(response.clone(), "configOptions".clone()))
+            let final_response: std.json.Value = if response_has_options {
+                response
+            } else {
+                match candidate {
+                    .Some(options) => clone_with_extra(response, [("configOptions".clone(), arr(options))]),
+                    .None => response,
+                }
+            }
+            let normalized: std.json.Value = if this.generation == 1i64 {
+                final_response
+            } else {
+                effect_acp.client_normalize.normalize_v2_session_setup_response(final_response)
+            }
+            .Ok(normalized)
+        },
+    }
+}
+
+fn AcpSessionRuntime.setup_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    initialize_result: std.json.Value,
+) -> Result<(str, std.json.Value), effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    match this.options.resume_session_id.clone() {
+        .Some(resume_id) => {
+            let capabilities: std.json.Value = provider_acp.support.get(initialize_result.clone(), "agentCapabilities".clone()) ?? obj([])
+            let load_supported: bool = provider_acp.support.get_bool(capabilities.clone(), "loadSession".clone()) == .Some(true)
+            let session_caps: std.json.Value = provider_acp.support.get(capabilities, "sessionCapabilities".clone()) ?? obj([])
+            let resume_supported: bool = has_non_null(provider_acp.support.get(session_caps, "resume".clone()))
+            let resume_method: Option<str> = this.options.resume_method.clone()
+            let prefer_resume: bool = resume_method == .Some("resume".clone())
+            let payload: std.json.Value = this.build_session_payload(initialize_result.clone(), Option.None, .Some(resume_id.clone()))
+            if load_supported && !prefer_resume {
+                let response: std.json.Value = this.run_load_session(payload)?
+                .Ok((resume_id, response))
+            } else if resume_supported {
+                let response: std.json.Value = this.agent_resume_session(payload)?
+                .Ok((resume_id, response))
+            } else {
+                let method: str = if prefer_resume { "session/resume".clone() } else { "session/load".clone() }
+                .Err(effect_acp.errors.AcpError.Request {
+                    error: effect_acp.errors.AcpRequestError {
+                        code: effect_acp.client_runtime.JSONRPC_METHOD_NOT_FOUND,
+                        error_message: "ACP agent does not advertise session/load or session/resume support".clone(),
+                        data: Option.None,
+                        method: .Some(method),
+                        request_id: Option.None,
+                        operation: Option.None,
+                        issue_count: Option.None,
+                        issue_kinds: [],
+                        maximum_path_depth: Option.None,
+                        has_cause: false,
+                    },
+                })
+            }
+        },
+        .None => {
+            let payload: std.json.Value = this.build_session_payload(initialize_result, Option.None, Option.None)
+            let response: std.json.Value = this.agent_session_new(payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)?
+            let session_id: str = provider_acp.support.get_str(response.clone(), "sessionId".clone()) ?? "".clone()
+            if session_id.len == 0u64 {
+                return .Err(effect_acp.client_runtime.transport_error(
+                    .Some("call-rpc".clone()),
+                    .Some("session/new".clone()),
+                    "session/new response did not include a sessionId".clone(),
+                ))
+            }
+            .Ok((session_id, response))
+        },
+    }
+}
+
+pub fn AcpSessionRuntime.start<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+) -> Result<AcpRuntimeStartResult, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    this.ensure_connected()?;
+    if this.started {
+        return .Ok(this.current_start_result())
+    }
+    let init: std.json.Value = this.initialize()?
+    let configured: Option<str> = this.configured_auth_method_id()
+    if this.options.authenticate_eagerly {
+        let method_id: str = match configured.clone() {
+            .Some(value) => value,
+            .None => "".clone(),
+        }
+        let _auth = this.agent_authenticate(method_id)?
+    }
+    let first_attempt: Result<(str, std.json.Value), effect_acp.errors.AcpError> = this.setup_session(init.clone())
+    let setup: (str, std.json.Value) = match first_attempt {
+        .Ok(value) => value,
+        .Err(error) => {
+            if provider_acp.session_runtime_pure.is_acp_authentication_required(error.clone()) && this.options.authenticate_on_auth_required {
+                this.authenticate_after_required(error, init.clone())?
+                this.setup_session(init.clone())?
+            } else {
+                return .Err(error)
+            }
+        },
+    }
+    let session_id: str = setup.0
+    let setup_result: std.json.Value = setup.1
+    this.mode_state = provider_acp.session_config.parse_session_mode_state(setup_result.clone())
+    this.config_options = provider_acp.session_runtime_pure.session_config_options_from_setup(.Some(setup_result.clone()))
+    this.session_id = .Some(session_id.clone())
+    this.session_setup_result = .Some(setup_result.clone())
+    this.model_config_id = provider_acp.runtime_model.extract_model_config_id(setup_result.clone())
+    this.accepts_http_mcp = provider_acp.session_runtime_pure.accepts_http_mcp_servers(
+        init.clone(),
+        this.options.accepts_unadvertised_http_mcp,
+    )
+    this.started = true
+    let metadata: Vec<std.json.Value> = this.startup_metadata.clone()
+    this.startup_metadata = []
+    for i in 0..metadata.len() {
+        let notification: std.json.Value = metadata[i].clone()
+        let sid: str = provider_acp.support.get_str(notification.clone(), "sessionId".clone()) ?? "".clone()
+        if sid == session_id { this.process_session_update(notification) }
+    }
+    .Ok(this.current_start_result())
+}
+
+fn AcpSessionRuntime.current_start_result<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> AcpRuntimeStartResult {
+    AcpRuntimeStartResult {
+        session_id: match this.session_id.clone() { .Some(id) => id, .None => "".clone() },
+        initialize_result: this.initialize_result.clone().unwrap_or(null_value()),
+        session_setup_result: this.session_setup_result.clone().unwrap_or(null_value()),
+        model_config_id: this.model_config_id.clone(),
+        accepts_http_mcp_servers: this.accepts_http_mcp,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Events and state accessors
+// ---------------------------------------------------------------------------
+
+pub fn AcpSessionRuntime.take_events<H: AcpSessionHost>(mut this: AcpSessionRuntime<H>) -> Vec<AcpRuntimeEvent> {
+    let out: Vec<AcpRuntimeEvent> = this.events.clone()
+    this.events = []
+    out
+}
+
+pub fn AcpSessionRuntime.get_config_options<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> Vec<std.json.Value> {
+    this.config_options.clone()
+}
+
+pub fn AcpSessionRuntime.get_mode_state<H: AcpSessionHost>(this: AcpSessionRuntime<H>) -> Option<provider_acp.session_config.AcpSessionModeState> {
+    this.mode_state.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Prompts and cancellation
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.retire_runtime<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    error: effect_acp.errors.AcpError,
+) needs { std.sys.Process, std.sys.Env } {
+    this.process.begin_teardown()
+    this.record_termination(error)
+    this.process.signal_terminate()
+}
+
+pub fn AcpSessionRuntime.cancel<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+) -> Result<(), effect_acp.errors.AcpError> needs { std.sys.Process } {
+    this.ensure_started()?;
+    let session_id: str = match this.session_id.clone() {
+        .Some(id) => id,
+        .None => return .Err(effect_acp.client_runtime.runtime_not_started_error()),
+    }
+    let line: str = effect_acp.client_runtime.AcpJsonRpcPeer.begin_notification(
+        "session/cancel".clone(),
+        obj([("sessionId".clone(), s(session_id))]),
+    )
+    this.write_line(line)
+}
+
+pub fn AcpSessionRuntime.prompt<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    this.prompt_with_cancel(payload, Option.None)
+}
+
+pub fn AcpSessionRuntime.prompt_with_cancel<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    payload: std.json.Value,
+    cancel_token: Option<std.tasks.CancelToken>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    this.ensure_started()?;
+    let session_id: str = match this.session_id.clone() {
+        .Some(id) => id,
+        .None => return .Err(effect_acp.client_runtime.runtime_not_started_error()),
+    }
+    let request_payload: std.json.Value = clone_with_extra(payload, [("sessionId".clone(), s(session_id.clone()))])
+    let begun: (effect_acp.errors.AcpRequestId, str) = this.peer.begin_request("session/prompt".clone(), request_payload)
+    let id: effect_acp.errors.AcpRequestId = begun.0
+    let line: str = begun.1
+    let write_result: Result<(), effect_acp.errors.AcpError> = this.write_line(line)
+    match write_result {
+        .Err(error) => {
+            let _pending = this.peer.take_pending(id.clone())
+            return .Err(error)
+        },
+        .Ok(_) => (),
+    }
+    this.active_prompt_session_id = .Some(session_id.clone())
+    this.prompt_idle_seen = false
+    this.prompt_idle_response = Option.None
+    let cancel_sent: bool = false
+    let cancel_deadline: u64 = 0u64
+    let response_value: Option<std.json.Value> = Option.None
+    let failure: Option<effect_acp.errors.AcpError> = Option.None
+    let finished: bool = false
+    while !finished {
+        match cancel_token {
+            .Some(token) => {
+                if !cancel_sent && std.tasks.CancelToken.is_cancelled(token) {
+                    let cancel_line: str = effect_acp.client_runtime.AcpJsonRpcPeer.begin_notification(
+                        "session/cancel".clone(),
+                        obj([("sessionId".clone(), s(session_id.clone()))]),
+                    )
+                    match this.write_line(cancel_line) {
+                        .Err(error) => {
+                            failure = .Some(error)
+                            finished = true
+                        },
+                        .Ok(_) => {
+                            cancel_sent = true
+                            cancel_deadline = std.perf.now_ns() + effect_acp.client_runtime.CANCEL_TIMEOUT_NS
+                        },
+                    }
+                }
+            },
+            .None => (),
+        }
+        if finished { break }
+        if cancel_sent && std.perf.now_ns() >= cancel_deadline {
+            let _pending = this.peer.take_pending(id.clone())
+            let error: effect_acp.errors.AcpError = effect_acp.client_runtime.call_rpc_timeout_error(
+                "session/cancel".clone(),
+                "The ACP agent did not finish cancellation. Its process was stopped.".clone(),
+            )
+            this.retire_runtime(error.clone())
+            failure = .Some(error)
+            finished = true
+            break
+        }
+        match this.read_next_line(effect_acp.client_runtime.POLL_SLICE_NS) {
+            .Ok(.Some(inbound)) => {
+                match this.handle_inbound_line(inbound, .Some(id.clone())) {
+                    .Err(error) => {
+                        let _pending = this.peer.take_pending(id.clone())
+                        failure = .Some(error)
+                        finished = true
+                    },
+                    .Ok(.Some(response)) => {
+                        match response {
+                            .Err(error) => {
+                                let _pending = this.peer.take_pending(id.clone())
+                                failure = .Some(effect_acp.client_runtime.request_error_from_wire(error, "session/prompt".clone(), id.clone()))
+                                finished = true
+                            },
+                            .Ok(value) => {
+                                if this.generation == 1i64 {
+                                    response_value = .Some(value)
+                                    finished = true
+                                } else {
+                                    response_value = .Some(value)
+                                    if this.prompt_idle_seen { finished = true }
+                                }
+                            },
+                        }
+                    },
+                    .Ok(Option.None) => (),
+                }
+            },
+            .Ok(Option.None) => (),
+            .Err(error) => {
+                let _pending = this.peer.take_pending(id.clone())
+                failure = .Some(error)
+                finished = true
+            },
+        }
+    }
+    let _pending = this.peer.take_pending(id.clone())
+    this.active_prompt_session_id = Option.None
+    let idle_response: Option<std.json.Value> = this.prompt_idle_response.clone()
+    this.prompt_idle_seen = false
+    this.prompt_idle_response = Option.None
+    match failure {
+        .Some(error) => return .Err(error),
+        .None => (),
+    }
+    match response_value {
+        .Some(value) => {
+            let has_reason: bool = provider_acp.support.get_str(value.clone(), "stopReason".clone()).is_some()
+            if has_reason {
+                .Ok(value)
+            } else {
+                match idle_response {
+                    .Some(idle) => .Ok(idle),
+                    .None => .Ok(value),
+                }
+            }
+        },
+        .None => match idle_response {
+            .Some(idle) => .Ok(idle),
+            .None => .Ok(obj([("stopReason".clone(), s("end_turn".clone()))])),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config options, modes and models
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.validate_config_option_value<H: AcpSessionHost>(
+    this: AcpSessionRuntime<H>,
+    config_id: str,
+    value: std.json.Value,
+    allow_unlisted_value: bool,
+) -> Result<(), effect_acp.errors.AcpRequestError> {
+    let config_options: Option<Vec<std.json.Value>> = .Some(this.config_options.clone())
+    let option: Option<std.json.Value> = provider_acp.runtime_model.find_session_config_option(config_options.clone(), config_id.clone())
+    let config_option: std.json.Value = match option {
+        .Some(found) => found,
+        .None => return .Ok(()),
+    }
+    let option_id: str = provider_acp.support.get_str(config_option.clone(), "id".clone()) ?? config_id.clone()
+    let option_type: str = provider_acp.support.get_str(config_option.clone(), "type".clone()) ?? "".clone()
+    let formatted: str = provider_acp.session_runtime_pure.format_config_option_value(value.clone())
+    if option_type == "boolean" {
+        if provider_acp.support.as_bool(value.clone()).is_some() { return .Ok(()) }
+        return .Err(effect_acp.errors.invalid_params(
+            "Invalid value ${formatted} for session config option \"${option_id}\": expected boolean".clone(),
+            .Some(obj([
+                ("configId".clone(), s(option_id)),
+                ("expectedType".clone(), s("boolean".clone())),
+                ("receivedValue".clone(), value.clone()),
+            ])),
+        ))
+    }
+    let text_value: str = match provider_acp.support.as_str(value.clone()) {
+        .Some(text) => text,
+        .None => {
+            return .Err(effect_acp.errors.invalid_params(
+                "Invalid value ${formatted} for session config option \"${option_id}\": expected string".clone(),
+                .Some(obj([
+                    ("configId".clone(), s(option_id)),
+                    ("expectedType".clone(), s("string".clone())),
+                    ("receivedValue".clone(), value.clone()),
+                ])),
+            ))
+        },
+    }
+    let allowed_values: Vec<str> = provider_acp.runtime_model.collect_session_config_option_values(config_option.clone())
+    if allow_unlisted_value || contains_str(allowed_values.clone(), text_value.clone()) {
+        return .Ok(())
+    }
+    let is_model_option: bool = match provider_acp.runtime_model.find_model_config_option(config_options) {
+        .Some(model_option) => {
+            let model_id: str = provider_acp.support.get_str(model_option, "id".clone()) ?? "".clone()
+            model_id == option_id
+        },
+        .None => false,
+    }
+    if is_model_option && contains_str(this.options.custom_models.clone(), text_value.clone()) {
+        return .Ok(())
+    }
+    let allowed_text: str = join_strings(allowed_values.clone(), ", ".clone())
+    .Err(effect_acp.errors.invalid_params(
+        "Invalid value ${formatted} for session config option \"${option_id}\": expected one of ${allowed_text}".clone(),
+        .Some(obj([
+            ("configId".clone(), s(option_id)),
+            ("allowedValues".clone(), str_list_value(allowed_values)),
+            ("receivedValue".clone(), value.clone()),
+        ])),
+    ))
+}
+
+pub fn AcpSessionRuntime.set_config_option<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    config_id: str,
+    value: std.json.Value,
+    allow_unlisted_value: bool,
+    resend_current_value: bool,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    match this.validate_config_option_value(config_id.clone(), value.clone(), allow_unlisted_value) {
+        .Ok(_) => (),
+        .Err(error) => return .Err(request_error(error)),
+    }
+    this.ensure_started()?;
+    let session_id: str = match this.session_id.clone() {
+        .Some(id) => id,
+        .None => return .Err(effect_acp.client_runtime.runtime_not_started_error()),
+    }
+    let existing: Option<std.json.Value> = provider_acp.runtime_model.find_session_config_option(
+        .Some(this.config_options.clone()),
+        config_id.clone(),
+    )
+    let already_current: bool = match existing.clone() {
+        .Some(option) => !resend_current_value && provider_acp.session_runtime_pure.config_option_current_value_matches(option, value.clone()),
+        .None => false,
+    }
+    if already_current {
+        return .Ok(obj([("configOptions".clone(), arr(this.config_options.clone()))]))
+    }
+    let is_boolean: bool = provider_acp.support.as_bool(value.clone()).is_some()
+    let payload: std.json.Value = if is_boolean {
+        obj([
+            ("sessionId".clone(), s(session_id)),
+            ("configId".clone(), s(config_id)),
+            ("type".clone(), s("boolean".clone())),
+            ("value".clone(), value.clone()),
+        ])
+    } else {
+        let text: str = provider_acp.support.as_str(value.clone()).unwrap_or("".clone())
+        obj([
+            ("sessionId".clone(), s(session_id)),
+            ("configId".clone(), s(config_id)),
+            ("value".clone(), s(text)),
+        ])
+    }
+    let updates_before: u64 = this.config_option_updates
+    let response: std.json.Value = this.agent_set_config_option(payload, is_boolean)?
+    if this.config_option_updates == updates_before {
+        this.update_config_options(response.clone())
+    }
+    .Ok(response)
+}
+
+pub fn AcpSessionRuntime.set_mode<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    mode_id: str,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let current: Option<provider_acp.session_config.AcpSessionModeState> = this.mode_state.clone()
+    match current.clone() {
+        .Some(state) => if state.current_mode_id == mode_id { return .Ok(obj([])) },
+        .None => (),
+    }
+    let mode_option: Option<std.json.Value> = {
+        let found: Option<std.json.Value> = Option.None
+        for i in 0..this.config_options.len() {
+            let option: std.json.Value = this.config_options[i].clone()
+            if (provider_acp.support.get_str(option.clone(), "category".clone()) ?? "".clone()) == "mode"
+                && (provider_acp.support.get_str(option, "type".clone()) ?? "".clone()) == "select" {
+                found = .Some(this.config_options[i].clone())
+                break
+            }
+        }
+        found
+    }
+    if mode_option.is_none() && current.is_some() {
+        this.ensure_started()?;
+        let session_id: str = match this.session_id.clone() {
+            .Some(id) => id,
+            .None => return .Err(effect_acp.client_runtime.runtime_not_started_error()),
+        }
+        let payload: std.json.Value = obj([
+            ("sessionId".clone(), s(session_id)),
+            ("modeId".clone(), s(mode_id.clone())),
+        ])
+        let _response = this.agent_set_session_mode(payload)?
+        match this.mode_state.clone() {
+            .Some(state) => {
+                let updated: provider_acp.session_config.AcpSessionModeState = provider_acp.session_config.AcpSessionModeState {
+                    current_mode_id: mode_id.clone(),
+                    available_modes: state.available_modes.clone(),
+                }
+                this.mode_state = .Some(updated)
+            },
+            .None => (),
+        }
+        return .Ok(obj([]))
+    }
+    let config_id: str = match mode_option {
+        .Some(option) => provider_acp.support.get_str(option, "id".clone()) ?? "mode".clone(),
+        .None => "mode".clone(),
+    }
+    let response: std.json.Value = this.set_config_option(config_id, s(mode_id.clone()), false, false)?
+    let reported: Option<provider_acp.session_config.AcpSessionModeState> = provider_acp.session_config.parse_session_mode_state(
+        obj([("configOptions".clone(), provider_acp.support.get(response, "configOptions".clone()).unwrap_or(arr([])))]),
+    )
+    let next_mode: str = match reported {
+        .Some(state) => state.current_mode_id,
+        .None => mode_id.clone(),
+    }
+    match this.mode_state.clone() {
+        .Some(state) => {
+            let updated: provider_acp.session_config.AcpSessionModeState = provider_acp.session_config.AcpSessionModeState {
+                current_mode_id: next_mode,
+                available_modes: state.available_modes.clone(),
+            }
+            this.mode_state = .Some(updated)
+        },
+        .None => (),
+    }
+    .Ok(obj([]))
+}
+
+pub fn AcpSessionRuntime.set_session_model<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    model_id: str,
+    meta: Option<std.json.Value>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    this.ensure_started()?;
+    let session_id: str = match this.session_id.clone() {
+        .Some(id) => id,
+        .None => return .Err(effect_acp.client_runtime.runtime_not_started_error()),
+    }
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("sessionId", s(session_id))
+    o.append("modelId", s(model_id))
+    match meta {
+        .Some(value) => o.append("_meta", value),
+        .None => (),
+    }
+    this.agent_set_session_model(o.to_value())
+}
+
+pub fn AcpSessionRuntime.set_model<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    model: str,
+) -> Result<(), effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    this.ensure_started()?;
+    let config_id: str = match this.model_config_id.clone() {
+        .Some(id) => id,
+        .None => "model".clone(),
+    }
+    let _response = this.set_config_option(config_id, s(model), false, false)?
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle methods
+// ---------------------------------------------------------------------------
+
+fn AcpSessionRuntime.adopt_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    session_id: str,
+    setup_result: std.json.Value,
+) -> Result<AcpRuntimeStartResult, effect_acp.errors.AcpError> {
+    this.ensure_started()?;
+    this.mode_state = provider_acp.session_config.parse_session_mode_state(setup_result.clone())
+    this.config_options = provider_acp.session_runtime_pure.session_config_options_from_setup(.Some(setup_result.clone()))
+    this.session_id = .Some(session_id.clone())
+    this.session_setup_result = .Some(setup_result.clone())
+    this.model_config_id = provider_acp.runtime_model.extract_model_config_id(setup_result)
+    let init: std.json.Value = this.initialize_result.clone().unwrap_or(null_value())
+    this.accepts_http_mcp = provider_acp.session_runtime_pure.accepts_http_mcp_servers(
+        init,
+        this.options.accepts_unadvertised_http_mcp,
+    )
+    .Ok(this.current_start_result())
+}
+
+pub fn AcpSessionRuntime.new_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    activation: Option<AcpSessionActivationOptions>,
+) -> Result<AcpRuntimeStartResult, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let started: AcpRuntimeStartResult = this.start()?
+    let payload: std.json.Value = this.build_session_payload(started.initialize_result.clone(), activation, Option.None)
+    let response: std.json.Value = this.agent_session_new(payload, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)?
+    let session_id: str = provider_acp.support.get_str(response.clone(), "sessionId".clone()) ?? "".clone()
+    if session_id.len == 0u64 {
+        return .Err(effect_acp.client_runtime.transport_error(
+            .Some("call-rpc".clone()),
+            .Some("session/new".clone()),
+            "session/new response did not include a sessionId".clone(),
+        ))
+    }
+    this.adopt_session(session_id, response)
+}
+
+pub fn AcpSessionRuntime.load_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    session_id: str,
+    activation: Option<AcpSessionActivationOptions>,
+) -> Result<AcpRuntimeStartResult, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let started: AcpRuntimeStartResult = this.start()?
+    let payload: std.json.Value = this.build_session_payload(started.initialize_result.clone(), activation, .Some(session_id.clone()))
+    let response: std.json.Value = this.run_load_session(payload)?
+    this.adopt_session(session_id, response)
+}
+
+pub fn AcpSessionRuntime.resume_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    session_id: str,
+    activation: Option<AcpSessionActivationOptions>,
+) -> Result<AcpRuntimeStartResult, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let started: AcpRuntimeStartResult = this.start()?
+    let payload: std.json.Value = this.build_session_payload(started.initialize_result.clone(), activation, .Some(session_id.clone()))
+    let response: std.json.Value = this.agent_resume_session(payload)?
+    this.adopt_session(session_id, response)
+}
+
+pub fn AcpSessionRuntime.fork_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    session_id: str,
+    activation: Option<AcpSessionActivationOptions>,
+    meta: Option<std.json.Value>,
+) -> Result<AcpRuntimeStartResult, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let started: AcpRuntimeStartResult = this.start()?
+    let base: std.json.Value = this.build_session_payload(started.initialize_result.clone(), activation, .Some(session_id.clone()))
+    let payload: std.json.Value = match meta.clone() {
+        .Some(value) => clone_with_extra(base, [("_meta".clone(), value.clone())]),
+        .None => base,
+    }
+    let response: std.json.Value = this.agent_fork_session(payload)?
+    let forked_id: str = provider_acp.support.get_str(response.clone(), "sessionId".clone()) ?? "".clone()
+    if forked_id.len == 0u64 {
+        return .Err(effect_acp.client_runtime.transport_error(
+            .Some("call-rpc".clone()),
+            .Some("session/fork".clone()),
+            "session/fork response did not include a sessionId".clone(),
+        ))
+    }
+    this.adopt_session(forked_id, response)
+}
+
+pub fn AcpSessionRuntime.list_sessions<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    cursor: Option<str>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let init: std.json.Value = this.initialize()?
+    let capabilities: std.json.Value = provider_acp.support.get(init.clone(), "agentCapabilities".clone()) ?? obj([])
+    let session_capabilities: std.json.Value = provider_acp.support.get(capabilities, "sessionCapabilities".clone()) ?? obj([])
+    if !has_non_null(provider_acp.support.get(session_capabilities, "list".clone())) {
+        return .Err(request_error(effect_acp.errors.method_not_found("session/list".clone())))
+    }
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("cwd", s(this.options.cwd.clone()))
+    match cursor {
+        .Some(value) => o.append("cursor", s(value)),
+        .None => (),
+    }
+    this.request_with_timeout("session/list".clone(), o.to_value(), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.close_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    session_id: Option<str>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let started: AcpRuntimeStartResult = this.start()?
+    let target: str = match session_id {
+        .Some(id) => id,
+        .None => started.session_id,
+    }
+    this.request_with_timeout("session/close".clone(), obj([("sessionId".clone(), s(target))]), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.delete_session<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    session_id: str,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let init: std.json.Value = this.initialize()?
+    let capabilities: std.json.Value = provider_acp.support.get(init, "agentCapabilities".clone()) ?? obj([])
+    let session_capabilities: std.json.Value = provider_acp.support.get(capabilities, "sessionCapabilities".clone()) ?? obj([])
+    if !has_non_null(provider_acp.support.get(session_capabilities, "delete".clone())) {
+        return .Err(request_error(effect_acp.errors.method_not_found("session/delete".clone())))
+    }
+    this.request_with_timeout("session/delete".clone(), obj([("sessionId".clone(), s(session_id))]), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.list_providers<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let init: std.json.Value = this.initialize()?
+    let capabilities: std.json.Value = provider_acp.support.get(init, "agentCapabilities".clone()) ?? obj([])
+    if !has_non_null(provider_acp.support.get(capabilities, "providers".clone())) {
+        return .Err(request_error(effect_acp.errors.internal_error(
+            "ACP agent does not advertise provider configuration support".clone(),
+            Option.None,
+        )))
+    }
+    if this.generation == 1i64 {
+        return .Err(effect_acp.client_runtime.method_not_found_error("providers/list".clone()))
+    }
+    this.request_with_timeout("providers/list".clone(), obj([]), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.set_provider<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    provider: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let init: std.json.Value = this.initialize()?
+    let capabilities: std.json.Value = provider_acp.support.get(init, "agentCapabilities".clone()) ?? obj([])
+    if !has_non_null(provider_acp.support.get(capabilities, "providers".clone())) {
+        return .Err(request_error(effect_acp.errors.internal_error(
+            "ACP agent does not advertise provider configuration support".clone(),
+            Option.None,
+        )))
+    }
+    if this.generation == 1i64 {
+        return .Err(effect_acp.client_runtime.method_not_found_error("providers/set".clone()))
+    }
+    this.request_with_timeout("providers/set".clone(), provider, effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.disable_provider<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+    provider_id: str,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let init: std.json.Value = this.initialize()?
+    let capabilities: std.json.Value = provider_acp.support.get(init, "agentCapabilities".clone()) ?? obj([])
+    if !has_non_null(provider_acp.support.get(capabilities, "providers".clone())) {
+        return .Err(request_error(effect_acp.errors.internal_error(
+            "ACP agent does not advertise provider configuration support".clone(),
+            Option.None,
+        )))
+    }
+    if this.generation == 1i64 {
+        return .Err(effect_acp.client_runtime.method_not_found_error("providers/disable".clone()))
+    }
+    this.request_with_timeout("providers/disable".clone(), obj([("providerId".clone(), s(provider_id))]), effect_acp.client_runtime.STARTUP_REQUEST_TIMEOUT_NS)
+}
+
+pub fn AcpSessionRuntime.logout<H: AcpSessionHost>(
+    mut this: AcpSessionRuntime<H>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> needs { std.sys.Process, std.sys.Env } {
+    let init: std.json.Value = this.initialize()?
+    let capabilities: std.json.Value = provider_acp.support.get(init, "agentCapabilities".clone()) ?? obj([])
+    let auth: std.json.Value = provider_acp.support.get(capabilities, "auth".clone()) ?? obj([])
+    if !has_non_null(provider_acp.support.get(auth, "logout".clone())) {
+        return .Err(request_error(effect_acp.errors.internal_error(
+            "ACP agent does not advertise logout support".clone(),
+            Option.None,
+        )))
+    }
+    this.agent_logout()
+}

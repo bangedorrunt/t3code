@@ -1,0 +1,174 @@
+namespace effect_acp.client_runtime_tests
+
+fn s(v: str) -> std.json.Value { contracts.json_value.str_value(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    for i in 0..pairs.len() { o.append(pairs[i].0.clone(), pairs[i].1.clone()) }
+    o.to_value()
+}
+
+test "allocates request ids from the RPC start and correlates pending calls" {
+    let peer = effect_acp.client_runtime.AcpJsonRpcPeer.new()
+    std.test.assert_eq("next id starts at RPC_REQUEST_ID_START", peer.next_id, effect_acp.client_runtime.RPC_REQUEST_ID_START)
+    let (first_id, first_line) = peer.begin_request("initialize".clone(), obj([("protocolVersion", std.json.Value.from_i64(2i64))]))
+    let (second_id, _second_line) = peer.begin_request("session/new".clone(), obj([("cwd", s("/work".clone()))]))
+    match first_id.clone() {
+        .Num { value } => std.test.assert_eq("first id", value, effect_acp.client_runtime.RPC_REQUEST_ID_START),
+        .Str { .. } => std.test.fail_msg("expected numeric id"),
+    }
+    match second_id.clone() {
+        .Num { value } => std.test.assert_eq("second id", value, effect_acp.client_runtime.RPC_REQUEST_ID_START + 1i64),
+        .Str { .. } => std.test.fail_msg("expected numeric id"),
+    }
+    std.test.assert_msg(std.text.starts_with(first_line.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1073741824,\"method\":\"initialize\"".clone()), "encoded frame")
+    std.test.assert_eq("pending count", peer.pending_len(), 2u64)
+    std.test.assert_eq_str("pending method", peer.pending_method(second_id.clone()).unwrap_or("".clone()), "session/new")
+    std.test.assert_msg(peer.is_pending(first_id.clone()), "first pending")
+    let taken = peer.take_pending(first_id.clone())
+    match taken {
+        .Some(call) => {
+            std.test.assert_eq_str("taken method", call.method.clone(), "initialize")
+            std.test.assert_eq_str("request identity", call.request_id_text.clone(), "$$t3:jsonrpc:number:1073741824")
+        },
+        .None => std.test.fail_msg("expected pending call"),
+    }
+    std.test.assert_msg(!peer.is_pending(first_id), "taken removed")
+    std.test.assert_eq("remaining pending", peer.pending_len(), 1u64)
+    let cleared = peer.clear_pending()
+    std.test.assert_eq("cleared", cleared.len(), 1u64)
+    std.test.assert_eq("pending empty", peer.pending_len(), 0u64)
+}
+
+test "decodes inbound lines into peer events and maps protocol errors" {
+    let success: Vec<effect_acp.client_runtime.AcpPeerEvent> = effect_acp.client_runtime.decode_peer_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"sessionId\":\"s1\"}}".clone(),
+    )?
+    std.test.assert_eq("one event", success.len(), 1u64)
+    match success[0].clone() {
+        .ResponseSuccess { id, result } => {
+            match id {
+                .Num { value } => std.test.assert_eq("response id", value, 7i64),
+                .Str { .. } => std.test.fail_msg("expected numeric id"),
+            }
+            std.test.assert_eq_str("session id", contracts.json_value.get_str(result, "sessionId".clone()).unwrap_or("".clone()), "s1")
+        },
+        _ => std.test.fail_msg("expected response success"),
+    }
+    let events: Vec<effect_acp.client_runtime.AcpPeerEvent> = effect_acp.client_runtime.decode_peer_line(
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\"}},{\"jsonrpc\":\"2.0\",\"id\":\"ask\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\"}}]".clone(),
+    )?
+    std.test.assert_eq("batch events", events.len(), 2u64)
+    match events[0].clone() {
+        .Notification { method, .. } => std.test.assert_eq_str("notification method", method, "session/update"),
+        _ => std.test.fail_msg("expected notification"),
+    }
+    match events[1].clone() {
+        .Request { id, method, .. } => {
+            std.test.assert_eq_str("request method", method, "session/request_permission")
+            match id {
+                .Str { value } => std.test.assert_eq_str("request id", value, "ask"),
+                .Num { .. } => std.test.fail_msg("expected string id"),
+            }
+        },
+        _ => std.test.fail_msg("expected request"),
+    }
+    let error_events: Vec<effect_acp.client_runtime.AcpPeerEvent> = effect_acp.client_runtime.decode_peer_line(
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}".clone(),
+    )?
+    match error_events[0].clone() {
+        .ResponseError { error, .. } => {
+            std.test.assert_eq("error code", error.code, -32601i64)
+            std.test.assert_eq_str("error message", error.error_message.clone(), "Method not found")
+        },
+        _ => std.test.fail_msg("expected response error"),
+    }
+    let invalid = effect_acp.client_runtime.decode_peer_line("not json".clone())
+    match invalid {
+        .Err(effect_acp.errors.AcpError.ProtocolParse { .. }) => std.test.assert_msg(true, "protocol parse error"),
+        _ => std.test.fail_msg("expected protocol parse error"),
+    }
+}
+
+test "normalizes request errors and encodes JSON-RPC responses" {
+    let error = effect_acp.client_runtime.request_error_from_wire(
+        effect_acp.errors.invalid_params("bad params".clone(), Option.None),
+        "session/new".clone(),
+        effect_acp.errors.AcpRequestId.Num { value: 11i64 },
+    )
+    match error.clone() {
+        .Request { error: request_error } => {
+            std.test.assert_eq("code", request_error.code, -32602i64)
+            std.test.assert_eq_str("method", request_error.method.unwrap_or("".clone()), "session/new")
+            match request_error.request_id {
+                .Some(.Num { value }) => std.test.assert_eq("request id", value, 11i64),
+                _ => std.test.fail_msg("expected numeric request id"),
+            }
+        },
+        _ => std.test.fail_msg("expected request error"),
+    }
+    let payload: std.json.Value = effect_acp.client_runtime.error_response_payload(error)
+    std.test.assert_eq_str("payload message", contracts.json_value.get_str(payload.clone(), "message".clone()).unwrap_or("".clone()), "bad params")
+    let payload_code: i64 = try { contracts.base_schemas.json_integer(contracts.json_value.get(payload.clone(), "code".clone()) ?? std.json.Value.Null)? } catch { _ => 0i64 }
+    std.test.assert_eq("payload code", payload_code, -32602i64)
+
+    let success_line: str = effect_acp.client_runtime.encode_success_response(
+        effect_acp.errors.AcpRequestId.Num { value: 4i64 },
+        obj([("outcome", s("selected".clone()))]),
+    )
+    std.test.assert_msg(std.text.starts_with(success_line.clone(), "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"outcome\":\"selected\"}}".clone()), "success line")
+    let error_line: str = effect_acp.client_runtime.encode_error_response(
+        effect_acp.errors.AcpRequestId.Str { value: "x".clone() },
+        effect_acp.errors.method_not_found("x".clone()),
+    )
+    std.test.assert_msg(std.text.starts_with(error_line.clone(), "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32601".clone()), "error line")
+}
+
+test "timeout helpers bound poll slices and idle prompt completion maps stop reason" {
+    std.test.assert_eq("remaining positive", effect_acp.client_runtime.remaining_ns(1000u64, 400u64), 600u64)
+    std.test.assert_eq("remaining expired", effect_acp.client_runtime.remaining_ns(1000u64, 1000u64), 0u64)
+    std.test.assert_eq("slice bounded", effect_acp.client_runtime.poll_slice_ns(1_000_000_000u64), effect_acp.client_runtime.POLL_SLICE_NS)
+    std.test.assert_eq("slice by remaining", effect_acp.client_runtime.poll_slice_ns(500_000_000u64), effect_acp.client_runtime.POLL_SLICE_NS)
+    std.test.assert_eq("slice small remaining", effect_acp.client_runtime.poll_slice_ns(100u64), effect_acp.client_runtime.MIN_POLL_NS)
+    std.test.assert_eq("slice expired", effect_acp.client_runtime.poll_slice_ns(0u64), 0u64)
+
+    let idle = obj([
+        ("sessionUpdate", s("state_update".clone())),
+        ("state", s("idle".clone())),
+        ("stopReason", s("cancelled".clone())),
+        ("usage", obj([("inputTokens", std.json.Value.from_i64(3i64))])),
+    ])
+    let notification = obj([("sessionId", s("s1".clone())), ("update", idle.clone())])
+    std.test.assert_msg(effect_acp.client_runtime.is_idle_state_update(notification), "idle update detected")
+    let running = obj([("sessionId", s("s1".clone())), ("update", obj([("sessionUpdate", s("state_update".clone())), ("state", s("running".clone()))]))])
+    std.test.assert_msg(!effect_acp.client_runtime.is_idle_state_update(running), "running update ignored")
+    let response = effect_acp.client_runtime.prompt_response_from_idle_state(idle)
+    std.test.assert_eq_str("stop reason", contracts.json_value.get_str(response.clone(), "stopReason".clone()).unwrap_or("".clone()), "cancelled")
+    std.test.assert_msg(contracts.json_value.has(response, "usage".clone()), "usage copied")
+    let minimal = effect_acp.client_runtime.prompt_response_from_idle_state(obj([]))
+    std.test.assert_eq_str("default stop reason", contracts.json_value.get_str(minimal, "stopReason".clone()).unwrap_or("".clone()), "end_turn")
+}
+
+test "normalizes transport and process exit errors into JSON-RPC payloads" {
+    let timeout = effect_acp.client_runtime.call_rpc_timeout_error("initialize".clone(), "initialize timed out waiting for RPC response".clone())
+    match timeout.clone() {
+        .Transport { error } => {
+            std.test.assert_eq_str("operation", error.operation.unwrap_or("".clone()), "call-rpc")
+            std.test.assert_eq_str("method", error.method.unwrap_or("".clone()), "initialize")
+        },
+        _ => std.test.fail_msg("expected transport error"),
+    }
+    let payload = effect_acp.client_runtime.error_response_payload(timeout)
+    let payload_code: i64 = try { contracts.base_schemas.json_integer(contracts.json_value.get(payload.clone(), "code".clone()) ?? std.json.Value.Null)? } catch { _ => 0i64 }
+    std.test.assert_eq("internal error code", payload_code, -32603i64)
+    let exited = effect_acp.client_runtime.process_exited_error(.Some(1i64), Option.None, .Some(42i64), .Some("boom".clone()))
+    let exited_payload = effect_acp.client_runtime.error_response_payload(exited)
+    let message = contracts.json_value.get_str(exited_payload, "message".clone()).unwrap_or("".clone())
+    std.test.assert_msg(provider_testing_safe_contains(message.clone(), "boom".clone()), "stderr excerpt in message")
+}
+
+fn provider_testing_safe_contains(text: str, needle: str) -> bool {
+    match std.text.find_sub_in(text, 0u64, text.len, needle) {
+        .Some(_) => true,
+        .None => false,
+    }
+}

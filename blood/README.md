@@ -41,11 +41,11 @@ blood/
     provider-testing/          @t3tools/provider-testing helpers (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_testing", caps: [], test_caps: [.Env, .Fs, .Process], deps: contracts, shared, provider_core, regex }
       src/                     replay gate/transcript/workspace + git checkpoint fixtures, fake CLI plan, TestProviderHost config helpers, adapter harness/contract helpers + *_tests.blood
-    effect-acp/                @t3tools/effect-acp generated schema/runtime port (Phase 3 ACP slice 3)
+    effect-acp/                @t3tools/effect-acp generated schema/runtime + live peer helpers (Phase 3 ACP slices 3/2)
       package.blood            Package { name: "effect_acp", caps: [], test_caps: [.Fs], deps: contracts, regex }
       src/                     schema runtime + generated v1/v2 descriptors, meta, errors, protocol, client normalization + *_tests.blood
       fixtures/                acp_schema_vectors.json + generate_schemas.mts (Effect 4.2 AST -> Blood descriptors)
-    provider-acp/              @t3tools/provider-acp generic ACP runtime pure layer (Phase 3 ACP slice 3)
+    provider-acp/              @t3tools/provider-acp ACP runtime pure layer + live runtime/terminals/harness (Phase 3 ACP slices 3/2)
       package.blood            Package { name: "provider_acp", caps: [.Fs, .Env], test_caps: [.Env, .Fs], deps: contracts, shared, provider_core, effect_acp, regex }
       src/                     runtime model, session config, elicitation forms, client policy, tool activity, terminals/bridge/process pure helpers + *_tests.blood
     provider-acp-registry/     @t3tools/provider-acp-registry support/flavor helpers (Phase 3 ACP slice 3)
@@ -56,18 +56,18 @@ blood/
       src/                     path/string/git/terminal/markdown/HTML helpers + *_tests.blood (see shared source map)
       fixtures/                TS-generated golden fixtures + generate.mts
   apps/
-    web/                       t3code web client (C1 slice 3; see apps/web/README.md)
-      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props, orchestration command builders
+    web/                       t3code web client (C1 slice 4; see apps/web/README.md)
+      contract/                t3web.contract: 49-file route table (47 URLs + 2 layouts), RPC + LiveEvent + Props, orchestration command builders (incl. runtime-request.respond, forceStopThread)
       client/                  t3web.client: vendored pure client-runtime subset + web.Wire codecs
-      ui/                      t3web.ui: shell, thread list/view + rich timeline (markdown/code/math/mermaid), real composer (markdown toolbar/preview, mentions, slash commands/skills, attachments, model/permission pickers, queue/steer, drafts), Settings Appearance, diagnostics, /ui-kit demo
+      ui/                      t3web.ui: shell, thread list/view + rich interactive/live timeline (markdown/code/math/mermaid, SSE turn-item deltas, approvals, stop/force stop, plan/todo actions, subagent links), real composer (markdown toolbar/preview, mentions, slash commands/skills, attachments, model/permission pickers, queue/steer, drafts), Settings Appearance, diagnostics, /ui-kit demo
       wasm/                    t3web.wasm: zero-import island cdylib
-      server/                  t3web.server: SSR host, RPC, SSE, local orchestration mock backend + composer catalog
+      server/                  t3web.server: SSR host, RPC, SSE + 50 ms ticker, local orchestration mock backend + composer catalog
       public/                  app.css, composer.js (composer DOM bridge) + fonts
     server/persistence/        t3.server.persistence (statev2 SQLite schema + migration chain)
       package.blood            Package { name: "t3.server.persistence", caps: [.Clock,.Fs,.Random,.Stdio] }
       src/                     .blood sources + *_tests.blood (see persistence slice below)
       fixtures/                generate_migrations.mts (TS oracle -> migrations_data.blood)
-    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–3)
+    server/orchestration-v2/   t3.server.orchestration-v2 (Phase 2 orchestration-v2 core slices 1–3 + persistence integration + command dispatch slice 1)
       package.blood            Package { name: "t3.server.orchestration-v2", caps: [], test_caps: [.Fs], deps: contracts }
       src/                     .blood sources + *_tests.blood (see orchestration-v2 core slice below)
   parity/
@@ -972,6 +972,49 @@ projection rows and the CJK bigram column instead of `MATCH` queries.
   held-out differential, 30/30 fuzz), including JS `String()` coercion for non-string protocol
   arguments.
 
+## Orchestration-v2 command dispatch slice 1 (`apps/server/orchestration-v2`, `t3.server.orchestration-v2`)
+
+Additive port of the Orchestrator command-dispatch slice of
+`apps/server/src/orchestration-v2/Orchestrator.ts` over the SQL-backed stores (verified on Blood
+0.0.30): one `OrchestratorHandle` (SQL event sink handle + command-output hub state + shell
+change log) behind a `std.sync.Mutex`, planning each command against the SQL projection,
+committing events/effects/receipts atomically through the SQL event sink and recording shell
+changes for the read side. **19 new tests** in `src/orchestrator_dispatch_tests.blood` (39 test
+files in the package, **237 tests total** in `apps/server/orchestration-v2`). Telemetry remains
+stripped; see `apps/server/orchestration-v2/README.md` for the source map and the full gap list.
+
+### Source map
+
+| TS source | Blood source | Ported symbols / behavior |
+| --- | --- | --- |
+| `Orchestrator.ts` dispatch switch, `dispatchCommandWithReceipt`, `commandThreadId` | `src/orchestrator_dispatch.blood` | `OrchestratorV2` service (`dispatch`, `dispatch_with_limit`, `dispatch_project` + read side + command-output hub) with `OrchestratorConfig { providers, dispatch_limit, runtime_mode_ceiling }` and Memory/MemoryWith/Live/LiveWith layers; receipt replay/rejection/conflict, cross-thread and project/thread command-id conflicts, no-event commands (`thread.visit`, `thread.stop`, `queued-run.reorder`, `thread.guest-share.close`, settled `run.interrupt`, unused `thread.delete`), unsupported-command errors |
+| `Orchestrator.ts` `dispatchThreadCreate` / `dispatchThreadMutation` | `src/orchestrator_dispatch.blood` | `thread.create` (optional `initialMessage`, workspace strategy, provider/model validation), `thread.metadata.update` (title, expected-state guards, title effects), `thread.runtime-mode.set` / `thread.interaction-mode.set`, `thread.model-selection.set` / `provider.switch`, `thread.archive` (queue cancel, active interrupt, session detach, cleanup effects), `thread.unarchive`, `thread.delete` (`onlyIfUnused`, run cancellation), dispatch-mode limit and managed runtime-mode ceiling rechecks |
+| `Orchestrator.ts` `dispatchThreadFork`, `ThreadForkService.ts` | `src/orchestrator_dispatch.blood` | `thread.fork` over `run` / `latest_stable` source points and side chats: target thread + lineage, pending `context-transfer.created`, forkable-status and missing-source refusals, replay and duplicate-target refusal |
+| `Orchestrator.ts` `dispatchMessage`, `dispatchQueuedRun*`, `startNextQueuedRun` | `src/orchestrator_dispatch.blood` | `message.dispatch` (`start_immediately`, `queue_after_active`, `defer_start` with workspace preparation item, active steering resolution), user turn items with ordinals, queued runs with positions/held flags/steer-when-ready, `queued-run.start` / `queue.resume` starting the next queued run through guarded `EventSink.write` with a `provider-turn.start` effect, `queued-run.reorder`, `queued-run.cancel` |
+| `Orchestrator.ts` `dispatchSteerIntoRun`, `dispatchRunInterrupt`, `dispatchThreadStop` | `src/orchestrator_dispatch.blood` | active steering message + user turn item (`inputIntent: "steer"`) with `provider-turn.steer` effect; slash/maintenance commands queue instead of steering; `run.interrupt` request/result turn items, settlement before provider start and `allowAlreadySettled`; `thread.stop` interrupts active runs and holds the queue |
+| `Orchestrator.ts` guest-share commands, `GuestShareDecider.ts` | `src/orchestrator_dispatch.blood` | `thread.guest-share.open` / `redeem` / `close`, `thread.guest-message.submit` / `dismiss`, released guest attachments queued as `guest-attachment.cleanup` effects |
+| `Orchestrator.ts` project dispatch, `ProjectCommands.ts`, `ProjectStore.ts` | `src/orchestrator_dispatch.blood`, `src/project_store.blood` (`apply`) | `project.create` / `project.meta.update` / `project.delete` committed atomically (event log + project row apply + receipt), active workspace-root conflicts, idempotent replay, remembered rejected receipts, project/thread command-id collisions |
+| `Orchestrator.ts` shell/read side, `ShellChangeLog.ts` | `src/orchestrator_dispatch.blood` | `get_thread_shell`, `get_shell_snapshot`, `get_thread_snapshot`, `get_thread_projection`, `get_thread_records(threadId, fields, RecordFilter)`, `get_thread`, `find_thread`, `get_thread_event_sequence`, `latest_sequence`, `list_thread_ids`, `count_threads`, `stream_events(after, through, threadId, eventType)`, `shell_changes_after(cursor)`, `apply_projection_event` |
+| `CommandOutputHub.ts` | `src/orchestrator_dispatch.blood` | `append_command_output`, `finish_command_output`, `subscribe_command_output`, `next_command_output_frame(subscription, nowMs)`, `with_live_command_output`; defer-start preparation items stream through the SQL-backed hub |
+
+### Wired vs remaining
+
+Wired (SQL-backed + tests): thread lifecycle create/rename/modes/model selection/archive/
+unarchive/delete/fork; message dispatch immediate/queue/defer-start/steer; run interrupt and
+thread stop with queue hold/resume; queued-run start/reorder/cancel; guest share; project
+commands with conflicts and replay; read side shell/snapshot/records/sequences/stream/shell
+deltas; command-output hub integration; receipt replay/rejection/conflict; dispatch-mode limits
+and managed runtime-mode ceiling; persistence across database reopen.
+
+Remaining (not in this slice): live provider runtimes (`ProviderSessionManager`,
+`ProviderTurnManager`, `ProviderAdapterRegistry` processes) and provider event ingestion; effect
+worker execution (effects stay queued in the SQL outbox); restart steering and provider-side
+interrupt acknowledgement/unresponsive escalation; usage-limit continuations, delegated
+completion updates/cohort settlement, snooze/settle/pin/reorder/visit/unread/active-reorder/tag/
+tool-override commands, pull-request/issue sync, thread handoff/move-back, workspace moves,
+thread groups, checkpoint scope creation events, citation expansion for input limits, live-fork
+attachment retention and side-chat archive/delete cascades.
+
 ## Running checks
 
 ```sh
@@ -981,13 +1024,14 @@ blood check
 blood test
 ```
 
-`blood test` runs **897** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **977** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 17 in `packages/connect`, 8 in `packages/i18n`,
-5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
-`apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
-(mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 218 in
+5 in `packages/ui-kit`, 3 in `packages/web-host`, 31 in `apps/web/ui`, 3 in
+`apps/web/ui` live stream-item reducer tests (`t3web.live_tests`), 10 in `apps/web/ui` composer
+store tests (`t3web.composer_tests`), 16 in `apps/web/server` (mock backend), 5 in
+`apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 237 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, 26 in
-`packages/provider-testing`, 20 in `packages/effect-acp`, 78 in `packages/provider-acp`, and 22
+`packages/provider-testing`, 25 in `packages/effect-acp`, 121 in `packages/provider-acp`, and 22
 in `packages/provider-acp-registry`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
@@ -1011,7 +1055,7 @@ pairing links and connect devices, provider session runtime, issue-tracker/PR st
 open/upgrade/ownership/future-schema paths, V1→V2 initialization and preview upgrade integration,
 errors/correlation, offline maintenance and storage pacing/fallback.
 
-The orchestration-v2 suite (218 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1 + 33 from persistence integration slice 2)
+The orchestration-v2 suite (237 tests: 48 from slice 1 + 73 from slice 2 + 37 from slice 3 + 27 from persistence integration slice 1 + 33 from persistence integration slice 2 + 19 from command dispatch slice 1)
 covers the effect outbox/worker, event sink/receipts, projection store/settlement, maintenance
 pruning, startup recovery, queued-run ordering, dispatch-mode limits, command policy, project
 commands, guest-share decisions, thread fork/deletion planning, shell change logs/stream
@@ -1021,8 +1065,10 @@ run-output schema/command helpers, restart background notes, imported-history/th
 planning, thread-management run/provenance helpers, thread tags, and the persistence-backed event
 store, command receipts, project store, pending settle scripts, turn item positions, run metrics
 lineage, persisted command output, SQL projection store apply/reads/recovery, SQL effect outbox,
-command output hub live tail/frames, SQL event sink commit/replay/stream, and projection
-maintenance purge/prune/rebuild/verify.
+command output hub live tail/frames, SQL event sink commit/replay/stream, projection
+maintenance purge/prune/rebuild/verify, and the SQL-backed Orchestrator command dispatch core
+(thread lifecycle, message/queued-run dispatch, run interrupt/stop, guest share, project
+commands, read side, shell change deltas and command-output hub integration).
 
 ## Shared package (`packages/shared`, Phase 1 shared slice 1)
 
@@ -1511,7 +1557,7 @@ verified, `blood check`, `blood build` and `blood test` passed; `drift` 28/28 un
 surface to Blood 0.0.30 (additive under `blood/`, no upstream TS changes). The workspace baseline
 was 760 tests; the three new packages add **120** tests (20 + 78 + 22), bringing the workspace to 880.
 
-### `effect-acp` (20 tests)
+### `effect-acp` (20 tests in slice 3; 25 total after slice 2)
 
 Package `name: "effect_acp"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts` and `regex`
 (`.Blood`).
@@ -1523,7 +1569,7 @@ Package `name: "effect_acp"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts` a
 | `meta.ts`, `errors.ts`, `protocol.ts` | `src/meta.blood`, `src/errors.blood`, `src/protocol.blood`, `src/protocol_tests.blood` | protocol constants/method tables, request IDs, error constructors/to-protocol mapping, wire decode, `acpRequestIdentity` (`$t3:jsonrpc:`), effect RPC id predicate, NdJsonFramer, outgoing frame normalization, RawNotificationBuffer caps |
 | `client.ts` | `src/client_normalize.blood`, `src/client_normalize_tests.blood` | pure v1/v2 normalization (content blocks, tool call content/update, config options, session updates, MCP server/resume/fork/initialize request+response, permission requests, notice updates) |
 
-### `provider-acp` (78 tests)
+### `provider-acp` (78 tests in slice 3; 121 total after slice 2)
 
 Package `name: "provider_acp"`, `caps: [.Fs, .Env]`, `test_caps: [.Env, .Fs]`, deps `contracts`,
 `shared`, `provider_core`, `effect_acp`, `regex`.
@@ -1587,6 +1633,64 @@ string -> boolean). Blood 0.0.30 pin; 42 recorded cases (26 manual + 16 generate
 accepted and 42/42 altered outputs/exits rejected. Scratch copy:
 `~/.capy/work/tcod34/agnogad_acp_unnamed`; handoff copy under
 `~/.capy/artifacts/captain-t3code/handoffs/TCOD-34/agnogad_acp_unnamed/`.
+
+## ACP runtime slice 2 (`packages/provider-acp`, `packages/effect-acp`, Phase 3 ACP slice 2)
+
+Additive follow-up to ACP slice 3: the Effect/process runtime surface left unported in slice 3
+now has a synchronous Blood implementation over `std.sys` pipes, plus process-backed terminals,
+a bounded `SharedAcpProcess` coordinator, an in-process fake runtime harness and ACP replay
+fixtures wired through `provider_testing.adapter_contract` checks. No upstream TS changes; no
+telemetry. **48 new tests** (5 `effect-acp` + 43 `provider-acp`), bringing `effect-acp` to 25,
+`provider-acp` to 121 and the workspace to **945** tests.
+
+Package changes: `provider-acp` keeps `caps: [.Fs, .Env]`, adds `.Process`/`.Scheduler` to
+`test_caps`, and adds `provider_testing` to `deps` (for replay contract checks); `effect-acp`
+unchanged (`caps: []`, `test_caps: [.Fs]`).
+
+### `effect-acp` additions (5 tests)
+
+| TS source | Blood module | Coverage |
+| --- | --- | --- |
+| `client.ts` live peer helpers | `src/client_runtime.blood`, `src/client_runtime_tests.blood` | request id allocation from `RPC_REQUEST_ID_START`, frame builders, `AcpJsonRpcPeer` pending correlation, `decode_peer_line` event decoding, wire error wrapping, startup (90s)/cancel (15s)/poll slices, error payload helpers, negotiated generation, idle-state prompt response extraction |
+
+### `provider-acp` additions (43 tests)
+
+| TS source | Blood module | Tests | Coverage |
+| --- | --- | --- | --- |
+| `server/AcpSessionRuntime.ts` spawn helper | `src/acp_process.blood`, `src/acp_process_tests.blood` | 5 | `AcpSpawnInput` env/command resolution, `AcpAgentProcess` over `spawn_io` pipes with process group isolation, NDJSON writes, bounded stdout reads, stderr tail, exit info, SIGTERM/force termination, dispose |
+| `server/AcpSessionRuntime.ts` | `src/acp_session_runtime.blood`, `src/acp_session_runtime_tests.blood` | 13 | live runtime: v1/v2 initialize negotiation, eager auth + auth-required retry, session new/load/resume/fork/list/close/delete, load replay gate + candidate config options, startup metadata buffer/flush, config option validation/writes (boolean/select/unlisted/custom models/resend), modes + `session/set_mode`, model/session-model writes, prompts (v1 response; v2 response + idle `state_update`), cancel token → `session/cancel` + 15s timeout retirement, inbound dispatch (permission, elicitation create + legacy wrapping, fs read/write, mcp connect/message/disconnect, terminal create/output/wait_for_exit/kill/release, unknown ext requests/notifications), events, stderr sanitization + `AcpProcessExitedError`, `AcpSessionHost` trait seam |
+| `server/clientTerminals.ts` process manager | `src/client_terminals_runtime.blood`, `src/client_terminals_runtime_tests.blood` | 7 | process-backed `t3-term-N` terminals, session env override + listener owner, shell source, byte-limit truncation, 30s wait-for-exit pump, SIGTERM/SIGKILL escalation, release keeps bounded snapshot and rejects released handles, foreign-session rejection, embedded terminal content from live snapshots, limits |
+| `testing.ts` fake runtime/controller | `src/testing.blood`, `src/testing_tests.blood` | 4 | synchronous `FakeAcpRuntime` + controller recording prompts/cancels/config/mode/model/session-model/requests/notifications, event emission, inbound request recording, `RuntimeRequestLedger` duplicate-settlement guard |
+| `server/SharedAcpProcess.ts` multi-connection server | `src/shared_acp_process_coordinator.blood`, `src/shared_acp_process_coordinator_tests.blood` | 7 | bounded synchronous coordinator: handshake dedup + auth-required cache clear, per-connection id rewriting, session ownership claim/busy error, agent request routing to owner, unclaimed `session/new`/`fork` updates, unowned rejection, close confirmation (`-32002` gone), disconnect closes owned sessions / last disconnect stops process |
+| `testing.ts` + recorded fixtures + `adapter_contract` | `src/acp_replay_driver.blood`, `src/acp_replay_driver_tests.blood` | 7 | replays NDJSON transcripts through the live runtime + `fixtures/acp/acp-replay-agent.mjs` (plain-JS port of `apps/server/scripts/acp-replay-agent.ts`), projects observed turns to JSON checked by `provider_testing.adapter_contract` (`check_capabilities`, `check_basic_turn`, `check_multi_turn`, `check_interrupted`, `check_runtime_request`) |
+
+### Replay fixtures (`packages/provider-acp/fixtures/acp/`)
+
+- Recorded upstream transcripts copied verbatim: `simple.ndjson`, `multi_turn.ndjson`,
+  `turn_interrupt.ndjson`, `acp_elicitation.ndjson` (from
+  `apps/server/testkit/fixtures/<scenario>/registry_transcript.ndjson`).
+- Hand-authored protocol-semantic fixtures: `permission.ndjson`, `terminal_fs_mcp.ndjson`,
+  `auth_required.ndjson`, `load_session.ndjson`, `config_options.ndjson`,
+  `session_methods.ndjson`, `v2_simple.ndjson`.
+- `acp-replay-agent.mjs` accepts JSON-object or NDJSON transcripts, implements `<any>` /
+  `<workspace>` matching, FIFO per-method client request ids, agent request ids from 1, atomic
+  status writes and mid-transcript `runtime_exit` resume; runs offline via `/usr/bin/env node`.
+
+### Slice 2 differences / remaining
+
+- Runtime RPCs are synchronous single-threaded 5 ms poll loops over `std.sys.IoChild` pipes (no
+  Effect fibers/queues). Cancellation uses `std.tasks.CancelToken`; on cancel the runtime sends
+  `session/cancel` and waits for the prompt response under the 15s cancel timeout.
+- `AcpSessionHost` is a pure trait (no `needs`), so inbound permission/elicitation/fs/mcp
+  handlers respond synchronously; terminal/process operations stay in runtime functions with
+  `needs { std.sys.Process, std.sys.Env }`.
+- `SharedAcpProcess` coordinator replaces the 20s ownership wait with an immediate busy error,
+  represents the 5s close timeout via explicit close confirmations, and does not own the
+  process pool (`makeSharedAcpProcesses`).
+- `testing.ts` fake runtime is synchronous (no Deferred/manualDispatch/handler callbacks).
+- Not ported in this slice: `adapter.ts` `makeAcpAdapter` orchestration (the replay driver feeds
+  `adapter_contract` checks directly), registry runtime/install effects, optional agnogad unit
+  for slice-2 helpers (slice 1 `acp_unnamed` remains the ACP parity unit).
 
 ## Telemetry stripped
 
@@ -1956,6 +2060,22 @@ changes versus 0.0.29; the 0.0.29 changes apply.
   web/ui-kit) and `capture-shell-goldens.mjs --check` (15 shell/timeline/composer goldens);
   `validate-ui-ledgers.mjs` (12,991 checks, 17 web feature cells partial). See
   `apps/web/README.md`.
+- **C1 web slice 4 (interactive + live timeline)**: SSE turn-item deltas (`event` + `text-delta`
+  stream items) fold into the cached projection and patch rows incrementally with offset-mismatch
+  resync; pending approval rows render approve/session-allow/decline actions that dispatch
+  `runtime-request.respond` optimistically and roll back on error; Stop drives Stopping ->
+  Unresponsive -> Force stop (`orchestration.forceStopThread`); plan rows offer copy/download, todo
+  rows show progress + active step, and subagent rows link to a hidden child thread with a Parent
+  thread link back. The mock backend adds `/rpc/orchestration.forceStopThread`, a 50 ms
+  `http.Ticker` publishing live thread stream items to `/live`, a seeded showcase approval request
+  (`req-item-showcase-10`), a hidden child thread (`thread-showcase-child`), and a stop/force-stop
+  state machine (with the mock-only `stuck` message trigger for the unresponsive path). Verification
+  after merging `origin/blood`: `blood check --all-errors` ok; `blood test` **740/740**; web
+  `build.sh` ok; `apps/web/scripts/smoke.mjs` 174/174; `capture-goldens.mjs --check` (web/home,
+  web/ui-kit) and `capture-shell-goldens.mjs --check` (18 shell/timeline/composer/live goldens, incl.
+  new `web/approval-pending`, `web/streaming-deltas`, `web/stop-state`); `validate-ui-ledgers.mjs`
+  (13,025 checks, 20 web goldens, 18 web feature cells partial); `parity/scripts/verify-goldens.mjs`.
+  See `apps/web/README.md`.
 - **Left as-is**: the ten standalone agnogad units under `blood/parity/*/blood/*/package.blood`
   still pin `toolchain: "0.0.28"` (outside the workspace members; run on their own 0.0.28
   toolchain), and `parity/ui/goldens/web/manifest.json` + `parity/ui/scripts/lib/web-golden.mjs`
