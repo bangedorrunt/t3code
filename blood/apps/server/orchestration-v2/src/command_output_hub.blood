@@ -181,3 +181,630 @@ pub fn read_persisted_command_output(
     let output = orchestration_v2.command_output_hub.command_item_output(payload.clone())
     .Some(orchestration_v2.command_output_hub.persisted_command_output(output))
 }
+
+// ---------------------------------------------------------------------------
+// Live hub: tail rings, subscribers and frame throttling
+// (CommandOutputHub.ts `make` over SQLite event/projection tables).
+//
+// Effect streams/queues become explicit subscription handles: `subscribe` validates the
+// projected command row and records the thread's current event sequence; `next_frame(sub,
+// now_ms)` polls newly committed `turn-item.updated` events, merges live chunks and returns
+// either a frame (`replace` / `append`), `{"kind":"pending"}` while throttled or idle, or
+// `{"kind":"ended"}` after the final frame. Throttling uses the caller-supplied clock so tests
+// drive the 100 ms frame / 500 ms replace windows deterministically.
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct CommandOutputError {
+    pub thread_id: str,
+    pub message: str
+}
+
+pub fn no_such_command(thread_id: str) -> CommandOutputError {
+    CommandOutputError { thread_id: thread_id.clone(), message: "No such command.".clone() }
+}
+
+pub fn lost_stream(thread_id: str) -> CommandOutputError {
+    CommandOutputError { thread_id: thread_id.clone(), message: "Lost the thread's event stream.".clone() }
+}
+
+pub fn read_failed(thread_id: str) -> CommandOutputError {
+    CommandOutputError { thread_id: thread_id.clone(), message: "Failed to read command output.".clone() }
+}
+
+pub struct CommandOutputTarget {
+    pub thread_id: str,
+    pub item_id: str
+}
+
+pub fn target(thread_id: str, item_id: str) -> CommandOutputTarget {
+    CommandOutputTarget { thread_id: thread_id.clone(), item_id: item_id.clone() }
+}
+
+fn hub_str(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn hub_bool(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn hub_int(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+
+fn frame_replace(text: str, truncated: bool, running: bool, saved_output_path: Option<str>) -> std.json.Value {
+    let entries: Vec<(str, std.json.Value)> = [
+        ("kind".clone(), orchestration_v2.command_output_hub.hub_str("replace".clone())),
+        ("text".clone(), orchestration_v2.command_output_hub.hub_str(text.clone())),
+        ("truncated".clone(), orchestration_v2.command_output_hub.hub_bool(truncated)),
+        ("running".clone(), orchestration_v2.command_output_hub.hub_bool(running)),
+    ]
+    match saved_output_path {
+        .Some(p) => entries.push(("savedOutputPath".clone(), orchestration_v2.command_output_hub.hub_str(p.clone()))),
+        .None => (),
+    }
+    orchestration_v2.support.obj_with(entries)
+}
+
+fn frame_append(text: str, truncated: bool) -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("kind".clone(), orchestration_v2.command_output_hub.hub_str("append".clone())),
+        ("text".clone(), orchestration_v2.command_output_hub.hub_str(text.clone())),
+        ("truncated".clone(), orchestration_v2.command_output_hub.hub_bool(truncated)),
+        ("running".clone(), orchestration_v2.command_output_hub.hub_bool(true)),
+    ])
+}
+
+pub fn frame_pending() -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("kind".clone(), orchestration_v2.command_output_hub.hub_str("pending".clone())),
+    ])
+}
+
+pub fn frame_ended() -> std.json.Value {
+    orchestration_v2.support.obj_with([
+        ("kind".clone(), orchestration_v2.command_output_hub.hub_str("ended".clone())),
+    ])
+}
+
+pub fn frame_kind(frame: std.json.Value) -> str {
+    orchestration_v2.support.get_str(frame, "kind".clone()) ?? ""
+}
+
+fn hub_command_key(thread_id: str, item_id: str) -> str {
+    "${thread_id}\n${item_id}"
+}
+
+fn hub_work_active(status: str) -> bool {
+    status == "pending" || status == "running" || status == "waiting"
+}
+
+pub struct HubTail {
+    pub key: str,
+    pub buffer: shared.terminal_output.TerminalOutputBuffer
+}
+
+pub struct HubSubscriber {
+    pub id: u64,
+    pub thread_id: str,
+    pub item_id: str,
+    pub key: str,
+    pub pending_append: str,
+    pub needs_replace: bool,
+    pub overflowed: bool,
+    pub last_frame_at: Option<i64>,
+    pub throttle: i64,
+    pub settled: Option<std.json.Value>,
+    pub settled_at_subscribe: bool,
+    pub snapshot_output: Option<str>,
+    pub last_sequence: u64,
+    pub dirty: bool,
+    pub ended: bool,
+}
+
+pub struct CommandOutputHubState {
+    pub tails: Vec<HubTail>,
+    pub finished: Vec<HubTail>,
+    pub subscribers: Vec<HubSubscriber>,
+    pub next_id: u64,
+}
+
+pub fn empty_hub_state() -> CommandOutputHubState {
+    CommandOutputHubState { tails: [], finished: [], subscribers: [], next_id: 1u64 }
+}
+
+fn hub_tail_index(tails: Vec<HubTail>, key: str) -> Option<u64> {
+    for i in 0..tails.len() {
+        if tails[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn hub_set_bounded(mut state: CommandOutputHubState, which_finished: bool, key: str, buffer: shared.terminal_output.TerminalOutputBuffer, max: u64) {
+    let entries: Vec<HubTail> = if which_finished { state.finished.clone() } else { state.tails.clone() }
+    let kept: Vec<HubTail> = []
+    for i in 0..entries.len() {
+        if entries[i].key != key { kept.push(entries[i].clone()) }
+    }
+    kept.push(HubTail { key: key.clone(), buffer: buffer.clone() })
+    let mut_evicted: Option<str> = .None
+    if kept.len() > max {
+        mut_evicted = .Some(kept[0].key.clone())
+        let trimmed: Vec<HubTail> = []
+        for i in 1..kept.len() {
+            trimmed.push(kept[i].clone())
+        }
+        if which_finished {
+            state.finished = trimmed
+        } else {
+            state.tails = trimmed
+        }
+    } else if which_finished {
+        state.finished = kept
+    } else {
+        state.tails = kept
+    }
+    if !which_finished {
+        match mut_evicted {
+            .Some(oldest) => {
+                for i in 0..state.subscribers.len() {
+                    let sub = state.subscribers[i].clone()
+                    if sub.key == oldest {
+                        sub.needs_replace = true
+                        sub.pending_append = "".clone()
+                        state.subscribers[i] = sub
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+fn hub_wake_all(mut state: CommandOutputHubState, key: str, chunk: str, replace: bool) {
+    for i in 0..state.subscribers.len() {
+        let sub = state.subscribers[i].clone()
+        if sub.key != key { continue }
+        if replace {
+            sub.needs_replace = true
+            sub.overflowed = false
+            sub.pending_append = "".clone()
+        } else if !sub.needs_replace {
+            sub.pending_append = "${sub.pending_append}${chunk}"
+            if shared.text.utf16_len(sub.pending_append.clone()) > orchestration_v2.command_output_hub.COMMAND_OUTPUT_MAX_APPEND_CHARS {
+                sub.needs_replace = true
+                sub.overflowed = true
+                sub.pending_append = "".clone()
+            }
+        }
+        sub.dirty = true
+        state.subscribers[i] = sub
+    }
+}
+
+pub fn hub_append(mut state: CommandOutputHubState, target: CommandOutputTarget, chunk: str, replace: bool, snapshot: Option<str>) {
+    if chunk.len == 0u64 && !replace { return () }
+    let key = orchestration_v2.command_output_hub.hub_command_key(target.thread_id.clone(), target.item_id.clone())
+    let previous = orchestration_v2.command_output_hub.hub_tail_index(state.tails.clone(), key.clone())
+    let recover = !replace && previous.is_none()
+    let effective_replace = replace || recover
+    let effective_chunk: str = if recover {
+        match snapshot.clone() {
+            .Some(v) => v,
+            .None => chunk.clone(),
+        }
+    } else { chunk.clone() }
+    let buffer: shared.terminal_output.TerminalOutputBuffer = if effective_replace {
+        shared.terminal_output.TerminalOutputBuffer.new(shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS)
+    } else {
+        match previous {
+            .Some(idx) => state.tails[idx].buffer.clone(),
+            .None => shared.terminal_output.TerminalOutputBuffer.new(shared.terminal_output.TERMINAL_OUTPUT_TAIL_CHARS),
+        }
+    }
+    let mut_buffer = buffer.clone()
+    shared.terminal_output.TerminalOutputBuffer.append(mut mut_buffer, effective_chunk.clone())
+    orchestration_v2.command_output_hub.hub_set_bounded(mut state, false, key.clone(), mut_buffer, orchestration_v2.command_output_hub.MAX_LIVE_COMMANDS)
+    orchestration_v2.command_output_hub.hub_wake_all(mut state, key.clone(), effective_chunk.clone(), effective_replace)
+}
+
+pub fn hub_finish(mut state: CommandOutputHubState, target: CommandOutputTarget) {
+    let key = orchestration_v2.command_output_hub.hub_command_key(target.thread_id.clone(), target.item_id.clone())
+    match orchestration_v2.command_output_hub.hub_tail_index(state.tails.clone(), key.clone()) {
+        .Some(idx) => {
+            let buffer = state.tails[idx].buffer.clone()
+            let kept: Vec<HubTail> = []
+            for i in 0..state.tails.len() {
+                if i != idx { kept.push(state.tails[i].clone()) }
+            }
+            state.tails = kept
+            orchestration_v2.command_output_hub.hub_set_bounded(mut state, true, key.clone(), buffer, orchestration_v2.command_output_hub.MAX_FINISHED_COMMANDS)
+        },
+        .None => (),
+    }
+}
+
+fn hub_live_tail(state: CommandOutputHubState, key: str) -> Option<shared.terminal_output.TerminalOutputBuffer> {
+    match orchestration_v2.command_output_hub.hub_tail_index(state.tails.clone(), key.clone()) {
+        .Some(idx) => .Some(state.tails[idx].buffer.clone()),
+        .None => match orchestration_v2.command_output_hub.hub_tail_index(state.finished.clone(), key.clone()) {
+            .Some(idx) => .Some(state.finished[idx].buffer.clone()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn hub_with_live_output(state: CommandOutputHubState, item: std.json.Value) -> std.json.Value {
+    let item_type = orchestration_v2.support.get_str(item.clone(), "type".clone()) ?? ""
+    let status = orchestration_v2.support.get_str(item.clone(), "status".clone()) ?? ""
+    if item_type != "command_execution" || !orchestration_v2.command_output_hub.hub_work_active(status) {
+        return item.clone()
+    }
+    let thread_id = orchestration_v2.support.get_str(item.clone(), "threadId".clone()) ?? ""
+    let item_id = orchestration_v2.support.get_str(item.clone(), "id".clone()) ?? ""
+    let key = orchestration_v2.command_output_hub.hub_command_key(thread_id, item_id)
+    match orchestration_v2.command_output_hub.hub_live_tail(state, key) {
+        .Some(buffer) => {
+            let mut_buffer = buffer.clone()
+            let read = shared.terminal_output.TerminalOutputBuffer.read(mut mut_buffer)
+            orchestration_v2.support.set_key(item, "output".clone(), orchestration_v2.command_output_hub.hub_str(read.text.clone()))
+        },
+        .None => item.clone(),
+    }
+}
+
+fn hub_observe(sub: HubSubscriber, item: std.json.Value, from_stream: bool) -> HubSubscriber {
+    let item_type = orchestration_v2.support.get_str(item.clone(), "type".clone()) ?? ""
+    if item_type != "command_execution" { return sub.clone() }
+    let status = orchestration_v2.support.get_str(item.clone(), "status".clone()) ?? ""
+    let output: Option<str> = match orchestration_v2.support.get(item.clone(), "output".clone()) {
+        .Some(v) => v.as_str(),
+        .None => Option.None,
+    }
+    let mut_sub = sub.clone()
+    if !orchestration_v2.command_output_hub.hub_work_active(status) {
+        mut_sub.settled = Option.Some(item.clone())
+        let _ = from_stream
+    } else {
+        let changed = match output.clone() {
+            .Some(v) => match mut_sub.snapshot_output.clone() {
+                .Some(prev) => prev != v,
+                .None => true,
+            },
+            .None => false,
+        }
+        if changed {
+            mut_sub.snapshot_output = output
+        } else {
+            return sub.clone()
+        }
+    }
+    mut_sub.needs_replace = true
+    mut_sub.dirty = true
+    mut_sub
+}
+
+fn hub_find_sub(mut state: CommandOutputHubState, sub_id: u64) -> Option<u64> {
+    for i in 0..state.subscribers.len() {
+        if state.subscribers[i].id == sub_id { return .Some(i) }
+    }
+    .None
+}
+
+fn hub_poll_events(mut state: CommandOutputHubState, mut db: bsqlite.Database, sub_id: u64) -> () needs { std.sys.Fs } {
+    let idx = match orchestration_v2.command_output_hub.hub_find_sub(mut state, sub_id) {
+        .Some(i) => i,
+        .None => return (),
+    }
+    let sub = state.subscribers[idx].clone()
+    let read_result: Result<Vec<orchestration_v2.event_store.StoredEvent>, persistence.errors.StoreError> = try {
+        .Ok(orchestration_v2.sql_event_store.read(
+            mut db,
+            sub.last_sequence,
+            .None,
+            .Some(sub.thread_id.clone()),
+            .Some("turn-item.updated".clone()),
+            .None,
+        )?)
+    } catch { e => .Err(e) }
+    match read_result {
+        .Ok(stored) => {
+            let mut_sub = sub.clone()
+            for i in 0..stored.len() {
+                if stored[i].sequence > mut_sub.last_sequence { mut_sub.last_sequence = stored[i].sequence }
+                let event = stored[i].event.clone()
+                let payload = match orchestration_v2.support.get(event, "payload".clone()) {
+                    .Some(v) => v,
+                    .None => std.json.Value.Null,
+                }
+                let payload_id = orchestration_v2.support.get_str(payload.clone(), "id".clone()) ?? ""
+                if payload_id == mut_sub.item_id {
+                    mut_sub = orchestration_v2.command_output_hub.hub_observe(mut_sub, payload, true)
+                }
+            }
+            state.subscribers[idx] = mut_sub
+        },
+        .Err(_) => {
+            let mut_sub = sub.clone()
+            mut_sub.ended = false
+            state.subscribers[idx] = mut_sub
+        },
+    }
+}
+
+pub fn hub_subscribe(mut state: CommandOutputHubState, mut db: bsqlite.Database, thread_id: str, item_id: str) -> u64 needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    let item: Option<std.json.Value> = orchestration_v2.sql_projection_store.get_turn_item(mut db, thread_id.clone(), item_id.clone())
+    let valid = match item.clone() {
+        .Some(v) => (orchestration_v2.support.get_str(v, "type".clone()) ?? "") == "command_execution",
+        .None => false,
+    }
+    if !valid {
+        fail orchestration_v2.command_output_hub.no_such_command(thread_id.clone())
+    }
+    let latest: u64 = match (try orchestration_v2.sql_event_store.latest_sequence(mut db, .Some(thread_id.clone()))) {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+    let key = orchestration_v2.command_output_hub.hub_command_key(thread_id.clone(), item_id.clone())
+    let id = state.next_id
+    state.next_id += 1u64
+    let sub = HubSubscriber {
+        id: id,
+        thread_id: thread_id.clone(),
+        item_id: item_id.clone(),
+        key: key.clone(),
+        pending_append: "".clone(),
+        needs_replace: true,
+        overflowed: false,
+        last_frame_at: .None,
+        throttle: orchestration_v2.command_output_hub.COMMAND_OUTPUT_FRAME_INTERVAL_MS,
+        settled: .None,
+        settled_at_subscribe: false,
+        snapshot_output: .None,
+        last_sequence: latest,
+        dirty: true,
+        ended: false,
+    }
+    let observed = orchestration_v2.command_output_hub.hub_observe(sub, item.clone().unwrap_or(std.json.Value.Null), false)
+    let observed = match observed.settled.clone() {
+        .Some(settled_item) => {
+            let status = orchestration_v2.support.get_str(settled_item, "status".clone()) ?? ""
+            if !orchestration_v2.command_output_hub.hub_work_active(status) && observed.snapshot_output.is_none() {
+                let mut_s = observed.clone()
+                mut_s.settled_at_subscribe = true
+                mut_s
+            } else { observed }
+        },
+        .None => observed,
+    }
+    let mut_observed = observed.clone()
+    mut_observed.needs_replace = true
+    mut_observed.dirty = true
+    state.subscribers.push(mut_observed)
+    id
+}
+
+pub fn hub_next_frame(mut state: CommandOutputHubState, mut db: bsqlite.Database, sub_id: u64, now_ms: i64) -> std.json.Value needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    let idx = match orchestration_v2.command_output_hub.hub_find_sub(mut state, sub_id) {
+        .Some(i) => i,
+        .None => return orchestration_v2.command_output_hub.frame_ended(),
+    }
+    orchestration_v2.command_output_hub.hub_poll_events(mut state, mut db, sub_id)
+    let mut_sub = state.subscribers[idx].clone()
+    if mut_sub.ended {
+        return orchestration_v2.command_output_hub.frame_ended()
+    }
+    if !mut_sub.dirty {
+        return orchestration_v2.command_output_hub.frame_pending()
+    }
+    match mut_sub.last_frame_at {
+        .Some(prev) => {
+            if now_ms - prev < mut_sub.throttle {
+                return orchestration_v2.command_output_hub.frame_pending()
+            }
+        },
+        .None => (),
+    }
+    mut_sub.last_frame_at = .Some(now_ms)
+    mut_sub.throttle = orchestration_v2.command_output_hub.COMMAND_OUTPUT_FRAME_INTERVAL_MS
+    mut_sub.dirty = false
+    let tail: Option<shared.terminal_output.TerminalOutputBuffer> = orchestration_v2.command_output_hub.hub_live_tail(state.clone(), mut_sub.key.clone())
+    match mut_sub.settled.clone() {
+        .Some(settled) => {
+            let settled_output: Option<str> = match orchestration_v2.support.get(settled.clone(), "output".clone()) {
+                .Some(v) => v.as_str(),
+                .None => .None,
+            }
+            let output: orchestration_v2.command_output_hub.PersistedCommandOutput = match tail.clone() {
+                .Some(buffer) if settled_output.is_none() => {
+                    let mut_buffer = buffer.clone()
+                    let read = shared.terminal_output.TerminalOutputBuffer.read(mut mut_buffer)
+                    orchestration_v2.command_output_hub.PersistedCommandOutput { text: read.text.clone(), truncated: read.truncated }
+                },
+                _ => {
+                    let raw = orchestration_v2.command_output_hub.command_item_output(settled.clone())
+                    orchestration_v2.command_output_hub.persisted_command_output(raw)
+                },
+            }
+            let saved: Option<str> = match orchestration_v2.support.get(settled, "savedOutputPath".clone()) {
+                .Some(v) => v.as_str(),
+                .None => .None,
+            }
+            mut_sub.ended = true
+            state.subscribers[idx] = mut_sub
+            return orchestration_v2.command_output_hub.frame_replace(output.text.clone(), output.truncated, false, saved)
+        },
+        .None => (),
+    }
+    if mut_sub.needs_replace || tail.is_none() {
+        if mut_sub.overflowed {
+            mut_sub.throttle = orchestration_v2.command_output_hub.COMMAND_OUTPUT_REPLACE_INTERVAL_MS
+        }
+        mut_sub.needs_replace = false
+        mut_sub.overflowed = false
+        mut_sub.pending_append = "".clone()
+        let frame: std.json.Value = match tail {
+            .None => {
+                let raw = mut_sub.snapshot_output.clone()
+                let output = orchestration_v2.command_output_hub.persisted_command_output(raw)
+                orchestration_v2.command_output_hub.frame_replace(output.text.clone(), output.truncated, true, .None)
+            },
+            .Some(buffer) => {
+                let mut_buffer = buffer.clone()
+                let read = shared.terminal_output.TerminalOutputBuffer.read(mut mut_buffer)
+                orchestration_v2.command_output_hub.frame_replace("${read.text}${read.pending}", read.truncated, true, .None)
+            },
+        }
+        state.subscribers[idx] = mut_sub
+        return frame
+    }
+    let text = mut_sub.pending_append.clone()
+    mut_sub.pending_append = "".clone()
+    let truncated = match tail {
+        .Some(buffer) => shared.terminal_output.TerminalOutputBuffer.is_truncated(buffer),
+        .None => false,
+    }
+    state.subscribers[idx] = mut_sub
+    if text.len == 0u64 {
+        return orchestration_v2.command_output_hub.frame_pending()
+    }
+    orchestration_v2.command_output_hub.frame_append(text.clone(), truncated)
+}
+
+pub struct CommandOutputHubHandle {
+    pub db: bsqlite.Database,
+    pub state: CommandOutputHubState
+}
+
+fn open_hub_handle(move db: bsqlite.Database) -> std.sync.Mutex<CommandOutputHubHandle> {
+    std.sync.Mutex.new(CommandOutputHubHandle { db: db, state: orchestration_v2.command_output_hub.empty_hub_state() })
+}
+
+fn open_hub_memory() -> std.sync.Mutex<CommandOutputHubHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.command_output_hub.open_hub_handle(move db),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.openMemory", .None, .None),
+    }
+}
+
+fn open_hub_path(path: str) -> std.sync.Mutex<CommandOutputHubHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(path.clone())?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.command_output_hub.open_hub_handle(move db),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.open", .None, .None),
+    }
+}
+
+fn close_hub_handle(move m: std.sync.Mutex<CommandOutputHubHandle>) needs { std.sys.Fs } {
+    let handle = std.sync.Mutex.into_inner<CommandOutputHubHandle>(move m)
+    bsqlite.Database.close(move handle.db)
+}
+
+fn svc_hub_append(store: view std.sync.Mutex<CommandOutputHubHandle>, thread_id: str, item_id: str, chunk: str, replace: bool, snapshot: Option<str>) -> () needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    store.with(|mut handle: CommandOutputHubHandle| {
+        let mut_state = handle.state.clone()
+        orchestration_v2.command_output_hub.hub_append(
+            mut mut_state,
+            orchestration_v2.command_output_hub.target(thread_id.clone(), item_id.clone()),
+            chunk.clone(),
+            replace,
+            snapshot.clone(),
+        )
+        handle.state = mut_state
+    })
+}
+
+fn svc_hub_finish(store: view std.sync.Mutex<CommandOutputHubHandle>, thread_id: str, item_id: str) -> () needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    store.with(|mut handle: CommandOutputHubHandle| {
+        let mut_state = handle.state.clone()
+        orchestration_v2.command_output_hub.hub_finish(
+            mut mut_state,
+            orchestration_v2.command_output_hub.target(thread_id.clone(), item_id.clone()),
+        )
+        handle.state = mut_state
+    })
+}
+
+fn svc_hub_with_live_output(store: view std.sync.Mutex<CommandOutputHubHandle>, item: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    store.with(|mut handle: CommandOutputHubHandle| -> std.json.Value {
+        orchestration_v2.command_output_hub.hub_with_live_output(handle.state.clone(), item.clone())
+    })
+}
+
+fn svc_hub_subscribe(store: view std.sync.Mutex<CommandOutputHubHandle>, thread_id: str, item_id: str) -> u64 needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    let outcome: Result<u64, orchestration_v2.command_output_hub.CommandOutputError> = try {
+        let id = store.with(|mut handle: CommandOutputHubHandle| -> u64 {
+            let mut_state = handle.state.clone()
+            let result = orchestration_v2.command_output_hub.hub_subscribe(mut mut_state, mut handle.db, thread_id.clone(), item_id.clone())?
+            handle.state = mut_state
+            result
+        })
+        .Ok(id)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(id) => id,
+        .Err(e) => fail e,
+    }
+}
+
+fn svc_hub_next_frame(store: view std.sync.Mutex<CommandOutputHubHandle>, sub_id: u64, now_ms: i64) -> std.json.Value needs { std.sys.Fs } fails { orchestration_v2.command_output_hub.CommandOutputError } {
+    let outcome: Result<std.json.Value, orchestration_v2.command_output_hub.CommandOutputError> = try {
+        let frame = store.with(|mut handle: CommandOutputHubHandle| -> std.json.Value {
+            let mut_state = handle.state.clone()
+            let result = orchestration_v2.command_output_hub.hub_next_frame(mut mut_state, mut handle.db, sub_id, now_ms)?
+            handle.state = mut_state
+            result
+        })
+        .Ok(frame)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(frame) => frame,
+        .Err(e) => fail e,
+    }
+}
+
+pub service CommandOutputHubV2 {
+    fn append(thread_id: str, item_id: str, chunk: str, replace: bool, snapshot: Option<str>) -> () fails { orchestration_v2.command_output_hub.CommandOutputError }
+    fn finish(thread_id: str, item_id: str) -> () fails { orchestration_v2.command_output_hub.CommandOutputError }
+    fn with_live_output(item: std.json.Value) -> std.json.Value fails { orchestration_v2.command_output_hub.CommandOutputError }
+    fn subscribe(thread_id: str, item_id: str) -> u64 fails { orchestration_v2.command_output_hub.CommandOutputError }
+    fn next_frame(subscription_id: u64, now_ms: i64) -> std.json.Value fails { orchestration_v2.command_output_hub.CommandOutputError }
+}
+
+pub layer CommandOutputHubV2Memory: CommandOutputHubV2 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<CommandOutputHubHandle> = orchestration_v2.command_output_hub.open_hub_memory()?
+    defer orchestration_v2.command_output_hub.close_hub_handle(move store)
+    fn append(thread_id: str, item_id: str, chunk: str, replace: bool, snapshot: Option<str>) -> () fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_append(store, thread_id.clone(), item_id.clone(), chunk.clone(), replace, snapshot.clone())?
+    }
+    fn finish(thread_id: str, item_id: str) -> () fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_finish(store, thread_id.clone(), item_id.clone())?
+    }
+    fn with_live_output(item: std.json.Value) -> std.json.Value fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_with_live_output(store, item.clone())?
+    }
+    fn subscribe(thread_id: str, item_id: str) -> u64 fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_subscribe(store, thread_id.clone(), item_id.clone())?
+    }
+    fn next_frame(subscription_id: u64, now_ms: i64) -> std.json.Value fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_next_frame(store, subscription_id, now_ms)?
+    }
+}
+
+pub layer CommandOutputHubV2Live(path: str): CommandOutputHubV2 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<CommandOutputHubHandle> = orchestration_v2.command_output_hub.open_hub_path(path)?
+    defer orchestration_v2.command_output_hub.close_hub_handle(move store)
+    fn append(thread_id: str, item_id: str, chunk: str, replace: bool, snapshot: Option<str>) -> () fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_append(store, thread_id.clone(), item_id.clone(), chunk.clone(), replace, snapshot.clone())?
+    }
+    fn finish(thread_id: str, item_id: str) -> () fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_finish(store, thread_id.clone(), item_id.clone())?
+    }
+    fn with_live_output(item: std.json.Value) -> std.json.Value fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_with_live_output(store, item.clone())?
+    }
+    fn subscribe(thread_id: str, item_id: str) -> u64 fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_subscribe(store, thread_id.clone(), item_id.clone())?
+    }
+    fn next_frame(subscription_id: u64, now_ms: i64) -> std.json.Value fails { orchestration_v2.command_output_hub.CommandOutputError } {
+        orchestration_v2.command_output_hub.svc_hub_next_frame(store, subscription_id, now_ms)?
+    }
+}

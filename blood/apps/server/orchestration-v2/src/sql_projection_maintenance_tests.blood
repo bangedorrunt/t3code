@@ -1,0 +1,315 @@
+namespace orchestration_v2.sql_projection_maintenance_tests
+
+// Persistence-backed ProjectionMaintenance / ProjectionReplay tests adapted from
+// apps/server/src/orchestration-v2/ProjectionMaintenance.test.ts: tombstones, fork retention
+// and cascade, event-store retention with stream heads/running runs/prompt anchors, imported
+// legacy pruning and rebuild/verify parity.
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key.clone()) ?? ""
+}
+
+fn ev(eid: str, t: str, thread_id: str, occurred_at: str, payload: std.json.Value) -> std.json.Value {
+    obj([
+        ("id".clone(), s(eid.clone())),
+        ("type".clone(), s(t.clone())),
+        ("threadId".clone(), s(thread_id.clone())),
+        ("occurredAt".clone(), s(occurred_at.clone())),
+        ("payload".clone(), payload.clone()),
+    ])
+}
+
+fn thread_payload(id: str, now: str, title: str) -> std.json.Value {
+    obj([
+        ("id".clone(), s(id.clone())),
+        ("projectId".clone(), s("project:maintenance".clone())),
+        ("title".clone(), s(title.clone())),
+        ("providerInstanceId".clone(), s("codex".clone())),
+        ("modelSelection".clone(), obj([("instanceId".clone(), s("codex".clone())), ("model".clone(), s("gpt-5".clone()))])),
+        ("createdBy".clone(), s("user".clone())),
+        ("creationSource".clone(), s("web".clone())),
+        ("runtimeMode".clone(), s("full-access".clone())),
+        ("interactionMode".clone(), s("default".clone())),
+        ("branch".clone(), nul()),
+        ("worktreePath".clone(), s("/workspace".clone())),
+        ("activeProviderThreadId".clone(), nul()),
+        ("lineage".clone(), obj([("parentThreadId".clone(), nul()), ("relationshipToParent".clone(), nul()), ("rootThreadId".clone(), s(id.clone()))])),
+        ("forkedFrom".clone(), nul()),
+        ("createdAt".clone(), s(now.clone())),
+        ("updatedAt".clone(), s(now.clone())),
+        ("archivedAt".clone(), nul()),
+        ("settledOverride".clone(), nul()),
+        ("settledAt".clone(), nul()),
+        ("lastVisitedAt".clone(), nul()),
+        ("deletedAt".clone(), nul()),
+        ("tags".clone(), list([])),
+    ])
+}
+
+fn make_run(thread_id: str, run_id: str, now: str, status: str) -> std.json.Value {
+    obj([
+        ("id".clone(), s(run_id.clone())),
+        ("threadId".clone(), s(thread_id.clone())),
+        ("ordinal".clone(), n(1i64)),
+        ("providerInstanceId".clone(), s("codex".clone())),
+        ("modelSelection".clone(), obj([("instanceId".clone(), s("codex".clone())), ("model".clone(), s("gpt-5".clone()))])),
+        ("providerThreadId".clone(), s("provider-thread:maintenance".clone())),
+        ("userMessageId".clone(), s("message:run".clone())),
+        ("rootNodeId".clone(), s("node:run".clone())),
+        ("activeAttemptId".clone(), s("attempt:maintenance".clone())),
+        ("status".clone(), s(status.clone())),
+        ("requestedAt".clone(), s(now.clone())),
+        ("startedAt".clone(), s(now.clone())),
+        ("completedAt".clone(), nul()),
+        ("checkpointId".clone(), nul()),
+        ("contextHandoffId".clone(), nul()),
+    ])
+}
+
+fn reasoning_item(thread_id: str, item_id: str, now: str) -> std.json.Value {
+    obj([
+        ("id".clone(), s(item_id.clone())),
+        ("threadId".clone(), s(thread_id.clone())),
+        ("runId".clone(), nul()),
+        ("nodeId".clone(), s("node:item".clone())),
+        ("providerThreadId".clone(), nul()),
+        ("providerTurnId".clone(), nul()),
+        ("nativeItemRef".clone(), nul()),
+        ("parentItemId".clone(), nul()),
+        ("type".clone(), s("reasoning".clone())),
+        ("status".clone(), s("completed".clone())),
+        ("title".clone(), nul()),
+        ("ordinal".clone(), n(1i64)),
+        ("startedAt".clone(), s(now.clone())),
+        ("completedAt".clone(), nul()),
+        ("updatedAt".clone(), s(now.clone())),
+        ("text".clone(), s("thinking".clone())),
+        ("streaming".clone(), b(false)),
+    ])
+}
+
+fn insert_raw_event(mut db: bsqlite.Database, eid: str, stream_id: str, version: i64, event_type: str, occurred_at: str, payload_json: str, app_version: i64) -> () needs { std.sys.Fs, std.sys.Stdio } fails { persistence.errors.StoreError } {
+    let sql = "INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version) VALUES (?, 'thread', ?, ?, ?, ?, 'client', ?, '{}', ?)"
+    let params: Vec<bsqlite.OwnedVal> = [
+        persistence.db_util.text(eid.clone()),
+        persistence.db_util.text(stream_id.clone()),
+        persistence.db_util.int(version),
+        persistence.db_util.text(event_type.clone()),
+        persistence.db_util.text(occurred_at.clone()),
+        persistence.db_util.text(payload_json.clone()),
+        persistence.db_util.int(app_version),
+    ]
+    let outcome: Result<i64, bsqlite.Error> = try {
+        .Ok(db.exec_params(sql, params.view_of())?)
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_error("test.insert_raw_event".clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+fn count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let outcome: Result<bsqlite.RowSet, bsqlite.Error> = try { .Ok(db.query(sql.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(rows) => if rows.len() == 0u64 { 0i64 } else { persistence.db_util.row_i64(rows, 0u64, 0u64) ?? 0i64 },
+        .Err(e) => fail persistence.errors.store_sql_error("test.count".clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+fn exec_sql(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { persistence.errors.StoreError } {
+    let outcome: Result<(), bsqlite.Error> = try {
+        let _ = db.exec(sql.clone())?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match outcome {
+        .Ok(_) => (),
+        .Err(e) => fail persistence.errors.store_sql_error("test.exec".clone(), e, db.last_constraint_kind(), .None),
+    }
+}
+
+const T0: i64 = 1_788_000_000_000i64
+const NOW: str = "2027-01-01T00:00:00.000Z"
+const DAY_MS: i64 = 86_400_000i64
+
+fn thread_created_event(tid: str, now: str, title: str) -> std.json.Value {
+    ev("event:created:${tid}".clone(), "thread.created".clone(), tid.clone(), now.clone(), thread_payload(tid.clone(), now.clone(), title.clone()))
+}
+
+fn thread_deleted_event(tid: str, now: str, title: str) -> std.json.Value {
+    let payload = thread_payload(tid.clone(), now.clone(), title.clone())
+    let payload = orchestration_v2.support.set_key(payload, "deletedAt".clone(), s(now.clone()))
+    ev("event:deleted:${tid}".clone(), "thread.deleted".clone(), tid.clone(), now.clone(), payload)
+}
+
+fn seed_thread(mut db: bsqlite.Database, tid: str, now: str, title: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    orchestration_v2.sql_projection_store.apply_event(mut db, orchestration_v2.sql_projection_maintenance_tests.thread_created_event(tid.clone(), now.clone(), title.clone()))?
+}
+
+test "a deleted thread purge keeps only its tombstone and clears conversation metadata" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let tid = "thread:purge"
+        let mut_created = orchestration_v2.sql_projection_maintenance_tests.thread_payload(tid.clone(), NOW.clone(), "Secret title".clone())
+        let mut_created = orchestration_v2.support.set_key(mut_created, "guestShare".clone(), obj([("token".clone(), s("share".clone()))]))
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:purge:created".clone(), "thread.created".clone(), tid.clone(), NOW.clone(), mut_created.clone()))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:purge:run".clone(), "run.created".clone(), tid.clone(), NOW.clone(), orchestration_v2.sql_projection_maintenance_tests.make_run(tid.clone(), "run:purge".clone(), NOW.clone(), "completed".clone())))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:purge:item".clone(), "turn-item.updated".clone(), tid.clone(), NOW.clone(), orchestration_v2.sql_projection_maintenance_tests.reasoning_item(tid.clone(), "item:purge".clone(), NOW.clone())))? 
+        // Legacy import, legacy thread row, expired-output mark, settled/failed effects.
+        let _ = orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "event:purge:created-raw".clone(), tid.clone(), 0i64, "thread.created".clone(), NOW.clone(), persistence.db_util.encode_json(mut_created.clone()), 2i64)?
+        let _ = orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "event:purge:raw".clone(), tid.clone(), 1i64, "provider-session.detached".clone(), NOW.clone(), "{\"providerSessionId\":\"session:purge\",\"detachedAt\":\"${NOW}\"}".clone(), 2i64)?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_legacy_imports (thread_id, source_updated_at, shell_imported_at, transcript_imported_at) VALUES ('thread:purge', '${NOW}', '${NOW}', NULL)".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO projection_threads (thread_id, project_id, title, created_at, updated_at, deleted_at) VALUES ('thread:purge', 'project:maintenance', 'Secret title', '${NOW}', '${NOW}', '${NOW}')".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('expired-output:thread:purge', 2, 0, '${NOW}')".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at, last_error) VALUES ('effect:purge:ok', 'cmd:ok', 'thread:purge', 'terminal.cleanup', '{\"type\":\"terminal.cleanup\"}', 'succeeded', 0, '${NOW}', '${NOW}', '${NOW}', NULL)".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status, attempt_count, available_at, created_at, updated_at, last_error) VALUES ('effect:purge:fail', 'cmd:fail', 'thread:purge', 'thread-title.generate', '{\"type\":\"thread-title.generate\",\"title\":\"Secret title\"}', 'failed', 1, '${NOW}', '${NOW}', '${NOW}', 'boom')".clone())?
+        // Mark deleted with the full thread payload (real thread.deleted events carry the thread).
+        let mut_deleted = orchestration_v2.support.set_key(mut_created.clone(), "deletedAt".clone(), s(NOW.clone()))
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:purge:deleted".clone(), "thread.deleted".clone(), tid.clone(), NOW.clone(), mut_deleted.clone()))?
+        let purged = orchestration_v2.sql_projection_maintenance.purge_deleted_thread(mut db, tid.clone(), T0)?
+        assert purged > 0u64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = 'thread:purge'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = 'thread:purge'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE stream_id = 'thread:purge' AND application_event_version = 2".clone())? == 2i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE stream_id = 'thread:purge' AND event_type = 'thread.created'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE stream_id = 'thread:purge' AND event_type = 'thread.deleted'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = 'thread:purge' AND title = 'Deleted thread' AND deleted_at IS NOT NULL".clone())? == 1i64
+        let tombstone = orchestration_v2.sql_projection_store.get_thread(mut db, tid.clone())?
+        assert orchestration_v2.sql_projection_maintenance_tests.jstr(tombstone.clone(), "title".clone()) == "Deleted thread"
+        assert orchestration_v2.support.get(tombstone.clone(), "guestShare".clone()).is_none()
+        assert orchestration_v2.sql_projection_maintenance_tests.jstr(tombstone.clone(), "deletedAt".clone()) == NOW
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_legacy_imports WHERE thread_id = 'thread:purge' AND transcript_imported_at = '${orchestration_v2.support.format_iso(T0)}'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM projection_threads WHERE thread_id = 'thread:purge' AND title = 'Deleted thread'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_metadata WHERE projection_name = 'expired-output:thread:purge'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_effect_outbox WHERE effect_id = 'effect:purge:ok'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_effect_outbox WHERE effect_id = 'effect:purge:fail' AND last_error IS NULL AND payload_json LIKE '%Deleted thread%'".clone())? == 1i64
+    }
+}
+
+test "a deleted run-fork source stays until its last live fork is deleted" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let source_id = "thread:source"
+        let fork_id = "thread:fork"
+        orchestration_v2.sql_projection_maintenance_tests.seed_thread(mut db, source_id.clone(), NOW.clone(), "Source".clone())?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:source:run".clone(), "run.created".clone(), source_id.clone(), NOW.clone(), orchestration_v2.sql_projection_maintenance_tests.make_run(source_id.clone(), "run:source".clone(), NOW.clone(), "completed".clone())))? 
+        let fork_payload = orchestration_v2.sql_projection_maintenance_tests.thread_payload(fork_id.clone(), NOW.clone(), "Fork".clone())
+        let fork_payload = orchestration_v2.support.set_key(fork_payload, "forkedFrom".clone(), obj([
+            ("type".clone(), s("run".clone())),
+            ("threadId".clone(), s(source_id.clone())),
+            ("runId".clone(), s("run:source".clone())),
+        ]))
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:fork:created".clone(), "thread.created".clone(), fork_id.clone(), NOW.clone(), fork_payload.clone()))?
+        let source_deleted = orchestration_v2.sql_projection_maintenance_tests.thread_payload(source_id.clone(), NOW.clone(), "Source".clone())
+        let source_deleted = orchestration_v2.support.set_key(source_deleted, "deletedAt".clone(), s(NOW.clone()))
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:source:deleted".clone(), "thread.deleted".clone(), source_id.clone(), NOW.clone(), source_deleted))? 
+        let _ = orchestration_v2.sql_projection_maintenance.purge_deleted_thread(mut db, source_id.clone(), T0)?
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = 'thread:source'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = 'thread:source' AND title = 'Source'".clone())? == 1i64
+
+        let fork_deleted = orchestration_v2.support.set_key(fork_payload.clone(), "deletedAt".clone(), s(NOW.clone()))
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("event:fork:deleted".clone(), "thread.deleted".clone(), fork_id.clone(), NOW.clone(), fork_deleted))? 
+        let _ = orchestration_v2.sql_projection_maintenance.purge_deleted_thread(mut db, fork_id.clone(), T0)?
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = 'thread:source'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = 'thread:source' AND title = 'Deleted thread'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = 'thread:fork' AND title = 'Deleted thread'".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE stream_id = 'thread:source'".clone())? == 0i64
+    }
+}
+
+test "maintenance prunes covered history, keeps heads, running runs and prompt anchors, and prunes imported legacy rows" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        let tid = "thread:prune"
+        // seq 1: thread.created; 2: detached anchor; 3: run.created; 4: run.updated running;
+        // 5: detached; 6: turn-item.updated borrowing promptSequence 2.
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:1".clone(), tid.clone(), 0i64, "thread.created".clone(), NOW.clone(), "{\"id\":\"thread:prune\"}".clone(), 2i64)?
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:2".clone(), tid.clone(), 1i64, "provider-session.detached".clone(), NOW.clone(), "{\"providerSessionId\":\"session:anchor\"}".clone(), 2i64)?
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:3".clone(), tid.clone(), 2i64, "run.created".clone(), NOW.clone(), "{\"id\":\"run:prune\"}".clone(), 2i64)?
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:4".clone(), tid.clone(), 3i64, "run.updated".clone(), NOW.clone(), "{\"id\":\"run:prune\",\"status\":\"running\"}".clone(), 2i64)?
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:5".clone(), tid.clone(), 4i64, "provider-session.detached".clone(), NOW.clone(), "{\"providerSessionId\":\"session:tail\"}".clone(), 2i64)?
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:6".clone(), tid.clone(), 5i64, "turn-item.updated".clone(), NOW.clone(), "{\"id\":\"item:prune\",\"promptSequence\":2}".clone(), 2i64)?
+        // Imported legacy thread: a v1 event and a legacy receipt have no reader.
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:legacy".clone(), "thread:legacy".clone(), 0i64, "thread.created".clone(), NOW.clone(), "{\"id\":\"thread:legacy\"}".clone(), 1i64)?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_legacy_imports (thread_id, source_updated_at, shell_imported_at, transcript_imported_at) VALUES ('thread:legacy', '${NOW}', '${NOW}', '${NOW}')".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, command_type) VALUES ('cmd:legacy', 'thread', 'thread:legacy', '${NOW}', 0, 'accepted', NULL, 'legacy')".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('thread-projections', 2, 5, '${NOW}') ON CONFLICT(projection_name) DO UPDATE SET last_sequence = excluded.last_sequence, updated_at = excluded.updated_at".clone())?
+        orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('event-log-prune-mark', 2, 5, '${NOW}') ON CONFLICT(projection_name) DO UPDATE SET last_sequence = excluded.last_sequence, updated_at = excluded.updated_at".clone())?
+        let base_ms = (orchestration_v2.support.parse_iso(NOW.clone()) ?? 0i64) + DAY_MS
+        let report = orchestration_v2.sql_projection_maintenance.prune_event_store(mut db, base_ms)?
+        assert report.deleted_event_count == 3u64
+        assert report.deleted_receipt_count == 1u64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE sequence IN (1, 2, 4, 6)".clone())? == 4i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE sequence IN (3, 5)".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_events WHERE event_id = 'e:legacy'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_command_receipts WHERE command_id = 'cmd:legacy'".clone())? == 0i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_metadata WHERE projection_name = 'event-log-pruned-through' AND last_sequence = 5".clone())? == 1i64
+        assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_metadata WHERE projection_name = 'event-log-prune-mark' AND last_sequence = 7".clone())? == 1i64
+        // Before the retention window closes the mark is not due and nothing is pruned.
+        orchestration_v2.sql_projection_maintenance_tests.insert_raw_event(mut db, "e:7".clone(), tid.clone(), 6i64, "provider-session.detached".clone(), NOW.clone(), "{\"providerSessionId\":\"session:new\"}".clone(), 2i64)?
+        let early = orchestration_v2.sql_projection_maintenance.prune_event_store(mut db, base_ms + 1000i64)?
+        assert early.deleted_event_count == 0u64
+    }
+}
+
+test "rebuild replays events into projections and verify reports sequence and row parity" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Memory } {
+            // Use a separate shared-file database so maintenance and event sink see the same rows.
+            let path = orchestration_v2.sql_event_sink_tests.temp_path("rebuild".clone())?
+            defer orchestration_v2.sql_event_sink_tests.remove_dir_quiet(path.clone())
+            let tid = "thread:rebuild"
+            provide { orchestration_v2.sql_event_sink.SqlEventSinkV2Live(path.clone()) } {
+                let events: Vec<std.json.Value> = [
+                    orchestration_v2.sql_projection_maintenance_tests.thread_created_event(tid.clone(), NOW.clone(), "Rebuild".clone()),
+                    ev("event:rebuild:run".clone(), "run.created".clone(), tid.clone(), NOW.clone(), orchestration_v2.sql_projection_maintenance_tests.make_run(tid.clone(), "run:rebuild".clone(), NOW.clone(), "running".clone())),
+                    ev("event:rebuild:item".clone(), "turn-item.updated".clone(), tid.clone(), NOW.clone(), orchestration_v2.sql_projection_maintenance_tests.reasoning_item(tid.clone(), "item:rebuild".clone(), NOW.clone())),
+                ]
+                let written = orchestration_v2.sql_event_sink.SqlEventSinkV2.write(orchestration_v2.event_sink.write_input(events))?
+                assert written.len() == 3u64
+            }
+            provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Live(path.clone()) } {
+                let before = orchestration_v2.sql_projection_store.SqlProjectionStoreV2.get_thread_projection(tid.clone())?
+                assert orchestration_v2.support.get_list(before.clone(), "runs".clone()).len() == 1u64
+                assert orchestration_v2.support.get_list(before.clone(), "turnItems".clone()).len() == 1u64
+            }
+            let db = persistence.sqlite.open_database(path.clone())?
+            defer bsqlite.Database.close(move db)
+            let valid = orchestration_v2.sql_projection_maintenance.verify_projections(mut db)?
+            assert orchestration_v2.support.get_bool(valid.clone(), "valid".clone()) == Option.Some(true)
+            assert orchestration_v2.support.get_i64(valid.clone(), "expectedSequence".clone()) == Option.Some(3i64)
+            assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_turn_item_positions WHERE thread_id = 'thread:rebuild' AND turn_item_id = 'item:rebuild' AND ordinal = 1".clone())? == 1i64
+            // Corrupting the metadata sequence makes verify fail; rebuild restores parity.
+            orchestration_v2.sql_projection_maintenance_tests.exec_sql(mut db, "UPDATE orchestration_v2_projection_metadata SET last_sequence = 99 WHERE projection_name = 'thread-projections'".clone())?
+            let invalid = orchestration_v2.sql_projection_maintenance.verify_projections(mut db)?
+            assert orchestration_v2.support.get_bool(invalid.clone(), "valid".clone()) == Option.Some(false)
+            assert orchestration_v2.support.get_i64(invalid.clone(), "projectionSequence".clone()) == Option.Some(99i64)
+            let last = orchestration_v2.sql_projection_maintenance.rebuild_projections(mut db, T0)?
+            assert last == 3u64
+            let rebuilt = orchestration_v2.sql_projection_maintenance.verify_projections(mut db)?
+            assert orchestration_v2.support.get_bool(rebuilt.clone(), "valid".clone()) == Option.Some(true)
+            assert orchestration_v2.support.get_i64(rebuilt.clone(), "projectionSequence".clone()) == Option.Some(3i64)
+            assert orchestration_v2.support.get_list(rebuilt.clone(), "missingThreadIds".clone()).len() == 0u64
+            assert orchestration_v2.support.get_list(rebuilt.clone(), "unexpectedThreadIds".clone()).len() == 0u64
+            assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE thread_id = 'thread:rebuild'".clone())? == 1i64
+            assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items WHERE thread_id = 'thread:rebuild'".clone())? == 1i64
+            assert orchestration_v2.sql_projection_maintenance_tests.count(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_messages".clone())? == 0i64
+        }
+    }
+}

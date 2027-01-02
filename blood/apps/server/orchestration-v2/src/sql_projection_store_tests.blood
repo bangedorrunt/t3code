@@ -1,0 +1,647 @@
+namespace orchestration_v2.sql_projection_store_tests
+
+// SQL-backed ProjectionStoreV2 tests adapted from
+// apps/server/src/orchestration-v2/ProjectionControlReads.test.ts, ProjectionSettlement.test.ts,
+// ProjectionRecovery.test.ts and the record/shell/live-fork reads in ProjectionStore.test.ts.
+// They apply real domain events through `sql_projection_store.apply_event` and read back through
+// the SQL projection queries, asserting both the read results and the table/trigger side effects.
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn n(v: i64) -> std.json.Value { orchestration_v2.support.int_val(v) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+
+fn ev(t: str, thread_id: str, occurred_at: str, payload: std.json.Value) -> std.json.Value {
+    obj([
+        ("type", s(t)),
+        ("threadId", s(thread_id)),
+        ("occurredAt", s(occurred_at)),
+        ("payload", payload.clone()),
+    ])
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key) {
+        .Some(x) => x,
+        .None => nul(),
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key) ?? ""
+}
+
+fn is_null(v: std.json.Value) -> bool { orchestration_v2.support.is_null(v) }
+
+fn contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+const NOW: str = "2027-01-01T00:00:00.000Z"
+const THREAD: str = "thread:sql-reads"
+const PROVIDER_THREAD: str = "provider-thread:sql-reads"
+const PROVIDER_TURN: str = "provider-turn:sql-reads"
+const PROVIDER_SESSION: str = "session:sql-reads"
+const ATTEMPT: str = "attempt:sql-reads"
+const RUN: str = "run:sql-reads"
+const MESSAGE: str = "message:sql-reads"
+const REQUEST: str = "request:sql-reads"
+const NODE: str = "node:sql-reads"
+const PROJECT: str = "project:sql-reads"
+
+fn thread_payload(now: str, thread_id: str) -> std.json.Value {
+    obj([
+        ("id", s(thread_id)),
+        ("projectId", s(PROJECT)),
+        ("title", s("SQL reads")),
+        ("providerInstanceId", s("codex")),
+        ("modelSelection", obj([("instanceId", s("codex")), ("model", s("gpt-6"))])),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+        ("runtimeMode", s("full-access")),
+        ("interactionMode", s("default")),
+        ("branch", nul()),
+        ("worktreePath", s("/workspace")),
+        ("activeProviderThreadId", s(PROVIDER_THREAD)),
+        ("lineage", obj([("parentThreadId", nul()), ("relationshipToParent", nul()), ("rootThreadId", s(thread_id))])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+        ("archivedAt", nul()),
+        ("settledOverride", nul()),
+        ("settledAt", nul()),
+        ("lastVisitedAt", nul()),
+        ("deletedAt", nul()),
+    ])
+}
+
+fn thread_created(now: str, thread_id: str, extra: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let o = thread_payload(now, thread_id)
+    for i in 0..extra.len() {
+        let (key, value) = extra[i].clone()
+        o = orchestration_v2.support.set_key(o, key.clone(), value)
+    }
+    ev("thread.created", thread_id, now, o)
+}
+
+fn control_fixture_events(now: str) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    events.push(ev("thread.created", THREAD, now, thread_payload(now, THREAD)))
+    events.push(ev("provider-session.attached", THREAD, now, obj([
+        ("id", s(PROVIDER_SESSION)),
+        ("providerInstanceId", s("codex")),
+        ("driver", s("codex")),
+        ("status", s("running")),
+        ("updatedAt", s(now)),
+    ])))
+    events.push(ev("provider-thread.updated", THREAD, now, obj([
+        ("id", s(PROVIDER_THREAD)),
+        ("driver", s("codex")),
+        ("providerInstanceId", s("codex")),
+        ("providerSessionId", s(PROVIDER_SESSION)),
+        ("appThreadId", s(THREAD)),
+        ("ownerNodeId", nul()),
+        ("nativeThreadRef", obj([("driver", s("codex")), ("nativeId", s("native-sql-thread")), ("strength", s("strong"))])),
+        ("nativeConversationHeadRef", nul()),
+        ("status", s("active")),
+        ("firstRunOrdinal", n(1i64)),
+        ("lastRunOrdinal", n(1i64)),
+        ("handoffIds", orchestration_v2.support.list_val([])),
+        ("forkedFrom", nul()),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+    ])))
+    events.push(ev("run.created", THREAD, now, obj([
+        ("id", s(RUN)),
+        ("threadId", s(THREAD)),
+        ("ordinal", n(1i64)),
+        ("providerInstanceId", s("codex")),
+        ("modelSelection", obj([("instanceId", s("codex")), ("model", s("gpt-6"))])),
+        ("providerThreadId", s(PROVIDER_THREAD)),
+        ("userMessageId", s(MESSAGE)),
+        ("rootNodeId", s(NODE)),
+        ("activeAttemptId", s(ATTEMPT)),
+        ("status", s("running")),
+        ("requestedAt", s(now)),
+        ("startedAt", s(now)),
+        ("completedAt", nul()),
+        ("checkpointId", nul()),
+        ("contextHandoffId", nul()),
+    ])))
+    events.push(ev("run-attempt.created", THREAD, now, obj([
+        ("id", s(ATTEMPT)),
+        ("runId", s(RUN)),
+        ("attemptOrdinal", n(1i64)),
+        ("rootNodeId", s(NODE)),
+        ("providerInstanceId", s("codex")),
+        ("providerThreadId", s(PROVIDER_THREAD)),
+        ("providerTurnId", s(PROVIDER_TURN)),
+        ("reason", s("initial")),
+        ("status", s("running")),
+        ("startedAt", s(now)),
+        ("completedAt", nul()),
+    ])))
+    events.push(ev("node.updated", THREAD, now, obj([
+        ("id", s(NODE)),
+        ("threadId", s(THREAD)),
+        ("runId", s(RUN)),
+        ("parentNodeId", nul()),
+        ("rootNodeId", s(NODE)),
+        ("kind", s("root_turn")),
+        ("status", s("running")),
+        ("providerThreadId", s(PROVIDER_THREAD)),
+        ("providerTurnId", s(PROVIDER_TURN)),
+        ("startedAt", s(now)),
+        ("completedAt", nul()),
+    ])))
+    events.push(ev("provider-turn.updated", THREAD, now, obj([
+        ("id", s(PROVIDER_TURN)),
+        ("providerThreadId", s(PROVIDER_THREAD)),
+        ("nodeId", s(NODE)),
+        ("runAttemptId", s(ATTEMPT)),
+        ("nativeTurnRef", obj([("driver", s("codex")), ("nativeId", s("native-sql-turn")), ("strength", s("strong"))])),
+        ("ordinal", n(1i64)),
+        ("status", s("running")),
+        ("startedAt", s(now)),
+        ("completedAt", nul()),
+    ])))
+    events.push(ev("message.updated", THREAD, now, obj([
+        ("id", s(MESSAGE)),
+        ("threadId", s(THREAD)),
+        ("runId", s(RUN)),
+        ("nodeId", s(NODE)),
+        ("role", s("user")),
+        ("text", s("Use the smaller fix.")),
+        ("attachments", orchestration_v2.support.list_val([])),
+        ("streaming", b(false)),
+        ("createdBy", s("user")),
+        ("creationSource", s("web")),
+        ("createdAt", s(now)),
+        ("updatedAt", s(now)),
+    ])))
+    events.push(ev("runtime-request.updated", THREAD, now, obj([
+        ("id", s(REQUEST)),
+        ("nodeId", s(NODE)),
+        ("providerTurnId", s(PROVIDER_TURN)),
+        ("nativeRequestRef", nul()),
+        ("kind", s("command")),
+        ("status", s("resolved")),
+        ("responseCapability", obj([("type", s("live")), ("providerSessionId", s(PROVIDER_SESSION))])),
+        ("createdAt", s(now)),
+        ("resolvedAt", s(now)),
+    ])))
+    events
+}
+
+fn apply_all(mut db: bsqlite.Database, events: Vec<std.json.Value>) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    for i in 0..events.len() {
+        orchestration_v2.sql_projection_store.apply_event(mut db, events[i].clone())?
+    }
+}
+
+fn count_rows(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } {
+    let outcome: Result<bsqlite.RowSet, bsqlite.Error> = try { .Ok(db.query(sql.clone())?) } catch { _ => .Err(bsqlite.Error.Unsupported) }
+    match outcome {
+        .Ok(rows) => persistence.sql_util.cell_i64(rows, 0u64, 0u64) ?? -1i64,
+        .Err(_) => -1i64,
+    }
+}
+
+fn row_count(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } {
+    let outcome: Result<bsqlite.RowSet, bsqlite.Error> = try { .Ok(db.query(sql.clone())?) } catch { _ => .Err(bsqlite.Error.Unsupported) }
+    match outcome {
+        .Ok(rows) => rows.len().to_i64(),
+        .Err(_) => -1i64,
+    }
+}
+
+fn expect_not_found(fn_result: Result<std.json.Value, orchestration_v2.projection_store.ProjectionStoreError>) -> () {
+    match fn_result {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == "thread_not_found",
+    }
+}
+
+test "SQL projection store applies control fixtures and serves control reads" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_projection_store_tests.apply_all(mut db, orchestration_v2.sql_projection_store_tests.control_fixture_events(NOW.clone()))?
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runs".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_run_attempts".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_nodes".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_provider_threads".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_provider_turns".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_messages".clone()) == 1i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_runtime_requests".clone()) == 1i64
+        // search_text stays NULL (the FTS trigger falls back to the payload text).
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE search_text IS NULL".clone()) == 1i64
+        // CJK bigrams are computed in Blood and stored for non-streaming messages.
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("message.updated", THREAD, NOW, obj([
+            ("id", s("message:cjk")), ("threadId", s(THREAD)), ("role", s("assistant")), ("text", s("你好世界")),
+            ("streaming", b(false)), ("createdAt", s(NOW)), ("updatedAt", s(NOW)),
+        ])))? 
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE message_id = 'message:cjk' AND cjk_bigrams = '你好 好世 世界'".clone()) == 1i64
+
+        let running = orchestration_v2.sql_projection_store.get_running_turn_context(mut db, THREAD.clone())?
+        assert jstr(jget(running.clone(), "run"), "id") == RUN
+        assert jstr(jget(running.clone(), "providerThread"), "id") == PROVIDER_THREAD
+        assert jstr(jget(running.clone(), "providerTurn"), "id") == PROVIDER_TURN
+
+        let provider_context = orchestration_v2.sql_projection_store.get_thread_provider_context(mut db, THREAD.clone(), Option.Some("codex".clone()))?
+        assert jstr(jget(provider_context.clone(), "thread"), "id") == THREAD
+        let threads = orchestration_v2.support.get_list(provider_context, "providerThreads")
+        assert threads.len() == 1u64
+        assert jstr(threads[0].clone(), "id") == PROVIDER_THREAD
+
+        let response_context = orchestration_v2.sql_projection_store.get_runtime_response_context(mut db, THREAD.clone(), REQUEST.clone())?
+        assert jstr(jget(response_context.clone(), "request"), "id") == REQUEST
+        assert jstr(jget(response_context.clone(), "node"), "id") == NODE
+        assert jstr(jget(response_context.clone(), "session"), "id") == PROVIDER_SESSION
+
+        let target = orchestration_v2.projection_store.control_target(
+            PROVIDER_THREAD.clone(),
+            Option.Some(PROVIDER_TURN.clone()),
+            Option.Some(ATTEMPT.clone()),
+            Option.Some(MESSAGE.clone()),
+        )
+        let context = orchestration_v2.sql_projection_store.get_provider_control_context(mut db, THREAD.clone(), target)?
+        assert jstr(jget(context.clone(), "providerThread"), "id") == PROVIDER_THREAD
+        assert jstr(jget(context.clone(), "providerTurn"), "id") == PROVIDER_TURN
+        assert jstr(jget(context.clone(), "attempt"), "id") == ATTEMPT
+        assert jstr(jget(context.clone(), "message"), "text") == "Use the smaller fix."
+        assert jstr(jget(context.clone(), "run"), "id") == RUN
+
+        match orchestration_v2.sql_projection_store.get_runtime_request(mut db, THREAD.clone(), REQUEST.clone())? {
+            .Some(req) => assert jstr(req, "status") == "resolved",
+            .None => assert false,
+        }
+        assert orchestration_v2.sql_projection_store.get_runtime_request(mut db, THREAD.clone(), "request:missing".clone())?.is_none()
+
+        let absent_target = orchestration_v2.projection_store.control_target(
+            "provider-thread:missing".clone(),
+            Option.Some("provider-turn:missing".clone()),
+            Option.None,
+            Option.None,
+        )
+        let absent = orchestration_v2.sql_projection_store.get_provider_control_context(mut db, THREAD.clone(), absent_target)?
+        assert is_null(jget(absent.clone(), "providerThread"))
+        assert is_null(jget(absent, "providerTurn"))
+
+        let missing: Result<Option<std.json.Value>, orchestration_v2.projection_store.ProjectionStoreError> = try {
+            .Ok(orchestration_v2.sql_projection_store.get_runtime_request(mut db, "thread:missing".clone(), REQUEST.clone())?)
+        } catch { e => .Err(e) }
+        match missing {
+            .Ok(_) => assert false,
+            .Err(err) => assert err.kind == "thread_not_found",
+        }
+    }
+}
+
+test "SQL projection store reconstructs projections and maintains counts, ordinal and metadata" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_projection_store_tests.apply_all(mut db, orchestration_v2.sql_projection_store_tests.control_fixture_events(NOW.clone()))?
+        let item1 = obj([
+            ("id", s("item:user-1")), ("threadId", s(THREAD)), ("runId", s(RUN)), ("nodeId", s(NODE)),
+            ("type", s("user_message")), ("status", s("completed")), ("messageId", s(MESSAGE)), ("ordinal", n(1i64)), ("updatedAt", s(NOW)),
+        ])
+        let item2 = obj([
+            ("id", s("item:tool-1")), ("threadId", s(THREAD)), ("runId", s(RUN)), ("nodeId", s(NODE)),
+            ("type", s("dynamic_tool")), ("status", s("running")), ("ordinal", n(2i64)), ("updatedAt", s(NOW)),
+        ])
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", THREAD, NOW, item1.clone()))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", THREAD, NOW, item2.clone()))?
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_turn_items".clone()) == 2i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT item_count FROM orchestration_v2_projection_thread_item_counts WHERE thread_id = 'thread:sql-reads'".clone()) == 2i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT item_count FROM orchestration_v2_projection_turn_item_counts WHERE thread_id = 'thread:sql-reads' AND run_key = 'run:sql-reads'".clone()) == 2i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_turn_item_ordinal_buckets WHERE thread_id = 'thread:sql-reads'".clone()) > 0i64
+        assert orchestration_v2.sql_projection_store.get_next_turn_item_ordinal(mut db, THREAD.clone())? == 3i64
+        assert orchestration_v2.sql_projection_store.get_next_turn_item_ordinal(mut db, "thread:empty".clone())? == 1i64
+
+        let projection = orchestration_v2.sql_projection_store.get_thread_projection(mut db, THREAD.clone())?
+        assert jstr(jget(projection.clone(), "thread"), "id") == THREAD
+        assert orchestration_v2.support.get_list(projection.clone(), "runs").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "attempts").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "nodes").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "messages").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "providerThreads").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "providerTurns").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "runtimeRequests").len() == 1u64
+        assert orchestration_v2.support.get_list(projection.clone(), "turnItems").len() == 2u64
+        assert orchestration_v2.support.get_list(projection.clone(), "visibleTurnItems").len() == 2u64
+
+        // thread_touch only moves updated_at and readers overlay it on the payload.
+        orchestration_v2.sql_projection_store.thread_touch(mut db, THREAD.clone(), "2027-01-02T00:00:00.000Z".clone())?
+        let touched = orchestration_v2.sql_projection_store.get_thread(mut db, THREAD.clone())?
+        assert jstr(touched.clone(), "updatedAt") == "2027-01-02T00:00:00.000Z"
+        let touched_projection = orchestration_v2.sql_projection_store.get_thread_projection(mut db, THREAD.clone())?
+        assert jstr(jget(touched_projection, "thread"), "updatedAt") == "2027-01-02T00:00:00.000Z"
+
+        // A non-thread event touches the thread; a thread event does not.
+        let touched_event = ev("turn-item.updated", THREAD, "2027-01-03T00:00:00.000Z", item2.clone())
+        orchestration_v2.sql_projection_store.apply_event(mut db, touched_event)?
+        assert jstr(orchestration_v2.sql_projection_store.get_thread(mut db, THREAD.clone())?, "updatedAt") == "2027-01-03T00:00:00.000Z"
+        let thread_event = ev("thread.pinned", THREAD, "2027-01-04T00:00:00.000Z", obj([("id", s(THREAD)), ("pinnedAt", s("2027-01-04T00:00:00.000Z")), ("updatedAt", s("2027-01-04T00:00:00.000Z"))]))
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_event)?
+        assert jstr(orchestration_v2.sql_projection_store.get_thread(mut db, THREAD.clone())?, "updatedAt") == "2027-01-04T00:00:00.000Z"
+
+        let now_ms = orchestration_v2.support.parse_iso(NOW.clone()) ?? 0i64
+        orchestration_v2.sql_projection_store.finish_progress(mut db, Option.Some(5u64), now_ms)?
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'thread-projections'".clone()) == 5i64
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT schema_version FROM orchestration_v2_projection_metadata WHERE projection_name = 'thread-projections'".clone()) == 2i64
+
+        let snapshot = orchestration_v2.sql_projection_store.get_thread_snapshot(mut db, THREAD.clone())?
+        assert (orchestration_v2.support.get_i64(snapshot.clone(), "schemaVersion") ?? 0i64) == 2i64
+        assert jstr(jget(snapshot.clone(), "projection"), "updatedAt") == "2027-01-04T00:00:00.000Z"
+
+        let shell = orchestration_v2.sql_projection_store.get_thread_shell(mut db, THREAD.clone())?
+        match shell {
+            .Some(shell_value) => assert jstr(shell_value.clone(), "id") == THREAD,
+            .None => assert false,
+        }
+        let shells = orchestration_v2.sql_projection_store.get_shell_snapshot(mut db)?
+        assert orchestration_v2.support.get_list(shells.clone(), "threads").len() == 1u64
+        assert orchestration_v2.support.get_list(shells, "archivedThreads").len() == 0u64
+        assert orchestration_v2.sql_projection_store.count_threads(mut db)? == 1u64
+        assert orchestration_v2.sql_projection_store.list_thread_ids(mut db)?.len() == 1u64
+
+        let missing: Result<std.json.Value, orchestration_v2.projection_store.ProjectionStoreError> = try {
+            .Ok(orchestration_v2.sql_projection_store.get_thread_projection(mut db, "thread:missing".clone())?)
+        } catch { e => .Err(e) }
+        orchestration_v2.sql_projection_store_tests.expect_not_found(missing)
+        match orchestration_v2.sql_projection_store.find_thread(mut db, "thread:missing".clone()) {
+            .None => (),
+            .Some(_) => assert false,
+        }
+
+        // Deleting the thread hides it from snapshot/shell reads and count_threads.
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("thread.deleted", THREAD, "2027-01-05T00:00:00.000Z", obj([
+            ("id", s(THREAD)), ("deletedAt", s("2027-01-05T00:00:00.000Z")), ("updatedAt", s("2027-01-05T00:00:00.000Z")),
+        ])))? 
+        assert orchestration_v2.sql_projection_store.count_threads(mut db)? == 0u64
+        let deleted_snapshot: Result<std.json.Value, orchestration_v2.projection_store.ProjectionStoreError> = try {
+            .Ok(orchestration_v2.sql_projection_store.get_thread_snapshot(mut db, THREAD.clone())?)
+        } catch { e => .Err(e) }
+        orchestration_v2.sql_projection_store_tests.expect_not_found(deleted_snapshot)
+        match orchestration_v2.sql_projection_store.find_thread(mut db, THREAD.clone()) {
+            .Some(_) => (),
+            .None => assert false,
+        }
+    }
+}
+
+test "SQL projection store serves record filters, held runs and inherited background items" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_projection_store_tests.apply_all(mut db, orchestration_v2.sql_projection_store_tests.control_fixture_events(NOW.clone()))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", THREAD, NOW, obj([
+            ("id", s("item:user-1")), ("threadId", s(THREAD)), ("runId", s(RUN)), ("nodeId", s(NODE)),
+            ("type", s("user_message")), ("status", s("completed")), ("messageId", s(MESSAGE)), ("ordinal", n(1i64)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", THREAD, NOW, obj([
+            ("id", s("item:tool-1")), ("threadId", s(THREAD)), ("runId", s(RUN)), ("nodeId", s(NODE)),
+            ("type", s("dynamic_tool")), ("status", s("running")), ("ordinal", n(2i64)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", THREAD, NOW, obj([
+            ("id", s("item:user-2")), ("threadId", s(THREAD)), ("runId", s(RUN)), ("nodeId", s(NODE)),
+            ("type", s("user_message")), ("status", s("completed")), ("messageId", s(MESSAGE)), ("ordinal", n(3i64)),
+        ])))? 
+
+        let f = orchestration_v2.projection_store.record_filter()
+        f.turn_item_run_ids = [RUN.clone()]
+        f.turn_item_types = ["dynamic_tool".clone()]
+        let records = orchestration_v2.sql_projection_store.get_thread_records(mut db, THREAD.clone(), ["turnItems".clone()], f)?
+        let items = orchestration_v2.support.get_list(records, "turnItems")
+        assert items.len() == 1u64
+        assert jstr(items[0].clone(), "id") == "item:tool-1"
+
+        let f2 = orchestration_v2.projection_store.record_filter()
+        f2.first_user_message_item_for_message_id = Option.Some(MESSAGE.clone())
+        let first = orchestration_v2.sql_projection_store.get_thread_records(mut db, THREAD.clone(), ["turnItems".clone()], f2)?
+        let first_items = orchestration_v2.support.get_list(first, "turnItems")
+        assert first_items.len() == 1u64
+        assert jstr(first_items[0].clone(), "id") == "item:user-1"
+
+        let f3 = orchestration_v2.projection_store.record_filter()
+        f3.run_for_message_id = Option.Some(MESSAGE.clone())
+        let runs = orchestration_v2.sql_projection_store.get_thread_records(mut db, THREAD.clone(), ["runs".clone()], f3)?
+        let run_list = orchestration_v2.support.get_list(runs, "runs")
+        assert run_list.len() == 1u64
+        assert jstr(run_list[0].clone(), "id") == RUN
+
+        let f4 = orchestration_v2.projection_store.record_filter()
+        f4.message_ids = [MESSAGE.clone()]
+        let messages = orchestration_v2.sql_projection_store.get_thread_records(mut db, THREAD.clone(), ["messages".clone()], f4)?
+        assert orchestration_v2.support.get_list(messages, "messages").len() == 1u64
+        let by_id = orchestration_v2.sql_projection_store.get_messages_by_id(mut db, THREAD.clone(), [MESSAGE.clone()])?
+        assert by_id.len() == 1u64 && jstr(by_id[0].clone(), "text") == "Use the smaller fix."
+        assert orchestration_v2.sql_projection_store.get_messages_by_id(mut db, THREAD.clone(), [])?.len() == 0u64
+        match orchestration_v2.sql_projection_store.get_turn_item(mut db, THREAD.clone(), "item:tool-1".clone()) {
+            .Some(item) => assert jstr(item, "type") == "dynamic_tool",
+            .None => assert false,
+        }
+        match orchestration_v2.sql_projection_store.get_run(mut db, THREAD.clone(), RUN.clone())? {
+            .Some(_) => (),
+            .None => assert false,
+        }
+        match orchestration_v2.sql_projection_store.get_run(mut db, THREAD.clone(), "run:missing".clone())? {
+            .None => (),
+            .Some(_) => assert false,
+        }
+        assert orchestration_v2.sql_projection_store.is_node_stored(mut db, obj([
+            ("id", s(NODE)), ("threadId", s(THREAD)), ("runId", s(RUN)), ("parentNodeId", nul()),
+            ("rootNodeId", s(NODE)), ("kind", s("root_turn")), ("status", s("running")),
+            ("providerThreadId", s(PROVIDER_THREAD)), ("providerTurnId", s(PROVIDER_TURN)),
+            ("startedAt", s(NOW)), ("completedAt", nul()),
+        ]))
+        assert !orchestration_v2.sql_projection_store.is_node_stored(mut db, obj([("id", s("node:other"))]))
+
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:queued".clone(), []))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:queued", NOW, obj([
+            ("id", s("run:q2")), ("threadId", s("thread:queued")), ("ordinal", n(2i64)), ("status", s("queued")), ("queueHeld", b(true)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:queued", NOW, obj([
+            ("id", s("run:q1")), ("threadId", s("thread:queued")), ("ordinal", n(1i64)), ("status", s("queued")), ("queueHeld", b(true)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:queued", NOW, obj([
+            ("id", s("run:q3")), ("threadId", s("thread:queued")), ("ordinal", n(3i64)), ("status", s("queued")), ("queueHeld", b(false)),
+        ])))? 
+        let held = orchestration_v2.sql_projection_store.get_held_queued_runs(mut db, "thread:queued".clone())?
+        assert held.len() == 2u64
+        assert jstr(held[0].clone(), "id") == "run:q1"
+        assert jstr(held[1].clone(), "id") == "run:q2"
+
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:queued", NOW, obj([
+            ("id", s("run:ended")), ("threadId", s("thread:queued")), ("ordinal", n(4i64)), ("status", s("interrupted")),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", "thread:queued", NOW, obj([
+            ("id", s("item:bg")), ("threadId", s("thread:queued")), ("runId", s("run:ended")), ("providerThreadId", s(PROVIDER_THREAD)),
+            ("type", s("dynamic_tool")), ("status", s("running")), ("ordinal", n(1i64)), ("nodeId", s(NODE)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", "thread:queued", NOW, obj([
+            ("id", s("item:done")), ("threadId", s("thread:queued")), ("runId", s("run:ended")), ("providerThreadId", s(PROVIDER_THREAD)),
+            ("type", s("dynamic_tool")), ("status", s("completed")), ("ordinal", n(2i64)), ("nodeId", s(NODE)),
+        ])))? 
+        let inherited = orchestration_v2.sql_projection_store.get_inherited_background_turn_items(mut db, orchestration_v2.projection_store.inherited_background_input(
+            "thread:queued".clone(), PROVIDER_THREAD.clone(), 5i64,
+        ))?
+        assert inherited.len() == 1u64
+        assert jstr(inherited[0].clone(), "id") == "item:bg"
+        assert jstr(inherited[0].clone(), "runId") == "run:ended"
+        let none_after = orchestration_v2.sql_projection_store.get_inherited_background_turn_items(mut db, orchestration_v2.projection_store.inherited_background_input(
+            "thread:queued".clone(), PROVIDER_THREAD.clone(), 4i64,
+        ))?
+        assert none_after.len() == 0u64
+    }
+}
+
+test "SQL projection store selects settlement candidates and live-fork coverage" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:eligible".clone(), []))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:archived".clone(), [("archivedAt".clone(), s(NOW))]))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:pinned".clone(), [("pinnedAt".clone(), s(NOW))]))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:deleted".clone(), [("deletedAt".clone(), s(NOW))]))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:disabled".clone(), [("autoSettleDisabledAt".clone(), s(NOW))]))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:settled".clone(), [("settledOverride".clone(), s("settled"))]))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:active".clone(), []))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:active", NOW, obj([
+            ("id", s("run:active")), ("threadId", s("thread:active")), ("ordinal", n(1i64)), ("status", s("running")),
+        ])))? 
+
+        let candidates = orchestration_v2.sql_projection_store.get_settlement_candidates(mut db, Option.None)?
+        let ids: Vec<str> = []
+        for i in 0..candidates.len() {
+            ids.push(jstr(candidates[i].clone(), "id"))
+        }
+        assert orchestration_v2.sql_projection_store_tests.contains(ids.clone(), "thread:eligible")
+        assert !orchestration_v2.sql_projection_store_tests.contains(ids.clone(), "thread:archived")
+        assert !orchestration_v2.sql_projection_store_tests.contains(ids.clone(), "thread:pinned")
+        assert !orchestration_v2.sql_projection_store_tests.contains(ids.clone(), "thread:deleted")
+        assert !orchestration_v2.sql_projection_store_tests.contains(ids.clone(), "thread:disabled")
+        assert !orchestration_v2.sql_projection_store_tests.contains(ids.clone(), "thread:settled")
+        assert !orchestration_v2.sql_projection_store_tests.contains(ids, "thread:active")
+        let scoped = orchestration_v2.sql_projection_store.get_settlement_candidates(mut db, Option.Some("thread:eligible".clone()))?
+        assert scoped.len() == 1u64 && jstr(scoped[0].clone(), "id") == "thread:eligible"
+
+        // Live-fork coverage: a live fork of run:2 keeps runs 1-2 visible; a deleted fork covers nothing.
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:source".clone(), []))?
+        for i in 1..4 {
+            orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:source", NOW, obj([
+                ("id", s("run:${i}")), ("threadId", s("thread:source")), ("ordinal", n(i.to_i64())), ("status", s("completed")),
+            ])))? 
+        }
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:fork-dead".clone(), [
+            ("deletedAt".clone(), s(NOW)),
+            ("forkedFrom".clone(), obj([("type", s("run")), ("threadId", s("thread:source")), ("runId", s("run:2"))])),
+            ("lineage".clone(), obj([("parentThreadId", s("thread:source")), ("relationshipToParent", s("fork")), ("rootThreadId", s("thread:source"))])),
+        ]))? 
+        assert !orchestration_v2.sql_projection_store.is_run_shown_by_live_fork(mut db, "thread:source".clone(), "run:2".clone())
+        assert !orchestration_v2.sql_projection_store.is_run_shown_by_live_fork(mut db, "thread:source".clone(), "run:3".clone())
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:fork-live".clone(), [
+            ("forkedFrom".clone(), obj([("type", s("run")), ("threadId", s("thread:source")), ("runId", s("run:2"))])),
+            ("lineage".clone(), obj([("parentThreadId", s("thread:source")), ("relationshipToParent", s("fork")), ("rootThreadId", s("thread:source"))])),
+        ]))? 
+        assert orchestration_v2.sql_projection_store.is_run_shown_by_live_fork(mut db, "thread:source".clone(), "run:2".clone())
+        assert !orchestration_v2.sql_projection_store.is_run_shown_by_live_fork(mut db, "thread:source".clone(), "run:3".clone())
+        // A live fork's fork_run_ids_json records the source runs it shows.
+        assert orchestration_v2.sql_projection_store_tests.count_rows(mut db, "SELECT COUNT(*) FROM orchestration_v2_projection_threads WHERE thread_id = 'thread:fork-live' AND fork_run_ids_json LIKE '%run:1%' AND fork_run_ids_json LIKE '%run:2%'".clone()) == 1i64
+    }
+}
+
+test "SQL projection store classifies recovery work and ends deleted thread provider work" {
+    provide { std.sys.Host } {
+        let db = persistence.sqlite.open_memory_database()?
+        defer bsqlite.Database.close(move db)
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:queued".clone(), []))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:queued", NOW, obj([
+            ("id", s("run:queued")), ("threadId", s("thread:queued")), ("ordinal", n(1i64)), ("status", s("queued")),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:steer".clone(), []))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:steer", NOW, obj([
+            ("id", s("run:steer")), ("threadId", s("thread:steer")), ("ordinal", n(1i64)), ("status", s("completed")), ("completedAt", s(NOW)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("turn-item.updated", "thread:steer", NOW, obj([
+            ("id", s("item:steer")), ("threadId", s("thread:steer")), ("runId", s("run:steer")),
+            ("type", s("user_message")), ("status", s("pending")), ("inputIntent", s("steer")), ("ordinal", n(1i64)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:delegated".clone(), []))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("run.created", "thread:delegated", NOW, obj([
+            ("id", s("run:delegated")), ("threadId", s("thread:delegated")), ("ordinal", n(1i64)), ("status", s("completed")), ("completedAt", s(NOW)),
+            ("delegatedCompletion", obj([("delivery", obj([("state", s("pending"))]))])),
+        ])))? 
+
+        let queued = orchestration_v2.sql_projection_store.get_recovery_thread_ids(mut db, "queued-runs".clone())?
+        assert queued.len() == 1u64 && queued[0] == "thread:queued"
+        let steers = orchestration_v2.sql_projection_store.get_recovery_thread_ids(mut db, "unread-steers".clone())?
+        assert orchestration_v2.sql_projection_store_tests.contains(steers, "thread:steer")
+        let delegated = orchestration_v2.sql_projection_store.get_recovery_thread_ids(mut db, "delegated-completions".clone())?
+        assert orchestration_v2.sql_projection_store_tests.contains(delegated, "thread:delegated")
+        let runtime = orchestration_v2.sql_projection_store.get_recovery_thread_ids(mut db, "runtime".clone())?
+        assert orchestration_v2.sql_projection_store_tests.contains(runtime, "thread:queued")
+        assert orchestration_v2.sql_projection_store.get_recovery_thread_ids(mut db, "subagent-results".clone())?.len() == 0u64
+        assert orchestration_v2.sql_projection_store.get_recovery_thread_ids(mut db, "restart-continuations".clone())?.len() == 0u64
+        assert orchestration_v2.sql_projection_store.get_unreadable_thread_ids(mut db)?.len() == 0u64
+
+        // Deleted thread provider work: turns cancelled, provider thread idled, session stopped.
+        orchestration_v2.sql_projection_store_tests.apply_all(mut db, orchestration_v2.sql_projection_store_tests.control_fixture_events(NOW.clone()))?
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("provider-session.attached", THREAD, NOW, obj([
+            ("id", s(PROVIDER_SESSION)), ("providerInstanceId", s("codex")), ("driver", s("codex")), ("status", s("running")), ("updatedAt", s(NOW)),
+        ])))? 
+        orchestration_v2.sql_projection_store.apply_event(mut db, ev("thread.deleted", THREAD, NOW, obj([
+            ("id", s(THREAD)), ("deletedAt", s(NOW)), ("updatedAt", s(NOW)),
+        ])))? 
+        orchestration_v2.sql_projection_store.end_deleted_thread_provider_work(mut db)?
+        let projection = orchestration_v2.sql_projection_store.get_thread_projection(mut db, THREAD.clone())?
+        let turns = orchestration_v2.support.get_list(projection.clone(), "providerTurns")
+        assert jstr(turns[0].clone(), "status") == "cancelled"
+        assert jstr(turns[0].clone(), "completedAt") == NOW
+        let threads = orchestration_v2.support.get_list(projection.clone(), "providerThreads")
+        assert jstr(threads[0].clone(), "status") == "idle"
+        let sessions = orchestration_v2.support.get_list(projection, "providerSessions")
+        assert sessions.len() == 1u64 && jstr(sessions[0].clone(), "status") == "stopped"
+
+        // Unreadable rows report their owning thread.
+        orchestration_v2.sql_projection_store.apply_event(mut db, thread_created(NOW.clone(), "thread:broken".clone(), []))?
+        let bad = (try db.exec_params(
+            "INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json) VALUES ('message:bad', 'thread:broken', 'user', 0, ?, ?, 'not-json')",
+            [persistence.db_util.text(NOW.clone()), persistence.db_util.text(NOW.clone())],
+        ))?
+        let _ = bad
+        let unreadable = orchestration_v2.sql_projection_store.get_unreadable_thread_ids(mut db)?
+        assert orchestration_v2.sql_projection_store_tests.contains(unreadable, "thread:broken")
+    }
+}
+
+test "SQL projection store service layer applies and reads over its own database" {
+    provide { std.sys.Host } {
+        provide { orchestration_v2.sql_projection_store.SqlProjectionStoreV2Memory } {
+            let events = orchestration_v2.sql_projection_store_tests.control_fixture_events(NOW.clone())
+            for i in 0..events.len() {
+                orchestration_v2.sql_projection_store.SqlProjectionStoreV2.apply(events[i].clone())?
+            }
+            assert orchestration_v2.sql_projection_store.SqlProjectionStoreV2.count_threads()? == 1u64
+            assert jstr(orchestration_v2.sql_projection_store.SqlProjectionStoreV2.get_thread(THREAD.clone())?, "id") == THREAD
+            let running = orchestration_v2.sql_projection_store.SqlProjectionStoreV2.get_running_turn_context(THREAD.clone())?
+            assert jstr(jget(running, "run"), "id") == RUN
+            orchestration_v2.sql_projection_store.SqlProjectionStoreV2.apply(ev("turn-item.updated", THREAD, NOW, obj([
+                ("id", s("item:svc")), ("threadId", s(THREAD)), ("runId", s(RUN)), ("nodeId", s(NODE)),
+                ("type", s("dynamic_tool")), ("status", s("running")), ("ordinal", n(1i64)),
+            ])))? 
+            assert orchestration_v2.sql_projection_store.SqlProjectionStoreV2.get_next_turn_item_ordinal(THREAD.clone())? == 2i64
+            let missing: Result<std.json.Value, orchestration_v2.projection_store.ProjectionStoreError> = try {
+                .Ok(orchestration_v2.sql_projection_store.SqlProjectionStoreV2.get_thread("thread:missing".clone())?)
+            } catch { e => .Err(e) }
+            orchestration_v2.sql_projection_store_tests.expect_not_found(missing)
+        }
+    }
+}

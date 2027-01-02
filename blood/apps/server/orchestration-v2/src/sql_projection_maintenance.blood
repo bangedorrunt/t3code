@@ -1,0 +1,1096 @@
+namespace orchestration_v2.sql_projection_maintenance
+
+// Persistence-backed ProjectionMaintenanceV2 (apps/server/src/orchestration-v2/ProjectionMaintenance.ts)
+// and the ProjectionReplay verify/rebuild oracle (apps/server/testkit/ProjectionReplay.ts).
+//
+// bsqlite 0.0.30 lacks `WITH RECURSIVE` and correlated subqueries, so the recursive shown-thread
+// closure, stream-head/prompt-anchor scans and fork-source cascades are evaluated in Blood over
+// simple indexed queries and written back in bounded batches.
+
+pub const DELETED_THREAD_TITLE: str = "Deleted thread"
+pub const EVENT_LOG_PRUNE_MARK: str = "event-log-prune-mark"
+pub const EVENT_LOG_PRUNED_THROUGH: str = "event-log-pruned-through"
+pub const LEGACY_RECEIPTS_THROUGH: str = "legacy-receipts-through"
+pub const PROJECTION_NAME: str = "thread-projections"
+pub const RETAINED_EVENT_HISTORY_MS: i64 = 86_400_000i64
+pub const PAGE_SIZE: u64 = 50u64
+pub const PURGE_BATCH_SIZE: u64 = 50u64
+pub const REBUILD_PAGE_SIZE: u64 = 500u64
+
+pub const DELETED_THREAD_CONTENT_TABLES: [str; 11] = [
+    "orchestration_v2_turn_item_positions",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_nodes",
+    "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_context_handoffs",
+    "orchestration_v2_projection_runtime_requests",
+    "orchestration_v2_projection_plans",
+    "mcp_app_model_context",
+    "projection_thread_messages",
+]
+
+pub const PROJECTION_TABLES: [str; 17] = [
+    "orchestration_v2_projection_context_transfers",
+    "orchestration_v2_projection_context_handoffs",
+    "orchestration_v2_projection_checkpoints",
+    "orchestration_v2_projection_checkpoint_scopes",
+    "orchestration_v2_projection_turn_items",
+    "orchestration_v2_projection_plans",
+    "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_runtime_requests",
+    "orchestration_v2_projection_provider_turns",
+    "orchestration_v2_projection_provider_threads",
+    "orchestration_v2_projection_provider_session_bindings",
+    "orchestration_v2_projection_provider_sessions",
+    "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_nodes",
+    "orchestration_v2_projection_run_attempts",
+    "orchestration_v2_projection_runs",
+    "orchestration_v2_projection_threads",
+]
+
+@derive(std.Show)
+pub struct MaintenanceReport {
+    pub deleted_event_count: u64,
+    pub deleted_receipt_count: u64,
+    pub purged_row_count: u64,
+    pub reclaimable_bytes: u64,
+}
+
+fn jget(v: std.json.Value, key: str) -> std.json.Value {
+    match orchestration_v2.support.get(v, key.clone()) {
+        .Some(x) => x,
+        .None => std.json.Value.Null,
+    }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    orchestration_v2.support.get_str(v, key.clone()) ?? ""
+}
+
+fn row_text(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    persistence.db_util.row_text(rows, r, c) ?? ""
+}
+
+fn row_opt(rows: bsqlite.RowSet, r: u64, c: u64) -> Option<str> {
+    persistence.db_util.row_text(rows, r, c)
+}
+
+fn row_i64(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    persistence.db_util.row_i64(rows, r, c) ?? 0i64
+}
+
+fn sql_fail(mut db: bsqlite.Database, op: str, e: bsqlite.Error) -> persistence.errors.StoreError {
+    persistence.errors.store_sql_error(op.clone(), e, db.last_constraint_kind(), .None)
+}
+
+fn query(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, op: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<bsqlite.RowSet, bsqlite.Error> = try db.query_params(sql.clone(), params.view_of())
+    match result {
+        .Ok(rows) => rows,
+        .Err(e) => fail orchestration_v2.sql_projection_maintenance.sql_fail(mut db, op.clone(), e),
+    }
+}
+
+fn exec(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>, op: str) -> i64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let result: Result<i64, bsqlite.Error> = try db.exec_params(sql.clone(), params.view_of())
+    match result {
+        .Ok(n) => n,
+        .Err(e) => fail orchestration_v2.sql_projection_maintenance.sql_fail(mut db, op.clone(), e),
+    }
+}
+
+fn contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn contains_u64(items: Vec<u64>, needle: u64) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+fn push_unique_str(mut items: Vec<str>, value: str) -> () {
+    if value.len == 0u64 { return () }
+    if !orchestration_v2.sql_projection_maintenance.contains(items.clone(), value.clone()) {
+        items.push(value.clone())
+    }
+}
+
+fn delete_sequences(mut db: bsqlite.Database, sequences: Vec<u64>) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    if sequences.len() == 0u64 { return 0u64 }
+    let ph = orchestration_v2.sql_support.repeat_placeholder(sequences.len())
+    let params: Vec<bsqlite.OwnedVal> = []
+    for i in 0..sequences.len() {
+        params.push(persistence.db_util.int(sequences[i].to_i64()))
+    }
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "DELETE FROM orchestration_events WHERE sequence IN (${ph})".clone(),
+        params,
+        "ProjectionMaintenance.deleteEvents".clone(),
+    )?
+    sequences.len()
+}
+
+fn delete_by_sequences_batched(mut db: bsqlite.Database, sequences: Vec<u64>) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let total: u64 = 0u64
+    let start: u64 = 0u64
+    while start < sequences.len() {
+        let end: u64 = if start + orchestration_v2.sql_projection_maintenance.PURGE_BATCH_SIZE < sequences.len() { start + orchestration_v2.sql_projection_maintenance.PURGE_BATCH_SIZE } else { sequences.len() }
+        let chunk: Vec<u64> = []
+        let i = start
+        while i < end {
+            chunk.push(sequences[i])
+            i = i + 1u64
+        }
+        total = total + orchestration_v2.sql_projection_maintenance.delete_sequences(mut db, chunk.clone())?
+        start = end
+    }
+    total
+}
+
+fn delete_receipts_batched(mut db: bsqlite.Database, command_ids: Vec<str>) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let total: u64 = 0u64
+    let start: u64 = 0u64
+    while start < command_ids.len() {
+        let end: u64 = if start + orchestration_v2.sql_projection_maintenance.PURGE_BATCH_SIZE < command_ids.len() { start + orchestration_v2.sql_projection_maintenance.PURGE_BATCH_SIZE } else { command_ids.len() }
+        let ph = orchestration_v2.sql_support.repeat_placeholder(end - start)
+        let params: Vec<bsqlite.OwnedVal> = []
+        let i = start
+        while i < end {
+            params.push(persistence.db_util.text(command_ids[i].clone()))
+            i = i + 1u64
+        }
+        let _ = orchestration_v2.sql_projection_maintenance.exec(
+            mut db,
+            "DELETE FROM orchestration_command_receipts WHERE command_id IN (${ph})".clone(),
+            params,
+            "ProjectionMaintenance.deleteReceipts".clone(),
+        )?
+        total = total + end - start
+        start = end
+    }
+    total
+}
+
+fn write_metadata(mut db: bsqlite.Database, name: str, sequence: i64, now_iso: str) -> () needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(projection_name) DO UPDATE SET last_sequence = excluded.last_sequence, updated_at = excluded.updated_at".clone(),
+        [
+            persistence.db_util.text(name.clone()),
+            persistence.db_util.int(orchestration_v2.sql_projection_store.PROJECTION_SCHEMA_VERSION.to_i64()),
+            persistence.db_util.int(sequence),
+            persistence.db_util.text(now_iso.clone()),
+        ],
+        "ProjectionMaintenance.writeMetadata".clone(),
+    )?
+}
+
+fn read_metadata(mut db: bsqlite.Database, name: str) -> Option<(i64, str)> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT last_sequence, updated_at FROM orchestration_v2_projection_metadata WHERE projection_name = ? LIMIT 1".clone(),
+        [persistence.db_util.text(name.clone())],
+        "ProjectionMaintenance.readMetadata".clone(),
+    )?
+    if rows.len() == 0u64 { return .None }
+    .Some((orchestration_v2.sql_projection_maintenance.row_i64(rows, 0u64, 0u64), orchestration_v2.sql_projection_maintenance.row_text(rows, 0u64, 1u64)))
+}
+
+fn is_running_run_event(event_type: str, payload: std.json.Value) -> bool {
+    event_type == "run.updated" && orchestration_v2.sql_projection_maintenance.jstr(payload, "status".clone()) == "running"
+}
+
+fn expired_output_mark(thread_id: str) -> str {
+    "expired-output:${thread_id}"
+}
+
+// ---------------------------------------------------------------------------
+// Shown-thread closure (replaces the recursive CTE in StepRetention.shownThreads)
+// ---------------------------------------------------------------------------
+
+fn shown_thread_ids(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let threads = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT thread_id, deleted_at, payload_json FROM orchestration_v2_projection_threads".clone(),
+        [],
+        "ProjectionMaintenance.shown:threads".clone(),
+    )?
+    let shown: Vec<str> = []
+    let deleted: Vec<str> = []
+    for i in 0..threads.len() {
+        let tid = orchestration_v2.sql_projection_maintenance.row_text(threads, i, 0u64)
+        let is_deleted = orchestration_v2.sql_projection_maintenance.row_opt(threads, i, 1u64).is_some()
+        if is_deleted { deleted.push(tid.clone()) }
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(threads, i, 2u64))
+        if orchestration_v2.sql_projection_store.is_null(payload.clone()) { continue }
+        let forked = orchestration_v2.sql_projection_maintenance.jget(payload, "forkedFrom".clone())
+        if orchestration_v2.sql_projection_maintenance.jstr(forked.clone(), "type".clone()) == "run" && !is_deleted {
+            orchestration_v2.sql_projection_maintenance.push_unique_str(mut shown, orchestration_v2.sql_projection_maintenance.jstr(forked, "threadId".clone()))
+        }
+    }
+    let transfers = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT source_thread_id, target_thread_id, type, status FROM orchestration_v2_projection_context_transfers".clone(),
+        [],
+        "ProjectionMaintenance.shown:transfers".clone(),
+    )?
+    for i in 0..transfers.len() {
+        let source = orchestration_v2.sql_projection_maintenance.row_text(transfers, i, 0u64)
+        let target = orchestration_v2.sql_projection_maintenance.row_text(transfers, i, 1u64)
+        let ttype = orchestration_v2.sql_projection_maintenance.row_text(transfers, i, 2u64)
+        let status = orchestration_v2.sql_projection_maintenance.row_text(transfers, i, 3u64)
+        if ttype == "merge_back" && status == "pending" && !orchestration_v2.sql_projection_maintenance.contains(deleted.clone(), target.clone()) {
+            orchestration_v2.sql_projection_maintenance.push_unique_str(mut shown, source.clone())
+        }
+    }
+    let mut_changed = true
+    while mut_changed {
+        mut_changed = false
+        for i in 0..threads.len() {
+            let tid = orchestration_v2.sql_projection_maintenance.row_text(threads, i, 0u64)
+            if !orchestration_v2.sql_projection_maintenance.contains(shown.clone(), tid.clone()) { continue }
+            let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(threads, i, 2u64))
+            if orchestration_v2.sql_projection_store.is_null(payload.clone()) { continue }
+            let forked = orchestration_v2.sql_projection_maintenance.jget(payload, "forkedFrom".clone())
+            if orchestration_v2.sql_projection_maintenance.jstr(forked.clone(), "type".clone()) == "run" {
+                let source = orchestration_v2.sql_projection_maintenance.jstr(forked, "threadId".clone())
+                if source.len > 0u64 && !orchestration_v2.sql_projection_maintenance.contains(shown.clone(), source.clone()) {
+                    shown.push(source)
+                    mut_changed = true
+                }
+            }
+        }
+    }
+    shown
+}
+
+fn has_unsettled_effects(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT effect_type FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('pending', 'running')".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purgeable:effects".clone(),
+    )?
+    for i in 0..rows.len() {
+        let t = orchestration_v2.sql_projection_maintenance.row_text(rows, i, 0u64)
+        if t != "thread-content.purge" && t != "thread-title.generate" { return true }
+    }
+    false
+}
+
+fn has_live_parent_task(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let tasks = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT thread_id, status FROM orchestration_v2_projection_subagents WHERE child_thread_id = ?".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purgeable:tasks".clone(),
+    )?
+    for i in 0..tasks.len() {
+        let status = orchestration_v2.sql_projection_maintenance.row_text(tasks, i, 1u64)
+        if status != "idle" && status != "pending" && status != "running" && status != "waiting" { continue }
+        let parent = orchestration_v2.sql_projection_maintenance.row_text(tasks, i, 0u64)
+        let parent_rows = orchestration_v2.sql_projection_maintenance.query(
+            mut db,
+            "SELECT deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1".clone(),
+            [persistence.db_util.text(parent.clone())],
+            "ProjectionMaintenance.purgeable:parent".clone(),
+        )?
+        if parent_rows.len() == 0u64 || orchestration_v2.sql_projection_maintenance.row_opt(parent_rows, 0u64, 0u64).is_none() {
+            return true
+        }
+    }
+    false
+}
+
+fn has_effect_markers(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT effect_type, status, last_error FROM orchestration_v2_effect_outbox WHERE thread_id = ?".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.sweep:effects".clone(),
+    )?
+    for i in 0..rows.len() {
+        let t = orchestration_v2.sql_projection_maintenance.row_text(rows, i, 0u64)
+        if t == "thread-content.purge" { continue }
+        let status = orchestration_v2.sql_projection_maintenance.row_text(rows, i, 1u64)
+        let last_error = orchestration_v2.sql_projection_maintenance.row_opt(rows, i, 2u64)
+        if status == "succeeded" || status == "cancelled" { return true }
+        if status == "failed" && last_error.is_some() { return true }
+    }
+    false
+}
+
+fn has_content_rows(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    for t in 0..orchestration_v2.sql_projection_maintenance.DELETED_THREAD_CONTENT_TABLES.len() {
+        let table = orchestration_v2.sql_projection_maintenance.DELETED_THREAD_CONTENT_TABLES[t].clone()
+        let rows = orchestration_v2.sql_projection_maintenance.query(
+            mut db,
+            "SELECT 1 FROM ${table} WHERE thread_id = ? LIMIT 1".clone(),
+            [persistence.db_util.text(thread_id.clone())],
+            "ProjectionMaintenance.sweep:content".clone(),
+        )?
+        if rows.len() > 0u64 { return true }
+    }
+    false
+}
+
+fn has_leftover_events(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, event_type, payload_json FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? ORDER BY sequence ASC".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.sweep:events".clone(),
+    )?
+    let head: u64 = if rows.len() > 0u64 { orchestration_v2.sql_projection_maintenance.row_i64(rows, rows.len() - 1u64, 0u64).to_u64() } else { 0u64 }
+    for i in 0..rows.len() {
+        let seq = orchestration_v2.sql_projection_maintenance.row_i64(rows, i, 0u64).to_u64()
+        let event_type = orchestration_v2.sql_projection_maintenance.row_text(rows, i, 1u64)
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(rows, i, 2u64))
+        if event_type == "thread.created" || event_type == "thread.deleted" { continue }
+        if seq == head { continue }
+        if orchestration_v2.sql_projection_maintenance.is_running_run_event(event_type.clone(), payload) { continue }
+        return true
+    }
+    false
+}
+
+fn thread_needs_sweep(mut db: bsqlite.Database, thread_id: str, title: str, payload: std.json.Value) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    if title != orchestration_v2.sql_projection_maintenance.DELETED_THREAD_TITLE { return true }
+    let guest = orchestration_v2.sql_projection_maintenance.jget(payload.clone(), "guestShare".clone())
+    if !orchestration_v2.sql_projection_store.is_null(guest) { return true }
+    if orchestration_v2.sql_projection_maintenance.has_content_rows(mut db, thread_id.clone())? { return true }
+    if orchestration_v2.sql_projection_maintenance.has_leftover_events(mut db, thread_id.clone())? { return true }
+    if orchestration_v2.sql_projection_maintenance.has_effect_markers(mut db, thread_id.clone())? { return true }
+    false
+}
+
+fn purgeable(mut db: bsqlite.Database, thread_id: str, explicit: bool) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT deleted_at, title, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purgeable:thread".clone(),
+    )?
+    if rows.len() == 0u64 { return false }
+    if orchestration_v2.sql_projection_maintenance.row_opt(rows, 0u64, 0u64).is_none() { return false }
+    let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(rows, 0u64, 2u64))
+    if orchestration_v2.sql_projection_store.is_null(payload.clone()) { return false }
+    if !explicit {
+        let title = orchestration_v2.sql_projection_maintenance.row_text(rows, 0u64, 1u64)
+        if !orchestration_v2.sql_projection_maintenance.thread_needs_sweep(mut db, thread_id.clone(), title, payload)? { return false }
+    }
+    let shown = orchestration_v2.sql_projection_maintenance.shown_thread_ids(mut db)?
+    if orchestration_v2.sql_projection_maintenance.contains(shown, thread_id.clone()) { return false }
+    if orchestration_v2.sql_projection_maintenance.has_unsettled_effects(mut db, thread_id.clone())? { return false }
+    if orchestration_v2.sql_projection_maintenance.has_live_parent_task(mut db, thread_id.clone())? { return false }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Purge
+// ---------------------------------------------------------------------------
+
+fn purge_thread_content(mut db: bsqlite.Database, thread_id: str, now_iso: str) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let thread_rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:thread".clone(),
+    )?
+    if thread_rows.len() == 0u64 { return 0u64 }
+    let thread_payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(thread_rows, 0u64, 0u64))
+    let mut_tombstone = orchestration_v2.support.set_key(thread_payload.clone(), "title".clone(), orchestration_v2.support.str_val(orchestration_v2.sql_projection_maintenance.DELETED_THREAD_TITLE.clone()))
+    let mut_tombstone = orchestration_v2.support.remove_key(mut_tombstone, "guestShare".clone())
+    let tombstone_json = orchestration_v2.sql_projection_store.encode(mut_tombstone.clone())
+    let mut_purged: u64 = 0u64
+
+    // Lifecycle events keep only the tombstone title and no guest share.
+    let lifecycle = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, payload_json FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? AND event_type IN ('thread.created', 'thread.deleted') ORDER BY sequence ASC".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:lifecycle".clone(),
+    )?
+    for i in 0..lifecycle.len() {
+        let seq = orchestration_v2.sql_projection_maintenance.row_i64(lifecycle, i, 0u64)
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(lifecycle, i, 1u64))
+        if orchestration_v2.sql_projection_store.is_null(payload.clone()) { continue }
+        let next = orchestration_v2.support.set_key(payload.clone(), "title".clone(), orchestration_v2.support.str_val(orchestration_v2.sql_projection_maintenance.DELETED_THREAD_TITLE.clone()))
+        let next = orchestration_v2.support.remove_key(next, "guestShare".clone())
+        let _ = orchestration_v2.sql_projection_maintenance.exec(
+            mut db,
+            "UPDATE orchestration_events SET payload_json = ? WHERE sequence = ?".clone(),
+            [persistence.db_util.text(orchestration_v2.sql_projection_store.encode(next)), persistence.db_util.int(seq)],
+            "ProjectionMaintenance.purge:lifecycleUpdate".clone(),
+        )?
+    }
+    // The head row holds only the stream position, so a non-lifecycle head becomes the tombstone.
+    let head_rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, event_type, payload_json FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? ORDER BY sequence DESC LIMIT 1".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:head".clone(),
+    )?
+    let mut_head_seq: u64 = 0u64
+    if head_rows.len() > 0u64 {
+        let seq = orchestration_v2.sql_projection_maintenance.row_i64(head_rows, 0u64, 0u64).to_u64()
+        mut_head_seq = seq
+        let event_type = orchestration_v2.sql_projection_maintenance.row_text(head_rows, 0u64, 1u64)
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(head_rows, 0u64, 2u64))
+        if event_type != "thread.created" && event_type != "thread.deleted" && !orchestration_v2.sql_projection_maintenance.is_running_run_event(event_type.clone(), payload) {
+            let _ = orchestration_v2.sql_projection_maintenance.exec(
+                mut db,
+                "UPDATE orchestration_events SET event_type = 'thread.deleted', payload_json = ?, metadata_json = '{}' WHERE sequence = ?".clone(),
+                [persistence.db_util.text(tombstone_json.clone()), persistence.db_util.int(seq.to_i64())],
+                "ProjectionMaintenance.purge:headUpdate".clone(),
+            )?
+        }
+    }
+    // Content tables, one delete per table.
+    for t in 0..orchestration_v2.sql_projection_maintenance.DELETED_THREAD_CONTENT_TABLES.len() {
+        let table = orchestration_v2.sql_projection_maintenance.DELETED_THREAD_CONTENT_TABLES[t].clone()
+        let count_rows = orchestration_v2.sql_projection_maintenance.query(
+            mut db,
+            "SELECT COUNT(*) FROM ${table} WHERE thread_id = ?".clone(),
+            [persistence.db_util.text(thread_id.clone())],
+            "ProjectionMaintenance.purge:count".clone(),
+        )?
+        let count: u64 = if count_rows.len() > 0u64 { orchestration_v2.sql_projection_maintenance.row_i64(count_rows, 0u64, 0u64).to_u64() } else { 0u64 }
+        if count > 0u64 {
+            let _ = orchestration_v2.sql_projection_maintenance.exec(
+                mut db,
+                "DELETE FROM ${table} WHERE thread_id = ?".clone(),
+                [persistence.db_util.text(thread_id.clone())],
+                "ProjectionMaintenance.purge:content".clone(),
+            )?
+            mut_purged = mut_purged + count
+        }
+    }
+    // Keep only what the pruner keeps for any stream: lifecycle rows, a running run.updated, and the head.
+    let events = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, event_type, payload_json FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ? ORDER BY sequence DESC".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:events".clone(),
+    )?
+    let delete_seqs: Vec<u64> = []
+    for i in 0..events.len() {
+        let seq = orchestration_v2.sql_projection_maintenance.row_i64(events, i, 0u64).to_u64()
+        let event_type = orchestration_v2.sql_projection_maintenance.row_text(events, i, 1u64)
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(events, i, 2u64))
+        if event_type == "thread.created" || event_type == "thread.deleted" { continue }
+        if seq == mut_head_seq { continue }
+        if orchestration_v2.sql_projection_maintenance.is_running_run_event(event_type.clone(), payload) { continue }
+        delete_seqs.push(seq)
+    }
+    mut_purged = mut_purged + orchestration_v2.sql_projection_maintenance.delete_by_sequences_batched(mut db, delete_seqs.clone())?
+    // Settled requests can hold answers, feedback, and titles; failed ones keep only the worktree marker.
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status IN ('succeeded', 'cancelled')".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:settledEffects".clone(),
+    )?
+    let failed = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT effect_id, payload_json FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status = 'failed'".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:failedEffects".clone(),
+    )?
+    for i in 0..failed.len() {
+        let effect_id = orchestration_v2.sql_projection_maintenance.row_text(failed, i, 0u64)
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(failed, i, 1u64))
+        let next_json: Option<str> = if orchestration_v2.sql_projection_store.is_null(payload.clone()) {
+            Option.None
+        } else {
+            let title = orchestration_v2.sql_projection_maintenance.jget(payload.clone(), "title".clone())
+            let next = if orchestration_v2.support.as_str(title).is_some() {
+                orchestration_v2.support.set_key(payload.clone(), "title".clone(), orchestration_v2.support.str_val(orchestration_v2.sql_projection_maintenance.DELETED_THREAD_TITLE.clone()))
+            } else {
+                let stripped = orchestration_v2.support.remove_key(payload.clone(), "feedback".clone())
+                orchestration_v2.support.remove_key(stripped, "answers".clone())
+            }
+            Option.Some(orchestration_v2.sql_projection_store.encode(next))
+        }
+        match next_json {
+            .Some(json) => {
+                let _ = orchestration_v2.sql_projection_maintenance.exec(
+                    mut db,
+                    "UPDATE orchestration_v2_effect_outbox SET payload_json = ?, last_error = NULL WHERE effect_id = ?".clone(),
+                    [persistence.db_util.text(json.clone()), persistence.db_util.text(effect_id.clone())],
+                    "ProjectionMaintenance.purge:failedEffect".clone(),
+                )?
+            },
+            .None => {
+                let _ = orchestration_v2.sql_projection_maintenance.exec(
+                    mut db,
+                    "UPDATE orchestration_v2_effect_outbox SET last_error = NULL WHERE effect_id = ?".clone(),
+                    [persistence.db_util.text(effect_id.clone())],
+                    "ProjectionMaintenance.purge:failedEffect".clone(),
+                )?
+            },
+        }
+    }
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "DELETE FROM orchestration_v2_projection_metadata WHERE projection_name = ?".clone(),
+        [persistence.db_util.text(orchestration_v2.sql_projection_maintenance.expired_output_mark(thread_id.clone()))],
+        "ProjectionMaintenance.purge:expiredMark".clone(),
+    )?
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = ? WHERE thread_id = ? AND transcript_imported_at IS NULL".clone(),
+        [persistence.db_util.text(now_iso.clone()), persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:legacyImport".clone(),
+    )?
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "UPDATE projection_threads SET title = ? WHERE thread_id = ?".clone(),
+        [persistence.db_util.text(orchestration_v2.sql_projection_maintenance.DELETED_THREAD_TITLE.clone()), persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.purge:legacyThread".clone(),
+    )?
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "UPDATE orchestration_v2_projection_threads SET title = ?, payload_json = ? WHERE thread_id = ? AND deleted_at IS NOT NULL".clone(),
+        [
+            persistence.db_util.text(orchestration_v2.sql_projection_maintenance.DELETED_THREAD_TITLE.clone()),
+            persistence.db_util.text(tombstone_json.clone()),
+            persistence.db_util.text(thread_id.clone()),
+        ],
+        "ProjectionMaintenance.purge:tombstone".clone(),
+    )?
+    mut_purged
+}
+
+pub fn purge_deleted_thread(mut db: bsqlite.Database, thread_id: str, now_ms: i64) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now_iso = orchestration_v2.support.format_iso(now_ms)
+    let total: u64 = 0u64
+    let queue: Vec<str> = [thread_id.clone()]
+    let processed: Vec<str> = []
+    let cursor: u64 = 0u64
+    while cursor < queue.len() {
+        let tid = queue[cursor].clone()
+        let mut_cursor = cursor + 1u64
+        if orchestration_v2.sql_projection_maintenance.contains(processed.clone(), tid.clone()) { cursor = mut_cursor; continue }
+        processed.push(tid.clone())
+        if orchestration_v2.sql_projection_maintenance.purgeable(mut db, tid.clone(), true)? {
+            let removed = orchestration_v2.sql_projection_maintenance.purge_thread_content(mut db, tid.clone(), now_iso.clone())?
+            total = total + removed
+        }
+        // A deleted fork may have been the last live view of its run-fork source.
+        let rows = orchestration_v2.sql_projection_maintenance.query(
+            mut db,
+            "SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ? LIMIT 1".clone(),
+            [persistence.db_util.text(tid.clone())],
+            "ProjectionMaintenance.purge:forkSource".clone(),
+        )?
+        if rows.len() > 0u64 {
+            let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(rows, 0u64, 0u64))
+            if !orchestration_v2.sql_projection_store.is_null(payload.clone()) {
+                let forked = orchestration_v2.sql_projection_maintenance.jget(payload, "forkedFrom".clone())
+                if orchestration_v2.sql_projection_maintenance.jstr(forked.clone(), "type".clone()) == "run" {
+                    let source = orchestration_v2.sql_projection_maintenance.jstr(forked, "threadId".clone())
+                    if source.len > 0u64 { orchestration_v2.sql_projection_maintenance.push_unique_str(mut queue, source.clone()) }
+                }
+            }
+        }
+        cursor = mut_cursor
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
+// Prune event store
+// ---------------------------------------------------------------------------
+
+fn prune_events_through(mut db: bsqlite.Database, through: u64, head: u64) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    if through == 0u64 { return 0u64 }
+    let referenced: Vec<u64> = []
+    // Prompt anchors borrowed by rows after the boundary.
+    let later = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, payload_json FROM orchestration_events WHERE sequence > ? AND sequence <= ? AND event_type IN ('subagent.updated', 'turn-item.updated') ORDER BY sequence ASC".clone(),
+        [persistence.db_util.int(through.to_i64()), persistence.db_util.int(head.to_i64())],
+        "ProjectionMaintenance.prune:laterRefs".clone(),
+    )?
+    for i in 0..later.len() {
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(later, i, 1u64))
+        match orchestration_v2.support.get_i64(payload, "promptSequence".clone()) {
+            .Some(v) => if v > 0i64 { referenced.push(v.to_u64()) },
+            .None => (),
+        }
+    }
+    // Stream heads (one per aggregate kind + stream) are always kept, and their anchors stay too.
+    let heads_rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT MAX(sequence) FROM orchestration_events GROUP BY aggregate_kind, stream_id".clone(),
+        [],
+        "ProjectionMaintenance.prune:heads".clone(),
+    )?
+    let heads: Vec<u64> = []
+    for i in 0..heads_rows.len() {
+        let seq = orchestration_v2.sql_projection_maintenance.row_i64(heads_rows, i, 0u64).to_u64()
+        heads.push(seq)
+        if seq <= through {
+            let head_event = orchestration_v2.sql_projection_maintenance.query(
+                mut db,
+                "SELECT event_type, payload_json FROM orchestration_events WHERE sequence = ? LIMIT 1".clone(),
+                [persistence.db_util.int(seq.to_i64())],
+                "ProjectionMaintenance.prune:headEvent".clone(),
+            )?
+            if head_event.len() > 0u64 {
+                let et = orchestration_v2.sql_projection_maintenance.row_text(head_event, 0u64, 0u64)
+                if et == "subagent.updated" || et == "turn-item.updated" {
+                    let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(head_event, 0u64, 1u64))
+                    match orchestration_v2.support.get_i64(payload, "promptSequence".clone()) {
+                        .Some(v) => if v > 0i64 { referenced.push(v.to_u64()) },
+                        .None => (),
+                    }
+                }
+            }
+        }
+    }
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, application_event_version, event_type, payload_json FROM orchestration_events WHERE sequence <= ? ORDER BY sequence DESC".clone(),
+        [persistence.db_util.int(through.to_i64())],
+        "ProjectionMaintenance.prune:candidates".clone(),
+    )?
+    let obsolete: Vec<u64> = []
+    for i in 0..rows.len() {
+        let seq = orchestration_v2.sql_projection_maintenance.row_i64(rows, i, 0u64).to_u64()
+        let version = orchestration_v2.sql_projection_maintenance.row_i64(rows, i, 1u64)
+        let event_type = orchestration_v2.sql_projection_maintenance.row_text(rows, i, 2u64)
+        let payload = orchestration_v2.sql_projection_store.parse_or_null(orchestration_v2.sql_projection_maintenance.row_text(rows, i, 3u64))
+        if version == 1i64 { continue }
+        if event_type == "thread.created" { continue }
+        if orchestration_v2.sql_projection_maintenance.is_running_run_event(event_type.clone(), payload) { continue }
+        if orchestration_v2.sql_projection_maintenance.contains_u64(heads.clone(), seq) { continue }
+        if orchestration_v2.sql_projection_maintenance.contains_u64(referenced.clone(), seq) { continue }
+        obsolete.push(seq)
+    }
+    orchestration_v2.sql_projection_maintenance.delete_by_sequences_batched(mut db, obsolete.clone())?
+}
+
+fn imported_legacy_thread(mut db: bsqlite.Database, thread_id: str) -> bool needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT 1 FROM orchestration_v2_legacy_imports WHERE thread_id = ? AND transcript_imported_at IS NOT NULL LIMIT 1".clone(),
+        [persistence.db_util.text(thread_id.clone())],
+        "ProjectionMaintenance.legacy:check".clone(),
+    )?
+    rows.len() > 0u64
+}
+
+fn prune_imported_legacy_history(mut db: bsqlite.Database, head: u64, through_receipt_row_id: i64, legacy_receipts_through_old: Option<i64>) -> (u64, u64, i64) needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let deleted_events: u64 = 0u64
+    let events = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT sequence, stream_id FROM orchestration_events WHERE application_event_version = 1 AND aggregate_kind = 'thread' AND sequence <= ? ORDER BY sequence ASC".clone(),
+        [persistence.db_util.int(head.to_i64())],
+        "ProjectionMaintenance.legacy:events".clone(),
+    )?
+    let obsolete_seqs: Vec<u64> = []
+    for i in 0..events.len() {
+        let stream = orchestration_v2.sql_projection_maintenance.row_text(events, i, 1u64)
+        if orchestration_v2.sql_projection_maintenance.imported_legacy_thread(mut db, stream.clone())? {
+            obsolete_seqs.push(orchestration_v2.sql_projection_maintenance.row_i64(events, i, 0u64).to_u64())
+        }
+    }
+    let mut_deleted_events = deleted_events + orchestration_v2.sql_projection_maintenance.delete_by_sequences_batched(mut db, obsolete_seqs.clone())?
+    let deleted_receipts: u64 = 0u64
+    let legacy_through: i64 = 0i64
+    if through_receipt_row_id > 0i64 {
+        let receipts = orchestration_v2.sql_projection_maintenance.query(
+            mut db,
+            "SELECT rowid, command_id, aggregate_id FROM orchestration_command_receipts WHERE command_type = 'legacy' AND aggregate_kind = 'thread' AND rowid <= ? ORDER BY rowid ASC".clone(),
+            [persistence.db_util.int(through_receipt_row_id)],
+            "ProjectionMaintenance.legacy:receipts".clone(),
+        )?
+        let obsolete_ids: Vec<str> = []
+        for i in 0..receipts.len() {
+            let rowid = orchestration_v2.sql_projection_maintenance.row_i64(receipts, i, 0u64)
+            let command_id = orchestration_v2.sql_projection_maintenance.row_text(receipts, i, 1u64)
+            let aggregate_id = orchestration_v2.sql_projection_maintenance.row_text(receipts, i, 2u64)
+            if orchestration_v2.sql_projection_maintenance.imported_legacy_thread(mut db, aggregate_id.clone())? {
+                obsolete_ids.push(command_id)
+            } else if rowid > legacy_through {
+                legacy_through = rowid
+            }
+        }
+        let mut_deleted_receipts = deleted_receipts + orchestration_v2.sql_projection_maintenance.delete_receipts_batched(mut db, obsolete_ids.clone())?
+        (mut_deleted_events, mut_deleted_receipts, legacy_through)
+    } else {
+        (mut_deleted_events, deleted_receipts, 0i64)
+    }
+}
+
+fn pragma_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } {
+    let outcome: Result<bsqlite.RowSet, bsqlite.Error> = try { .Ok(db.query(sql.clone())?) } catch { e => .Err(e) }
+    match outcome {
+        .Ok(rows) => if rows.len() == 0u64 { 0i64 } else { orchestration_v2.sql_projection_maintenance.row_i64(rows, 0u64, 0u64) },
+        .Err(_) => 0i64,
+    }
+}
+
+pub fn prune_event_store(mut db: bsqlite.Database, now_ms: i64) -> MaintenanceReport needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let now_iso = orchestration_v2.support.format_iso(now_ms)
+    let projected_row = orchestration_v2.sql_projection_maintenance.read_metadata(mut db, orchestration_v2.sql_projection_maintenance.PROJECTION_NAME.clone())?
+    let projected: i64 = match projected_row { .Some(r) => r.0, .None => 0i64 }
+    let mark = orchestration_v2.sql_projection_maintenance.read_metadata(mut db, orchestration_v2.sql_projection_maintenance.EVENT_LOG_PRUNE_MARK.clone())?
+    let pruned_through_row = orchestration_v2.sql_projection_maintenance.read_metadata(mut db, orchestration_v2.sql_projection_maintenance.EVENT_LOG_PRUNED_THROUGH.clone())?
+    let pruned_through: i64 = match pruned_through_row { .Some(r) => r.0, .None => 0i64 }
+    let head_rows = orchestration_v2.sql_projection_maintenance.query(mut db, "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events".clone(), [], "ProjectionMaintenance.prune:head".clone())?
+    let head: i64 = if head_rows.len() == 0u64 { 0i64 } else { orchestration_v2.sql_projection_maintenance.row_i64(head_rows, 0u64, 0u64) }
+    let receipt_rows = orchestration_v2.sql_projection_maintenance.query(mut db, "SELECT COALESCE(MAX(rowid), 0) FROM orchestration_command_receipts".clone(), [], "ProjectionMaintenance.prune:receiptHead".clone())?
+    let receipt_row_id: i64 = if receipt_rows.len() == 0u64 { 0i64 } else { orchestration_v2.sql_projection_maintenance.row_i64(receipt_rows, 0u64, 0u64) }
+
+    let mut_deleted_events: u64 = 0u64
+    let mut_due = false
+    match mark.clone() {
+        .Some(m) => {
+            let updated_ms = orchestration_v2.support.parse_iso(m.1.clone()) ?? now_ms
+            if now_ms - updated_ms >= orchestration_v2.sql_projection_maintenance.RETAINED_EVENT_HISTORY_MS {
+                mut_due = true
+                let min_val = if m.0 < projected { m.0 } else { projected }
+                let through = if min_val > pruned_through { min_val } else { pruned_through }
+                if through > pruned_through {
+                    orchestration_v2.sql_projection_maintenance.write_metadata(mut db, orchestration_v2.sql_projection_maintenance.EVENT_LOG_PRUNED_THROUGH.clone(), through, now_iso.clone())?
+                }
+                mut_deleted_events = mut_deleted_events + orchestration_v2.sql_projection_maintenance.prune_events_through(mut db, through.to_u64(), head.to_u64())?
+            }
+        },
+        .None => mut_due = true,
+    }
+    if mut_due {
+        orchestration_v2.sql_projection_maintenance.write_metadata(mut db, orchestration_v2.sql_projection_maintenance.EVENT_LOG_PRUNE_MARK.clone(), head, now_iso.clone())?
+    }
+
+    // Sweep deleted threads left over from earlier deletes or interrupted purges.
+    let mut_purged: u64 = 0u64
+    let deleted_threads = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL ORDER BY thread_id ASC".clone(),
+        [],
+        "ProjectionMaintenance.sweep:threads".clone(),
+    )?
+    for i in 0..deleted_threads.len() {
+        let tid = orchestration_v2.sql_projection_maintenance.row_text(deleted_threads, i, 0u64)
+        mut_purged = mut_purged + orchestration_v2.sql_projection_maintenance.purge_deleted_thread(mut db, tid.clone(), now_ms)?
+    }
+
+    let legacy_receipts_through = orchestration_v2.sql_projection_maintenance.read_metadata(mut db, orchestration_v2.sql_projection_maintenance.LEGACY_RECEIPTS_THROUGH.clone())?
+    let legacy_old: Option<i64> = match legacy_receipts_through.clone() { .Some(r) => Option.Some(r.0), .None => Option.None }
+    let through_receipt_row_id = match legacy_old {
+        .Some(v) => if v < receipt_row_id { v } else { receipt_row_id },
+        .None => receipt_row_id,
+    }
+    let legacy = orchestration_v2.sql_projection_maintenance.prune_imported_legacy_history(mut db, head.to_u64(), through_receipt_row_id, legacy_old.clone())?
+    let mut_deleted_events = mut_deleted_events + legacy.0
+    let deleted_receipt_count = legacy.1
+    let legacy_through = legacy.2
+    match legacy_old {
+        .Some(v) => {
+            if v != legacy_through {
+                orchestration_v2.sql_projection_maintenance.write_metadata(mut db, orchestration_v2.sql_projection_maintenance.LEGACY_RECEIPTS_THROUGH.clone(), legacy_through, now_iso.clone())?
+            }
+        },
+        .None => {
+            if legacy_through != 0i64 {
+                orchestration_v2.sql_projection_maintenance.write_metadata(mut db, orchestration_v2.sql_projection_maintenance.LEGACY_RECEIPTS_THROUGH.clone(), legacy_through, now_iso.clone())?
+            }
+        },
+    }
+
+    let freelist = orchestration_v2.sql_projection_maintenance.pragma_i64(mut db, "PRAGMA freelist_count".clone())
+    let page_size = orchestration_v2.sql_projection_maintenance.pragma_i64(mut db, "PRAGMA page_size".clone())
+    let reclaimable_bytes: u64 = if freelist * page_size > 0i64 { (freelist * page_size).to_u64() } else { 0u64 }
+    MaintenanceReport {
+        deleted_event_count: mut_deleted_events,
+        deleted_receipt_count: deleted_receipt_count,
+        purged_row_count: mut_purged,
+        reclaimable_bytes: reclaimable_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replay verify / rebuild (ProjectionReplay oracle)
+// ---------------------------------------------------------------------------
+
+pub fn rebuild_projections(mut db: bsqlite.Database, now_ms: i64) -> u64 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    for i in 0..orchestration_v2.sql_projection_maintenance.PROJECTION_TABLES.len() {
+        let table = orchestration_v2.sql_projection_maintenance.PROJECTION_TABLES[i].clone()
+        let _ = orchestration_v2.sql_projection_maintenance.exec(mut db, "DELETE FROM ${table}".clone(), [], "ProjectionReplay.rebuild:clear".clone())?
+    }
+    let _ = orchestration_v2.sql_projection_maintenance.exec(mut db, "DELETE FROM orchestration_v2_turn_item_positions".clone(), [], "ProjectionReplay.rebuild:clearPositions".clone())?
+    let mut_last: u64 = 0u64
+    let mut_more = true
+    while mut_more {
+        let page = orchestration_v2.sql_event_store.read(mut db, mut_last, Option.None, Option.None, Option.None, Option.Some(orchestration_v2.sql_projection_maintenance.REBUILD_PAGE_SIZE))?
+        if page.len() == 0u64 {
+            mut_more = false
+        } else {
+            for i in 0..page.len() {
+                let stored = page[i].clone()
+                orchestration_v2.sql_projection_store.apply_event(mut db, stored.event.clone())?
+                let event_type = orchestration_v2.sql_projection_store.jstr(stored.event.clone(), "type".clone())
+                if event_type == "turn-item.updated" {
+                    let payload = orchestration_v2.sql_projection_store.jget(stored.event.clone(), "payload".clone())
+                    let thread_id = orchestration_v2.sql_projection_store.jstr(stored.event.clone(), "threadId".clone())
+                    let item_id = orchestration_v2.sql_projection_store.jstr(payload.clone(), "id".clone())
+                    let ordinal = orchestration_v2.sql_projection_store.ji64(payload, "ordinal".clone()) ?? 0i64
+                    let _ = orchestration_v2.sql_projection_maintenance.exec(
+                        mut db,
+                        "INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?, ?, ?) ON CONFLICT(thread_id, turn_item_id) DO UPDATE SET ordinal = excluded.ordinal".clone(),
+                        [
+                            persistence.db_util.text(thread_id.clone()),
+                            persistence.db_util.text(item_id.clone()),
+                            persistence.db_util.int(ordinal),
+                        ],
+                        "ProjectionReplay.rebuild:position".clone(),
+                    )?
+                }
+                mut_last = stored.sequence
+            }
+            if page.len() < orchestration_v2.sql_projection_maintenance.REBUILD_PAGE_SIZE { mut_more = false }
+        }
+    }
+    let now_iso = orchestration_v2.support.format_iso(now_ms)
+    let _ = orchestration_v2.sql_projection_maintenance.exec(
+        mut db,
+        "INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(projection_name) DO UPDATE SET schema_version = excluded.schema_version, last_sequence = excluded.last_sequence, updated_at = excluded.updated_at".clone(),
+        [
+            persistence.db_util.text(orchestration_v2.sql_projection_maintenance.PROJECTION_NAME.clone()),
+            persistence.db_util.int(orchestration_v2.sql_projection_store.PROJECTION_SCHEMA_VERSION.to_i64()),
+            persistence.db_util.int(mut_last.to_i64()),
+            persistence.db_util.text(now_iso.clone()),
+        ],
+        "ProjectionReplay.rebuild:metadata".clone(),
+    )?
+    mut_last
+}
+
+pub fn verify_projections(mut db: bsqlite.Database) -> std.json.Value needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let expected_rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT DISTINCT stream_id FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND event_type = 'thread.created' ORDER BY stream_id ASC".clone(),
+        [],
+        "ProjectionReplay.verify:expected".clone(),
+    )?
+    let actual_rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT thread_id FROM orchestration_v2_projection_threads ORDER BY thread_id ASC".clone(),
+        [],
+        "ProjectionReplay.verify:actual".clone(),
+    )?
+    let expected: Vec<str> = []
+    for i in 0..expected_rows.len() {
+        expected.push(orchestration_v2.sql_projection_maintenance.row_text(expected_rows, i, 0u64))
+    }
+    let actual: Vec<str> = []
+    for i in 0..actual_rows.len() {
+        actual.push(orchestration_v2.sql_projection_maintenance.row_text(actual_rows, i, 0u64))
+    }
+    let missing: Vec<std.json.Value> = []
+    for i in 0..expected.len() {
+        if !orchestration_v2.sql_projection_maintenance.contains(actual.clone(), expected[i].clone()) {
+            missing.push(orchestration_v2.support.str_val(expected[i].clone()))
+        }
+    }
+    let unexpected: Vec<std.json.Value> = []
+    for i in 0..actual.len() {
+        if !orchestration_v2.sql_projection_maintenance.contains(expected.clone(), actual[i].clone()) {
+            unexpected.push(orchestration_v2.support.str_val(actual[i].clone()))
+        }
+    }
+    let unreadable_ids: Vec<str> = match (try orchestration_v2.sql_projection_store.get_unreadable_thread_ids(mut db)) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let unreadable: Vec<std.json.Value> = []
+    for i in 0..unreadable_ids.len() {
+        unreadable.push(orchestration_v2.support.str_val(unreadable_ids[i].clone()))
+    }
+    let meta_rows = orchestration_v2.sql_projection_maintenance.query(
+        mut db,
+        "SELECT schema_version, last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'thread-projections' LIMIT 1".clone(),
+        [],
+        "ProjectionReplay.verify:metadata".clone(),
+    )?
+    let schema_version: i64 = if meta_rows.len() == 0u64 { 0i64 } else { orchestration_v2.sql_projection_maintenance.row_i64(meta_rows, 0u64, 0u64) }
+    let projection_sequence: i64 = if meta_rows.len() == 0u64 { 0i64 } else { orchestration_v2.sql_projection_maintenance.row_i64(meta_rows, 0u64, 1u64) }
+    let expected_sequence: i64 = orchestration_v2.sql_event_store.latest_sequence(mut db, Option.None)?.to_i64()
+    let valid = schema_version == orchestration_v2.sql_projection_store.PROJECTION_SCHEMA_VERSION.to_i64()
+        && projection_sequence == expected_sequence
+        && missing.len() == 0u64
+        && unexpected.len() == 0u64
+        && unreadable.len() == 0u64
+    orchestration_v2.support.obj_with([
+        ("valid".clone(), orchestration_v2.support.bool_val(valid)),
+        ("schemaVersion".clone(), orchestration_v2.support.int_val(schema_version)),
+        ("expectedSequence".clone(), orchestration_v2.support.int_val(expected_sequence)),
+        ("projectionSequence".clone(), orchestration_v2.support.int_val(projection_sequence)),
+        ("unreadableThreadIds".clone(), orchestration_v2.support.list_val(unreadable)),
+        ("missingThreadIds".clone(), orchestration_v2.support.list_val(missing)),
+        ("unexpectedThreadIds".clone(), orchestration_v2.support.list_val(unexpected)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Service + layers
+// ---------------------------------------------------------------------------
+
+pub struct SqlProjectionMaintenanceHandle {
+    pub db: bsqlite.Database
+}
+
+fn open_handle(move db: bsqlite.Database) -> std.sync.Mutex<SqlProjectionMaintenanceHandle> {
+    std.sync.Mutex.new(SqlProjectionMaintenanceHandle { db: db })
+}
+
+fn open_memory_handle() -> std.sync.Mutex<SqlProjectionMaintenanceHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_memory_database()?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_projection_maintenance.open_handle(move db),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.openMemory", .None, .None),
+    }
+}
+
+fn open_path_handle(path: str) -> std.sync.Mutex<SqlProjectionMaintenanceHandle> needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let opened: Result<bsqlite.Database, persistence.sqlite.SqliteError> = try {
+        .Ok(persistence.sqlite.open_database(path.clone())?)
+    } catch { e => .Err(e) }
+    match opened {
+        .Ok(db) => orchestration_v2.sql_projection_maintenance.open_handle(move db),
+        .Err(_) => fail persistence.errors.store_sql_detail("Sqlite.open", .None, .None),
+    }
+}
+
+pub fn close_handle(move m: std.sync.Mutex<SqlProjectionMaintenanceHandle>) needs { std.sys.Fs } {
+    let handle = std.sync.Mutex.into_inner<SqlProjectionMaintenanceHandle>(move m)
+    bsqlite.Database.close(move handle.db)
+}
+
+pub service SqlProjectionMaintenanceV2 {
+    fn prune_event_store(now_ms: i64) -> orchestration_v2.sql_projection_maintenance.MaintenanceReport fails { persistence.errors.StoreError }
+    fn purge_deleted_thread(thread_id: str, now_ms: i64) -> u64 fails { persistence.errors.StoreError }
+    fn rebuild_projections(now_ms: i64) -> u64 fails { persistence.errors.StoreError }
+    fn verify_projections() -> std.json.Value fails { persistence.errors.StoreError }
+}
+
+pub layer SqlProjectionMaintenanceV2Memory: SqlProjectionMaintenanceV2 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlProjectionMaintenanceHandle> = orchestration_v2.sql_projection_maintenance.open_memory_handle()?
+    defer orchestration_v2.sql_projection_maintenance.close_handle(move store)
+    fn prune_event_store(now_ms: i64) -> orchestration_v2.sql_projection_maintenance.MaintenanceReport fails { persistence.errors.StoreError } {
+        let outcome: Result<orchestration_v2.sql_projection_maintenance.MaintenanceReport, persistence.errors.StoreError> = try {
+            let report = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> orchestration_v2.sql_projection_maintenance.MaintenanceReport {
+                orchestration_v2.sql_projection_maintenance.prune_event_store(mut handle.db, now_ms)?
+            })
+            .Ok(report)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn purge_deleted_thread(thread_id: str, now_ms: i64) -> u64 fails { persistence.errors.StoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let removed = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> u64 {
+                orchestration_v2.sql_projection_maintenance.purge_deleted_thread(mut handle.db, thread_id.clone(), now_ms)?
+            })
+            .Ok(removed)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn rebuild_projections(now_ms: i64) -> u64 fails { persistence.errors.StoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let rebuilt = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> u64 {
+                orchestration_v2.sql_projection_maintenance.rebuild_projections(mut handle.db, now_ms)?
+            })
+            .Ok(rebuilt)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn verify_projections() -> std.json.Value fails { persistence.errors.StoreError } {
+        let outcome: Result<std.json.Value, persistence.errors.StoreError> = try {
+            let verified = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> std.json.Value {
+                orchestration_v2.sql_projection_maintenance.verify_projections(mut handle.db)?
+            })
+            .Ok(verified)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+pub layer SqlProjectionMaintenanceV2Live(path: str): SqlProjectionMaintenanceV2 needs { std.sys.Fs } fails { persistence.errors.StoreError } {
+    let store: std.sync.Mutex<SqlProjectionMaintenanceHandle> = orchestration_v2.sql_projection_maintenance.open_path_handle(path)?
+    defer orchestration_v2.sql_projection_maintenance.close_handle(move store)
+    fn prune_event_store(now_ms: i64) -> orchestration_v2.sql_projection_maintenance.MaintenanceReport fails { persistence.errors.StoreError } {
+        let outcome: Result<orchestration_v2.sql_projection_maintenance.MaintenanceReport, persistence.errors.StoreError> = try {
+            let report = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> orchestration_v2.sql_projection_maintenance.MaintenanceReport {
+                orchestration_v2.sql_projection_maintenance.prune_event_store(mut handle.db, now_ms)?
+            })
+            .Ok(report)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn purge_deleted_thread(thread_id: str, now_ms: i64) -> u64 fails { persistence.errors.StoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let removed = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> u64 {
+                orchestration_v2.sql_projection_maintenance.purge_deleted_thread(mut handle.db, thread_id.clone(), now_ms)?
+            })
+            .Ok(removed)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn rebuild_projections(now_ms: i64) -> u64 fails { persistence.errors.StoreError } {
+        let outcome: Result<u64, persistence.errors.StoreError> = try {
+            let rebuilt = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> u64 {
+                orchestration_v2.sql_projection_maintenance.rebuild_projections(mut handle.db, now_ms)?
+            })
+            .Ok(rebuilt)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn verify_projections() -> std.json.Value fails { persistence.errors.StoreError } {
+        let outcome: Result<std.json.Value, persistence.errors.StoreError> = try {
+            let verified = store.with(|mut handle: SqlProjectionMaintenanceHandle| -> std.json.Value {
+                orchestration_v2.sql_projection_maintenance.verify_projections(mut handle.db)?
+            })
+            .Ok(verified)
+        } catch { e => .Err(e) }
+        match outcome {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+}
