@@ -442,3 +442,340 @@ test "thread.create honours modelSelection, runtimeMode and interactionMode from
         assert schema_ok("orchestrationV2.OrchestrationV2ShellSnapshot", snapshot)
     }
 }
+
+// ── live streams: approvals, stop/force-stop, child threads ─────────────────────────────────
+
+priv fn stream_ok(data: std.json.Value) -> bool needs { std.sys.Stdio } {
+    match try { contracts.schema_runtime.decode_named("orchestrationV2.OrchestrationV2ThreadStreamItem", data.clone())? } {
+        .Ok(_) => true,
+        .Err(e) => {
+            let kind = contracts.json_value.get_str(data.clone(), "kind") ?? ""
+            let etype = match contracts.json_value.get(data.clone(), "event") {
+                .Some(ev) => contracts.json_value.get_str(ev.clone(), "type") ?? "",
+                .None => "",
+            }
+            let ptype = match contracts.json_value.get(data.clone(), "event") {
+                .Some(ev) => match contracts.json_value.get(ev.clone(), "payload") {
+                    .Some(pl) => contracts.json_value.get_str(pl, "type") ?? "",
+                    .None => "",
+                },
+                .None => "",
+            }
+            std.sys.Stdio.eprintln("stream ${kind} ${etype} ${ptype}: ${err_name(e)}");
+            false
+        },
+    }
+}
+
+priv fn item_by_id(items: Vec<std.json.Value>, id: str) -> std.json.Value {
+    for i in 0..items.len() {
+        if contracts.json_value.get_str(items[i].clone(), "id") == .Some(id.clone()) { return items[i].clone() }
+    }
+    std.json.Value.Null
+}
+
+test "approval-required dispatch streams reasoning and command deltas, opens a runtime request, and responds" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let cmd = t3web.api.message_dispatch_command("cmd-1", "thread-routes", "msg-1", "Please run the tests")
+        let out = match t3web.mock.dispatch(mut state, cmd) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert state.seq == 11u64
+        assert out.events.len() == 2u64
+        assert state.threads[2u64].status == "running"
+        assert state.threads[2u64].runs.len() == 1u64
+        assert state.threads[2u64].turn_items.len() == 2u64
+        assert state.streams.len() == 1u64
+        assert state.streams[0u64].mode == "approval"
+
+        let deltas = 0u64
+        let saw_approval = false
+        let saw_request = false
+        let ticks = 0u64
+        while ticks < 20u64 {
+            let evs = t3web.mock.tick(mut state)
+            for k in 0..evs.len() {
+                if evs[k].event == "thread" {
+                    assert evs[k].hint == "thread-routes"
+                    assert stream_ok(evs[k].data.clone())
+                    let kind = contracts.json_value.get_str(evs[k].data.clone(), "kind") ?? ""
+                    if kind == "text-delta" { deltas += 1u64 }
+                    if kind == "event" {
+                        let ev = contracts.json_value.get(evs[k].data.clone(), "event") ?? std.json.Value.Null
+                        let ty = contracts.json_value.get_str(ev.clone(), "type") ?? ""
+                        if ty == "turn-item.updated" {
+                            let payload = contracts.json_value.get(ev, "payload") ?? std.json.Value.Null
+                            if contracts.json_value.get_str(payload, "type") == .Some("approval_request") { saw_approval = true }
+                        }
+                        if ty == "runtime-request.updated" { saw_request = true }
+                    }
+                }
+            }
+            ticks += 1u64
+            if state.streams.len() > 0u64 && state.streams[0u64].waiting { break }
+        }
+        assert saw_approval && saw_request
+        assert deltas == 2u64
+        assert state.streams[0u64].waiting
+        assert state.threads[2u64].status == "running"
+        assert state.threads[2u64].runtime_requests.len() == 1u64
+        let req_id = state.threads[2u64].runtime_requests[0u64].id.clone()
+        assert req_id == "req-run-thread-routes-11"
+        let snap = t3web.mock.thread_snapshot_item(state, state.threads[2u64].clone())
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadStreamItem", snap.clone())
+        let proj = contracts.json_value.get(snap.clone(), "projection") ?? std.json.Value.Null
+        let reqs = contracts.json_value.list_items(contracts.json_value.get(proj.clone(), "runtimeRequests") ?? std.json.Value.Null) ?? []
+        assert reqs.len() == 1u64
+        assert schema_ok("orchestrationV2.OrchestrationV2RuntimeRequest", reqs[0u64].clone())
+        assert t3web.mock.tick(mut state).len() == 0u64
+
+        let respond = t3web.api.runtime_request_respond_command("cmd-2", "thread-routes", req_id.clone(), "accept".clone())
+        assert schema_ok("orchestrationV2.OrchestrationV2Command", respond.clone())
+        let out2 = match t3web.mock.dispatch(mut state, respond) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out2.events.len() == 2u64
+        assert stream_ok(out2.events[0u64].data.clone())
+        assert stream_ok(out2.events[1u64].data.clone())
+        assert !state.streams[0u64].waiting
+        assert state.threads[2u64].runtime_requests[0u64].status == "resolved"
+        assert state.threads[2u64].runtime_requests[0u64].decision == "accept"
+
+        let msg_deltas = 0u64
+        let ticks2 = 0u64
+        while ticks2 < 20u64 {
+            let evs = t3web.mock.tick(mut state)
+            for k in 0..evs.len() {
+                if evs[k].event == "thread" {
+                    assert stream_ok(evs[k].data.clone())
+                    let kind = contracts.json_value.get_str(evs[k].data.clone(), "kind") ?? ""
+                    if kind == "text-delta" {
+                        let target = contracts.json_value.get_str(evs[k].data.clone(), "target") ?? ""
+                        if target == "message" { msg_deltas += 1u64 }
+                    }
+                }
+            }
+            ticks2 += 1u64
+            if state.streams.len() == 0u64 && state.threads[2u64].status == "idle" { break }
+        }
+        assert msg_deltas == 2u64
+        assert state.streams.len() == 0u64
+        let t = state.threads[2u64].clone()
+        assert t.status == "idle"
+        assert t.active_run_id.is_empty()
+        assert t.runs[0u64].status == "completed"
+        assert t.messages[3u64].text == "Working on: Please run the tests Running checks… All checks passed."
+        assert !t.messages[3u64].streaming
+        let snap2 = t3web.mock.thread_snapshot_item(state, t.clone())
+        let proj2 = contracts.json_value.get(snap2, "projection") ?? std.json.Value.Null
+        let items = contracts.json_value.list_items(contracts.json_value.get(proj2.clone(), "turnItems") ?? std.json.Value.Null) ?? []
+        let cmd_item = item_by_id(items, "item-run-thread-routes-11-command")
+        assert contracts.json_value.get_str(cmd_item.clone(), "status") == .Some("completed")
+        assert contracts.json_value.as_i64(contracts.json_value.get(cmd_item, "exitCode") ?? std.json.Value.Null) == .Some(0i64)
+
+        let respond_again = t3web.api.runtime_request_respond_command("cmd-3", "thread-routes", req_id, "accept".clone())
+        assert t3web.mock.dispatch(mut state, respond_again) is .Err(.RuntimeRequestResolved)
+        let missing = t3web.api.runtime_request_respond_command("cmd-4", "thread-routes", "req-nope", "accept".clone())
+        assert t3web.mock.dispatch(mut state, missing) is .Err(.RuntimeRequestNotFound)
+    }
+}
+
+test "declining an approval cancels the run and the pending approval row" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let cmd = t3web.api.message_dispatch_command("cmd-1", "thread-routes", "msg-1", "Please run the tests")
+        let _ = t3web.mock.dispatch(mut state, cmd)
+        let ticks = 0u64
+        while ticks < 20u64 {
+            let _ = t3web.mock.tick(mut state)
+            ticks += 1u64
+            if state.streams.len() > 0u64 && state.streams[0u64].waiting { break }
+        }
+        assert state.streams[0u64].waiting
+        let req_id = state.threads[2u64].runtime_requests[0u64].id.clone()
+        let respond = t3web.api.runtime_request_respond_command("cmd-2", "thread-routes", req_id, "decline".clone())
+        let out = match t3web.mock.dispatch(mut state, respond) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out.events.len() > 0u64
+        for k in 0..out.events.len() {
+            if out.events[k].event == "thread" { assert stream_ok(out.events[k].data.clone()) }
+        }
+        assert out.events[0u64].event == "shell"
+        assert state.streams.len() == 0u64
+        let t = state.threads[2u64].clone()
+        assert t.status == "idle"
+        assert t.active_run_id.is_empty()
+        assert t.runtime_requests[0u64].status == "resolved"
+        assert t.runtime_requests[0u64].decision == "decline"
+        assert t.runs[0u64].status == "cancelled"
+        assert !t.messages[3u64].streaming
+        let snap = t3web.mock.thread_snapshot_item(state, t.clone())
+        let proj = contracts.json_value.get(snap, "projection") ?? std.json.Value.Null
+        let items = contracts.json_value.list_items(contracts.json_value.get(proj, "turnItems") ?? std.json.Value.Null) ?? []
+        let approval = item_by_id(items, "item-run-thread-routes-11-approval")
+        assert contracts.json_value.get_str(approval, "status") == .Some("cancelled")
+        let command = item_by_id(items, "item-run-thread-routes-11-command")
+        assert contracts.json_value.get_str(command, "status") == .Some("cancelled")
+        // the approval item carries the same requestId as the runtime request
+        let approval2 = item_by_id(items, "item-run-thread-routes-11-approval")
+        assert contracts.json_value.get_str(approval2, "requestId") == .Some("req-run-thread-routes-11")
+    }
+}
+
+test "stop transitions through stopping, unresponsive, and forceStopThread finalizes the run" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let cmd = t3web.api.message_dispatch_command("cmd-1", "thread-welcome", "msg-1", "please get stuck")
+        let _ = t3web.mock.dispatch(mut state, cmd)
+        assert state.streams.len() == 1u64
+        assert state.streams[0u64].stuck
+        assert state.streams[0u64].mode == "full"
+        // one script tick starts the run; stop then requests an interrupt
+        let _ = t3web.mock.tick(mut state)
+        let stop = parse("{\"type\":\"thread.stop\",\"commandId\":\"cmd-stop\",\"threadId\":\"thread-welcome\"}")
+        let out = match t3web.mock.dispatch(mut state, stop.clone()) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out.events.len() == 2u64
+        assert out.events[0u64].event == "shell"
+        assert out.events[1u64].event == "thread"
+        assert state.streams[0u64].stop_state == 1u64
+        assert state.threads[0u64].status == "running"
+        let snap = t3web.mock.thread_snapshot_item(state, state.threads[0u64].clone())
+        let proj = contracts.json_value.get(snap, "projection") ?? std.json.Value.Null
+        let items = contracts.json_value.list_items(contracts.json_value.get(proj.clone(), "turnItems") ?? std.json.Value.Null) ?? []
+        let interrupt = item_by_id(items, "item-run-thread-welcome-11-interrupt")
+        assert contracts.json_value.get_str(interrupt.clone(), "type") == .Some("run_interrupt_request")
+        assert contracts.json_value.get_str(interrupt, "status") == .Some("running")
+        // stopping again while pending keeps the stopping state and returns the snapshot
+        let out_again = match t3web.mock.dispatch(mut state, stop) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out_again.events.len() == 2u64
+        assert state.streams[0u64].stop_state == 1u64
+        // first tick counts down, second tick marks the interrupt unresponsive
+        assert t3web.mock.tick(mut state).len() == 0u64
+        let evs = t3web.mock.tick(mut state)
+        assert evs.len() == 1u64
+        assert evs[0u64].event == "thread"
+        assert stream_ok(evs[0u64].data.clone())
+        let ev = contracts.json_value.get(evs[0u64].data.clone(), "event") ?? std.json.Value.Null
+        let payload = contracts.json_value.get(ev, "payload") ?? std.json.Value.Null
+        let unresponsive = contracts.json_value.get_str(payload.clone(), "unresponsiveAt") ?? ""
+        assert !unresponsive.is_empty()
+        assert state.streams[0u64].stop_state == 2u64
+        assert state.threads[0u64].status == "running"
+        assert t3web.mock.tick(mut state).len() == 0u64
+
+        // wrong runId is superseded; idle thread cannot be force stopped
+        let wrong = t3web.mock.force_stop_thread(mut state, "{\"threadId\":\"thread-welcome\",\"runId\":\"run-other\"}")
+        assert wrong is .Err(.ForceStopSuperseded)
+        let idle = t3web.mock.force_stop_thread(mut state, "{\"threadId\":\"thread-appearance\"}")
+        assert idle is .Err(.ForceStopFailed)
+        let bad = t3web.mock.force_stop_thread(mut state, "not json")
+        assert bad is .Err(.InvalidCommand)
+
+        let out_fs = match t3web.mock.force_stop_thread(mut state, "{\"threadId\":\"thread-welcome\",\"runId\":\"run-thread-welcome-11\"}") { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert schema_ok("orchestrationV2.OrchestrationV2ForceStopThreadResult", out_fs.result.clone())
+        assert contracts.json_value.get_str(out_fs.result.clone(), "outcome") == .Some("killed")
+        assert out_fs.events.len() > 2u64
+        assert out_fs.events[0u64].event == "shell"
+        for k in 0..out_fs.events.len() {
+            if out_fs.events[k].event == "thread" { assert stream_ok(out_fs.events[k].data.clone()) }
+        }
+        assert state.streams.len() == 0u64
+        let t = state.threads[0u64].clone()
+        assert t.status == "idle"
+        assert t.active_run_id.is_empty()
+        assert t.runs[0u64].status == "interrupted"
+        assert !t.messages[3u64].streaming
+        let snap2 = t3web.mock.thread_snapshot_item(state, t.clone())
+        let proj2 = contracts.json_value.get(snap2, "projection") ?? std.json.Value.Null
+        let items2 = contracts.json_value.list_items(contracts.json_value.get(proj2, "turnItems") ?? std.json.Value.Null) ?? []
+        let result_item = item_by_id(items2, "item-run-thread-welcome-11-interrupt-result")
+        assert contracts.json_value.get_str(result_item.clone(), "message") == .Some("Force stopped the run.")
+        assert contracts.json_value.get_str(result_item, "status") == .Some("completed")
+        let interrupt2 = item_by_id(items2, "item-run-thread-welcome-11-interrupt")
+        assert contracts.json_value.get_str(interrupt2, "status") == .Some("completed")
+        assert t3web.mock.force_stop_thread(mut state, "{\"threadId\":\"thread-welcome\"}") is .Err(.ForceStopFailed)
+    }
+}
+
+test "stopping a waiting approval run finalizes with Run stopped and cancels the runtime request" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        let cmd = t3web.api.message_dispatch_command("cmd-1", "thread-routes", "msg-1", "Please run the tests")
+        let _ = t3web.mock.dispatch(mut state, cmd)
+        let ticks = 0u64
+        while ticks < 20u64 {
+            let _ = t3web.mock.tick(mut state)
+            ticks += 1u64
+            if state.streams.len() > 0u64 && state.streams[0u64].waiting { break }
+        }
+        let stop = parse("{\"type\":\"thread.stop\",\"commandId\":\"cmd-stop\",\"threadId\":\"thread-routes\"}")
+        let out = match t3web.mock.dispatch(mut state, stop) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out.events.len() == 2u64
+        assert state.streams[0u64].stop_state == 1u64
+        let evs1 = t3web.mock.tick(mut state)
+        assert evs1.len() == 0u64
+        let evs2 = t3web.mock.tick(mut state)
+        assert evs2.len() > 2u64
+        assert evs2[0u64].event == "shell"
+        for k in 0..evs2.len() {
+            if evs2[k].event == "thread" { assert stream_ok(evs2[k].data.clone()) }
+        }
+        assert state.streams.len() == 0u64
+        let t = state.threads[2u64].clone()
+        assert t.status == "idle"
+        assert t.active_run_id.is_empty()
+        assert t.runs[0u64].status == "interrupted"
+        assert t.runtime_requests[0u64].status == "cancelled"
+        assert !t.messages[3u64].streaming
+        let snap = t3web.mock.thread_snapshot_item(state, t.clone())
+        let proj = contracts.json_value.get(snap, "projection") ?? std.json.Value.Null
+        let items = contracts.json_value.list_items(contracts.json_value.get(proj, "turnItems") ?? std.json.Value.Null) ?? []
+        let result_item = item_by_id(items, "item-run-thread-routes-11-interrupt-result")
+        assert contracts.json_value.get_str(result_item, "message") == .Some("Run stopped.")
+        let approval = item_by_id(items, "item-run-thread-routes-11-approval")
+        assert contracts.json_value.get_str(approval, "status") == .Some("cancelled")
+    }
+}
+
+test "hidden child thread is subscribable with subagent lineage and stays out of the shell" {
+    provide { std.sys.SystemStdio } {
+        let s = t3web.mock.seed()
+        assert s.threads.len() == 4u64
+        assert s.children.len() == 1u64
+        let child = match t3web.mock.subscribe_thread(s, "{\"threadId\":\"thread-showcase-child\"}") { .Ok(v) => v, .Err(_) => { assert false; std.json.Value.Null } }
+        assert contracts.json_value.get_str(child.clone(), "kind") == .Some("snapshot")
+        assert stream_ok(child.clone())
+        let proj = contracts.json_value.get(child, "projection") ?? std.json.Value.Null
+        assert schema_ok("orchestrationV2.OrchestrationV2ThreadProjection", proj.clone())
+        let thread = contracts.json_value.get(proj.clone(), "thread") ?? std.json.Value.Null
+        assert contracts.json_value.get_str(thread.clone(), "title") == .Some("Subagent: Audit the timeline renderer")
+        let lineage = contracts.json_value.get(thread, "lineage") ?? std.json.Value.Null
+        assert contracts.json_value.get_str(lineage.clone(), "parentThreadId") == .Some("thread-showcase")
+        assert contracts.json_value.get_str(lineage.clone(), "relationshipToParent") == .Some("subagent")
+        assert contracts.json_value.get_str(lineage, "rootThreadId") == .Some("thread-showcase")
+        let shell = t3web.mock.shell_snapshot_item(s)
+        let snap = contracts.json_value.get(shell, "snapshot") ?? std.json.Value.Null
+        let threads = contracts.json_value.list_items(contracts.json_value.get(snap, "threads") ?? std.json.Value.Null) ?? []
+        assert threads.len() == 4u64
+        // the showcase subagent item links to the child thread
+        let showcase = s.threads[3u64].clone()
+        let snap_item = t3web.mock.thread_snapshot_item(s, showcase)
+        let sproj = contracts.json_value.get(snap_item, "projection") ?? std.json.Value.Null
+        let items = contracts.json_value.list_items(contracts.json_value.get(sproj, "turnItems") ?? std.json.Value.Null) ?? []
+        let subagent = item_by_id(items, "item-showcase-6")
+        assert contracts.json_value.get_str(subagent, "childThreadId") == .Some("thread-showcase-child")
+        let del = parse("{\"type\":\"thread.delete\",\"commandId\":\"cmd-del\",\"threadId\":\"thread-showcase-child\"}")
+        assert t3web.mock.dispatch(mut s, del) is .Err(.ThreadNotFound)
+    }
+}
+
+test "showcase approval request responds through runtime-request.respond" {
+    provide { std.sys.SystemStdio } {
+        let state = t3web.mock.seed()
+        assert state.threads[3u64].runtime_requests.len() == 1u64
+        let req = t3web.api.runtime_request_respond_command("cmd-1", "thread-showcase", "req-item-showcase-10", "acceptForSession".clone())
+        let out = match t3web.mock.dispatch(mut state, req) { .Ok(o) => o, .Err(_) => { assert false; t3web.mock.DispatchOutcome { result: std.json.Value.Null, events: [] } } }
+        assert out.events.len() == 2u64
+        for k in 0..out.events.len() {
+            if out.events[k].event == "thread" { assert stream_ok(out.events[k].data.clone()) }
+        }
+        assert state.threads[3u64].runtime_requests[0u64].decision == "acceptForSession"
+        assert state.threads[3u64].status == "running"
+    }
+}
