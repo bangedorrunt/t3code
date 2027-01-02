@@ -1,0 +1,314 @@
+// Blood port for the agnogad unit acp_unnamed.
+// Pure helper from packages/provider-acp/src/server/adapter.ts:
+//   acpUnnamedTextEndsInsideCode. Self-contained (no workspace deps).
+//
+// Harness contract (`json-function` protocol):
+//   stdin  : {"fn":"acpUnnamedTextEndsInsideCode","args":[...]}   (one JSON request)
+//   stdout : {"ok":true,"value":...,"stdout":"","stderr":""}
+//         or {"ok":false,"error":{"type":"...","message":"..."},"stdout":"","stderr":""}
+
+namespace acp_unnamed
+
+priv fn str_value(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+priv fn response_ok(value: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: true })
+    obj.push("value", value)
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn response_err(kind: str, message: str) -> std.json.Value {
+    let err = std.json.object()
+    err.push("type", std.json.Value.Str { value: kind.clone() })
+    err.push("message", std.json.Value.Str { value: message.clone() })
+    let obj = std.json.object()
+    obj.push("ok", std.json.Value.Bool { value: false })
+    obj.push("error", err.finish())
+    obj.push("stdout", std.json.Value.Str { value: "" })
+    obj.push("stderr", std.json.Value.Str { value: "" })
+    obj.finish()
+}
+
+priv fn is_js_whitespace(cp: u32) -> bool {
+    if cp == 0x09u32 || cp == 0x0au32 || cp == 0x0bu32 || cp == 0x0cu32 || cp == 0x0du32 { return true }
+    if cp == 0x20u32 || cp == 0xa0u32 || cp == 0x1680u32 { return true }
+    if cp >= 0x2000u32 && cp <= 0x200au32 { return true }
+    if cp == 0x2028u32 || cp == 0x2029u32 || cp == 0x202fu32 || cp == 0x205fu32 { return true }
+    if cp == 0x3000u32 || cp == 0xfeffu32 { return true }
+    false
+}
+
+priv fn scalar_len_at(s: str, i: u64) -> u64 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { 1u64 }
+    else if b0 < 0xe0u8 { 2u64 }
+    else if b0 < 0xf0u8 { 3u64 }
+    else { 4u64 }
+}
+
+priv fn scalar_at(s: str, i: u64) -> u32 {
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return b0.to_u32() }
+    if b0 < 0xe0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        return ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+    }
+    if b0 < 0xf0u8 {
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        return ((b0 & 0x0fu8).to_u32() << 12u32)
+            | ((b1 & 0x3fu8).to_u32() << 6u32)
+            | (b2 & 0x3fu8).to_u32()
+    }
+    let b1: u8 = s.byte(i + 1u64)
+    let b2: u8 = s.byte(i + 2u64)
+    let b3: u8 = s.byte(i + 3u64)
+    ((b0 & 0x07u8).to_u32() << 18u32)
+        | ((b1 & 0x3fu8).to_u32() << 12u32)
+        | ((b2 & 0x3fu8).to_u32() << 6u32)
+        | (b3 & 0x3fu8).to_u32()
+}
+
+priv fn prev_scalar_start(s: str, end: u64) -> u64 {
+    let i: u64 = end - 1u64
+    while i > 0u64 && (s.byte(i) & 0xc0u8) == 0x80u8 {
+        i = i - 1u64
+    }
+    i
+}
+
+priv fn js_trim_start(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len {
+        let cp: u32 = scalar_at(s, i)
+        if !is_js_whitespace(cp) { break }
+        i = i + scalar_len_at(s, i)
+    }
+    if i == 0u64 { s.clone() } else { s[i..s.len].clone() }
+}
+
+priv fn js_trim_end(s: str) -> str {
+    let end: u64 = s.len
+    while end > 0u64 {
+        let start: u64 = prev_scalar_start(s, end)
+        let cp: u32 = scalar_at(s, start)
+        if !is_js_whitespace(cp) { break }
+        end = start
+    }
+    if end == s.len { s.clone() } else { s[0u64..end].clone() }
+}
+
+priv fn js_trim(s: str) -> str {
+    js_trim_end(js_trim_start(s))
+}
+
+priv fn split_js_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len {
+        if text.byte(i) == 0x0au8 {
+            let mut_end: u64 = i
+            if mut_end > start && text.byte(mut_end - 1u64) == 0x0du8 {
+                mut_end = mut_end - 1u64
+            }
+            lines.push(text[start..mut_end].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    lines.push(text[start..text.len].clone())
+    lines
+}
+
+priv fn has_js_line_terminator(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if b == 0x0au8 || b == 0x0du8 { return true }
+        if b == 0xe2u8 && i + 2u64 < s.len && s.byte(i + 1u64) == 0x80u8 {
+            let b2: u8 = s.byte(i + 2u64)
+            if b2 == 0xa8u8 || b2 == 0xa9u8 { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn contains_byte(s: str, needle: u8) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i) == needle { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// `^[ ]{0,3}(`{3,}|~{3,})(.*)$`
+priv fn parse_open_fence(line: str) -> Option<(u8, u64, str)> {
+    let spaces: u64 = 0u64
+    while spaces < line.len && spaces < 4u64 && line.byte(spaces) == 0x20u8 {
+        spaces = spaces + 1u64
+    }
+    if spaces > 3u64 || spaces >= line.len { return Option.None }
+    let ch: u8 = line.byte(spaces)
+    if ch != 0x60u8 && ch != 0x7eu8 { return Option.None }
+    let mut_end: u64 = spaces
+    while mut_end < line.len && line.byte(mut_end) == ch {
+        mut_end = mut_end + 1u64
+    }
+    let marker_len: u64 = mut_end - spaces
+    if marker_len < 3u64 { return Option.None }
+    let info: str = line[mut_end..line.len].clone()
+    if has_js_line_terminator(info.clone()) { return Option.None }
+    .Some((ch, marker_len, info))
+}
+
+// `^[ ]{0,3}(`{3,}|~{3,})[ \t]*$`
+priv fn parse_close_fence(line: str) -> Option<(u8, u64)> {
+    let spaces: u64 = 0u64
+    while spaces < line.len && spaces < 4u64 && line.byte(spaces) == 0x20u8 {
+        spaces = spaces + 1u64
+    }
+    if spaces > 3u64 || spaces >= line.len { return Option.None }
+    let ch: u8 = line.byte(spaces)
+    if ch != 0x60u8 && ch != 0x7eu8 { return Option.None }
+    let mut_end: u64 = spaces
+    while mut_end < line.len && line.byte(mut_end) == ch {
+        mut_end = mut_end + 1u64
+    }
+    let marker_len: u64 = mut_end - spaces
+    if marker_len < 3u64 { return Option.None }
+    let i: u64 = mut_end
+    while i < line.len {
+        let b: u8 = line.byte(i)
+        if b != 0x20u8 && b != 0x09u8 { return Option.None }
+        i = i + 1u64
+    }
+    .Some((ch, marker_len))
+}
+
+pub fn acp_unnamed_text_ends_inside_code(text: str) -> bool {
+    let fence_char: u8 = 0u8
+    let fence_length: u64 = 0u64
+    let inline_code_ticks: u64 = 0u64
+    let lines: Vec<str> = split_js_lines(text)
+    for li in 0..lines.len() {
+        let line: str = lines[li].clone()
+        if fence_char != 0u8 {
+            match parse_close_fence(line.clone()) {
+                .Some((ch, marker_len)) => {
+                    if ch == fence_char && marker_len >= fence_length {
+                        fence_char = 0u8
+                        fence_length = 0u64
+                        inline_code_ticks = 0u64
+                    }
+                },
+                .None => (),
+            }
+            continue
+        }
+        match parse_open_fence(line.clone()) {
+            .Some((ch, marker_len, info)) => {
+                if ch == 0x7eu8 || !contains_byte(info.clone(), 0x60u8) {
+                    fence_char = ch
+                    fence_length = marker_len
+                    inline_code_ticks = 0u64
+                    continue
+                }
+            },
+            .None => (),
+        }
+        if js_trim(line.clone()).len == 0u64 {
+            inline_code_ticks = 0u64
+            continue
+        }
+        let index: u64 = 0u64
+        while index < line.len {
+            let ch: u8 = line.byte(index)
+            if inline_code_ticks == 0u64 && ch == 0x5cu8 {
+                index = index + 2u64
+                continue
+            }
+            if ch != 0x60u8 {
+                index = index + 1u64
+                continue
+            }
+            let end: u64 = index + 1u64
+            while end < line.len && line.byte(end) == 0x60u8 {
+                end = end + 1u64
+            }
+            let run_length: u64 = end - index
+            if inline_code_ticks == 0u64 {
+                inline_code_ticks = run_length
+            } else if run_length == inline_code_ticks {
+                inline_code_ticks = 0u64
+            }
+            index = end
+        }
+    }
+    fence_char != 0u8 || inline_code_ticks > 0u64
+}
+
+priv fn as_list(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+pub fn port_acpUnnamedTextEndsInsideCode(args: std.json.Value) -> std.json.Value {
+    let items = as_list(args)
+    if items.len() == 0u64 {
+        return response_err("TypeError", "Cannot read properties of undefined (reading 'split')")
+    }
+    let arg0 = items[0].clone()
+    match arg0 {
+        .Null => response_err("TypeError", "Cannot read properties of null (reading 'split')"),
+        .Str { value } => response_ok(std.json.Value.Bool { value: acp_unnamed_text_ends_inside_code(value) }),
+        _ => response_err("TypeError", "text.split is not a function or its return value is not iterable"),
+    }
+}
+
+pub fn handle(request: std.json.Value) -> std.json.Value {
+    let name = request.get_view("fn") ?? return response_err("BadRequest", "missing fn")
+    let fn_name = name.as_str() ?? ""
+    let args = request.get_view("args") ?? std.json.Value.Null
+    match fn_name {
+        "acpUnnamedTextEndsInsideCode" => port_acpUnnamedTextEndsInsideCode(args),
+        _ => response_err("UnknownFunction", fn_name),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = read_stdin()?
+    let request = std.json.Value.parse(input)?
+    let response = handle(request)
+    std.sys.Stdio.write_out(response.encode())?
+    0
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+test "acpUnnamedTextEndsInsideCode matches fence and inline code state" {
+    assert !acp_unnamed_text_ends_inside_code("Hello world")
+    assert acp_unnamed_text_ends_inside_code("Before\n```ts\nconst x = 1")
+    assert !acp_unnamed_text_ends_inside_code("Before\n```ts\nconst x = 1\n```\nAfter")
+    assert acp_unnamed_text_ends_inside_code("Some `inline code")
+    assert !acp_unnamed_text_ends_inside_code("Some `inline code` done")
+    assert acp_unnamed_text_ends_inside_code("```\ncode\n~~~")
+    assert !acp_unnamed_text_ends_inside_code("`a\n\nb")
+}
