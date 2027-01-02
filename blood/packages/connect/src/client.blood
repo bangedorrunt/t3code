@@ -15,6 +15,9 @@ pub struct DeviceProbe {
     pub close_reason: Option<p2p_conn.CloseReason>,
     pub phase: ProbePhase,
     pub pending_out: Vec<Vec<u8>>,
+    pub path_mode: p2p_core.PathMode,
+    pub path_rtt_ms: u64,
+    pub path_changes: u64,
 }
 
 pub struct JoinOptions {
@@ -24,6 +27,8 @@ pub struct JoinOptions {
     pub token: str
     pub client: connect.devices.ClientInfo
     pub timeout_ms: u64
+    pub udp: bool
+    pub stun_addr: str
 }
 
 @derive(Eq, Show)
@@ -48,6 +53,9 @@ pub struct PairProbe {
     pub phase: ProbePhase,
     pub pending_out: Vec<Vec<u8>>,
     pub claim_sent: bool,
+    pub path_mode: p2p_core.PathMode,
+    pub path_rtt_ms: u64,
+    pub path_changes: u64,
 }
 
 @derive(Eq, Show)
@@ -72,7 +80,7 @@ pub fn device_probe_close(move probe: DeviceProbe, now_ns: u64) needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
     http.HostLookup, tls.Tls, crypto.Crypto
 } {
-    let DeviceProbe { ep, target_key: _, target_hex: _, protocol: _, session_token: _, conn: _, stream_id: _, codec: _, reg: _, events: _, closed: _, close_reason: _, phase: _, pending_out: _ } = move probe
+    let DeviceProbe { ep, target_key: _, target_hex: _, protocol: _, session_token: _, conn: _, stream_id: _, codec: _, reg: _, events: _, closed: _, close_reason: _, phase: _, pending_out: _, path_mode: _, path_rtt_ms: _, path_changes: _ } = move probe
     p2p.endpoint.ep_close(move ep, .None, now_ns)
 }
 
@@ -91,10 +99,24 @@ pub fn device_probe_new(
 ) -> Result<DeviceProbe, ProbeError> needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
 } {
+    device_probe_new_udp(seed, relay_urls, host_peer_hex, protocol, session_token, false, "".clone())
+}
+
+pub fn device_probe_new_udp(
+    seed: [u8; 32],
+    relay_urls: Vec<str>,
+    host_peer_hex: str,
+    protocol: str,
+    session_token: str,
+    udp: bool,
+    stun_addr: str,
+) -> Result<DeviceProbe, ProbeError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
+} {
     let .Some(target_key) = p2p.identity.parse_peer_hex(host_peer_hex.clone()) else {
         return .Err(.BadPeerKey)
     }
-    let ep = probe_endpoint(seed, relay_urls)?
+    let ep = probe_endpoint(seed, relay_urls, udp, stun_addr)?
     let codec = p2p.bridge.StreamCodec.client(protocol.clone(), session_token.clone(), connect.host.MAX_STREAM_QUEUE_BYTES)
     .Ok(DeviceProbe {
         ep: move ep,
@@ -111,6 +133,9 @@ pub fn device_probe_new(
         close_reason: .None,
         phase: .Dialing,
         pending_out: [],
+        path_mode: .None,
+        path_rtt_ms: 0u64,
+        path_changes: 0u64,
     })
 }
 
@@ -153,7 +178,10 @@ pub fn device_probe_step(mut probe: DeviceProbe, max_wait_ms: u64, now_ns: u64) 
                     }
                 }
             },
-            .Connected { conn, mode: _, peer_key: _, protocol: _ } => {
+            .Connected { conn, mode, peer_key: _, protocol: _ } => {
+                if probe.conn is .Some(cid) && cid == conn {
+                    probe.path_mode = mode
+                }
                 if probe.conn is .Some(cid) && cid == conn && probe.phase is .Connecting {
                     match p2p.endpoint.ep_open_stream(mut probe.ep, conn, now_ns) {
                         .Ok(sid) => {
@@ -163,6 +191,13 @@ pub fn device_probe_step(mut probe: DeviceProbe, max_wait_ms: u64, now_ns: u64) 
                         },
                         .Err(_) => (),
                     }
+                }
+            },
+            .PathChanged { conn, mode, rtt_ms } => {
+                if probe.conn is .Some(cid) && cid == conn {
+                    probe.path_mode = mode
+                    probe.path_rtt_ms = rtt_ms
+                    probe.path_changes += 1u64
                 }
             },
             .Frame { conn, stream_id, bytes } => {
@@ -263,7 +298,7 @@ pub fn join_pair(move opts: JoinOptions) -> JoinOutcome needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
     http.HostLookup, tls.Tls, crypto.Crypto
 } {
-    let probe = match pair_probe_new(opts.seed, opts.relay_urls.clone(), opts.peer_hex.clone(), opts.token.clone(), opts.client.clone()) {
+    let probe = match pair_probe_new_udp(opts.seed, opts.relay_urls.clone(), opts.peer_hex.clone(), opts.token.clone(), opts.client.clone(), opts.udp, opts.stun_addr.clone()) {
         .Ok(p) => p,
         .Err(e) => return JoinOutcome.Failed { code: probe_error_code(e), message: "could not start pairing probe".clone() },
     }
@@ -306,7 +341,7 @@ pub fn pair_probe_close(move probe: PairProbe, now_ns: u64) needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
     http.HostLookup, tls.Tls, crypto.Crypto
 } {
-    let PairProbe { ep, target_key: _, target_hex: _, token: _, client: _, conn: _, stream_id: _, reassembler: _, outcome: _, closed: _, close_reason: _, phase: _, pending_out: _, claim_sent: _ } = move probe
+    let PairProbe { ep, target_key: _, target_hex: _, token: _, client: _, conn: _, stream_id: _, reassembler: _, outcome: _, closed: _, close_reason: _, phase: _, pending_out: _, claim_sent: _, path_mode: _, path_rtt_ms: _, path_changes: _ } = move probe
     p2p.endpoint.ep_close(move ep, .None, now_ns)
 }
 
@@ -350,10 +385,24 @@ pub fn pair_probe_new(
 ) -> Result<PairProbe, ProbeError> needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
 } {
+    pair_probe_new_udp(seed, relay_urls, peer_hex, token, client, false, "".clone())
+}
+
+pub fn pair_probe_new_udp(
+    seed: [u8; 32],
+    relay_urls: Vec<str>,
+    peer_hex: str,
+    token: str,
+    client: connect.devices.ClientInfo,
+    udp: bool,
+    stun_addr: str,
+) -> Result<PairProbe, ProbeError> needs {
+    std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
+} {
     let .Some(target_key) = p2p.identity.parse_peer_hex(peer_hex.clone()) else {
         return .Err(.BadPeerKey)
     }
-    let ep = probe_endpoint(seed, relay_urls)?
+    let ep = probe_endpoint(seed, relay_urls, udp, stun_addr)?
     .Ok(PairProbe {
         ep: move ep,
         target_key,
@@ -369,6 +418,9 @@ pub fn pair_probe_new(
         phase: .Dialing,
         pending_out: [],
         claim_sent: false,
+        path_mode: .None,
+        path_rtt_ms: 0u64,
+        path_changes: 0u64,
     })
 }
 
@@ -417,7 +469,10 @@ pub fn pair_probe_step(mut probe: PairProbe, max_wait_ms: u64, now_ns: u64) -> b
                     }
                 }
             },
-            .Connected { conn, mode: _, peer_key: _, protocol: _ } => {
+            .Connected { conn, mode, peer_key: _, protocol: _ } => {
+                if probe.conn is .Some(cid) && cid == conn {
+                    probe.path_mode = mode
+                }
                 if probe.conn is .Some(cid) && cid == conn && probe.phase is .Connecting {
                     match p2p.endpoint.ep_open_stream(mut probe.ep, conn, now_ns) {
                         .Ok(sid) => {
@@ -429,6 +484,13 @@ pub fn pair_probe_step(mut probe: PairProbe, max_wait_ms: u64, now_ns: u64) -> b
                             probe.outcome = .Some(JoinOutcome.Failed { code: "stream_failed".clone(), message: "could not open pair stream".clone() })
                         },
                     }
+                }
+            },
+            .PathChanged { conn, mode, rtt_ms } => {
+                if probe.conn is .Some(cid) && cid == conn {
+                    probe.path_mode = mode
+                    probe.path_rtt_ms = rtt_ms
+                    probe.path_changes += 1u64
                 }
             },
             .Frame { conn, stream_id, bytes } => {
@@ -470,15 +532,15 @@ pub fn pair_probe_step(mut probe: PairProbe, max_wait_ms: u64, now_ns: u64) -> b
     mut_progress
 }
 
-fn probe_endpoint(seed: [u8; 32], relay_urls: Vec<str>) -> Result<p2p.endpoint.Endpoint, ProbeError> needs {
+fn probe_endpoint(seed: [u8; 32], relay_urls: Vec<str>, udp: bool, stun_addr: str) -> Result<p2p.endpoint.Endpoint, ProbeError> needs {
     std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, crypto.Crypto
 } {
     let cfg = p2p.endpoint.EndpointConfig {
         secret_key: seed,
         relay_urls: relay_urls.clone(),
         live_relay: true,
-        udp: false,
-        stun_addr: "",
+        udp,
+        stun_addr: stun_addr.clone(),
         keepalive_ms: 15_000u64,
         min_backoff_ms: 100u64,
         max_backoff_ms: 1_000u64,
@@ -488,6 +550,28 @@ fn probe_endpoint(seed: [u8; 32], relay_urls: Vec<str>) -> Result<p2p.endpoint.E
         .Ok(ep) => .Ok(move ep),
         .Err(_) => .Err(.BindFailed),
     }
+}
+
+pub fn path_mode_label(mode: p2p_core.PathMode) -> str {
+    match mode {
+        .None => "none",
+        .Relay => "relay",
+        .DirectV4 => "direct_v4",
+        .DirectV6 => "direct_v6",
+        .DirectLan => "direct_lan",
+    }
+}
+
+pub fn path_mode_is_direct(mode: p2p_core.PathMode) -> bool {
+    p2p.supervisor.is_direct_mode(mode)
+}
+
+pub fn pair_probe_is_direct(probe: PairProbe) -> bool {
+    p2p.supervisor.is_direct_mode(probe.path_mode)
+}
+
+pub fn device_probe_is_direct(probe: DeviceProbe) -> bool {
+    p2p.supervisor.is_direct_mode(probe.path_mode)
 }
 
 pub fn probe_error_code(err: ProbeError) -> str {
