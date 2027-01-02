@@ -150,6 +150,21 @@ try {
     if (r.url().endsWith("/live") && reason.includes("ERR_ABORTED")) return;
     failed.push(`${r.url()} ${reason}`);
   });
+  const rpcLog = [];
+  page.on("request", (r) => {
+    if (r.method() !== "POST" || !r.url().includes("/rpc/orchestration.dispatchCommand")) return;
+    try { rpcLog.push(JSON.parse(r.postData() || "{}")); } catch { /* ignore */ }
+  });
+  const waitRpcIn = async (list, pred, ms = 5000) => {
+    const start = Date.now();
+    while (Date.now() - start < ms) {
+      const hit = list.find(pred);
+      if (hit) return hit;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    return null;
+  };
+  const waitRpc = (pred, ms) => waitRpcIn(rpcLog, pred, ms);
 
   await page.goto(`${base}/`, { waitUntil: "domcontentloaded" });
   ok("pre-hydration SSR topbar title", (await page.locator(".topbar-title").textContent()) === "Threads");
@@ -237,13 +252,315 @@ try {
   // Send through the composer: optimistic pending message -> dispatchCommand -> thread + shell SSE update.
   await page.locator('textarea[name="message"]').fill("Hello from smoke");
   await page.locator('button[aria-label="Send message"]').click();
-  await page.waitForFunction(() => document.querySelectorAll(".msg").length === 3, null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".msg").length === 4, null, { timeout: 10000 });
   await page.waitForFunction(() => document.querySelectorAll(".msg--pending").length === 0, null, { timeout: 10000 });
   const sentTexts = await page.locator(".msg-text").allTextContents();
-  ok("composer send appends dispatched message", sentTexts.length === 3 && sentTexts[2] === "Hello from smoke", JSON.stringify(sentTexts));
+  ok("composer send appends dispatched message and starts a streaming reply", sentTexts.length === 4 && sentTexts[2] === "Hello from smoke" && sentTexts[3] === "Working on: Hello from smoke", JSON.stringify(sentTexts));
   ok("composer clears after send", (await page.locator('textarea[name="message"]').inputValue()) === "");
   await page.waitForFunction(() => document.querySelector(".thread-row")?.getAttribute("data-thread-id") === "thread-welcome", null, { timeout: 10000 });
   ok("shell update reorders sidebar after send", true);
+  const smokeReq = await waitRpc((b) => b.type === "message.dispatch" && b.text === "Hello from smoke");
+  ok("send button click dispatches start_immediately with empty attachments", !!smokeReq && smokeReq.dispatchMode?.type === "start_immediately" && Array.isArray(smokeReq.attachments) && smokeReq.attachments.length === 0);
+
+  // ── composer: toolbar, preview, mentions, slash/skills/PR, pickers, attachments, keyboard ──
+  const composer = page.locator(".composer");
+  const ta = page.locator('textarea[name="message"]');
+  ok(
+    "composer renders toolbar and pickers",
+    (await composer.locator(".composer-tools .ui-btn").count()) >= 12 &&
+      (await composer.locator('button[aria-label="Bold"]').count()) === 1 &&
+      (await composer.locator('button[aria-label="Attach files"]').count()) === 1 &&
+      (await composer.locator('button[aria-label="Show rendered markdown"]').count()) === 1 &&
+      (await ta.getAttribute("placeholder")) === "Ask anything. @ files, $ skills, / commands",
+  );
+  const modelPicker = composer.locator('button[aria-label^="Model:"]');
+  ok("composer model picker shows thread provider and model", (await modelPicker.textContent()).includes("Codex · GPT-5 Codex"), await modelPicker.textContent());
+  const modePicker = composer.locator('button[aria-label^="Permissions:"]');
+  ok("composer permission picker shows thread runtime mode", (await modePicker.textContent()).includes("Full access"), await modePicker.textContent());
+  ok("composer interaction toggle shows default mode", (await composer.locator("button.composer-picker[aria-pressed]").textContent()).includes("Default"));
+  const followupBtn = composer.locator(".composer-followup");
+  ok(
+    "composer follow-up toggle defaults to steer with click hint",
+    (await followupBtn.getAttribute("data-followup")) === "steer" &&
+      (await followupBtn.textContent()).includes("Steer") &&
+      (await followupBtn.getAttribute("title")).includes("Click to steer"),
+    await followupBtn.getAttribute("title"),
+  );
+  ok(
+    "running thread shows Stop and disables empty Send",
+    (await composer.locator('button[aria-label="Stop"]').count()) === 1 &&
+      (await composer.locator('button[aria-label="Send message"]').isDisabled()),
+  );
+  ok("composer bridge script is active", await page.evaluate(() => document.documentElement.getAttribute("data-composer-bridge") === "1"));
+
+  await ta.fill("**bold** and `code`\n\n## Heading");
+  await composer.locator('button[aria-label="Show rendered markdown"]').click();
+  await page.waitForSelector("[data-composer-preview]", { timeout: 5000 });
+  ok(
+    "composer preview renders markdown live",
+    (await composer.locator("[data-composer-preview] strong").first().textContent()) === "bold" &&
+      (await composer.locator("[data-composer-preview] h2").textContent()) === "Heading" &&
+      (await composer.locator("[data-composer-preview] code").count()) === 1,
+  );
+  await composer.locator('button[aria-label="Show markdown source"]').click();
+  await page.waitForFunction(() => !document.querySelector("[data-composer-preview]"), null, { timeout: 5000 });
+  ok("composer preview toggles back to source", (await composer.locator("[data-composer-preview]").count()) === 0);
+
+  await ta.fill("hello world");
+  await composer.locator('button[aria-label="Bold"]').click();
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "**hello world**", null, { timeout: 5000 });
+  ok("composer format toolbar wraps the draft as markdown", (await ta.inputValue()) === "**hello world**");
+
+  await ta.fill("");
+  await ta.pressSequentially("@comp");
+  await page.waitForSelector(".composer-menu", { timeout: 5000 });
+  const mentionLabels = await page.locator(".composer-menu-label").allTextContents();
+  ok(
+    "mention trigger opens context menu with matching files",
+    (await page.locator(".composer-menu-head").textContent()) === "Context" &&
+      mentionLabels.includes("composer.blood") &&
+      mentionLabels.includes("composer.js") &&
+      mentionLabels.length === 5,
+    JSON.stringify(mentionLabels),
+  );
+  ok(
+    "textarea exposes combobox aria state",
+    (await ta.getAttribute("aria-expanded")) === "true" &&
+      (await ta.getAttribute("aria-controls")) === "composer-menu" &&
+      (await ta.getAttribute("aria-activedescendant")) === "composer-menu-item-0",
+  );
+  await page.keyboard.press("ArrowDown");
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.getAttribute("aria-activedescendant") === "composer-menu-item-1", null, { timeout: 5000 });
+  const secondMention = mentionLabels[1];
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => !document.querySelector(".composer-menu"), null, { timeout: 5000 });
+  ok(
+    "accepting a file mention inserts a markdown context link",
+    (await ta.inputValue()).startsWith(`[${secondMention}](./`) && (await ta.inputValue()).endsWith(") "),
+    await ta.inputValue(),
+  );
+
+  await ta.fill("");
+  await ta.pressSequentially("/pl");
+  await page.waitForSelector(".composer-menu", { timeout: 5000 });
+  ok(
+    "slash trigger opens command menu",
+    (await page.locator(".composer-menu-head").textContent()) === "Commands" &&
+      (await page.locator(".composer-menu-label").allTextContents()).includes("/plan"),
+  );
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => !document.querySelector(".composer-menu") && document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector("button.composer-picker[aria-pressed]")?.textContent?.includes("Plan"), null, { timeout: 8000 });
+  const modeReq = await waitRpc((r) => r.type === "thread.interaction-mode.set" && r.interactionMode === "plan");
+  ok(
+    "/plan command dispatches interaction mode change and updates the toggle",
+    !!modeReq && modeReq.threadId === "thread-welcome" &&
+      (await composer.locator("button.composer-picker[aria-pressed]").getAttribute("aria-pressed")) === "true",
+    JSON.stringify(modeReq),
+  );
+  await ta.fill("");
+  await ta.pressSequentially("/def");
+  await page.waitForSelector(".composer-menu", { timeout: 5000 });
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector("button.composer-picker[aria-pressed]")?.textContent?.includes("Default"), null, { timeout: 8000 });
+  const defaultReq = await waitRpc((r) => r.type === "thread.interaction-mode.set" && r.interactionMode === "default");
+  ok("/default command restores default interaction mode", !!defaultReq && defaultReq.threadId === "thread-welcome", JSON.stringify(defaultReq));
+
+  await ta.fill("");
+  await ta.pressSequentially("$rel");
+  await page.waitForSelector(".composer-menu", { timeout: 5000 });
+  ok(
+    "skill trigger opens skills menu",
+    (await page.locator(".composer-menu-head").textContent()) === "Skills" &&
+      (await page.locator(".composer-menu-label").allTextContents()).includes("$release-notes"),
+    JSON.stringify(await page.locator(".composer-menu-label").allTextContents()),
+  );
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "$release-notes ", null, { timeout: 5000 });
+  ok("accepting a skill inserts the $skill token", (await ta.inputValue()) === "$release-notes ");
+  await ta.fill("");
+  await ta.pressSequentially("/ski");
+  await page.waitForSelector(".composer-menu", { timeout: 5000 });
+  const skillLabels = await page.locator(".composer-menu-label").allTextContents();
+  ok(
+    "slash menu lists enabled /skill: entries and filters disabled skills",
+    skillLabels.includes("/skill:release-notes") && skillLabels.includes("/skill:code-review") && !skillLabels.some((l) => l.includes("retired-skill")),
+    JSON.stringify(skillLabels),
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".composer-menu"), null, { timeout: 5000 });
+  ok("Escape dismisses the trigger menu", (await ta.getAttribute("aria-expanded")) === "false");
+
+  await ta.fill("");
+  await ta.pressSequentially("#26");
+  await page.waitForSelector(".composer-menu", { timeout: 5000 });
+  ok(
+    "PR trigger opens pull request menu",
+    (await page.locator(".composer-menu-head").textContent()) === "Pull requests" &&
+      (await page.locator(".composer-menu-label").allTextContents()).includes("#26"),
+  );
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "#26 ", null, { timeout: 5000 });
+  ok("accepting a PR mention inserts #number", (await ta.inputValue()) === "#26 ");
+  await ta.fill("");
+
+  await modelPicker.click();
+  await page.waitForSelector('[data-composer-popover="model"]', { timeout: 5000 });
+  const modelOptions = page.locator('[data-composer-popover="model"] .composer-option');
+  ok(
+    "model picker lists non-legacy models across providers",
+    (await modelOptions.count()) === 8 && !(await page.locator('[data-composer-popover="model"]').textContent()).includes("legacy"),
+    `${await modelOptions.count()}`,
+  );
+  await page.locator("#composer-model-query").fill("claude");
+  await page.waitForFunction(() => document.querySelectorAll('[data-composer-popover="model"] .composer-option').length === 3, null, { timeout: 5000 });
+  ok("model search filters provider models", (await modelOptions.count()) === 3);
+  await page.locator('[data-composer-popover="model"] .composer-option[data-model="claude-sonnet-4-5"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-composer-popover="model"]'), null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('button[aria-label^="Model:"]')?.textContent?.includes("Claude Code · Claude Sonnet 4.5"), null, { timeout: 8000 });
+  const modelReq = await waitRpc((r) => r.type === "thread.model-selection.set");
+  ok(
+    "selecting a model dispatches thread.model-selection.set and updates the picker",
+    !!modelReq && modelReq.threadId === "thread-welcome" &&
+      modelReq.modelSelection?.instanceId === "claude" && modelReq.modelSelection?.model === "claude-sonnet-4-5",
+    JSON.stringify(modelReq),
+  );
+
+  await modePicker.click();
+  await page.waitForSelector('[data-composer-popover="mode"]', { timeout: 5000 });
+  ok(
+    "mode picker lists runtime modes and interaction modes",
+    (await page.locator('[data-composer-popover="mode"] [data-runtime-mode]').count()) === 4 &&
+      (await page.locator('[data-composer-popover="mode"] [data-interaction-mode]').count()) === 2,
+  );
+  await page.locator('[data-runtime-mode="approval-required"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-composer-popover="mode"]'), null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('button[aria-label^="Permissions:"]')?.textContent?.includes("Supervised"), null, { timeout: 8000 });
+  const runtimeReq = await waitRpc((r) => r.type === "thread.runtime-mode.set");
+  ok(
+    "selecting a permission mode dispatches thread.runtime-mode.set",
+    !!runtimeReq && runtimeReq.threadId === "thread-welcome" && runtimeReq.runtimeMode === "approval-required" &&
+      (await modePicker.textContent()).includes("Supervised"),
+    JSON.stringify(runtimeReq),
+  );
+
+  await followupBtn.click();
+  await page.waitForFunction(() => document.querySelector(".composer-followup")?.getAttribute("data-followup") === "queue", null, { timeout: 5000 });
+  ok(
+    "follow-up toggle switches to queue and persists prefs",
+    (await followupBtn.textContent()).includes("Queue") &&
+      (await page.evaluate(() => localStorage.getItem("t3code:composer-prefs") || "")).includes('"followup":"queue"'),
+    await page.evaluate(() => localStorage.getItem("t3code:composer-prefs")),
+  );
+  await followupBtn.click();
+  await page.waitForFunction(() => document.querySelector(".composer-followup")?.getAttribute("data-followup") === "steer", null, { timeout: 5000 });
+  ok("follow-up toggle switches back to steer", (await followupBtn.textContent()).includes("Steer"));
+
+  const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+  await page.locator("#composer-file-input").setInputFiles([
+    { name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from("# notes\n") },
+    { name: "shot.png", mimeType: "image/png", buffer: pngBytes },
+  ]);
+  await page.waitForFunction(() => document.querySelectorAll(".composer-attachment").length === 2, null, { timeout: 8000 });
+  ok(
+    "file input adds attachment chips with names and sizes",
+    (await page.locator(".composer-attachment-name").allTextContents()).join(",") === "notes.md,shot.png" &&
+      (await page.locator(".composer-attachment-meta").allTextContents()).every((t) => /B$/.test(t)) &&
+      (await page.locator(".composer-file-badge").textContent()) === "md" &&
+      (await page.locator('.composer-attachment button[aria-label="Discard a pending attachment"]').count()) === 2,
+    JSON.stringify(await page.locator(".composer-attachment-meta").allTextContents()),
+  );
+  await page.waitForFunction(() => {
+    const img = document.querySelector(".composer-attachment-thumb");
+    return !!img && (img.getAttribute("src") || "").startsWith("data:image/png;base64,") && img.complete && img.naturalWidth > 0;
+  }, null, { timeout: 5000 });
+  const thumbPreview = await page.locator(".composer-attachment img.composer-attachment-thumb").getAttribute("data-preview");
+  ok("image attachment renders a loaded data-url thumbnail", thumbPreview.startsWith("data:image/png;base64,"), thumbPreview.slice(0, 32));
+  await page.locator('.composer-attachment[data-attachment-id="att-upload-0"] button[aria-label="Discard a pending attachment"]').click();
+  await page.waitForFunction(() => document.querySelectorAll(".composer-attachment").length === 1, null, { timeout: 5000 });
+  ok("discarding an attachment removes its chip", (await page.locator(".composer-attachment-name").textContent()) === "shot.png");
+
+  // Drag-and-drop text + dragover state through the composer bridge.
+  await ta.fill("");
+  const dragoverClass = await page.evaluate(() => {
+    const box = document.querySelector("[data-composer]");
+    box.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+    const has = box.classList.contains("composer--dragover");
+    box.dispatchEvent(new DragEvent("dragleave", { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() }));
+    return has && !box.classList.contains("composer--dragover");
+  });
+  ok("dragover highlights and clears the composer drop target", dragoverClass);
+  await page.evaluate(() => {
+    const box = document.querySelector("[data-composer]");
+    const ta = document.querySelector('textarea[name="message"]');
+    ta.focus();
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "dropped text");
+    box.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  });
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "dropped text", null, { timeout: 5000 });
+  ok("dropping text inserts it into the draft", (await ta.inputValue()) === "dropped text");
+  await ta.fill("");
+
+  // Large paste becomes a pasted-text attachment through the bridge.
+  const largePaste = await page.evaluate(() => {
+    const ta = document.querySelector('textarea[name="message"]');
+    ta.focus();
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "p".repeat(40000));
+    const ev = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  });
+  await page.waitForFunction(() => document.querySelectorAll(".composer-attachment").length === 2, null, { timeout: 8000 });
+  ok(
+    "large paste attaches pasted-text.txt instead of inline text",
+    largePaste && (await ta.inputValue()) === "" && (await page.locator(".composer-attachment-name").allTextContents()).includes("pasted-text.txt"),
+    JSON.stringify(await page.locator(".composer-attachment-name").allTextContents()),
+  );
+  await page.locator('.composer-attachment button[aria-label="Discard a pending attachment"]').last().click();
+  await page.waitForFunction(() => document.querySelectorAll(".composer-attachment").length === 1, null, { timeout: 5000 });
+
+  // Enter sends with attachments while running -> steer_active against the active run.
+  await ta.fill("Check this");
+  await ta.press("Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelectorAll(".composer-attachment").length === 0, null, { timeout: 5000 });
+  const steerReq = await waitRpc((r) => r.type === "message.dispatch" && r.text === "Check this");
+  ok(
+    "Enter sends with attachments and steers the active run",
+    !!steerReq && steerReq.dispatchMode?.type === "steer_active" && steerReq.dispatchMode?.targetRunId === "run-thread-welcome-11" &&
+      Array.isArray(steerReq.attachments) && steerReq.attachments.length === 1 && steerReq.attachments[0].type === "image" &&
+      steerReq.attachments[0].name === "shot.png" && steerReq.attachments[0].mimeType === "image/png",
+    JSON.stringify(steerReq && { mode: steerReq.dispatchMode, attachments: steerReq.attachments }),
+  );
+  await page.waitForFunction(() => document.querySelectorAll(".msg").length === 5, null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".msg--pending").length === 0, null, { timeout: 10000 });
+  ok("steered message appears in the timeline", (await page.locator(".msg-text").allTextContents()).includes("Check this"));
+
+  // Shift+Enter inserts a newline; Cmd/Ctrl+Enter sends with the alternate dispatch mode (queue).
+  await ta.fill("");
+  await ta.pressSequentially("line1");
+  await ta.press("Shift+Enter");
+  await ta.pressSequentially("line2");
+  ok("Shift+Enter inserts a newline without sending", (await ta.inputValue()) === "line1\nline2" && rpcLog.filter((r) => r.type === "message.dispatch" && (r.text || "").includes("line")).length === 0);
+  await ta.press("Control+Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  const queueReq = await waitRpc((r) => r.type === "message.dispatch" && r.text === "line1\nline2");
+  ok("Cmd/Ctrl+Enter sends with the alternate queue dispatch mode", !!queueReq && queueReq.dispatchMode?.type === "queue_after_active", JSON.stringify(queueReq && queueReq.dispatchMode));
+  await page.waitForFunction(() => document.querySelectorAll(".msg").length === 6, null, { timeout: 10000 });
+
+  // Stop clears streaming and returns the thread to idle; sending again starts a fresh run.
+  await composer.locator('button[aria-label="Stop"]').click();
+  await page.waitForFunction(() => !document.querySelector('button[aria-label="Stop"]'), null, { timeout: 10000 });
+  await page.waitForFunction(() => document.querySelectorAll(".msg--streaming").length === 0, null, { timeout: 10000 });
+  const stopReq = await waitRpc((r) => r.type === "thread.stop");
+  ok("Stop dispatches thread.stop and clears streaming state", !!stopReq && stopReq.threadId === "thread-welcome" && (await page.locator(".thread-status").textContent()) === "Idle", JSON.stringify(stopReq));
+  await ta.fill("after stop");
+  await ta.press("Enter");
+  await page.waitForFunction(() => document.querySelectorAll(".msg--streaming").length === 1, null, { timeout: 10000 });
+  const idleReq = await waitRpc((r) => r.type === "message.dispatch" && r.text === "after stop");
+  ok("sending after stop starts immediately and streams a reply", !!idleReq && idleReq.dispatchMode?.type === "start_immediately" && (await composer.locator('button[aria-label="Stop"]').count()) === 1);
 
   // Sidebar search filters rows through the selector layer.
   await page.locator('input[name="search"]').fill("route");
@@ -385,6 +702,100 @@ try {
   await page.waitForFunction(() => document.querySelector(".live-message")?.textContent === "hello Grace", null, { timeout: 8000 });
   ok("second tab receives live update from server", true);
   await page2.close();
+
+  // ── composer: drafts + prefs persistence, stash, history recall, char limit, /clear ──
+  const composerPage = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  const composerErrors = [];
+  composerPage.on("pageerror", (e) => composerErrors.push(String(e)));
+  const composerRpc = [];
+  composerPage.on("request", (r) => {
+    if (r.method() !== "POST" || !r.url().includes("/rpc/orchestration.dispatchCommand")) return;
+    try { composerRpc.push(JSON.parse(r.postData() || "{}")); } catch { /* ignore */ }
+  });
+  await composerPage.goto(`${base}/threads/local/thread-welcome`, { waitUntil: "domcontentloaded" });
+  await composerPage.waitForSelector('[data-bw-hydrated="1"]', { timeout: 15000 });
+  await composerPage.waitForFunction(() => document.querySelectorAll(".msg").length >= 6, null, { timeout: 10000 });
+  const cta = composerPage.locator('textarea[name="message"]');
+  await cta.fill("draft across reload");
+  await composerPage.waitForFunction(() => (localStorage.getItem("t3code:drafts") || "").includes("draft across reload"), null, { timeout: 5000 });
+  ok("draft persists to localStorage", true);
+  await composerPage.locator(".composer-followup").click();
+  await composerPage.waitForFunction(() => document.querySelector(".composer-followup")?.getAttribute("data-followup") === "queue", null, { timeout: 5000 });
+  await composerPage.reload({ waitUntil: "domcontentloaded" });
+  await composerPage.waitForSelector('[data-bw-hydrated="1"]', { timeout: 15000 });
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "draft across reload", null, { timeout: 10000 });
+  ok("draft rehydrates after reload", (await cta.inputValue()) === "draft across reload");
+  ok(
+    "composer prefs rehydrate after reload",
+    (await composerPage.locator(".composer-followup").getAttribute("data-followup")) === "queue" &&
+      (await composerPage.locator(".composer-followup").textContent()).includes("Queue"),
+  );
+
+  await composerPage.locator('button[aria-label="Stash"]').click();
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  await composerPage.waitForSelector('button[aria-label="Stashed prompts"]', { timeout: 5000 });
+  ok("stash moves the draft out of the composer", (await cta.inputValue()) === "");
+  await composerPage.locator('button[aria-label="Stashed prompts"]').click();
+  await composerPage.waitForSelector('[data-composer-popover="stash"]', { timeout: 5000 });
+  ok(
+    "stash popover previews the stashed prompt with a localized restore label",
+    (await composerPage.locator(".composer-stash-body").textContent()) === "draft across reload" &&
+      (await composerPage.locator(".composer-stash-restore").getAttribute("aria-label")).includes("Restore stashed prompt: draft across reload"),
+  );
+  await composerPage.locator(".composer-stash-restore").click();
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "draft across reload", null, { timeout: 5000 });
+  ok("restoring the stash refills the draft and clears the stash badge", (await composerPage.locator('button[aria-label="Stashed prompts"]').count()) === 0);
+
+  await cta.fill("hist one");
+  await cta.press("Enter");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  await waitRpcIn(composerRpc, (r) => r.type === "message.dispatch" && r.text === "hist one");
+  await cta.fill("hist two");
+  await cta.press("Enter");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  await waitRpcIn(composerRpc, (r) => r.type === "message.dispatch" && r.text === "hist two");
+  await cta.press("ArrowUp");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "hist two", null, { timeout: 5000 });
+  ok("ArrowUp recalls the most recent sent prompt", (await cta.inputValue()) === "hist two");
+  await cta.press("ArrowUp");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "hist one", null, { timeout: 5000 });
+  ok("ArrowUp walks back through prompt history", (await cta.inputValue()) === "hist one");
+  await cta.press("ArrowDown");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "hist two", null, { timeout: 5000 });
+  await cta.press("ArrowDown");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  ok("ArrowDown returns to the empty draft", true);
+
+  await cta.fill("a".repeat(120001));
+  await composerPage.waitForSelector(".composer-limit", { timeout: 5000 });
+  ok(
+    "over-limit draft shows the localized character warning and disables Send",
+    (await composerPage.locator(".composer-limit").textContent()) === "Use 120000 characters or fewer." &&
+      (await composerPage.locator('button[aria-label="Send message"]').isDisabled()),
+  );
+  await cta.fill("short");
+  await composerPage.waitForFunction(() => !document.querySelector(".composer-limit") && !!document.querySelector(".composer-count"), null, { timeout: 5000 });
+  ok("character counter tracks the draft length", (await composerPage.locator(".composer-count").textContent()) === "5 / 120000");
+
+  await composerPage.locator('button[aria-label^="Model:"]').click();
+  await composerPage.waitForSelector('[data-composer-popover="model"]', { timeout: 5000 });
+  await composerPage.mouse.click(900, 200);
+  await composerPage.waitForFunction(() => !document.querySelector('[data-composer-popover="model"]'), null, { timeout: 5000 });
+  ok("clicking outside closes pickers", true);
+
+  await cta.fill("/clear");
+  await cta.press("Enter");
+  await composerPage.waitForFunction(() => document.querySelector('textarea[name="message"]')?.value === "", null, { timeout: 5000 });
+  const clearReq = await waitRpcIn(composerRpc, (r) => r.type === "message.dispatch" && r.text === "/clear");
+  ok(
+    "/clear command sends freshContext and clears the session",
+    !!clearReq && clearReq.freshContext === true && clearReq.dispatchMode?.type === "start_immediately",
+    JSON.stringify(clearReq && { fresh: clearReq.freshContext, mode: clearReq.dispatchMode }),
+  );
+  await composerPage.waitForFunction(() => !document.querySelector('button[aria-label="Stop"]'), null, { timeout: 10000 });
+  ok("/clear returns the thread to idle without a streaming reply", (await composerPage.locator(".msg--streaming").count()) === 0);
+  ok("composer page has no errors", composerErrors.length === 0, JSON.stringify(composerErrors));
+  await composerPage.close();
 
   // /ui-kit demo route: SSR + generated ui-kit assets + theme/locale/dialog interaction.
   const kitHtml = await (await fetch(`${base}/ui-kit`)).text();
