@@ -1,0 +1,815 @@
+namespace orchestration_v2.provider_driver
+
+// Provider driver seam for the orchestration-v2 provider bridge (slice 1).
+//
+// The TS server drives provider processes through `ProviderAdapterRegistry` /
+// `ProviderAdapterSessionRuntime` (provider-core `ProviderAdapter.ts`, `adapterDriver.ts`,
+// `driver.ts`). Blood has no trait objects, so the bridge defines this synchronous
+// `ProviderDriver` trait over the session/turn operations the bridge needs, a `FakeProviderDriver`
+// implementation with scripted runtime events for offline tests, and a registry mapping provider
+// instance ids to drivers. The seam mapping to provider-core is documented in the package README.
+
+@derive(std.Show)
+pub struct ProviderDriverError {
+    pub tag: str,
+    pub message: str,
+    pub detail: str = "",
+}
+
+pub fn driver_error(tag: str, message: str, detail: str) -> ProviderDriverError {
+    ProviderDriverError { tag: tag.clone(), message: message.clone(), detail: detail.clone() }
+}
+
+pub fn error_text(e: ProviderDriverError) -> str {
+    if e.detail.len == 0u64 {
+        e.message.clone()
+    } else {
+        "${e.message} (${e.detail})"
+    }
+}
+
+fn s(v: str) -> std.json.Value { orchestration_v2.support.str_val(v.clone()) }
+fn b(v: bool) -> std.json.Value { orchestration_v2.support.bool_val(v) }
+fn nul() -> std.json.Value { std.json.Value.Null }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { orchestration_v2.support.obj_with(pairs) }
+fn list(move items: Vec<std.json.Value>) -> std.json.Value { orchestration_v2.support.list_val(move items) }
+
+/// Full provider capabilities matching CodexProviderCapabilities (OrchestrationV2ProviderCapabilities).
+pub fn default_capabilities() -> std.json.Value {
+    obj([
+        ("sessions", obj([
+            ("supportsMultipleProviderThreadsPerSession", b(true)),
+            ("supportsModelSwitchInSession", b(true)),
+            ("supportsProviderSwitchingViaHandoff", b(true)),
+            ("supportsRuntimeModeSwitchInSession", b(true)),
+            ("pendingRequestsSurviveRestart", b(false)),
+        ])),
+        ("threads", obj([
+            ("canCreateEmptyThread", b(true)),
+            ("canReadThreadSnapshot", b(true)),
+            ("canRollbackThread", b(true)),
+            ("canForkThread", b(true)),
+            ("canForkFromTurn", b(true)),
+            ("canForkWhileSourceRunning", b(true)),
+            ("canForkFromSubagentThread", b(true)),
+            ("exposesNativeThreadId", b(true)),
+        ])),
+        ("turns", obj([
+            ("exposesNativeTurnId", b(true)),
+            ("emitsTurnStarted", b(true)),
+            ("emitsTurnCompleted", b(true)),
+            ("supportsInterrupt", b(true)),
+            ("supportsNativeResume", b(true)),
+            ("supportsActiveSteering", b(true)),
+            ("activeSteeringDuringCompaction", b(true)),
+            ("supportsSteeringByInterruptRestart", b(true)),
+            ("supportsQueuedMessages", b(true)),
+            ("terminalStatusQuality", s("strong")),
+        ])),
+        ("streaming", obj([
+            ("streamsAssistantText", b(true)),
+            ("streamsReasoning", b(true)),
+            ("streamsToolOutput", b(true)),
+            ("streamsPlanText", b(true)),
+            ("emitsMessageCompleted", b(true)),
+        ])),
+        ("tools", obj([
+            ("exposesToolItemIds", b(true)),
+            ("emitsToolStarted", b(true)),
+            ("emitsToolCompleted", b(true)),
+            ("emitsToolOutput", b(true)),
+            ("supportsMcpTools", b(true)),
+            ("supportsDynamicToolCallbacks", b(true)),
+        ])),
+        ("approvals", obj([
+            ("supportsCommandApproval", b(true)),
+            ("supportsFileReadApproval", b(true)),
+            ("supportsFileChangeApproval", b(true)),
+            ("supportsApplyPatchApproval", b(true)),
+            ("approvalsHaveNativeRequestIds", b(true)),
+            ("approvalCallbacksAreLiveOnly", b(true)),
+            ("approvalsCanOriginateFromSubagents", b(true)),
+        ])),
+        ("planning", obj([
+            ("emitsPlanUpdated", b(true)),
+            ("emitsTodoList", b(true)),
+            ("emitsProposedPlan", b(true)),
+            ("supportsStructuredQuestions", b(true)),
+            ("planDeltasHaveItemIds", b(true)),
+        ])),
+        ("subagents", obj([
+            ("supportsSubagents", b(true)),
+            ("exposesSubagentThreadIds", b(true)),
+            ("emitsSubagentLifecycle", b(true)),
+            ("canWaitForSubagents", b(true)),
+            ("canCloseSubagents", b(true)),
+            ("canForkSubagentThread", b(true)),
+        ])),
+        ("context", obj([
+            ("acceptsSystemContext", b(true)),
+            ("acceptsDeveloperContext", b(true)),
+            ("acceptsSyntheticUserContext", b(true)),
+            ("canGenerateSummaries", b(true)),
+            ("canConsumeHandoffSummaries", b(true)),
+            ("supportsDeltaHandoff", b(true)),
+            ("supportsFullThreadHandoff", b(true)),
+            ("maxRecommendedHandoffChars", nul()),
+        ])),
+        ("checkpointing", obj([
+            ("appCanCheckpointFilesystem", b(true)),
+            ("supportsNestedCheckpointScopes", b(true)),
+            ("providerCanRollbackConversation", b(true)),
+            ("providerRollbackReturnsSnapshot", b(true)),
+            ("providerCanReadConversationSnapshot", b(true)),
+        ])),
+        ("identity", obj([
+            ("nativeThreadIds", s("strong")),
+            ("nativeTurnIds", s("strong")),
+            ("nativeItemIds", s("strong")),
+            ("nativeRequestIds", s("strong")),
+        ])),
+        ("runtimePolicy", obj([("enforcement", s("native"))])),
+    ])
+}
+
+pub fn default_runtime_policy() -> std.json.Value {
+    obj([
+        ("runtimeMode", s("full-access")),
+        ("interactionMode", s("default")),
+    ])
+}
+
+@derive(std.Show)
+pub struct ProviderDriverSessionInput {
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub provider_instance_id: str,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: std.json.Value,
+    pub cwd: str,
+    pub resume: bool = false,
+    pub native_thread_id: Option<str> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverSession {
+    pub provider_session_id: str,
+    pub native_thread_id: Option<str>,
+    pub model: Option<str>,
+    pub capabilities: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverThreadInput {
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub provider_instance_id: str,
+    pub native_thread_id: Option<str> = Option.None,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: std.json.Value,
+    pub cwd: str,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverThread {
+    pub provider_thread_id: str,
+    pub native_thread_id: Option<str>,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverTurnInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub provider_turn_id: str,
+    pub message_id: str,
+    pub text: str,
+    pub attachments: std.json.Value,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: std.json.Value,
+    pub resume: bool = false,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverTurn {
+    pub provider_turn_id: str,
+    pub native_turn_id: Option<str>,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverSteerInput {
+    pub thread_id: str,
+    pub run_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub provider_turn_id: str,
+    pub message_id: str,
+    pub text: str,
+    pub model_selection: Option<std.json.Value> = Option.None,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverInterruptInput {
+    pub thread_id: str,
+    pub run_id: str = "",
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub provider_turn_id: str,
+    pub keep_child_turns: bool = false,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverRespondInput {
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub request_id: str,
+    pub response: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverModelInput {
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub model_selection: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverModeInput {
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub runtime_policy: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct ProviderDriverConfigInput {
+    pub thread_id: str,
+    pub provider_session_id: str,
+    pub provider_thread_id: str,
+    pub key: str,
+    pub value: std.json.Value,
+}
+
+/// Synchronous provider driver seam. Implementations record/mutate their own state through
+/// `mut this: Self`; the bridge owns the driver inside its handle and calls these methods in place.
+pub trait ProviderDriver {
+    fn driver_kind(this: Self) -> str
+    fn capabilities(this: Self) -> std.json.Value
+    fn start_session(mut this: Self, input: ProviderDriverSessionInput) -> Result<ProviderDriverSession, ProviderDriverError>
+    fn resume_session(mut this: Self, input: ProviderDriverSessionInput) -> Result<ProviderDriverSession, ProviderDriverError>
+    fn stop_session(mut this: Self, provider_session_id: str) -> Result<(), ProviderDriverError>
+    fn load_thread(mut this: Self, input: ProviderDriverThreadInput) -> Result<ProviderDriverThread, ProviderDriverError>
+    fn send_turn(mut this: Self, input: ProviderDriverTurnInput) -> Result<ProviderDriverTurn, ProviderDriverError>
+    fn steer(mut this: Self, input: ProviderDriverSteerInput) -> Result<(), ProviderDriverError>
+    fn interrupt(mut this: Self, input: ProviderDriverInterruptInput) -> Result<(), ProviderDriverError>
+    fn respond(mut this: Self, input: ProviderDriverRespondInput) -> Result<(), ProviderDriverError>
+    fn select_model(mut this: Self, input: ProviderDriverModelInput) -> Result<(), ProviderDriverError>
+    fn set_mode(mut this: Self, input: ProviderDriverModeInput) -> Result<(), ProviderDriverError>
+    fn set_config(mut this: Self, input: ProviderDriverConfigInput) -> Result<(), ProviderDriverError>
+    fn drain_events(mut this: Self, provider_session_id: str) -> Vec<std.json.Value>
+}
+
+// ---------------------------------------------------------------------------
+// Fake / in-memory driver
+// ---------------------------------------------------------------------------
+
+@derive(std.Show)
+pub struct FakeDriverSession {
+    pub provider_session_id: str,
+    pub thread_id: str,
+    pub provider_instance_id: str,
+    pub native_thread_id: Option<str>,
+    pub model_selection: std.json.Value,
+    pub runtime_policy: std.json.Value,
+    pub status: str,
+    pub loaded_provider_threads: Vec<str>,
+}
+
+pub struct FakeDriverQueuedEvent {
+    pub provider_session_id: str,
+    pub event: std.json.Value,
+}
+
+@derive(std.Show)
+pub struct FakeDriverConfig {
+    pub driver_kind: str = "",
+    pub capabilities: Option<std.json.Value> = Option.None,
+    /// Emit a `turn.completed` runtime event after each `send_turn`.
+    pub auto_terminal: bool = false,
+    /// Emit a `turn.interrupted` runtime event after each `interrupt`.
+    pub auto_interrupt_terminal: bool = true,
+    /// Runtime events queued (in order) when a turn is sent.
+    pub scripted_events: Vec<std.json.Value> = [],
+}
+
+pub struct FakeProviderDriver {
+    pub driver_kind: str,
+    pub capabilities: std.json.Value,
+    pub sessions: Vec<FakeDriverSession>,
+    pub calls: Vec<std.json.Value>,
+    pub queued_events: Vec<FakeDriverQueuedEvent>,
+    pub scripted_events: Vec<std.json.Value>,
+    pub auto_terminal: bool,
+    pub auto_interrupt_terminal: bool,
+    /// (operation, tag, message) failures injected for the next matching call.
+    pub fail_operations: Vec<(str, str, str)>,
+    pub turn_serial: u64,
+    pub config: std.json.Value,
+}
+
+pub fn fake_driver_new(config: FakeDriverConfig) -> FakeProviderDriver {
+    let kind: str = if config.driver_kind.len == 0u64 { "codex".clone() } else { config.driver_kind.clone() }
+    FakeProviderDriver {
+        driver_kind: kind.clone(),
+        capabilities: match config.capabilities.clone() {
+            .Some(c) => c.clone(),
+            .None => default_capabilities(),
+        },
+        sessions: [],
+        calls: [],
+        queued_events: [],
+        scripted_events: config.scripted_events.clone(),
+        auto_terminal: config.auto_terminal,
+        auto_interrupt_terminal: config.auto_interrupt_terminal,
+        fail_operations: [],
+        turn_serial: 0u64,
+        config: obj([]),
+    }
+}
+
+fn find_session_index(sessions: Vec<FakeDriverSession>, provider_session_id: str) -> Option<u64> {
+    for i in 0..sessions.len() {
+        if sessions[i].provider_session_id == provider_session_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn take_failure(mut driver: FakeProviderDriver, operation: str) -> Option<ProviderDriverError> {
+    let found: Option<ProviderDriverError> = Option.None
+    let kept: Vec<(str, str, str)> = []
+    for i in 0..driver.fail_operations.len() {
+        let entry = driver.fail_operations[i].clone()
+        if found.is_none() && entry.0 == operation {
+            found = .Some(driver_error(entry.1.clone(), entry.2.clone(), "".clone()))
+        } else {
+            kept.push(entry)
+        }
+    }
+    driver.fail_operations = kept
+    found
+}
+
+fn model_of(model_selection: std.json.Value) -> Option<str> {
+    orchestration_v2.support.get_str(model_selection, "model".clone())
+}
+
+fn record_call(mut driver: FakeProviderDriver, call: std.json.Value) {
+    driver.calls.push(call.clone())
+}
+
+fn make_session(
+    provider_session_id: str,
+    input: ProviderDriverSessionInput,
+    native_thread_id: str,
+    capabilities: std.json.Value,
+) -> FakeDriverSession {
+    FakeDriverSession {
+        provider_session_id: provider_session_id.clone(),
+        thread_id: input.thread_id.clone(),
+        provider_instance_id: input.provider_instance_id.clone(),
+        native_thread_id: .Some(native_thread_id.clone()),
+        model_selection: input.model_selection.clone(),
+        runtime_policy: input.runtime_policy.clone(),
+        status: "ready".clone(),
+        loaded_provider_threads: [],
+    }
+}
+
+impl ProviderDriver for FakeProviderDriver {
+    fn driver_kind(this: Self) -> str { this.driver_kind.clone() }
+    fn capabilities(this: Self) -> std.json.Value { this.capabilities.clone() }
+
+    fn start_session(mut this: Self, input: ProviderDriverSessionInput) -> Result<ProviderDriverSession, ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("start_session".clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("providerInstanceId", s(input.provider_instance_id.clone())),
+            ("modelSelection", input.model_selection.clone()),
+            ("runtimePolicy", input.runtime_policy.clone()),
+            ("cwd", s(input.cwd.clone())),
+        ]))
+        match take_failure(mut this, "start_session".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => {
+                this.sessions[idx].status = "ready".clone()
+                this.sessions[idx].model_selection = input.model_selection.clone()
+                this.sessions[idx].runtime_policy = input.runtime_policy.clone()
+                let session = this.sessions[idx].clone()
+                return .Ok(ProviderDriverSession {
+                    provider_session_id: session.provider_session_id.clone(),
+                    native_thread_id: session.native_thread_id.clone(),
+                    model: model_of(session.model_selection.clone()),
+                    capabilities: this.capabilities.clone(),
+                })
+            },
+            .None => (),
+        }
+        let native_id = "native:${input.provider_session_id}".clone()
+        let session = make_session(input.provider_session_id.clone(), input.clone(), native_id, this.capabilities.clone())
+        this.sessions.push(session)
+        .Ok(ProviderDriverSession {
+            provider_session_id: input.provider_session_id.clone(),
+            native_thread_id: .Some("native:${input.provider_session_id}".clone()),
+            model: model_of(input.model_selection.clone()),
+            capabilities: this.capabilities.clone(),
+        })
+    }
+
+    fn resume_session(mut this: Self, input: ProviderDriverSessionInput) -> Result<ProviderDriverSession, ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("resume_session".clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("modelSelection", input.model_selection.clone()),
+        ]))
+        match take_failure(mut this, "resume_session".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => {
+                this.sessions[idx].status = "ready".clone()
+                this.sessions[idx].model_selection = input.model_selection.clone()
+                this.sessions[idx].runtime_policy = input.runtime_policy.clone()
+                let session = this.sessions[idx].clone()
+                .Ok(ProviderDriverSession {
+                    provider_session_id: session.provider_session_id.clone(),
+                    native_thread_id: session.native_thread_id.clone(),
+                    model: model_of(session.model_selection.clone()),
+                    capabilities: this.capabilities.clone(),
+                })
+            },
+            .None => {
+                let native_id = match input.native_thread_id.clone() {
+                    .Some(v) => v,
+                    .None => "native:${input.provider_session_id}".clone(),
+                }
+                let session = make_session(input.provider_session_id.clone(), input.clone(), native_id.clone(), this.capabilities.clone())
+                this.sessions.push(session)
+                .Ok(ProviderDriverSession {
+                    provider_session_id: input.provider_session_id.clone(),
+                    native_thread_id: .Some(native_id),
+                    model: model_of(input.model_selection.clone()),
+                    capabilities: this.capabilities.clone(),
+                })
+            },
+        }
+    }
+
+    fn stop_session(mut this: Self, provider_session_id: str) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("stop_session".clone())),
+            ("providerSessionId", s(provider_session_id.clone())),
+        ]))
+        match take_failure(mut this, "stop_session".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), provider_session_id.clone()) {
+            .Some(idx) => this.sessions[idx].status = "stopped".clone(),
+            .None => (),
+        }
+        .Ok(())
+    }
+
+    fn load_thread(mut this: Self, input: ProviderDriverThreadInput) -> Result<ProviderDriverThread, ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("load_thread".clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("modelSelection", input.model_selection.clone()),
+        ]))
+        match take_failure(mut this, "load_thread".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => {
+                let loaded = this.sessions[idx].loaded_provider_threads.clone()
+                if !orchestration_v2.support.contains_str(loaded.clone(), input.provider_thread_id.clone()) {
+                    this.sessions[idx].loaded_provider_threads.push(input.provider_thread_id.clone())
+                }
+            },
+            .None => return .Err(driver_error("ProviderAdapterResumeThreadError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone())),
+        }
+        let native_thread_id: Option<str> = match input.native_thread_id.clone() {
+            .Some(v) => .Some(v),
+            .None => .Some("native-thread:${input.provider_thread_id}".clone()),
+        }
+        .Ok(ProviderDriverThread {
+            provider_thread_id: input.provider_thread_id.clone(),
+            native_thread_id: native_thread_id,
+        })
+    }
+
+    fn send_turn(mut this: Self, input: ProviderDriverTurnInput) -> Result<ProviderDriverTurn, ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("send_turn".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("runId", s(input.run_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("providerTurnId", s(input.provider_turn_id.clone())),
+            ("messageId", s(input.message_id.clone())),
+            ("text", s(input.text.clone())),
+            ("resume", b(input.resume)),
+            ("modelSelection", input.model_selection.clone()),
+            ("runtimePolicy", input.runtime_policy.clone()),
+        ]))
+        match take_failure(mut this, "send_turn".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => {
+                if this.sessions[idx].status == "stopped" {
+                    return .Err(driver_error("ProviderAdapterTurnStartError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone()))
+                }
+                this.sessions[idx].status = "running".clone()
+            },
+            .None => return .Err(driver_error("ProviderAdapterTurnStartError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone())),
+        }
+        this.turn_serial = this.turn_serial + 1u64
+        let native_turn_id = "native-turn:${this.turn_serial}".clone()
+        let scripted = this.scripted_events.clone()
+        for i in 0..scripted.len() {
+            this.queued_events.push(FakeDriverQueuedEvent {
+                provider_session_id: input.provider_session_id.clone(),
+                event: scripted[i].clone(),
+            })
+        }
+        if this.auto_terminal {
+            this.queued_events.push(FakeDriverQueuedEvent {
+                provider_session_id: input.provider_session_id.clone(),
+                event: obj([
+                    ("type", s("turn.completed".clone())),
+                    ("providerTurnId", s(input.provider_turn_id.clone())),
+                ]),
+            })
+        }
+        .Ok(ProviderDriverTurn {
+            provider_turn_id: input.provider_turn_id.clone(),
+            native_turn_id: .Some(native_turn_id),
+        })
+    }
+
+    fn steer(mut this: Self, input: ProviderDriverSteerInput) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("steer".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("runId", s(input.run_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("providerTurnId", s(input.provider_turn_id.clone())),
+            ("messageId", s(input.message_id.clone())),
+            ("text", s(input.text.clone())),
+        ]))
+        match take_failure(mut this, "steer".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => if this.sessions[idx].status == "stopped" {
+                return .Err(driver_error("ProviderAdapterSteerRunError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone()))
+            },
+            .None => return .Err(driver_error("ProviderAdapterSteerRunError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone())),
+        }
+        .Ok(())
+    }
+
+    fn interrupt(mut this: Self, input: ProviderDriverInterruptInput) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("interrupt".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("providerTurnId", s(input.provider_turn_id.clone())),
+        ]))
+        match take_failure(mut this, "interrupt".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        let live = match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => this.sessions[idx].status != "stopped",
+            .None => false,
+        }
+        if !live {
+            return .Err(driver_error("ProviderAdapterInterruptError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone()))
+        }
+        if this.auto_interrupt_terminal {
+            this.queued_events.push(FakeDriverQueuedEvent {
+                provider_session_id: input.provider_session_id.clone(),
+                event: obj([
+                    ("type", s("turn.interrupted".clone())),
+                    ("providerTurnId", s(input.provider_turn_id.clone())),
+                ]),
+            })
+        }
+        .Ok(())
+    }
+
+    fn respond(mut this: Self, input: ProviderDriverRespondInput) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("respond".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("requestId", s(input.request_id.clone())),
+            ("response", input.response.clone()),
+        ]))
+        match take_failure(mut this, "respond".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => if this.sessions[idx].status == "stopped" {
+                return .Err(driver_error("ProviderAdapterRuntimeRequestResponseError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone()))
+            },
+            .None => return .Err(driver_error("ProviderAdapterRuntimeRequestResponseError".clone(), "The provider session ${input.provider_session_id} is not active.".clone(), "".clone())),
+        }
+        let event = obj([
+            ("type", s("runtime_request.resolved".clone())),
+            ("requestId", s(input.request_id.clone())),
+            ("response", input.response.clone()),
+        ])
+        this.queued_events.push(FakeDriverQueuedEvent { provider_session_id: input.provider_session_id.clone(), event: event })
+        .Ok(())
+    }
+
+    fn select_model(mut this: Self, input: ProviderDriverModelInput) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("select_model".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("modelSelection", input.model_selection.clone()),
+        ]))
+        match take_failure(mut this, "select_model".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => this.sessions[idx].model_selection = input.model_selection.clone(),
+            .None => (),
+        }
+        .Ok(())
+    }
+
+    fn set_mode(mut this: Self, input: ProviderDriverModeInput) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("set_mode".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("runtimePolicy", input.runtime_policy.clone()),
+        ]))
+        match take_failure(mut this, "set_mode".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        match find_session_index(this.sessions.clone(), input.provider_session_id.clone()) {
+            .Some(idx) => this.sessions[idx].runtime_policy = input.runtime_policy.clone(),
+            .None => (),
+        }
+        .Ok(())
+    }
+
+    fn set_config(mut this: Self, input: ProviderDriverConfigInput) -> Result<(), ProviderDriverError> {
+        record_call(mut this, obj([
+            ("type", s("set_config".clone())),
+            ("threadId", s(input.thread_id.clone())),
+            ("providerSessionId", s(input.provider_session_id.clone())),
+            ("providerThreadId", s(input.provider_thread_id.clone())),
+            ("key", s(input.key.clone())),
+            ("value", input.value.clone()),
+        ]))
+        match take_failure(mut this, "set_config".clone()) {
+            .Some(err) => return .Err(err),
+            .None => (),
+        }
+        this.config = orchestration_v2.support.set_key(this.config.clone(), input.key.clone(), input.value.clone())
+        .Ok(())
+    }
+
+    fn drain_events(mut this: Self, provider_session_id: str) -> Vec<std.json.Value> {
+        let out: Vec<std.json.Value> = []
+        let kept: Vec<FakeDriverQueuedEvent> = []
+        for i in 0..this.queued_events.len() {
+            let item = this.queued_events[i].clone()
+            if item.provider_session_id == provider_session_id {
+                out.push(item.event.clone())
+            } else {
+                kept.push(item)
+            }
+        }
+        this.queued_events = kept
+        out
+    }
+}
+
+/// Inherent helpers on the fake driver for tests and the bridge's inspection methods.
+pub fn fake_push_event(mut driver: FakeProviderDriver, provider_session_id: str, event: std.json.Value) {
+    driver.queued_events.push(FakeDriverQueuedEvent { provider_session_id: provider_session_id.clone(), event: event.clone() })
+}
+
+pub fn fake_fail_next(mut driver: FakeProviderDriver, operation: str, tag: str, message: str) {
+    driver.fail_operations.push((operation.clone(), tag.clone(), message.clone()))
+}
+
+pub fn fake_set_scripted_events(mut driver: FakeProviderDriver, events: Vec<std.json.Value>) {
+    driver.scripted_events = events.clone()
+}
+
+fn fake_driver_threads_json(items: Vec<str>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        out.push(s(items[i].clone()))
+    }
+    out
+}
+
+pub fn fake_session_json(driver: FakeProviderDriver, provider_session_id: str) -> Option<std.json.Value> {
+    match find_session_index(driver.sessions.clone(), provider_session_id.clone()) {
+        .None => .None,
+        .Some(idx) => {
+            let session = driver.sessions[idx].clone()
+            .Some(obj([
+                ("providerSessionId", s(session.provider_session_id.clone())),
+                ("threadId", s(session.thread_id.clone())),
+                ("providerInstanceId", s(session.provider_instance_id.clone())),
+                ("nativeThreadId", match session.native_thread_id.clone() {
+                    .Some(v) => s(v),
+                    .None => nul(),
+                }),
+                ("status", s(session.status.clone())),
+                ("modelSelection", session.model_selection.clone()),
+                ("runtimePolicy", session.runtime_policy.clone()),
+                ("loadedProviderThreads", list(fake_driver_threads_json(session.loaded_provider_threads.clone()))),
+            ]))
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+/// Maps provider instance ids (and driver kinds) to drivers. One fake driver per registered key;
+/// tests can register the same driver under both its instance id and its driver kind.
+pub struct ProviderDriverRegistry {
+    pub entries: Vec<(str, FakeProviderDriver)>,
+}
+
+pub fn registry_new() -> ProviderDriverRegistry {
+    ProviderDriverRegistry { entries: [] }
+}
+
+pub fn registry_register(mut registry: ProviderDriverRegistry, key: str, move driver: FakeProviderDriver) {
+    match registry_find(registry.clone(), key.clone()) {
+        .Some(_) => (),
+        .None => registry.entries.push((key.clone(), move driver)),
+    }
+}
+
+pub fn registry_find(registry: ProviderDriverRegistry, key: str) -> Option<u64> {
+    for i in 0..registry.entries.len() {
+        if registry.entries[i].0 == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Driver registered for a provider instance id, falling back to the instance's driver kind key.
+pub fn registry_find_for_instance(registry: ProviderDriverRegistry, instance_id: str, driver_kind: str) -> Option<u64> {
+    match registry_find(registry.clone(), instance_id.clone()) {
+        .Some(idx) => .Some(idx),
+        .None => registry_find(registry, driver_kind.clone()),
+    }
+}
+
+pub fn registry_default() -> ProviderDriverRegistry {
+    let registry = registry_new()
+    registry_register(mut registry, "codex".clone(), fake_driver_new(FakeDriverConfig {}))
+    registry_register(mut registry, "fake".clone(), fake_driver_new(FakeDriverConfig { driver_kind: "fake", ..FakeDriverConfig {} }))
+    registry
+}
