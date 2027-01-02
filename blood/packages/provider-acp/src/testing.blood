@@ -1,0 +1,572 @@
+namespace provider_acp.testing
+
+// In-process fake ACP runtime harness (port of the fake runtime/controller surface from
+// packages/provider-acp/src/testing.ts). Records prompts, cancels, config/mode/model writes,
+// raw requests/notifications, emitted session updates and events, and inbound runtime
+// requests without spawning subprocesses.
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+
+pub fn default_acp_initialize_result() -> std.json.Value {
+    obj([
+        ("protocolVersion".clone(), std.json.Value.from_i64(1i64)),
+        ("agentCapabilities".clone(), obj([
+            ("loadSession".clone(), provider_acp.support.bool_val(true)),
+            ("promptCapabilities".clone(), obj([
+                ("image".clone(), provider_acp.support.bool_val(true)),
+                ("audio".clone(), provider_acp.support.bool_val(false)),
+                ("embeddedContext".clone(), provider_acp.support.bool_val(true)),
+            ])),
+        ])),
+        ("agentInfo".clone(), obj([
+            ("name".clone(), s("fake-acp".clone())),
+            ("title".clone(), s("Fake ACP".clone())),
+            ("version".clone(), s("1.0.0".clone())),
+        ])),
+        ("authMethods".clone(), arr([])),
+    ])
+}
+
+pub fn acp_request_error(
+    code: i64,
+    message: str,
+    method: Option<str>,
+    data: Option<std.json.Value>,
+) -> effect_acp.errors.AcpRequestError {
+    effect_acp.errors.AcpRequestError {
+        code: code,
+        error_message: message.clone(),
+        data: data.clone(),
+        method: method.clone(),
+        request_id: Option.None,
+        operation: Option.None,
+        issue_count: Option.None,
+        issue_kinds: [],
+        maximum_path_depth: Option.None,
+        has_cause: false,
+    }
+}
+
+pub fn acp_transport_error(detail: str) -> effect_acp.errors.AcpError {
+    effect_acp.client_runtime.transport_error(Option.None, Option.None, detail)
+}
+
+pub fn prompt_text_of(payload: std.json.Value) -> str {
+    let out: str = ""
+    for i in 0..provider_acp.support.get_list(payload, "prompt".clone()).len() {
+        let block: std.json.Value = provider_acp.support.get_list(payload, "prompt".clone())[i].clone()
+        if (provider_acp.support.get_str(block.clone(), "type".clone()) ?? "".clone()) == "text" {
+            if out.len > 0u64 { std.text.push(mut out, "\n".clone()) }
+            std.text.push(mut out, provider_acp.support.get_str(block, "text".clone()) ?? "".clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Runtime request settlement ledger (duplicate-respond guard)
+// ---------------------------------------------------------------------------
+
+pub struct RuntimeRequestLedger {
+    pub pending: Vec<(str, str, std.json.Value)> = [],
+    pub settled: Vec<str> = [],
+    pub duplicate_attempts: u64 = 0u64,
+    pub next_id: u64 = 1u64,
+    pub last_duplicate_typed_error: bool = false,
+}
+
+pub fn RuntimeRequestLedger.new() -> RuntimeRequestLedger { RuntimeRequestLedger {} }
+
+pub fn RuntimeRequestLedger.register(
+    mut this: RuntimeRequestLedger,
+    method: str,
+    params: std.json.Value,
+) -> str {
+    let id: str = "fake-req-${this.next_id}"
+    this.next_id = this.next_id + 1u64
+    this.pending.push((id.clone(), method.clone(), params.clone()))
+    id
+}
+
+pub fn RuntimeRequestLedger.is_pending(this: RuntimeRequestLedger, id: str) -> bool {
+    for i in 0..this.pending.len() {
+        if this.pending[i].0 == id { return true }
+    }
+    false
+}
+
+pub fn RuntimeRequestLedger.is_settled(this: RuntimeRequestLedger, id: str) -> bool {
+    for i in 0..this.settled.len() {
+        if this.settled[i] == id { return true }
+    }
+    false
+}
+
+/// Settles a pending request once; a second settlement is refused as a typed duplicate error.
+pub fn RuntimeRequestLedger.respond(
+    mut this: RuntimeRequestLedger,
+    id: str,
+    result: std.json.Value,
+) -> Result<(), str> {
+    if this.is_settled(id.clone()) {
+        this.duplicate_attempts = this.duplicate_attempts + 1u64
+        this.last_duplicate_typed_error = true
+        return .Err("Runtime request ${id} was already settled.".clone())
+    }
+    for i in 0..this.pending.len() {
+        if this.pending[i].0 == id {
+            let rest: Vec<(str, str, std.json.Value)> = []
+            for j in 0..this.pending.len() {
+                if j != i { rest.push(this.pending[j].clone()) }
+            }
+            this.pending = rest
+            this.settled.push(id.clone())
+            let _ = result
+            return .Ok(())
+        }
+    }
+    .Err("Unknown runtime request ${id}.".clone())
+}
+
+// ---------------------------------------------------------------------------
+// Fake runtime options and controller state
+// ---------------------------------------------------------------------------
+
+pub struct FakeAcpRuntimeOptions {
+    pub session_id: Option<str> = Option.None,
+    pub initialize_result: Option<std.json.Value> = Option.None,
+    pub config_options: Vec<std.json.Value> = [],
+    pub modes: Option<provider_acp.session_config.AcpSessionModeState> = Option.None,
+    pub model_config_id: Option<str> = Option.None,
+    pub accepts_http_mcp_servers: Option<bool> = Option.None,
+    pub manual_dispatch: bool = false,
+    pub prompt_response: Option<std.json.Value> = Option.None,
+    pub permission_response: Option<std.json.Value> = Option.None,
+    pub elicitation_response: Option<std.json.Value> = Option.None,
+    pub fs_read_content: Option<str> = Option.None,
+    pub terminal_output: Option<str> = Option.None,
+    pub mcp_connect_response: Option<std.json.Value> = Option.None,
+    pub mcp_message_response: Option<std.json.Value> = Option.None,
+}
+
+pub struct FakeAcpRuntime {
+    pub session_id: str,
+    pub initialize_result: std.json.Value,
+    pub config_options: Vec<std.json.Value>,
+    pub mode_state: Option<provider_acp.session_config.AcpSessionModeState>,
+    pub model_config_id: Option<str>,
+    pub accepts_http_mcp_servers: Option<bool>,
+    pub manual_dispatch: bool,
+    pub prompt_response: Option<std.json.Value>,
+    pub permission_response: Option<std.json.Value>,
+    pub elicitation_response: Option<std.json.Value>,
+    pub fs_read_content: Option<str>,
+    pub terminal_output: Option<str>,
+    pub mcp_connect_response: Option<std.json.Value>,
+    pub mcp_message_response: Option<std.json.Value>,
+    pub prompts: Vec<std.json.Value> = [],
+    pub cancels: u64 = 0u64,
+    pub config_writes: Vec<(str, std.json.Value)> = [],
+    pub mode_writes: Vec<str> = [],
+    pub model_writes: Vec<str> = [],
+    pub session_model_writes: Vec<str> = [],
+    pub requests: Vec<(str, std.json.Value)> = [],
+    pub notifications: Vec<(str, std.json.Value)> = [],
+    pub session_updates: Vec<std.json.Value> = [],
+    pub events: Vec<provider_acp.acp_session_runtime.AcpRuntimeEvent> = [],
+    pub permission_requests: Vec<std.json.Value> = [],
+    pub elicitation_requests: Vec<std.json.Value> = [],
+    pub fs_read_requests: Vec<std.json.Value> = [],
+    pub create_terminal_requests: Vec<std.json.Value> = [],
+    pub terminal_output_requests: Vec<std.json.Value> = [],
+    pub terminal_wait_requests: Vec<std.json.Value> = [],
+    pub mcp_connect_requests: Vec<std.json.Value> = [],
+    pub mcp_message_requests: Vec<std.json.Value> = [],
+    pub ext_notifications: Vec<(str, std.json.Value)> = [],
+    pub terminated_error: Option<effect_acp.errors.AcpError> = Option.None,
+    pub ledger: RuntimeRequestLedger = RuntimeRequestLedger {},
+    pub attached_input: Option<std.json.Value> = Option.None,
+}
+
+pub fn FakeAcpRuntime.new(options: FakeAcpRuntimeOptions) -> FakeAcpRuntime {
+    let session_id: str = match options.session_id.clone() {
+        .Some(value) => value,
+        .None => "fake-acp-session-1".clone(),
+    }
+    let initialize_result: std.json.Value = match options.initialize_result.clone() {
+        .Some(value) => value,
+        .None => default_acp_initialize_result(),
+    }
+    let config_options: Vec<std.json.Value> = options.config_options.clone()
+    let mode_state: Option<provider_acp.session_config.AcpSessionModeState> = match options.modes.clone() {
+        .Some(value) => .Some(value),
+        .None => if config_options.len() > 0u64 {
+            provider_acp.session_config.parse_session_mode_state(obj([("configOptions".clone(), arr(config_options.clone()))]))
+        } else {
+            Option.None
+        },
+    }
+    let model_config_id: Option<str> = match options.model_config_id.clone() {
+        .Some(value) => .Some(value),
+        .None => match provider_acp.runtime_model.find_model_config_option(.Some(config_options.clone())) {
+            .Some(option) => provider_acp.support.get_str(option, "id".clone()),
+            .None => Option.None,
+        },
+    }
+    FakeAcpRuntime {
+        session_id: session_id,
+        initialize_result: initialize_result,
+        config_options: config_options,
+        mode_state: mode_state,
+        model_config_id: model_config_id,
+        accepts_http_mcp_servers: options.accepts_http_mcp_servers,
+        manual_dispatch: options.manual_dispatch,
+        prompt_response: options.prompt_response.clone(),
+        permission_response: options.permission_response.clone(),
+        elicitation_response: options.elicitation_response.clone(),
+        fs_read_content: options.fs_read_content.clone(),
+        terminal_output: options.terminal_output.clone(),
+        mcp_connect_response: options.mcp_connect_response.clone(),
+        mcp_message_response: options.mcp_message_response.clone(),
+    }
+}
+
+pub fn FakeAcpRuntime.initialize(this: FakeAcpRuntime) -> std.json.Value {
+    this.initialize_result.clone()
+}
+
+fn FakeAcpRuntime.session_setup_result(this: FakeAcpRuntime, session_id: str) -> std.json.Value {
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("sessionId", s(session_id.clone()))
+    if this.config_options.len() > 0u64 { o.append("configOptions", arr(this.config_options.clone())) }
+    match this.mode_state.clone() {
+        .Some(state) => o.append("modes", state.to_json()),
+        .None => (),
+    }
+    o.to_value()
+}
+
+pub fn FakeAcpRuntime.start(this: FakeAcpRuntime) -> provider_acp.acp_session_runtime.AcpRuntimeStartResult {
+    provider_acp.acp_session_runtime.AcpRuntimeStartResult {
+        session_id: this.session_id.clone(),
+        initialize_result: this.initialize_result.clone(),
+        session_setup_result: this.session_setup_result(this.session_id.clone()),
+        model_config_id: this.model_config_id.clone(),
+        accepts_http_mcp_servers: this.accepts_http_mcp_servers ?? false,
+    }
+}
+
+pub fn FakeAcpRuntime.prompt(
+    mut this: FakeAcpRuntime,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.prompts.push(payload.clone())
+    match this.prompt_response.clone() {
+        .Some(response) => .Ok(response),
+        .None => .Ok(obj([("stopReason".clone(), s("end_turn".clone()))])),
+    }
+}
+
+pub fn FakeAcpRuntime.cancel(mut this: FakeAcpRuntime) -> Result<(), effect_acp.errors.AcpError> {
+    this.cancels = this.cancels + 1u64
+    .Ok(())
+}
+
+pub fn FakeAcpRuntime.set_mode(
+    mut this: FakeAcpRuntime,
+    mode_id: str,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.mode_writes.push(mode_id.clone())
+    match this.mode_state.clone() {
+        .Some(state) => {
+            this.mode_state = .Some(provider_acp.session_config.AcpSessionModeState {
+                current_mode_id: mode_id.clone(),
+                available_modes: state.available_modes.clone(),
+            })
+        },
+        .None => (),
+    }
+    this.config_options = provider_acp.session_runtime_pure.select_mode_option(this.config_options.clone(), mode_id)
+    .Ok(obj([]))
+}
+
+pub fn FakeAcpRuntime.set_session_model(
+    mut this: FakeAcpRuntime,
+    model_id: str,
+    meta: Option<std.json.Value>,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.session_model_writes.push(model_id.clone())
+    let _ = meta
+    .Ok(obj([]))
+}
+
+pub fn FakeAcpRuntime.set_config_option(
+    mut this: FakeAcpRuntime,
+    config_id: str,
+    value: std.json.Value,
+    allow_unlisted_value: bool,
+    resend_current_value: bool,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    let options: Option<Vec<std.json.Value>> = .Some(this.config_options.clone())
+    match provider_acp.runtime_model.find_session_config_option(options, config_id.clone()) {
+        .Some(option) => {
+            let option_id: str = provider_acp.support.get_str(option.clone(), "id".clone()) ?? config_id.clone()
+            let option_type: str = provider_acp.support.get_str(option.clone(), "type".clone()) ?? "".clone()
+            let formatted: str = provider_acp.session_runtime_pure.format_config_option_value(value.clone())
+            if option_type == "boolean" {
+                if provider_acp.support.as_bool(value.clone()).is_none() {
+                    return .Err(effect_acp.errors.AcpError.Request {
+                        error: effect_acp.errors.invalid_params(
+                            "Invalid value ${formatted} for session config option \"${option_id}\": expected boolean".clone(),
+                            Option.None,
+                        ),
+                    })
+                }
+            } else {
+                match provider_acp.support.as_str(value.clone()) {
+                    .Some(text) => {
+                        let allowed: Vec<str> = provider_acp.runtime_model.collect_session_config_option_values(option.clone())
+                        if !allow_unlisted_value && !provider_core.support.contains_str(allowed.clone(), text.clone()) {
+                            return .Err(effect_acp.errors.AcpError.Request {
+                                error: effect_acp.errors.invalid_params(
+                                    "Invalid value ${formatted} for session config option \"${option_id}\": expected one of ${provider_acp.session_runtime_pure.format_config_option_value(arr([]))}".clone(),
+                                    Option.None,
+                                ),
+                            })
+                        }
+                    },
+                    .None => {
+                        return .Err(effect_acp.errors.AcpError.Request {
+                            error: effect_acp.errors.invalid_params(
+                                "Invalid value ${formatted} for session config option \"${option_id}\": expected string".clone(),
+                                Option.None,
+                            ),
+                        })
+                    },
+                }
+            }
+            let already_current: bool = !resend_current_value && provider_acp.session_runtime_pure.config_option_current_value_matches(option.clone(), value.clone())
+            if !already_current {
+                this.config_writes.push((config_id.clone(), value.clone()))
+                let updated: Vec<std.json.Value> = []
+                for i in 0..this.config_options.len() {
+                    let current: std.json.Value = this.config_options[i].clone()
+                    if (provider_acp.support.get_str(current.clone(), "id".clone()) ?? "".clone()) == option_id {
+                        updated.push(provider_acp.support.set_key(current, "currentValue".clone(), value.clone()))
+                    } else {
+                        updated.push(current)
+                    }
+                }
+                this.config_options = updated
+            }
+        },
+        .None => {
+            this.config_writes.push((config_id.clone(), value.clone()))
+        },
+    }
+    .Ok(obj([("configOptions".clone(), arr(this.config_options.clone()))]))
+}
+
+pub fn FakeAcpRuntime.set_model(
+    mut this: FakeAcpRuntime,
+    model: str,
+) -> Result<(), effect_acp.errors.AcpError> {
+    this.model_writes.push(model.clone())
+    let config_id: str = match this.model_config_id.clone() {
+        .Some(id) => id,
+        .None => "model".clone(),
+    }
+    let _response = this.set_config_option(config_id, s(model), false, false)?
+    .Ok(())
+}
+
+pub fn FakeAcpRuntime.request(
+    mut this: FakeAcpRuntime,
+    method: str,
+    payload: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.requests.push((method.clone(), payload.clone()))
+    .Ok(obj([("decision".clone(), s("accept".clone()))]))
+}
+
+pub fn FakeAcpRuntime.notify(
+    mut this: FakeAcpRuntime,
+    method: str,
+    payload: std.json.Value,
+) -> Result<(), effect_acp.errors.AcpError> {
+    this.notifications.push((method.clone(), payload.clone()))
+    .Ok(())
+}
+
+pub fn FakeAcpRuntime.take_events(mut this: FakeAcpRuntime) -> Vec<provider_acp.acp_session_runtime.AcpRuntimeEvent> {
+    let out: Vec<provider_acp.acp_session_runtime.AcpRuntimeEvent> = this.events.clone()
+    this.events = []
+    out
+}
+
+pub fn FakeAcpRuntime.get_config_options(this: FakeAcpRuntime) -> Vec<std.json.Value> {
+    this.config_options.clone()
+}
+
+pub fn FakeAcpRuntime.get_mode_state(this: FakeAcpRuntime) -> Option<provider_acp.session_config.AcpSessionModeState> {
+    this.mode_state.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Controller surface
+// ---------------------------------------------------------------------------
+
+pub fn FakeAcpRuntime.emit_session_update(
+    mut this: FakeAcpRuntime,
+    update: std.json.Value,
+    target_session_id: Option<str>,
+) {
+    let kind: str = provider_acp.support.get_str(update.clone(), "sessionUpdate".clone()) ?? "".clone()
+    if kind == "config_option_update" {
+        let options: Vec<std.json.Value> = provider_acp.support.get_list(update.clone(), "configOptions".clone())
+        this.config_options = options.clone()
+        match provider_acp.session_config.parse_session_mode_state(obj([("configOptions".clone(), arr(options.clone()))])) {
+            .Some(state) => {
+                this.mode_state = .Some(state.clone())
+                this.config_options = provider_acp.session_runtime_pure.select_mode_option(this.config_options.clone(), state.current_mode_id)
+            },
+            .None => (),
+        }
+        this.events.push(provider_acp.acp_session_runtime.AcpRuntimeEvent.ConfigOptionsUpdated { config_options: options.clone() })
+    } else if kind == "current_mode_update" {
+        let mode_id: str = provider_acp.support.get_str(update.clone(), "currentModeId".clone()) ?? "".clone()
+        match this.mode_state.clone() {
+            .Some(state) => this.mode_state = .Some(provider_acp.session_runtime_pure.update_mode_state(state, mode_id.clone())),
+            .None => (),
+        }
+        this.config_options = provider_acp.session_runtime_pure.select_mode_option(this.config_options.clone(), mode_id)
+    } else if kind == "available_commands_update" {
+        let commands: Vec<std.json.Value> = provider_acp.support.get_list(update.clone(), "availableCommands".clone())
+        this.events.push(provider_acp.acp_session_runtime.AcpRuntimeEvent.AvailableCommandsUpdated { available_commands: commands })
+    }
+    let session_id: str = match target_session_id {
+        .Some(id) => id,
+        .None => this.session_id.clone(),
+    }
+    this.session_updates.push(obj([("sessionId".clone(), s(session_id)), ("update".clone(), update.clone())]))
+}
+
+pub fn FakeAcpRuntime.emit_text(mut this: FakeAcpRuntime, text: str) {
+    this.emit_session_update(obj([
+        ("sessionUpdate".clone(), s("agent_message_chunk".clone())),
+        ("content".clone(), obj([("type".clone(), s("text".clone())), ("text".clone(), s(text))])),
+    ]), Option.None)
+}
+
+pub fn FakeAcpRuntime.emit_available_commands(mut this: FakeAcpRuntime, commands: Vec<std.json.Value>) {
+    this.emit_session_update(obj([
+        ("sessionUpdate".clone(), s("available_commands_update".clone())),
+        ("availableCommands".clone(), arr(commands)),
+    ]), Option.None)
+}
+
+pub fn FakeAcpRuntime.emit_config_options(mut this: FakeAcpRuntime, options: Vec<std.json.Value>) {
+    this.config_options = options.clone()
+    this.events.push(provider_acp.acp_session_runtime.AcpRuntimeEvent.ConfigOptionsUpdated { config_options: options.clone() })
+}
+
+pub fn FakeAcpRuntime.terminate(mut this: FakeAcpRuntime, error: effect_acp.errors.AcpError) {
+    this.terminated_error = .Some(error.clone())
+    this.events.push(provider_acp.acp_session_runtime.AcpRuntimeEvent.ConnectionTerminated { error: error.clone() })
+}
+
+pub fn FakeAcpRuntime.request_permission(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.permission_requests.push(request.clone())
+    let _id: str = this.ledger.register("session/request_permission".clone(), request.clone())
+    match this.permission_response.clone() {
+        .Some(response) => .Ok(response),
+        .None => .Ok(obj([("outcome".clone(), obj([("outcome".clone(), s("cancelled".clone()))]))])),
+    }
+}
+
+pub fn FakeAcpRuntime.request_elicitation(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.elicitation_requests.push(request.clone())
+    let _id: str = this.ledger.register("elicitation/create".clone(), request.clone())
+    match this.elicitation_response.clone() {
+        .Some(response) => .Ok(response),
+        .None => .Ok(obj([("action".clone(), s("decline".clone()))])),
+    }
+}
+
+pub fn FakeAcpRuntime.read_text_file(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.fs_read_requests.push(request.clone())
+    let content: str = match this.fs_read_content.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    .Ok(obj([("content".clone(), s(content))]))
+}
+
+pub fn FakeAcpRuntime.create_terminal(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.create_terminal_requests.push(request.clone())
+    .Ok(obj([("terminalId".clone(), s("t3-term-1".clone()))]))
+}
+
+pub fn FakeAcpRuntime.terminal_output(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.terminal_output_requests.push(request.clone())
+    let output: str = match this.terminal_output.clone() {
+        .Some(value) => value,
+        .None => "".clone(),
+    }
+    .Ok(obj([("output".clone(), s(output)), ("truncated".clone(), provider_acp.support.bool_val(false))]))
+}
+
+pub fn FakeAcpRuntime.terminal_wait_for_exit(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.terminal_wait_requests.push(request.clone())
+    .Ok(obj([("exitCode".clone(), std.json.Value.from_i64(0i64)), ("signal".clone(), std.json.Value.Null)]))
+}
+
+pub fn FakeAcpRuntime.mcp_connect(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.mcp_connect_requests.push(request.clone())
+    match this.mcp_connect_response.clone() {
+        .Some(response) => .Ok(response),
+        .None => .Ok(obj([("connectionId".clone(), s("fake-mcp-1".clone()))])),
+    }
+}
+
+pub fn FakeAcpRuntime.mcp_message(
+    mut this: FakeAcpRuntime,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpError> {
+    this.mcp_message_requests.push(request.clone())
+    match this.mcp_message_response.clone() {
+        .Some(response) => .Ok(response),
+        .None => .Ok(obj([("payloads".clone(), arr([]))])),
+    }
+}
+
+pub fn FakeAcpRuntime.emit_ext_notification(
+    mut this: FakeAcpRuntime,
+    method: str,
+    params: std.json.Value,
+) {
+    this.ext_notifications.push((method.clone(), params.clone()))
+}

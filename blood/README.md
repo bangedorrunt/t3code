@@ -41,11 +41,11 @@ blood/
     provider-testing/          @t3tools/provider-testing helpers (Phase 3 provider-core slices 1–2)
       package.blood            Package { name: "provider_testing", caps: [], test_caps: [.Env, .Fs, .Process], deps: contracts, shared, provider_core, regex }
       src/                     replay gate/transcript/workspace + git checkpoint fixtures, fake CLI plan, TestProviderHost config helpers, adapter harness/contract helpers + *_tests.blood
-    effect-acp/                @t3tools/effect-acp generated schema/runtime port (Phase 3 ACP slice 3)
+    effect-acp/                @t3tools/effect-acp generated schema/runtime + live peer helpers (Phase 3 ACP slices 3/2)
       package.blood            Package { name: "effect_acp", caps: [], test_caps: [.Fs], deps: contracts, regex }
       src/                     schema runtime + generated v1/v2 descriptors, meta, errors, protocol, client normalization + *_tests.blood
       fixtures/                acp_schema_vectors.json + generate_schemas.mts (Effect 4.2 AST -> Blood descriptors)
-    provider-acp/              @t3tools/provider-acp generic ACP runtime pure layer (Phase 3 ACP slice 3)
+    provider-acp/              @t3tools/provider-acp ACP runtime pure layer + live runtime/terminals/harness (Phase 3 ACP slices 3/2)
       package.blood            Package { name: "provider_acp", caps: [.Fs, .Env], test_caps: [.Env, .Fs], deps: contracts, shared, provider_core, effect_acp, regex }
       src/                     runtime model, session config, elicitation forms, client policy, tool activity, terminals/bridge/process pure helpers + *_tests.blood
     provider-acp-registry/     @t3tools/provider-acp-registry support/flavor helpers (Phase 3 ACP slice 3)
@@ -907,13 +907,13 @@ blood check
 blood test
 ```
 
-`blood test` runs **897** tests across the workspace (35 in `packages/contracts`, 19 in
+`blood test` runs **945** tests across the workspace (35 in `packages/contracts`, 19 in
 `packages/ws`, 12 in `packages/shared`, 94 in `packages/client-runtime`, 23 in `packages/p2p`, 17 in `packages/connect`, 8 in `packages/i18n`,
 5 in `packages/ui-kit`, 3 in `packages/web-host`, 27 in `apps/web/ui`, 10 in
 `apps/web/ui` composer store tests (`t3web.composer_tests`), 10 in `apps/web/server`
 (mock backend), 5 in `apps/web/client` (Wire codecs), 75 in `apps/server/persistence`, 218 in
 `apps/server/orchestration-v2`, 190 in `packages/provider-core`, 26 in
-`packages/provider-testing`, 20 in `packages/effect-acp`, 78 in `packages/provider-acp`, and 22
+`packages/provider-testing`, 25 in `packages/effect-acp`, 121 in `packages/provider-acp`, and 22
 in `packages/provider-acp-registry`). The
 contracts suite covers base schema vectors, branded IDs, typed branded ID structs, ForwardCompatible codecs, canonical JSON/digest
 vectors, JS number formatting, id table encode/decode/roundtrip, id table invalid vectors, method
@@ -1437,7 +1437,7 @@ verified, `blood check`, `blood build` and `blood test` passed; `drift` 28/28 un
 surface to Blood 0.0.30 (additive under `blood/`, no upstream TS changes). The workspace baseline
 was 760 tests; the three new packages add **120** tests (20 + 78 + 22), bringing the workspace to 880.
 
-### `effect-acp` (20 tests)
+### `effect-acp` (20 tests in slice 3; 25 total after slice 2)
 
 Package `name: "effect_acp"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts` and `regex`
 (`.Blood`).
@@ -1449,7 +1449,7 @@ Package `name: "effect_acp"`, `caps: []`, `test_caps: [.Fs]`, deps `contracts` a
 | `meta.ts`, `errors.ts`, `protocol.ts` | `src/meta.blood`, `src/errors.blood`, `src/protocol.blood`, `src/protocol_tests.blood` | protocol constants/method tables, request IDs, error constructors/to-protocol mapping, wire decode, `acpRequestIdentity` (`$t3:jsonrpc:`), effect RPC id predicate, NdJsonFramer, outgoing frame normalization, RawNotificationBuffer caps |
 | `client.ts` | `src/client_normalize.blood`, `src/client_normalize_tests.blood` | pure v1/v2 normalization (content blocks, tool call content/update, config options, session updates, MCP server/resume/fork/initialize request+response, permission requests, notice updates) |
 
-### `provider-acp` (78 tests)
+### `provider-acp` (78 tests in slice 3; 121 total after slice 2)
 
 Package `name: "provider_acp"`, `caps: [.Fs, .Env]`, `test_caps: [.Env, .Fs]`, deps `contracts`,
 `shared`, `provider_core`, `effect_acp`, `regex`.
@@ -1513,6 +1513,64 @@ string -> boolean). Blood 0.0.30 pin; 42 recorded cases (26 manual + 16 generate
 accepted and 42/42 altered outputs/exits rejected. Scratch copy:
 `~/.capy/work/tcod34/agnogad_acp_unnamed`; handoff copy under
 `~/.capy/artifacts/captain-t3code/handoffs/TCOD-34/agnogad_acp_unnamed/`.
+
+## ACP runtime slice 2 (`packages/provider-acp`, `packages/effect-acp`, Phase 3 ACP slice 2)
+
+Additive follow-up to ACP slice 3: the Effect/process runtime surface left unported in slice 3
+now has a synchronous Blood implementation over `std.sys` pipes, plus process-backed terminals,
+a bounded `SharedAcpProcess` coordinator, an in-process fake runtime harness and ACP replay
+fixtures wired through `provider_testing.adapter_contract` checks. No upstream TS changes; no
+telemetry. **48 new tests** (5 `effect-acp` + 43 `provider-acp`), bringing `effect-acp` to 25,
+`provider-acp` to 121 and the workspace to **945** tests.
+
+Package changes: `provider-acp` keeps `caps: [.Fs, .Env]`, adds `.Process`/`.Scheduler` to
+`test_caps`, and adds `provider_testing` to `deps` (for replay contract checks); `effect-acp`
+unchanged (`caps: []`, `test_caps: [.Fs]`).
+
+### `effect-acp` additions (5 tests)
+
+| TS source | Blood module | Coverage |
+| --- | --- | --- |
+| `client.ts` live peer helpers | `src/client_runtime.blood`, `src/client_runtime_tests.blood` | request id allocation from `RPC_REQUEST_ID_START`, frame builders, `AcpJsonRpcPeer` pending correlation, `decode_peer_line` event decoding, wire error wrapping, startup (90s)/cancel (15s)/poll slices, error payload helpers, negotiated generation, idle-state prompt response extraction |
+
+### `provider-acp` additions (43 tests)
+
+| TS source | Blood module | Tests | Coverage |
+| --- | --- | --- | --- |
+| `server/AcpSessionRuntime.ts` spawn helper | `src/acp_process.blood`, `src/acp_process_tests.blood` | 5 | `AcpSpawnInput` env/command resolution, `AcpAgentProcess` over `spawn_io` pipes with process group isolation, NDJSON writes, bounded stdout reads, stderr tail, exit info, SIGTERM/force termination, dispose |
+| `server/AcpSessionRuntime.ts` | `src/acp_session_runtime.blood`, `src/acp_session_runtime_tests.blood` | 13 | live runtime: v1/v2 initialize negotiation, eager auth + auth-required retry, session new/load/resume/fork/list/close/delete, load replay gate + candidate config options, startup metadata buffer/flush, config option validation/writes (boolean/select/unlisted/custom models/resend), modes + `session/set_mode`, model/session-model writes, prompts (v1 response; v2 response + idle `state_update`), cancel token → `session/cancel` + 15s timeout retirement, inbound dispatch (permission, elicitation create + legacy wrapping, fs read/write, mcp connect/message/disconnect, terminal create/output/wait_for_exit/kill/release, unknown ext requests/notifications), events, stderr sanitization + `AcpProcessExitedError`, `AcpSessionHost` trait seam |
+| `server/clientTerminals.ts` process manager | `src/client_terminals_runtime.blood`, `src/client_terminals_runtime_tests.blood` | 7 | process-backed `t3-term-N` terminals, session env override + listener owner, shell source, byte-limit truncation, 30s wait-for-exit pump, SIGTERM/SIGKILL escalation, release keeps bounded snapshot and rejects released handles, foreign-session rejection, embedded terminal content from live snapshots, limits |
+| `testing.ts` fake runtime/controller | `src/testing.blood`, `src/testing_tests.blood` | 4 | synchronous `FakeAcpRuntime` + controller recording prompts/cancels/config/mode/model/session-model/requests/notifications, event emission, inbound request recording, `RuntimeRequestLedger` duplicate-settlement guard |
+| `server/SharedAcpProcess.ts` multi-connection server | `src/shared_acp_process_coordinator.blood`, `src/shared_acp_process_coordinator_tests.blood` | 7 | bounded synchronous coordinator: handshake dedup + auth-required cache clear, per-connection id rewriting, session ownership claim/busy error, agent request routing to owner, unclaimed `session/new`/`fork` updates, unowned rejection, close confirmation (`-32002` gone), disconnect closes owned sessions / last disconnect stops process |
+| `testing.ts` + recorded fixtures + `adapter_contract` | `src/acp_replay_driver.blood`, `src/acp_replay_driver_tests.blood` | 7 | replays NDJSON transcripts through the live runtime + `fixtures/acp/acp-replay-agent.mjs` (plain-JS port of `apps/server/scripts/acp-replay-agent.ts`), projects observed turns to JSON checked by `provider_testing.adapter_contract` (`check_capabilities`, `check_basic_turn`, `check_multi_turn`, `check_interrupted`, `check_runtime_request`) |
+
+### Replay fixtures (`packages/provider-acp/fixtures/acp/`)
+
+- Recorded upstream transcripts copied verbatim: `simple.ndjson`, `multi_turn.ndjson`,
+  `turn_interrupt.ndjson`, `acp_elicitation.ndjson` (from
+  `apps/server/testkit/fixtures/<scenario>/registry_transcript.ndjson`).
+- Hand-authored protocol-semantic fixtures: `permission.ndjson`, `terminal_fs_mcp.ndjson`,
+  `auth_required.ndjson`, `load_session.ndjson`, `config_options.ndjson`,
+  `session_methods.ndjson`, `v2_simple.ndjson`.
+- `acp-replay-agent.mjs` accepts JSON-object or NDJSON transcripts, implements `<any>` /
+  `<workspace>` matching, FIFO per-method client request ids, agent request ids from 1, atomic
+  status writes and mid-transcript `runtime_exit` resume; runs offline via `/usr/bin/env node`.
+
+### Slice 2 differences / remaining
+
+- Runtime RPCs are synchronous single-threaded 5 ms poll loops over `std.sys.IoChild` pipes (no
+  Effect fibers/queues). Cancellation uses `std.tasks.CancelToken`; on cancel the runtime sends
+  `session/cancel` and waits for the prompt response under the 15s cancel timeout.
+- `AcpSessionHost` is a pure trait (no `needs`), so inbound permission/elicitation/fs/mcp
+  handlers respond synchronously; terminal/process operations stay in runtime functions with
+  `needs { std.sys.Process, std.sys.Env }`.
+- `SharedAcpProcess` coordinator replaces the 20s ownership wait with an immediate busy error,
+  represents the 5s close timeout via explicit close confirmations, and does not own the
+  process pool (`makeSharedAcpProcesses`).
+- `testing.ts` fake runtime is synchronous (no Deferred/manualDispatch/handler callbacks).
+- Not ported in this slice: `adapter.ts` `makeAcpAdapter` orchestration (the replay driver feeds
+  `adapter_contract` checks directly), registry runtime/install effects, optional agnogad unit
+  for slice-2 helpers (slice 1 `acp_unnamed` remains the ACP parity unit).
 
 ## Telemetry stripped
 

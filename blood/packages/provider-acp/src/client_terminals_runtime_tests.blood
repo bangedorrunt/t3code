@@ -1,0 +1,274 @@
+namespace provider_acp.client_terminals_runtime_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+
+fn base_env() -> std.sys.EnvMap {
+    try {
+        std.sys.EnvMap.from([
+            ("PATH".clone(), "/usr/bin:/bin".clone()),
+            ("HOME".clone(), "/tmp/acp-home".clone()),
+        ])?
+    } catch { _ => std.sys.EnvMap.empty() }
+}
+
+fn create_request(
+    session_id: str,
+    command: str,
+    args: Vec<str>,
+    env: Vec<(str, str)>,
+    limit: Option<u64>,
+) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("sessionId".clone(), s(session_id)),
+        ("command".clone(), s(command)),
+    ]
+    if args.len() > 0u64 {
+        let arg_values: Vec<std.json.Value> = []
+        for i in 0..args.len() { arg_values.push(s(args[i].clone())) }
+        pairs.push(("args".clone(), provider_acp.support.list_from(arg_values)))
+    }
+    if env.len() > 0u64 {
+        let env_values: Vec<std.json.Value> = []
+        for i in 0..env.len() {
+            env_values.push(obj([("name".clone(), s(env[i].0.clone())), ("value".clone(), s(env[i].1.clone()))]))
+        }
+        pairs.push(("env".clone(), provider_acp.support.list_from(env_values)))
+    }
+    match limit {
+        .Some(value) => pairs.push(("outputByteLimit".clone(), std.json.Value.from_i64(value.to_i64()))),
+        .None => (),
+    }
+    obj(pairs)
+}
+
+fn terminal_request(session_id: str, terminal_id: str) -> std.json.Value {
+    obj([("sessionId".clone(), s(session_id)), ("terminalId".clone(), s(terminal_id))])
+}
+
+fn expect_ok(result: Result<std.json.Value, effect_acp.errors.AcpRequestError>, context: str) -> std.json.Value needs { std.test.Asserts } {
+    match result.clone() {
+        .Ok(value) => value,
+        .Err(error) => {
+            std.test.fail_msg("${context}: ${error.error_message}")
+            obj([])
+        },
+    }
+}
+
+fn expect_err(result: Result<std.json.Value, effect_acp.errors.AcpRequestError>, context: str) -> effect_acp.errors.AcpRequestError needs { std.test.Asserts } {
+    match result.clone() {
+        .Ok(_) => {
+            std.test.fail_msg("${context}: expected error")
+            effect_acp.errors.internal_error("unreachable".clone(), Option.None)
+        },
+        .Err(error) => error,
+    }
+}
+
+fn created_terminal_id(result: Result<std.json.Value, effect_acp.errors.AcpRequestError>, context: str) -> str needs { std.test.Asserts } {
+    let value = expect_ok(result, context)
+    provider_acp.support.get_str(value, "terminalId".clone()) ?? ""
+}
+
+test "sends EOF to the command and reports its output and exit status" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request(
+                "session".clone(),
+                "/bin/sh".clone(),
+                ["-c".clone(), "printf 'hello from acp\\n'; exit 3".clone()],
+                [],
+                Option.None,
+            )),
+            "create".clone(),
+        )
+        let exit = expect_ok(h.wait_for_exit(terminal_request("session".clone(), terminal_id.clone())), "wait".clone())
+        std.test.assert_eq("exit code", provider_core.support.get_i64(exit.clone(), "exitCode".clone()).unwrap_or(-1i64), 3i64)
+        let output = expect_ok(h.output(terminal_request("session".clone(), terminal_id.clone())), "output".clone())
+        let text: str = provider_acp.support.get_str(output.clone(), "output".clone()) ?? ""
+        std.test.assert_msg(provider_acp.support.contains_text(text.clone(), "hello from acp".clone()), "output: ${text}")
+        std.test.assert_msg(!(provider_acp.support.get_bool(output.clone(), "truncated".clone()) ?? true), "not truncated")
+        let status = provider_acp.support.get(output, "exitStatus".clone()) ?? obj([])
+        std.test.assert_eq("status exit code", provider_core.support.get_i64(status, "exitCode".clone()).unwrap_or(-1i64), 3i64)
+    }
+}
+
+test "resolves terminal environment from the requesting ACP session" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        options.is_windows = true
+        options.environment = .Some([
+            ("T3_ACP_MCP_AUTHORIZATION".clone(), "launching-thread-token".clone()),
+            ("t3_Acp_Mcp_Endpoint".clone(), "launching-thread-endpoint".clone()),
+            ("T3CODE_THREAD_ID".clone(), "launching-thread".clone()),
+            ("T3CODE_LISTENER_OWNER".clone(), "launching-session".clone()),
+            ("T3_TEST_INHERITED".clone(), "refreshed".clone()),
+            ("T3_TEST_OVERRIDE".clone(), "inherited".clone()),
+        ])
+        options.session_environments = [
+            ("session-a".clone(), [("T3_ACP_MCP_AUTHORIZATION".clone(), "token-a".clone()), ("T3CODE_THREAD_ID".clone(), "session-a".clone())]),
+            ("session-b".clone(), [("T3_ACP_MCP_AUTHORIZATION".clone(), "token-b".clone()), ("T3CODE_THREAD_ID".clone(), "session-b".clone())]),
+        ]
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let request_env: Vec<(str, str)> = [
+            ("T3Code_Listener_Owner".clone(), "request-owner".clone()),
+            ("T3_TEST_OVERRIDE".clone(), "first".clone()),
+            ("t3_Test_Override".clone(), "second".clone()),
+            ("T3_TEST_OVERRIDE".clone(), "request".clone()),
+        ]
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request("session-a".clone(), "/usr/bin/env".clone(), [], request_env.clone(), Option.None)),
+            "create session-a".clone(),
+        )
+        let _exit = expect_ok(h.wait_for_exit(terminal_request("session-a".clone(), terminal_id.clone())), "wait session-a".clone())
+        let output = expect_ok(h.output(terminal_request("session-a".clone(), terminal_id.clone())), "output session-a".clone())
+        let text: str = provider_acp.support.get_str(output, "output".clone()) ?? ""
+        std.test.assert_msg(provider_acp.support.contains_text(text.clone(), "T3_ACP_MCP_AUTHORIZATION=token-a".clone()), "token-a in env: ${text}")
+        std.test.assert_msg(provider_acp.support.contains_text(text.clone(), "T3CODE_THREAD_ID=session-a".clone()), "thread id in env: ${text}")
+        std.test.assert_msg(provider_acp.support.contains_text(text.clone(), "T3_TEST_INHERITED=refreshed".clone()), "inherited in env: ${text}")
+        std.test.assert_msg(provider_acp.support.contains_text(text.clone(), "T3_TEST_OVERRIDE=request".clone()), "override in env: ${text}")
+        std.test.assert_msg(provider_acp.support.contains_text(text.clone(), "T3CODE_LISTENER_OWNER=provider-instance:provider%2Fsession".clone()), "owner in env: ${text}")
+        std.test.assert_msg(!provider_acp.support.contains_text(text.clone(), "request-owner".clone()), "request owner replaced: ${text}")
+        std.test.assert_msg(!provider_acp.support.contains_text(text.clone(), "T3_TEST_OVERRIDE=inherited".clone()), "inherited override replaced: ${text}")
+
+        let unknown_id: str = created_terminal_id(
+            h.create(create_request("unknown".clone(), "/usr/bin/env".clone(), [], request_env, Option.None)),
+            "create unknown".clone(),
+        )
+        let _unknown_exit = expect_ok(h.wait_for_exit(terminal_request("unknown".clone(), unknown_id.clone())), "wait unknown".clone())
+        let unknown_output = expect_ok(h.output(terminal_request("unknown".clone(), unknown_id.clone())), "output unknown".clone())
+        let unknown_text: str = provider_acp.support.get_str(unknown_output, "output".clone()) ?? ""
+        std.test.assert_msg(!provider_acp.support.contains_text(unknown_text.clone(), "T3_ACP_MCP_AUTHORIZATION=".clone()), "session-scoped token dropped: ${unknown_text}")
+        std.test.assert_msg(!provider_acp.support.contains_text(unknown_text.clone(), "T3CODE_THREAD_ID=".clone()), "session-scoped thread dropped: ${unknown_text}")
+        std.test.assert_msg(provider_acp.support.contains_text(unknown_text.clone(), "T3_TEST_OVERRIDE=request".clone()), "request override: ${unknown_text}")
+        std.test.assert_msg(provider_acp.support.contains_text(unknown_text.clone(), "T3_TEST_INHERITED=refreshed".clone()), "inherited kept: ${unknown_text}")
+    }
+}
+
+test "runs shell source with arguments, pipes, and session fallback variables" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        options.shell_commands = true
+        options.session_environments = [
+            ("devin".clone(), [("T3_ACP_MCP_NODE".clone(), "mailbox-probe".clone())]),
+        ]
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request("devin".clone(), "printf \"%s\\n\" \"$$T3_ACP_MCP_NODE\" | tr a-z A-Z".clone(), [], [], Option.None)),
+            "create".clone(),
+        )
+        let exit = expect_ok(h.wait_for_exit(terminal_request("devin".clone(), terminal_id.clone())), "wait".clone())
+        std.test.assert_eq("exit code", provider_core.support.get_i64(exit, "exitCode".clone()).unwrap_or(-1i64), 0i64)
+        let output = expect_ok(h.output(terminal_request("devin".clone(), terminal_id.clone())), "output".clone())
+        let text: str = provider_acp.support.get_str(output, "output".clone()) ?? ""
+        std.test.assert_eq_str("piped shell output", provider_acp.support.trim(text), "MAILBOX-PROBE")
+    }
+}
+
+test "truncates buffered output from the beginning at the byte limit" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request(
+                "session".clone(),
+                "/bin/sh".clone(),
+                ["-c".clone(), "printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaTAIL'".clone()],
+                [],
+                .Some(16u64),
+            )),
+            "create".clone(),
+        )
+        let _exit = expect_ok(h.wait_for_exit(terminal_request("session".clone(), terminal_id.clone())), "wait".clone())
+        let output = expect_ok(h.output(terminal_request("session".clone(), terminal_id.clone())), "output".clone())
+        std.test.assert_msg(provider_acp.support.get_bool(output.clone(), "truncated".clone()) ?? false, "truncated")
+        std.test.assert_eq_str("tail", provider_acp.support.get_str(output, "output".clone()) ?? "", "aaaaaaaaaaaaTAIL")
+    }
+}
+
+test "kills long-running commands and rejects released terminal handles" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request(
+                "session".clone(),
+                "/bin/sh".clone(),
+                ["-c".clone(), "sleep 30".clone()],
+                [],
+                Option.None,
+            )),
+            "create".clone(),
+        )
+        let _killed = expect_ok(h.kill(terminal_request("session".clone(), terminal_id.clone())), "kill".clone())
+        let exit = expect_ok(h.wait_for_exit(terminal_request("session".clone(), terminal_id.clone())), "wait".clone())
+        std.test.assert_eq_str("signal", provider_acp.support.get_str(exit.clone(), "signal".clone()) ?? "", "SIGTERM")
+        std.test.assert_eq("killed exit code", provider_core.support.get_i64(exit, "exitCode".clone()).unwrap_or(-1i64), -1i64)
+        let _released = expect_ok(h.release(terminal_request("session".clone(), terminal_id.clone())), "release".clone())
+        let rejected = expect_err(h.output(terminal_request("session".clone(), terminal_id.clone())), "released output".clone())
+        std.test.assert_msg(provider_acp.support.contains_text(rejected.error_message.clone(), "unknown terminal ID".clone()), "message: ${rejected.error_message}")
+        let snapshot = h.read_output_snapshot("session".clone(), terminal_id.clone())
+        std.test.assert_msg(snapshot.is_some(), "released snapshot retained")
+    }
+}
+
+test "rejects terminal handles from a different ACP session" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request("owner-session".clone(), "/bin/sh".clone(), ["-c".clone(), "printf owned".clone()], [], Option.None)),
+            "create".clone(),
+        )
+        let foreign = terminal_request("foreign-session".clone(), terminal_id.clone())
+        let _ = expect_err(h.output(foreign.clone()), "foreign output".clone())
+        let _ = expect_err(h.wait_for_exit(foreign.clone()), "foreign wait".clone())
+        let _ = expect_err(h.kill(foreign.clone()), "foreign kill".clone())
+        let _ = expect_err(h.release(foreign.clone()), "foreign release".clone())
+        std.test.assert_msg(h.read_output_snapshot("foreign-session".clone(), terminal_id.clone()).is_none(), "foreign snapshot hidden")
+        std.test.assert_msg(h.read_output_snapshot("owner-session".clone(), terminal_id.clone()).is_some(), "owner snapshot visible")
+    }
+}
+
+test "rewrites embedded terminal content into text from the live snapshot" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let options = provider_acp.client_terminals_runtime.AcpTerminalOptions.new("/tmp".clone(), "provider/session".clone())
+        let h = provider_acp.client_terminals_runtime.AcpClientTerminals.new(options)
+        defer h.dispose_all()
+        let terminal_id: str = created_terminal_id(
+            h.create(create_request("session".clone(), "/bin/sh".clone(), ["-c".clone(), "printf 'compiled 3 files'".clone()], [], Option.None)),
+            "create".clone(),
+        )
+        let _exit = expect_ok(h.wait_for_exit(terminal_request("session".clone(), terminal_id.clone())), "wait".clone())
+        std.test.assert_eq_str("command line", h.read_command_line(terminal_id.clone()) ?? "", "/bin/sh -c printf 'compiled 3 files'")
+        let notification = obj([
+            ("sessionId".clone(), s("session".clone())),
+            ("update".clone(), obj([
+                ("sessionUpdate".clone(), s("tool_call_update".clone())),
+                ("toolCallId".clone(), s("call-1".clone())),
+                ("content".clone(), provider_acp.support.list_from([
+                    obj([("type".clone(), s("content".clone())), ("content".clone(), obj([("type".clone(), s("text".clone())), ("text".clone(), s("before".clone()))]))]),
+                    obj([("type".clone(), s("terminal".clone())), ("terminalId".clone(), s(terminal_id.clone()))]),
+                    obj([("type".clone(), s("terminal".clone())), ("terminalId".clone(), s("t3-term-unknown".clone()))]),
+                ])),
+            ])),
+        ])
+        let resolved = h.resolve_embedded_content(notification)
+        let update = provider_acp.support.get(resolved, "update".clone()) ?? obj([])
+        let content = provider_acp.support.get_list(update, "content".clone())
+        std.test.assert_eq("content count", content.len(), 3u64)
+        let second = provider_acp.support.get(content[1].clone(), "content".clone()) ?? obj([])
+        std.test.assert_eq_str("terminal output text", provider_acp.support.get_str(second, "text".clone()) ?? "", "compiled 3 files")
+        let third = provider_acp.support.get(content[2].clone(), "content".clone()) ?? obj([])
+        std.test.assert_eq_str("unknown terminal text", provider_acp.support.get_str(third, "text".clone()) ?? "", "[terminal t3-term-unknown]")
+    }
+}

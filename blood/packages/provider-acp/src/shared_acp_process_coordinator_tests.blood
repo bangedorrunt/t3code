@@ -1,0 +1,321 @@
+namespace provider_acp.shared_acp_process_coordinator_tests
+
+fn s(v: str) -> std.json.Value { provider_acp.support.str_val(v) }
+fn obj(pairs: Vec<(str, std.json.Value)>) -> std.json.Value { provider_acp.support.obj_with(pairs) }
+fn arr(items: Vec<std.json.Value>) -> std.json.Value { provider_acp.support.list_from(items.clone()) }
+fn i64v(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+
+fn request_line(id: i64, method: str, params: std.json.Value) -> str {
+    provider_acp.shared_acp_process.encode_message(obj([
+        ("id".clone(), i64v(id)),
+        ("method".clone(), s(method)),
+        ("params".clone(), params.clone()),
+    ]))
+}
+
+fn notification_line(method: str, params: std.json.Value) -> str {
+    provider_acp.shared_acp_process.encode_message(obj([
+        ("method".clone(), s(method)),
+        ("params".clone(), params.clone()),
+    ]))
+}
+
+fn result_line(id: i64, result: std.json.Value) -> str {
+    provider_acp.shared_acp_process.encode_message(obj([
+        ("id".clone(), i64v(id)),
+        ("result".clone(), result.clone()),
+    ]))
+}
+
+fn error_line(id: i64, code: i64, message: str) -> str {
+    provider_acp.shared_acp_process.encode_message(obj([
+        ("id".clone(), i64v(id)),
+        ("error".clone(), obj([("code".clone(), i64v(code)), ("message".clone(), s(message))])),
+    ]))
+}
+
+fn parse(line: str) -> std.json.Value {
+    provider_acp.shared_acp_process.parse_message(line.clone()).unwrap_or(obj([]))
+}
+
+fn numeric_id(message: std.json.Value) -> i64 {
+    match effect_acp.errors.request_id_of_json(provider_acp.support.get(message, "id".clone()).unwrap_or(std.json.Value.Null)) {
+        .Some(effect_acp.errors.AcpRequestId.Num { value }) => value,
+        _ => -1i64,
+    }
+}
+
+fn error_code(message: std.json.Value) -> i64 {
+    let error = provider_acp.support.get(message, "error".clone()).unwrap_or(obj([]))
+    provider_core.support.get_i64(error, "code".clone()).unwrap_or(0i64)
+}
+
+fn connection_line_for(lines: Vec<(str, str)>, connection_id: str) -> Option<std.json.Value> {
+    for i in 0..lines.len() {
+        if lines[i].0 == connection_id { return .Some(parse(lines[i].1.clone())) }
+    }
+    Option.None
+}
+
+test "deduplicates initialize/authenticate handshakes and clears authenticate after auth-required" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    std.test.assert_msg(c.connect("a".clone()), "connect a")
+    std.test.assert_msg(c.connect("b".clone()), "connect b")
+    let init_params = obj([("protocolVersion".clone(), i64v(2)), ("clientInfo".clone(), obj([("name".clone(), s("test".clone()))]))])
+    c.from_connection("a".clone(), request_line(1i64, "initialize".clone(), init_params.clone()))
+    c.from_connection("b".clone(), request_line(2i64, "initialize".clone(), init_params))
+    let agent = c.take_agent_lines()
+    std.test.assert_eq("one initialize sent", agent.len(), 1u64)
+    let init_request = parse(agent[0].clone())
+    std.test.assert_eq_str("method", provider_acp.support.get_str(init_request.clone(), "method".clone()).unwrap_or("".clone()), "initialize")
+    std.test.assert_eq("agent request id", numeric_id(init_request), 1i64)
+    c.from_agent(result_line(1i64, obj([("protocolVersion".clone(), i64v(1))])))
+    let lines = c.take_connection_lines()
+    std.test.assert_eq("both connections answered", lines.len(), 2u64)
+    let a_response = connection_line_for(lines.clone(), "a".clone()).unwrap_or(obj([]))
+    let b_response = connection_line_for(lines.clone(), "b".clone()).unwrap_or(obj([]))
+    std.test.assert_eq("a keeps its id", numeric_id(a_response.clone()), 1i64)
+    std.test.assert_eq("b keeps its id", numeric_id(b_response.clone()), 2i64)
+    std.test.assert_eq("a result protocol", provider_core.support.get_i64(provider_acp.support.get(a_response, "result".clone()).unwrap_or(obj([])), "protocolVersion".clone()).unwrap_or(-1i64), 1i64)
+    std.test.assert_eq("b result protocol", provider_core.support.get_i64(provider_acp.support.get(b_response, "result".clone()).unwrap_or(obj([])), "protocolVersion".clone()).unwrap_or(-1i64), 1i64)
+
+    let auth_params = obj([("methodId".clone(), s("replay".clone()))])
+    c.from_connection("a".clone(), request_line(3i64, "authenticate".clone(), auth_params.clone()))
+    c.from_connection("b".clone(), request_line(4i64, "authenticate".clone(), auth_params.clone()))
+    let auth_agent = c.take_agent_lines()
+    std.test.assert_eq("one authenticate sent", auth_agent.len(), 1u64)
+    let auth_request = parse(auth_agent[0].clone())
+    let auth_agent_id = numeric_id(auth_request)
+    c.from_agent(result_line(auth_agent_id, obj([])))
+    let auth_lines = c.take_connection_lines()
+    std.test.assert_eq("both auth waiters answered", auth_lines.len(), 2u64)
+    std.test.assert_eq("a auth id", numeric_id(connection_line_for(auth_lines.clone(), "a".clone()).unwrap_or(obj([]))), 3i64)
+    std.test.assert_eq("b auth id", numeric_id(connection_line_for(auth_lines, "b".clone()).unwrap_or(obj([]))), 4i64)
+
+    c.from_connection("a".clone(), request_line(5i64, "session/new".clone(), obj([("cwd".clone(), s("/a".clone())), ("mcpServers".clone(), arr([]))])))
+    let new_agent = c.take_agent_lines()
+    std.test.assert_eq("session/new forwarded", new_agent.len(), 1u64)
+    let new_id = numeric_id(parse(new_agent[0].clone()))
+    c.from_agent(error_line(new_id, -32000i64, "Authentication required".clone()))
+    let rejected = c.take_connection_lines()
+    std.test.assert_eq("auth-required error delivered", rejected.len(), 1u64)
+    let rejected_message = connection_line_for(rejected, "a".clone()).unwrap_or(obj([]))
+    std.test.assert_eq("auth-required code", error_code(rejected_message), -32000i64)
+
+    c.from_connection("b".clone(), request_line(6i64, "authenticate".clone(), auth_params))
+    let reauth_agent = c.take_agent_lines()
+    std.test.assert_eq("authenticate cache cleared and retried", reauth_agent.len(), 1u64)
+    std.test.assert_eq_str("retried method", provider_acp.support.get_str(parse(reauth_agent[0].clone()), "method".clone()).unwrap_or("".clone()), "authenticate")
+}
+
+test "routes updates to session owners and rewrites colliding per-connection request ids" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    c.connect("a".clone())
+    c.connect("b".clone())
+    c.from_connection("a".clone(), request_line(10i64, "session/new".clone(), obj([("cwd".clone(), s("/a".clone()))])))
+    c.from_connection("b".clone(), request_line(10i64, "session/new".clone(), obj([("cwd".clone(), s("/b".clone()))])))
+    let created = c.take_agent_lines()
+    std.test.assert_eq("two session/new forwarded", created.len(), 2u64)
+    let first_new_id = numeric_id(parse(created[0].clone()))
+    let second_new_id = numeric_id(parse(created[1].clone()))
+    std.test.assert_msg(first_new_id != second_new_id, "agent ids rewritten uniquely")
+    c.from_agent(result_line(first_new_id, obj([("sessionId".clone(), s("s1".clone()))])))
+    c.from_agent(result_line(second_new_id, obj([("sessionId".clone(), s("s2".clone()))])))
+    let created_lines = c.take_connection_lines()
+    let a_created = connection_line_for(created_lines.clone(), "a".clone()).unwrap_or(obj([]))
+    let b_created = connection_line_for(created_lines.clone(), "b".clone()).unwrap_or(obj([]))
+    std.test.assert_eq("a keeps session/new id 10", numeric_id(a_created.clone()), 10i64)
+    std.test.assert_eq("b keeps session/new id 10", numeric_id(b_created.clone()), 10i64)
+    std.test.assert_eq_str("a session", provider_acp.support.get_str(provider_acp.support.get(a_created, "result".clone()).unwrap_or(obj([])), "sessionId".clone()).unwrap_or("".clone()), "s1")
+    std.test.assert_eq_str("b session", provider_acp.support.get_str(provider_acp.support.get(b_created, "result".clone()).unwrap_or(obj([])), "sessionId".clone()).unwrap_or("".clone()), "s2")
+    std.test.assert_eq("claims recorded", c.session_claims.len(), 2u64)
+
+    c.from_connection("a".clone(), request_line(11i64, "session/prompt".clone(), obj([("sessionId".clone(), s("s1".clone())), ("prompt".clone(), arr([]))])))
+    c.from_connection("b".clone(), request_line(11i64, "session/prompt".clone(), obj([("sessionId".clone(), s("s2".clone())), ("prompt".clone(), arr([]))])))
+    let prompts = c.take_agent_lines()
+    std.test.assert_eq("two prompts forwarded", prompts.len(), 2u64)
+    let first_prompt_id = numeric_id(parse(prompts[0].clone()))
+    let second_prompt_id = numeric_id(parse(prompts[1].clone()))
+    std.test.assert_msg(first_prompt_id != second_prompt_id, "prompt agent ids distinct")
+    c.from_agent(result_line(second_prompt_id, obj([("stopReason".clone(), s("refusal".clone()))])))
+    c.from_agent(result_line(first_prompt_id, obj([("stopReason".clone(), s("end_turn".clone()))])))
+    let prompt_lines = c.take_connection_lines()
+    let a_prompt = connection_line_for(prompt_lines.clone(), "a".clone()).unwrap_or(obj([]))
+    let b_prompt = connection_line_for(prompt_lines.clone(), "b".clone()).unwrap_or(obj([]))
+    std.test.assert_eq("a prompt id restored", numeric_id(a_prompt.clone()), 11i64)
+    std.test.assert_eq("b prompt id restored", numeric_id(b_prompt.clone()), 11i64)
+    std.test.assert_eq_str("a stop reason", provider_acp.support.get_str(provider_acp.support.get(a_prompt, "result".clone()).unwrap_or(obj([])), "stopReason".clone()).unwrap_or("".clone()), "end_turn")
+    std.test.assert_eq_str("b stop reason", provider_acp.support.get_str(provider_acp.support.get(b_prompt, "result".clone()).unwrap_or(obj([])), "stopReason".clone()).unwrap_or("".clone()), "refusal")
+
+    let update_b = notification_line("session/update".clone(), obj([("sessionId".clone(), s("s2".clone()))]))
+    let update_a = notification_line("session/update".clone(), obj([("sessionId".clone(), s("s1".clone()))]))
+    c.from_agent(update_b.clone())
+    c.from_agent(update_a.clone())
+    let routed = c.take_connection_lines()
+    std.test.assert_eq("two updates routed", routed.len(), 2u64)
+    std.test.assert_eq_str("first routed to b", routed[0].0.clone(), "b".clone())
+    std.test.assert_eq("second routed to a", routed[1].0.clone(), "a".clone())
+
+    let permission_line = provider_acp.shared_acp_process.encode_message(obj([
+        ("id".clone(), s("ask".clone())),
+        ("method".clone(), s("session/request_permission".clone())),
+        ("params".clone(), obj([("sessionId".clone(), s("s2".clone()))])),
+    ]))
+    c.from_agent(permission_line)
+    let request_lines = c.take_connection_lines()
+    std.test.assert_eq("agent request delivered to owner only", request_lines.len(), 1u64)
+    std.test.assert_eq_str("owner is b", request_lines[0].0.clone(), "b")
+    std.test.assert_eq_str("agent request id preserved", provider_acp.support.get_str(parse(request_lines[0].1.clone()), "id".clone()).unwrap_or("".clone()), "ask")
+    let permission_response = provider_acp.shared_acp_process.encode_message(obj([
+        ("id".clone(), s("ask".clone())),
+        ("result".clone(), obj([("outcome".clone(), obj([("optionId".clone(), s("b".clone()))]))])),
+    ]))
+    c.from_connection("b".clone(), permission_response)
+    let agent_replies = c.take_agent_lines()
+    std.test.assert_eq("agent request response forwarded", agent_replies.len(), 1u64)
+    let reply = parse(agent_replies[0].clone())
+    std.test.assert_eq_str("reply id preserved", provider_acp.support.get_str(reply.clone(), "id".clone()).unwrap_or("".clone()), "ask")
+    let outcome = provider_acp.support.get(provider_acp.support.get(reply, "result".clone()).unwrap_or(obj([])), "outcome".clone()).unwrap_or(obj([]))
+    std.test.assert_eq_str("reply option", provider_acp.support.get_str(outcome, "optionId".clone()).unwrap_or("".clone()), "b")
+}
+
+test "refuses a session already owned by another connection and releases it on close" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    c.connect("a".clone())
+    c.connect("b".clone())
+    c.from_connection("a".clone(), request_line(1i64, "session/new".clone(), obj([("cwd".clone(), s("/a".clone()))])))
+    let new_line = c.take_agent_lines()
+    let new_id = numeric_id(parse(new_line[0].clone()))
+    c.from_agent(result_line(new_id, obj([("sessionId".clone(), s("s1".clone()))])))
+    let _ = c.take_connection_lines()
+    c.from_connection("b".clone(), request_line(7i64, "session/load".clone(), obj([("sessionId".clone(), s("s1".clone()))])))
+    let busy = c.take_connection_lines()
+    std.test.assert_eq("busy error delivered", busy.len(), 1u64)
+    let busy_message = connection_line_for(busy, "b".clone()).unwrap_or(obj([]))
+    std.test.assert_eq("busy error code", error_code(busy_message), -32602i64)
+    let busy_error = provider_acp.support.get(busy_message, "error".clone()).unwrap_or(obj([]))
+    std.test.assert_eq_str("busy error message", provider_acp.support.get_str(busy_error, "message".clone()).unwrap_or("".clone()), "Another client has this session open")
+    std.test.assert_eq("no agent request for busy claim", c.take_agent_lines().len(), 0u64)
+
+    c.from_connection("a".clone(), request_line(8i64, "session/load".clone(), obj([("sessionId".clone(), s("s1".clone()))])))
+    let load_lines = c.take_agent_lines()
+    std.test.assert_eq("owner reopen forwarded", load_lines.len(), 1u64)
+    std.test.assert_eq("still one claim", c.session_claims.len(), 1u64)
+    let load_id = numeric_id(parse(load_lines[0].clone()))
+    c.from_agent(result_line(load_id, obj([("sessionId".clone(), s("s1".clone()))])))
+    let load_response = connection_line_for(c.take_connection_lines(), "a".clone()).unwrap_or(obj([]))
+    std.test.assert_eq("owner reopen answered", numeric_id(load_response), 8i64)
+
+    c.from_connection("a".clone(), request_line(9i64, "session/close".clone(), obj([("sessionId".clone(), s("s1".clone()))])))
+    let close_lines = c.take_agent_lines()
+    std.test.assert_eq("close forwarded", close_lines.len(), 1u64)
+    let close_id = numeric_id(parse(close_lines[0].clone()))
+    c.from_agent(result_line(close_id, obj([])))
+    std.test.assert_eq("session released on close", c.released_sessions.len(), 1u64)
+    std.test.assert_eq_str("released session", c.released_sessions[0].clone(), "s1")
+    std.test.assert_msg(c.owner_of("s1".clone()).is_none(), "owner cleared")
+}
+
+test "buffers updates for a session until session/new returns its id" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    c.connect("a".clone())
+    c.connect("b".clone())
+    c.from_connection("a".clone(), request_line(1i64, "session/new".clone(), obj([("cwd".clone(), s("/a".clone()))])))
+    let new_line = c.take_agent_lines()
+    let new_id = numeric_id(parse(new_line[0].clone()))
+    let early_update = notification_line("session/update".clone(), obj([("sessionId".clone(), s("s3".clone()))]))
+    c.from_agent(early_update.clone())
+    std.test.assert_eq("early update held back", c.take_connection_lines().len(), 0u64)
+    std.test.assert_eq("one unclaimed message buffered", c.unclaimed.len(), 1u64)
+    c.from_agent(result_line(new_id, obj([("sessionId".clone(), s("s3".clone()))])))
+    let delivered = c.take_connection_lines()
+    std.test.assert_eq("response + buffered update delivered to opener", delivered.len(), 2u64)
+    std.test.assert_eq("both lines for a", delivered[0].0.clone(), "a".clone())
+    std.test.assert_eq_str("second line for a", delivered[1].0.clone(), "a".clone())
+    let buffered = parse(delivered[0].1.clone())
+    std.test.assert_eq_str("buffered update method", provider_acp.support.get_str(buffered, "method".clone()).unwrap_or("".clone()), "session/update")
+    let created_response = parse(delivered[1].1.clone())
+    let created_result = provider_acp.support.get(created_response, "result".clone()).unwrap_or(obj([]))
+    std.test.assert_eq_str("created session id", provider_acp.support.get_str(created_result, "sessionId".clone()).unwrap_or("".clone()), "s3")
+    std.test.assert_eq("unclaimed drained", c.unclaimed.len(), 0u64)
+}
+
+test "rejects agent requests for unowned sessions and broadcasts session-less notifications" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    c.connect("a".clone())
+    let agent_request = provider_acp.shared_acp_process.encode_message(obj([
+        ("id".clone(), i64v(9)),
+        ("method".clone(), s("x/foo".clone())),
+        ("params".clone(), obj([("sessionId".clone(), s("unknown".clone()))])),
+    ]))
+    c.from_agent(agent_request)
+    let replies = c.take_agent_lines()
+    std.test.assert_eq("unowned rejection written", replies.len(), 1u64)
+    let reply = parse(replies[0].clone())
+    std.test.assert_eq("rejected id preserved", numeric_id(reply.clone()), 9i64)
+    std.test.assert_eq("rejection code", error_code(reply), -32602i64)
+    std.test.assert_eq("rejected count", c.rejected_unowned, 1u64)
+    c.from_agent(notification_line("x/notice".clone(), obj([])))
+    std.test.assert_eq("session-less notification broadcast", c.take_connection_lines().len(), 1u64)
+    c.from_agent(notification_line("session/update".clone(), obj([("sessionId".clone(), s("unknown".clone()))])))
+    std.test.assert_eq("session notification for unowned session dropped", c.take_connection_lines().len(), 0u64)
+}
+
+test "disconnect closes owned sessions and stops the process on the last disconnect" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    c.connect("a".clone())
+    c.connect("b".clone())
+    c.from_connection("a".clone(), request_line(1i64, "session/new".clone(), obj([("cwd".clone(), s("/a".clone()))])))
+    c.from_connection("b".clone(), request_line(2i64, "session/new".clone(), obj([("cwd".clone(), s("/b".clone()))])))
+    let new_lines = c.take_agent_lines()
+    let id_a = numeric_id(parse(new_lines[0].clone()))
+    let id_b = numeric_id(parse(new_lines[1].clone()))
+    c.from_agent(result_line(id_a, obj([("sessionId".clone(), s("s1".clone()))])))
+    c.from_agent(result_line(id_b, obj([("sessionId".clone(), s("s2".clone()))])))
+    let _ = c.take_connection_lines()
+    let outcome = c.disconnect("a".clone())
+    std.test.assert_msg(!outcome.stop, "process stays while b is connected")
+    std.test.assert_eq("one close requested", outcome.close_request_ids.len(), 1u64)
+    let close_lines = c.take_agent_lines()
+    std.test.assert_eq("session/close sent", close_lines.len(), 1u64)
+    let close_request = parse(close_lines[0].clone())
+    std.test.assert_eq_str("close method", provider_acp.support.get_str(close_request.clone(), "method".clone()).unwrap_or("".clone()), "session/close")
+    let close_params = provider_acp.support.get(close_request, "params".clone()).unwrap_or(obj([]))
+    std.test.assert_eq_str("closed session", provider_acp.support.get_str(close_params, "sessionId".clone()).unwrap_or("".clone()), "s1")
+    let close_id = numeric_id(parse(close_lines[0].clone()))
+    c.from_agent(result_line(close_id, obj([])))
+    std.test.assert_eq("close confirmed", c.close_confirmations.len(), 1u64)
+    std.test.assert_msg(c.close_confirmations[0].1, "close gone true")
+    std.test.assert_msg(c.owner_of("s1".clone()).is_none(), "s1 released")
+    std.test.assert_eq_str("s2 still owned", c.owner_of("s2".clone()).unwrap_or("".clone()), "b".clone())
+    let last = c.disconnect("b".clone())
+    std.test.assert_msg(last.stop, "last disconnect stops process")
+    std.test.assert_msg(c.closed, "coordinator closed")
+    std.test.assert_msg(c.stop_requested, "stop requested")
+    std.test.assert_msg(!c.connect("c".clone()), "no connections after close")
+}
+
+test "resource-not-found close response confirms the session is gone" {
+    let c = provider_acp.shared_acp_process_coordinator.SharedAcpProcessCoordinator.new()
+    c.connect("a".clone())
+    c.connect("b".clone())
+    c.from_connection("a".clone(), request_line(1i64, "session/new".clone(), obj([("cwd".clone(), s("/a".clone()))])))
+    let new_line = c.take_agent_lines()
+    let new_id = numeric_id(parse(new_line[0].clone()))
+    c.from_agent(result_line(new_id, obj([("sessionId".clone(), s("s1".clone()))])))
+    let _ = c.take_connection_lines()
+    let outcome = c.disconnect("a".clone())
+    let close_id: i64 = if outcome.close_request_ids.len() > 0u64 {
+        match outcome.close_request_ids[0].clone() {
+            .Num { value } => value,
+            _ => -1i64,
+        }
+    } else {
+        -1i64
+    }
+    let _ = c.take_agent_lines()
+    c.from_agent(error_line(close_id, -32002i64, "Not found".clone()))
+    std.test.assert_eq("close confirmation recorded", c.close_confirmations.len(), 1u64)
+    std.test.assert_msg(c.close_confirmations[0].1, "resource-not-found counts as gone")
+    std.test.assert_msg(c.owner_of("s1".clone()).is_none(), "session released")
+}

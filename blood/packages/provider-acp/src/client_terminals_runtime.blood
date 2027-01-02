@@ -1,0 +1,561 @@
+namespace provider_acp.client_terminals_runtime
+
+// Process-backed ACP client terminals (port of packages/provider-acp/src/server/clientTerminals.ts).
+// Each terminal owns a piped std.sys child; output is drained on demand into the bounded
+// buffer from client_terminals.blood, exit status is observed via try_wait, and kill/release
+// send signals and reap the child process group.
+
+pub const WAIT_FOR_EXIT_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const KILL_ESCALATION_GRACE_NS: u64 = 1_000_000_000u64
+pub const PUMP_SLICE_NS: u64 = 5_000_000u64
+
+@derive(std.Show)
+pub struct AcpTerminalOptions {
+    pub shell_commands: bool = false,
+    pub default_cwd: str,
+    pub provider_session_id: str,
+    pub environment: Option<Vec<(str, str)>> = Option.None,
+    pub session_environments: Vec<(str, Vec<(str, str)>)> = [],
+    pub force_kill_after_ns: u64 = 5_000_000_000u64,
+    pub is_windows: bool = false,
+}
+
+pub fn AcpTerminalOptions.new(default_cwd: str, provider_session_id: str) -> AcpTerminalOptions {
+    AcpTerminalOptions {
+        shell_commands: false,
+        default_cwd: default_cwd.clone(),
+        provider_session_id: provider_session_id.clone(),
+        environment: Option.None,
+        session_environments: [],
+        force_kill_after_ns: 5_000_000_000u64,
+        is_windows: false,
+    }
+}
+
+pub struct AcpManagedTerminal {
+    pub terminal_id: str,
+    pub session_id: str,
+    pub command_line: str,
+    pub buffer: provider_acp.client_terminals.AcpTerminalOutputBuffer,
+    pub exit_status: Option<std.json.Value> = Option.None,
+    pub released: bool = false,
+}
+
+pub struct AcpTerminalProcess {
+    pub terminal_id: str,
+    pub child: std.sys.IoChild,
+    pub pid: u32,
+}
+
+pub struct AcpClientTerminals {
+    pub options: AcpTerminalOptions,
+    pub terminals: Vec<AcpManagedTerminal>,
+    pub processes: Vec<AcpTerminalProcess>,
+    pub next_terminal_number: u64,
+}
+
+pub fn AcpClientTerminals.new(options: AcpTerminalOptions) -> AcpClientTerminals {
+    AcpClientTerminals { options: options.clone(), terminals: [], processes: [], next_terminal_number: 1u64 }
+}
+
+fn terminal_request_error(message: str) -> effect_acp.errors.AcpRequestError {
+    effect_acp.errors.internal_error(message, Option.None)
+}
+
+fn exit_status_json(info: provider_acp.acp_process.AcpExitInfo) -> std.json.Value {
+    let exit_code: std.json.Value = match info.code {
+        .Some(code) => std.json.Value.from_i64(code),
+        .None => std.json.Value.Null,
+    }
+    let signal: std.json.Value = match info.signal {
+        .Some(name) => provider_acp.support.str_val(name),
+        .None => std.json.Value.Null,
+    }
+    provider_acp.support.obj_with([("exitCode", exit_code), ("signal", signal)])
+}
+
+fn find_terminal(this: AcpClientTerminals, terminal_id: str) -> Option<u64> {
+    for i in 0..this.terminals.len() {
+        if this.terminals[i].terminal_id == terminal_id { return .Some(i) }
+    }
+    Option.None
+}
+
+fn find_process(this: AcpClientTerminals, terminal_id: str) -> Option<u64> {
+    for i in 0..this.processes.len() {
+        if this.processes[i].terminal_id == terminal_id { return .Some(i) }
+    }
+    Option.None
+}
+
+fn AcpClientTerminals.require_terminal(
+    this: AcpClientTerminals,
+    session_id: str,
+    terminal_id: str,
+    operation: str,
+) -> Result<u64, effect_acp.errors.AcpRequestError> {
+    match find_terminal(this, terminal_id.clone()) {
+        .Some(index) => {
+            if this.terminals[index].session_id != session_id || this.terminals[index].released {
+                return .Err(terminal_request_error(provider_acp.client_terminals.unknown_terminal_message(operation, terminal_id)))
+            }
+            .Ok(index)
+        },
+        .None => .Err(terminal_request_error(provider_acp.client_terminals.unknown_terminal_message(operation, terminal_id))),
+    }
+}
+
+fn request_string_list(request: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in provider_acp.support.get_list(request, key.clone()) {
+        match provider_acp.support.as_str(item) {
+            .Some(text) => out.push(text),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn request_env(request: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for item in provider_acp.support.get_list(request, "env".clone()) {
+        let name: str = provider_acp.support.get_str(item.clone(), "name".clone()) ?? ""
+        if name.len == 0u64 { continue }
+        let value: str = provider_acp.support.get_str(item, "value".clone()) ?? ""
+        out.push((name, value))
+    }
+    out
+}
+
+fn request_output_limit(request: std.json.Value) -> Option<u64> {
+    match provider_core.support.get_i64(request, "outputByteLimit".clone()) {
+        .Some(value) => if value > 0i64 { .Some(value.to_u64()) } else { Option.None },
+        .None => Option.None,
+    }
+}
+
+fn AcpClientTerminals.session_environment(this: AcpClientTerminals, session_id: str) -> Option<Vec<(str, str)>> {
+    for i in 0..this.options.session_environments.len() {
+        if this.options.session_environments[i].0 == session_id {
+            return .Some(this.options.session_environments[i].1.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn AcpClientTerminals.enforce_total_output_limit(mut this: AcpClientTerminals) {
+    let total: u64 = 0u64
+    for i in 0..this.terminals.len() {
+        total = total + this.terminals[i].buffer.bytes
+    }
+    if total <= provider_acp.client_terminals.MAX_RETAINED_OUTPUT_BYTES { return }
+    let excess: u64 = total - provider_acp.client_terminals.MAX_RETAINED_OUTPUT_BYTES
+    let remaining: u64 = excess
+    for pass in 0..2u64 {
+        let want_released: bool = pass == 0u64
+        for i in 0..this.terminals.len() {
+            if remaining == 0u64 { return }
+            if this.terminals[i].released != want_released { continue }
+            let before: u64 = this.terminals[i].buffer.bytes
+            this.terminals[i].buffer.trim_start(remaining)
+            let after: u64 = this.terminals[i].buffer.bytes
+            if before > after { remaining = remaining - (before - after) }
+        }
+    }
+}
+
+/// Consumes the process handle for `terminal_id`, aborting its process group and reaping it.
+fn AcpClientTerminals.remove_process(mut this: AcpClientTerminals, terminal_id: str) needs { std.sys.Process } {
+    let kept: Vec<AcpTerminalProcess> = []
+    Vec.drain_with<AcpTerminalProcess>(move this.processes, |move p: AcpTerminalProcess| {
+        if p.terminal_id == terminal_id {
+            p.child.abort()
+        } else {
+            kept.push(p)
+        }
+    })
+    this.processes = kept
+}
+
+fn AcpClientTerminals.append_stdout_bytes(mut this: AcpClientTerminals, ti: u64, bytes: Vec<u8>) {
+    this.terminals[ti].buffer.append(bytes)
+}
+
+/// Reads available output (bounded by `timeout_ns` on stdout), checks for exit, and records it.
+fn AcpClientTerminals.pump_once(
+    mut this: AcpClientTerminals,
+    ti: u64,
+    pi: u64,
+    timeout_ns: u64,
+) -> Option<provider_acp.acp_process.AcpExitInfo> needs { std.sys.Process } {
+    let stdout_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let read: u64 = try { this.processes[pi].child.read_stdout_within(mut stdout_buf, timeout_ns)? } catch { _ => 0u64 }
+    if read > 0u64 {
+        this.append_stdout_bytes(ti, std.bytes.Bytes.into_vec(move stdout_buf))
+    }
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let stderr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let read_err: u64 = try { this.processes[pi].child.read_stderr_within(mut stderr_buf, 0u64)? } catch { _ => 0u64 }
+        if read_err == 0u64 { break }
+        this.append_stdout_bytes(ti, std.bytes.Bytes.into_vec(move stderr_buf))
+        j = j + 1u64
+    }
+    this.enforce_total_output_limit()
+    let waited: Option<std.sys.Exit> = try { this.processes[pi].child.try_wait()? } catch { _ => Option.None }
+    match waited {
+        .Some(exit) => {
+            let k: u64 = 0u64
+            while k < 64u64 {
+                let rest_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                let rest: u64 = try { this.processes[pi].child.read_stdout_within(mut rest_buf, 0u64)? } catch { _ => 0u64 }
+                if rest == 0u64 { break }
+                this.append_stdout_bytes(ti, std.bytes.Bytes.into_vec(move rest_buf))
+                k = k + 1u64
+            }
+            let info: provider_acp.acp_process.AcpExitInfo = provider_acp.acp_process.exit_info(exit)
+            this.terminals[ti].exit_status = .Some(exit_status_json(info.clone()))
+            this.enforce_total_output_limit()
+            let terminal_id: str = this.terminals[ti].terminal_id.clone()
+            this.remove_process(terminal_id)
+            .Some(info)
+        },
+        .None => Option.None,
+    }
+}
+
+fn AcpClientTerminals.prune_released_snapshots(mut this: AcpClientTerminals) needs { std.sys.Process } {
+    let released_count: u64 = 0u64
+    let retained_bytes: u64 = 0u64
+    for i in 0..this.terminals.len() {
+        if this.terminals[i].released {
+            released_count = released_count + 1u64
+            retained_bytes = retained_bytes + this.terminals[i].buffer.bytes
+        }
+    }
+    let count: u64 = released_count
+    let bytes: u64 = retained_bytes
+    while count > provider_acp.client_terminals.MAX_RETAINED_TERMINALS || bytes > provider_acp.client_terminals.MAX_RETAINED_OUTPUT_BYTES {
+        let oldest: Option<u64> = Option.None
+        for i in 0..this.terminals.len() {
+            if this.terminals[i].released {
+                oldest = .Some(i)
+                break
+            }
+        }
+        match oldest {
+            .Some(index) => {
+                let terminal_id: str = this.terminals[index].terminal_id.clone()
+                let removed_bytes: u64 = this.terminals[index].buffer.bytes
+                this.remove_process(terminal_id)
+                let kept: Vec<AcpManagedTerminal> = []
+                for i in 0..this.terminals.len() {
+                    if i != index { kept.push(this.terminals[i].clone()) }
+                }
+                this.terminals = kept
+                bytes = if bytes > removed_bytes { bytes - removed_bytes } else { 0u64 }
+                count = count - 1u64
+            },
+            .None => break,
+        }
+    }
+}
+
+pub fn AcpClientTerminals.create(
+    mut this: AcpClientTerminals,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> needs { std.sys.Process, std.sys.Env } {
+    let session_id: str = provider_acp.support.get_str(request.clone(), "sessionId".clone()) ?? ""
+    let command: str = provider_acp.support.get_str(request.clone(), "command".clone()) ?? ""
+    let args: Vec<str> = request_string_list(request.clone(), "args".clone())
+    let request_cwd: Option<str> = provider_acp.support.get_str(request.clone(), "cwd".clone())
+    let unreleased_count: u64 = 0u64
+    let live_count: u64 = 0u64
+    for i in 0..this.terminals.len() {
+        if !this.terminals[i].released {
+            unreleased_count = unreleased_count + 1u64
+            if this.terminals[i].exit_status.is_none() {
+                live_count = live_count + 1u64
+            }
+        }
+    }
+    if unreleased_count >= provider_acp.client_terminals.MAX_UNRELEASED_TERMINALS {
+        return .Err(terminal_request_error(provider_acp.client_terminals.unreleased_limit_message()))
+    }
+    if live_count >= provider_acp.client_terminals.MAX_LIVE_TERMINALS {
+        return .Err(terminal_request_error(provider_acp.client_terminals.live_limit_message()))
+    }
+    let inherited: Vec<(str, str)> = match this.options.environment.clone() {
+        .Some(entries) => entries,
+        .None => std.sys.Env.vars(),
+    }
+    let session_env: Option<Vec<(str, str)>> = this.session_environment(session_id.clone())
+    let environment: Vec<(str, str)> = provider_acp.client_terminals.terminal_environment(
+        this.options.is_windows,
+        inherited,
+        session_env,
+        request_env(request.clone()),
+        this.options.provider_session_id.clone(),
+    )
+    let spec = provider_acp.client_terminals.acp_terminal_command(
+        command.clone(),
+        args.clone(),
+        request_cwd,
+        this.options.default_cwd.clone(),
+        environment,
+        this.options.shell_commands,
+        Option.None,
+    )
+    let program: str = if spec.shell { "/bin/sh".clone() } else { spec.command.clone() }
+    let program_args: Vec<str> = if spec.shell { ["-c".clone(), spec.command.clone()] } else { spec.args.clone() }
+    let cmd = std.sys.command(program.clone())
+    for i in 0..program_args.len() {
+        std.sys.arg(mut cmd, program_args[i].clone())
+    }
+    if spec.cwd.len > 0u64 {
+        std.sys.in_dir(mut cmd, spec.cwd.clone())
+    }
+    let env_list: Vec<str> = provider_acp.acp_process.env_strings(spec.env.clone())
+    if env_list.len() > 0u64 {
+        cmd.env = .Some(env_list)
+    }
+    let spawn_options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, spawn_options)?) } catch { _ => Option.None }
+    let child = match spawned {
+        .Some(c) => c,
+        .None => return .Err(terminal_request_error(provider_acp.client_terminals.could_not_start_message(command.clone()))),
+    }
+    let pid: u32 = child.pid()
+    let terminal_id: str = "t3-term-${this.next_terminal_number}"
+    this.next_terminal_number = this.next_terminal_number + 1u64
+    let command_line: str = ""
+    std.text.push(mut command_line, command.clone())
+    for i in 0..args.len() {
+        std.text.push(mut command_line, " ".clone())
+        std.text.push(mut command_line, args[i].clone())
+    }
+    let limit: u64 = provider_acp.client_terminals.output_byte_limit(request_output_limit(request))
+    let buffer: provider_acp.client_terminals.AcpTerminalOutputBuffer = provider_acp.client_terminals.AcpTerminalOutputBuffer.new(limit)
+    this.terminals.push(AcpManagedTerminal {
+        terminal_id: terminal_id.clone(),
+        session_id: session_id,
+        command_line: command_line,
+        buffer: buffer,
+        exit_status: Option.None,
+        released: false,
+    })
+    this.processes.push(AcpTerminalProcess { terminal_id: terminal_id.clone(), child: child, pid: pid })
+    .Ok(provider_acp.support.obj_with([("terminalId", provider_acp.support.str_val(terminal_id))]))
+}
+
+pub fn AcpClientTerminals.output(
+    mut this: AcpClientTerminals,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> needs { std.sys.Process } {
+    let session_id: str = provider_acp.support.get_str(request.clone(), "sessionId".clone()) ?? ""
+    let terminal_id: str = provider_acp.support.get_str(request.clone(), "terminalId".clone()) ?? ""
+    let ti: u64 = this.require_terminal(session_id, terminal_id.clone(), "terminal/output".clone())?
+    match find_process(this, terminal_id) {
+        .Some(pi) => {
+            let _ = this.pump_once(ti, pi, 0u64)
+        },
+        .None => (),
+    }
+    let out: str = this.terminals[ti].buffer.read()
+    let truncated: bool = this.terminals[ti].buffer.truncated
+    let o: contracts.json_value.Obj = provider_acp.support.obj_new()
+    o.append("output", provider_acp.support.str_val(out))
+    o.append("truncated", provider_acp.support.bool_val(truncated))
+    match this.terminals[ti].exit_status.clone() {
+        .Some(status) => o.append("exitStatus", status),
+        .None => (),
+    }
+    .Ok(o.to_value())
+}
+
+pub fn AcpClientTerminals.wait_for_exit(
+    mut this: AcpClientTerminals,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> needs { std.sys.Process } {
+    let session_id: str = provider_acp.support.get_str(request.clone(), "sessionId".clone()) ?? ""
+    let terminal_id: str = provider_acp.support.get_str(request.clone(), "terminalId".clone()) ?? ""
+    let ti: u64 = this.require_terminal(session_id, terminal_id.clone(), "terminal/wait_for_exit".clone())?
+    match this.terminals[ti].exit_status.clone() {
+        .Some(status) => return .Ok(status),
+        .None => (),
+    }
+    match find_process(this, terminal_id.clone()) {
+        .None => match this.terminals[ti].exit_status.clone() {
+            .Some(status) => .Ok(status),
+            .None => .Err(terminal_request_error(provider_acp.client_terminals.unknown_terminal_message("terminal/wait_for_exit".clone(), terminal_id))),
+        },
+        .Some(pi) => {
+            let deadline: u64 = std.perf.now_ns() + WAIT_FOR_EXIT_TIMEOUT_NS
+            while std.perf.now_ns() < deadline {
+                match this.pump_once(ti, pi, PUMP_SLICE_NS) {
+                    .Some(_info) => break,
+                    .None => (),
+                }
+                match this.terminals[ti].exit_status.clone() {
+                    .Some(status) => return .Ok(status),
+                    .None => (),
+                }
+            }
+            match this.terminals[ti].exit_status.clone() {
+                .Some(status) => .Ok(status),
+                .None => {
+                    this.remove_process(terminal_id.clone())
+                    this.terminals[ti].exit_status = .Some(exit_status_json(provider_acp.acp_process.AcpExitInfo { code: Option.None, signal: .Some("SIGKILL".clone()) }))
+                    .Err(terminal_request_error("ACP terminal/wait_for_exit timed out waiting for the terminal to exit.".clone()))
+                },
+            }
+        },
+    }
+}
+
+pub fn AcpClientTerminals.kill(
+    mut this: AcpClientTerminals,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> needs { std.sys.Process } {
+    let session_id: str = provider_acp.support.get_str(request.clone(), "sessionId".clone()) ?? ""
+    let terminal_id: str = provider_acp.support.get_str(request.clone(), "terminalId".clone()) ?? ""
+    let ti: u64 = this.require_terminal(session_id, terminal_id.clone(), "terminal/kill".clone())?
+    match find_process(this, terminal_id.clone()) {
+        .None => .Ok(provider_acp.support.obj_with([])),
+        .Some(pi) => {
+            let pid: u32 = this.processes[pi].pid
+            let _ = try { std.sys.Process.kill(pid.to_u64(), 15i32)? } catch { _ => () }
+            let deadline: u64 = std.perf.now_ns() + this.options.force_kill_after_ns
+            while std.perf.now_ns() < deadline {
+                let exited: Option<provider_acp.acp_process.AcpExitInfo> = this.pump_once(ti, pi, PUMP_SLICE_NS)
+                match exited {
+                    .Some(_) => return .Ok(provider_acp.support.obj_with([])),
+                    .None => (),
+                }
+            }
+            let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)? } catch { _ => () }
+            let escalate_deadline: u64 = std.perf.now_ns() + KILL_ESCALATION_GRACE_NS
+            while std.perf.now_ns() < escalate_deadline {
+                match this.pump_once(ti, pi, PUMP_SLICE_NS) {
+                    .Some(_) => return .Ok(provider_acp.support.obj_with([])),
+                    .None => (),
+                }
+            }
+            this.terminals[ti].exit_status = .Some(exit_status_json(provider_acp.acp_process.AcpExitInfo { code: Option.None, signal: .Some("SIGKILL".clone()) }))
+            this.remove_process(terminal_id)
+            .Ok(provider_acp.support.obj_with([]))
+        },
+    }
+}
+
+pub fn AcpClientTerminals.release(
+    mut this: AcpClientTerminals,
+    request: std.json.Value,
+) -> Result<std.json.Value, effect_acp.errors.AcpRequestError> needs { std.sys.Process } {
+    let session_id: str = provider_acp.support.get_str(request.clone(), "sessionId".clone()) ?? ""
+    let terminal_id: str = provider_acp.support.get_str(request.clone(), "terminalId".clone()) ?? ""
+    let ti: u64 = this.require_terminal(session_id, terminal_id.clone(), "terminal/release".clone())?
+    this.terminals[ti].released = true
+    match find_process(this, terminal_id.clone()) {
+        .Some(pi) => {
+            let pid: u32 = this.processes[pi].pid
+            let _ = try { std.sys.Process.kill(pid.to_u64(), 15i32)? } catch { _ => () }
+            let deadline: u64 = std.perf.now_ns() + this.options.force_kill_after_ns
+            while std.perf.now_ns() < deadline {
+                match this.pump_once(ti, pi, PUMP_SLICE_NS) {
+                    .Some(_) => break,
+                    .None => (),
+                }
+            }
+            if find_process(this, terminal_id.clone()).is_some() {
+                let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)? } catch { _ => () }
+                let escalate_deadline: u64 = std.perf.now_ns() + KILL_ESCALATION_GRACE_NS
+                while std.perf.now_ns() < escalate_deadline {
+                    match this.pump_once(ti, pi, PUMP_SLICE_NS) {
+                        .Some(_) => break,
+                        .None => (),
+                    }
+                }
+            }
+            if find_process(this, terminal_id.clone()).is_some() {
+                if this.terminals[ti].exit_status.is_none() {
+                    this.terminals[ti].exit_status = .Some(exit_status_json(provider_acp.acp_process.AcpExitInfo { code: Option.None, signal: .Some("SIGKILL".clone()) }))
+                }
+                this.remove_process(terminal_id)
+            }
+        },
+        .None => (),
+    }
+    this.prune_released_snapshots()
+    .Ok(provider_acp.support.obj_with([]))
+}
+
+pub fn AcpClientTerminals.read_output_snapshot(
+    mut this: AcpClientTerminals,
+    session_id: str,
+    terminal_id: str,
+) -> Option<provider_acp.client_terminals.AcpTerminalOutputSnapshot> needs { std.sys.Process } {
+    let ti: u64 = match find_terminal(this, terminal_id.clone()) {
+        .Some(index) => index,
+        .None => return Option.None,
+    }
+    if this.terminals[ti].session_id != session_id { return Option.None }
+    match find_process(this, terminal_id) {
+        .Some(pi) => {
+            let _ = this.pump_once(ti, pi, 0u64)
+        },
+        .None => (),
+    }
+    .Some(provider_acp.client_terminals.AcpTerminalOutputSnapshot {
+        output: this.terminals[ti].buffer.read(),
+        truncated: this.terminals[ti].buffer.truncated,
+        exit_status: this.terminals[ti].exit_status.clone(),
+    })
+}
+
+pub fn AcpClientTerminals.read_command_line(this: AcpClientTerminals, terminal_id: str) -> Option<str> {
+    match find_terminal(this, terminal_id) {
+        .Some(index) => .Some(this.terminals[index].command_line.clone()),
+        .None => Option.None,
+    }
+}
+
+pub fn AcpClientTerminals.resolve_embedded_content(
+    mut this: AcpClientTerminals,
+    notification: std.json.Value,
+) -> std.json.Value needs { std.sys.Process } {
+    let snapshots: Vec<(str, str, provider_acp.client_terminals.AcpTerminalOutputSnapshot)> = []
+    for i in 0..this.terminals.len() {
+        match find_process(this, this.terminals[i].terminal_id.clone()) {
+            .Some(pi) => {
+                let _ = this.pump_once(i, pi, 0u64)
+            },
+            .None => (),
+        }
+        if this.terminals[i].exit_status.is_some() || this.terminals[i].buffer.bytes > 0u64 {
+            snapshots.push((
+                this.terminals[i].session_id.clone(),
+                this.terminals[i].terminal_id.clone(),
+                provider_acp.client_terminals.AcpTerminalOutputSnapshot {
+                    output: this.terminals[i].buffer.read(),
+                    truncated: this.terminals[i].buffer.truncated,
+                    exit_status: this.terminals[i].exit_status.clone(),
+                },
+            ))
+        }
+    }
+    let reader = provider_acp.client_terminals.MapTerminalSnapshots { snapshots: snapshots }
+    provider_acp.client_terminals.resolve_embedded_terminal_content(notification, reader)
+}
+
+pub fn AcpClientTerminals.dispose_all(move this: AcpClientTerminals) needs { std.sys.Process } {
+    Vec.drain_with<AcpTerminalProcess>(move this.processes, |move p: AcpTerminalProcess| {
+        p.child.abort()
+    })
+}

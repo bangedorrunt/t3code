@@ -1,0 +1,327 @@
+namespace effect_acp.client_runtime
+
+// Live client support from packages/effect-acp/src/client.ts and protocol.ts:
+// JSON-RPC request id allocation, outgoing frame builders, request/response correlation,
+// inbound line decoding into peer events, timeout helpers and error normalization.
+// Effect RPC client/server fibers, Stream/Sink plumbing and ChildProcessSpawner stay in TS;
+// the Blood runtime drives these primitives synchronously over std.sys process pipes.
+
+pub const RPC_REQUEST_ID_START: i64 = effect_acp.meta.RPC_REQUEST_ID_START
+
+pub const JSONRPC_PARSE_ERROR: i64 = -32700i64
+pub const JSONRPC_INVALID_REQUEST: i64 = -32600i64
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601i64
+pub const JSONRPC_INVALID_PARAMS: i64 = -32602i64
+pub const JSONRPC_INTERNAL_ERROR: i64 = -32603i64
+pub const ACP_AUTH_REQUIRED: i64 = -32000i64
+pub const ACP_RESOURCE_NOT_FOUND: i64 = -32002i64
+
+pub const STARTUP_REQUEST_TIMEOUT_NS: u64 = 90u64 * 1_000_000_000u64
+pub const CANCEL_TIMEOUT_NS: u64 = 15u64 * 1_000_000_000u64
+pub const POLL_SLICE_NS: u64 = 5_000_000u64
+pub const MIN_POLL_NS: u64 = 1_000_000u64
+
+@derive(Eq, Show)
+pub struct AcpPendingCall {
+    pub id: effect_acp.errors.AcpRequestId,
+    pub method: str,
+    pub request_id_text: str,
+}
+
+pub struct AcpJsonRpcPeer {
+    pub next_id: i64,
+    pub pending: Vec<AcpPendingCall>,
+}
+
+pub fn AcpJsonRpcPeer.new() -> AcpJsonRpcPeer {
+    AcpJsonRpcPeer { next_id: RPC_REQUEST_ID_START, pending: [] }
+}
+
+pub fn AcpJsonRpcPeer.allocate_id(mut this: AcpJsonRpcPeer) -> effect_acp.errors.AcpRequestId {
+    let value: i64 = this.next_id
+    this.next_id = this.next_id + 1i64
+    effect_acp.errors.AcpRequestId.Num { value: value }
+}
+
+/// Registers a pending request and returns its id plus the NDJSON frame to write.
+pub fn AcpJsonRpcPeer.begin_request(
+    mut this: AcpJsonRpcPeer,
+    method: str,
+    params: std.json.Value,
+) -> (effect_acp.errors.AcpRequestId, str) {
+    let id: effect_acp.errors.AcpRequestId = this.allocate_id()
+    this.pending.push(AcpPendingCall {
+        id: id.clone(),
+        method: method.clone(),
+        request_id_text: effect_acp.protocol.acp_request_identity(id.clone()),
+    })
+    let line: str = effect_acp.protocol.encode_request(id.clone(), method.clone(), params)
+    (id, line)
+}
+
+pub fn AcpJsonRpcPeer.begin_notification(method: str, params: std.json.Value) -> str {
+    effect_acp.protocol.encode_notification(method.clone(), params)
+}
+
+pub fn AcpJsonRpcPeer.pending_len(this: AcpJsonRpcPeer) -> u64 {
+    this.pending.len()
+}
+
+pub fn AcpJsonRpcPeer.pending_method(this: AcpJsonRpcPeer, id: effect_acp.errors.AcpRequestId) -> Option<str> {
+    for i in 0..this.pending.len() {
+        if this.pending[i].id == id {
+            return .Some(this.pending[i].method.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn AcpJsonRpcPeer.is_pending(this: AcpJsonRpcPeer, id: effect_acp.errors.AcpRequestId) -> bool {
+    this.pending_method(id).is_some()
+}
+
+/// Removes and returns the pending call matching `id`, if any.
+pub fn AcpJsonRpcPeer.take_pending(
+    mut this: AcpJsonRpcPeer,
+    id: effect_acp.errors.AcpRequestId,
+) -> Option<AcpPendingCall> {
+    for i in 0..this.pending.len() {
+        if this.pending[i].id == id {
+            let found: AcpPendingCall = this.pending[i].clone()
+            let rest: Vec<AcpPendingCall> = []
+            for j in 0..this.pending.len() {
+                if j != i { rest.push(this.pending[j].clone()) }
+            }
+            this.pending = rest
+            return .Some(found)
+        }
+    }
+    Option.None
+}
+
+pub fn AcpJsonRpcPeer.clear_pending(mut this: AcpJsonRpcPeer) -> Vec<AcpPendingCall> {
+    let out: Vec<AcpPendingCall> = this.pending.clone()
+    this.pending = []
+    out
+}
+
+pub fn encode_success_response(id: effect_acp.errors.AcpRequestId, result: std.json.Value) -> str {
+    effect_acp.protocol.encode_response_success(id, result)
+}
+
+pub fn encode_error_response(id: effect_acp.errors.AcpRequestId, error: effect_acp.errors.AcpRequestError) -> str {
+    effect_acp.protocol.encode_response_error(id, error)
+}
+
+/// Peer-level event decoded from one inbound JSON-RPC line (single message or batch member).
+pub enum AcpPeerEvent {
+    Request { id: effect_acp.errors.AcpRequestId, method: str, params: std.json.Value },
+    Notification { method: str, params: std.json.Value },
+    ResponseSuccess { id: effect_acp.errors.AcpRequestId, result: std.json.Value },
+    ResponseError { id: effect_acp.errors.AcpRequestId, error: effect_acp.errors.AcpRequestError },
+}
+
+pub fn AcpPeerEvent.request_id(event: AcpPeerEvent) -> Option<effect_acp.errors.AcpRequestId> {
+    match event {
+        .Request { id, .. } => .Some(id.clone()),
+        .ResponseSuccess { id, .. } => .Some(id.clone()),
+        .ResponseError { id, .. } => .Some(id.clone()),
+        .Notification { .. } => Option.None,
+    }
+}
+
+pub fn decode_peer_line(line: str) -> Result<Vec<AcpPeerEvent>, effect_acp.errors.AcpError> {
+    let decoded: Result<Vec<effect_acp.protocol.DecodedWireMessage>, effect_acp.errors.AcpProtocolParseError> =
+        try { .Ok(effect_acp.protocol.decode_line(line.clone())?) } catch { e => .Err(e) }
+    match decoded {
+        .Err(error) => .Err(effect_acp.errors.AcpError.ProtocolParse { error: error }),
+        .Ok(items) => {
+            let out: Vec<AcpPeerEvent> = []
+            for i in 0..items.len() {
+                match items[i].message.clone() {
+                    .Request { id, method, params } => out.push(AcpPeerEvent.Request { id: id, method: method, params: params }),
+                    .Notification { method, params } => out.push(AcpPeerEvent.Notification { method: method, params: params }),
+                    .ResponseSuccess { id, result } => out.push(AcpPeerEvent.ResponseSuccess { id: id, result: result }),
+                    .ResponseError { id, error } => out.push(AcpPeerEvent.ResponseError { id: id, error: error }),
+                }
+            }
+            .Ok(out)
+        },
+    }
+}
+
+/// Wraps a JSON-RPC error object with the method and request id that received it.
+pub fn request_error_from_wire(
+    error: effect_acp.errors.AcpRequestError,
+    method: str,
+    id: effect_acp.errors.AcpRequestId,
+) -> effect_acp.errors.AcpError {
+    let enriched: effect_acp.errors.AcpRequestError = effect_acp.errors.AcpRequestError {
+        code: error.code,
+        error_message: error.error_message.clone(),
+        data: error.data.clone(),
+        method: .Some(method.clone()),
+        request_id: .Some(id.clone()),
+        operation: error.operation.clone(),
+        issue_count: error.issue_count,
+        issue_kinds: error.issue_kinds.clone(),
+        maximum_path_depth: error.maximum_path_depth,
+        has_cause: error.has_cause,
+    }
+    effect_acp.errors.AcpError.Request { error: enriched }
+}
+
+pub fn transport_error(operation: Option<str>, method: Option<str>, detail: str) -> effect_acp.errors.AcpError {
+    effect_acp.errors.AcpError.Transport {
+        error: effect_acp.errors.AcpTransportError {
+            operation: operation.clone(),
+            method: method.clone(),
+            detail: .Some(detail.clone()),
+            pid: Option.None,
+            has_cause: false,
+        },
+    }
+}
+
+pub fn call_rpc_timeout_error(method: str, detail: str) -> effect_acp.errors.AcpError {
+    transport_error(.Some("call-rpc".clone()), .Some(method.clone()), detail)
+}
+
+pub fn runtime_closed_error() -> effect_acp.errors.AcpError {
+    transport_error(Option.None, Option.None, "The ACP session runtime is closed.".clone())
+}
+
+pub fn runtime_not_started_error() -> effect_acp.errors.AcpError {
+    transport_error(Option.None, Option.None, "ACP session runtime has not been started".clone())
+}
+
+pub fn process_exited_error(
+    code: Option<i64>,
+    signal: Option<str>,
+    pid: Option<i64>,
+    stderr: Option<str>,
+) -> effect_acp.errors.AcpError {
+    effect_acp.errors.AcpError.ProcessExited {
+        error: effect_acp.errors.AcpProcessExitedError {
+            code: code,
+            signal: signal.clone(),
+            pid: pid,
+            stderr: stderr.clone(),
+            has_cause: false,
+        },
+    }
+}
+
+pub fn method_not_found_error(method: str) -> effect_acp.errors.AcpError {
+    effect_acp.errors.AcpError.Request {
+        error: effect_acp.errors.AcpRequestError {
+            code: JSONRPC_METHOD_NOT_FOUND,
+            error_message: "Method not found: ${method}".clone(),
+            data: Option.None,
+            method: .Some(method.clone()),
+            request_id: Option.None,
+            operation: Option.None,
+            issue_count: Option.None,
+            issue_kinds: [],
+            maximum_path_depth: Option.None,
+            has_cause: false,
+        },
+    }
+}
+
+/// Converts an internal error into a JSON-RPC error response payload.
+pub fn error_response_payload(error: effect_acp.errors.AcpError) -> std.json.Value {
+    match error {
+        .Request { error: request_error } => request_error.to_protocol_error(),
+        .Spawn { command } => effect_acp.errors.internal_error(
+            effect_acp.errors.spawn_error_message(command),
+            Option.None,
+        ).to_protocol_error(),
+        .ProtocolParse { error: parse_error } => effect_acp.errors.internal_error(
+            parse_error.message(),
+            Option.None,
+        ).to_protocol_error(),
+        .ProcessExited { error: exited } => effect_acp.errors.internal_error(
+            effect_acp.errors.process_exited_message(exited),
+            Option.None,
+        ).to_protocol_error(),
+        .Transport { error: transport } => effect_acp.errors.internal_error(
+            transport.message(),
+            Option.None,
+        ).to_protocol_error(),
+        .InputStreamEnded => effect_acp.errors.internal_error(
+            effect_acp.errors.input_stream_ended_message(),
+            Option.None,
+        ).to_protocol_error(),
+    }
+}
+
+pub fn error_request_error(error: effect_acp.errors.AcpError) -> effect_acp.errors.AcpRequestError {
+    match error {
+        .Request { error: request_error } => request_error.clone(),
+        _ => {
+            let payload: std.json.Value = error_response_payload(error)
+            let parsed: Option<(i64, str, Option<std.json.Value>)> = effect_acp.errors.protocol_error_of_json(payload)
+            match parsed {
+                .Some((code, message, data)) => effect_acp.errors.AcpRequestError {
+                    code: code,
+                    error_message: message,
+                    data: data,
+                    method: Option.None,
+                    request_id: Option.None,
+                    operation: Option.None,
+                    issue_count: Option.None,
+                    issue_kinds: [],
+                    maximum_path_depth: Option.None,
+                    has_cause: false,
+                },
+                .None => effect_acp.errors.internal_error("Internal error".clone(), Option.None),
+            }
+        },
+    }
+}
+
+pub fn deadline_after_ns(duration_ns: u64) -> u64 {
+    std.perf.now_ns() + duration_ns
+}
+
+pub fn remaining_ns(deadline_ns: u64, now_ns: u64) -> u64 {
+    if deadline_ns <= now_ns { 0u64 } else { deadline_ns - now_ns }
+}
+
+/// Poll slice for pipe reads: short enough to notice cancellation, bounded by the deadline.
+pub fn poll_slice_ns(remaining_ns: u64) -> u64 {
+    if remaining_ns == 0u64 { return 0u64 }
+    let slice: u64 = std.num.min(remaining_ns, POLL_SLICE_NS)
+    if slice < MIN_POLL_NS { MIN_POLL_NS } else { slice }
+}
+
+/// Builds a PromptResponse from a v2 `state_update` idle update.
+pub fn prompt_response_from_idle_state(idle_update: std.json.Value) -> std.json.Value {
+    let o: contracts.json_value.Obj = contracts.json_value.Obj.new()
+    match contracts.json_value.get_str(idle_update.clone(), "stopReason".clone()) {
+        .Some(reason) => o.append("stopReason", contracts.json_value.str_value(reason)),
+        .None => o.append("stopReason", contracts.json_value.str_value("end_turn".clone())),
+    }
+    for key in ["usage", "error", "_meta"] {
+        match contracts.json_value.get(idle_update.clone(), key.clone()) {
+            .Some(value) => o.append(key.clone(), value),
+            .None => (),
+        }
+    }
+    o.to_value()
+}
+
+/// True when `notification` is a v2 session/update `state_update` in the idle state.
+pub fn is_idle_state_update(notification: std.json.Value) -> bool {
+    let update: std.json.Value = contracts.json_value.get(notification, "update".clone()) ?? std.json.Value.Null
+    if contracts.json_value.get_str(update.clone(), "sessionUpdate".clone()) != Option.Some("state_update".clone()) {
+        return false
+    }
+    contracts.json_value.get_str(update, "state".clone()) == Option.Some("idle".clone())
+}
+
+/// True for a v1 agent response shape (agentCapabilities / agentInfo without v2 `info`).
+pub fn negotiated_protocol_generation(initialize_result: std.json.Value) -> i64 {
+    if effect_acp.client_normalize.is_v2_initialize_response(initialize_result.clone()) { 2i64 } else { 1i64 }
+}

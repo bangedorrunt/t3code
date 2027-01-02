@@ -1,0 +1,184 @@
+namespace provider_acp.acp_process_tests
+
+fn spawn_input(script: str) -> provider_acp.acp_process.AcpSpawnInput {
+    provider_acp.acp_process.AcpSpawnInput {
+        command: "/bin/sh".clone(),
+        args: ["-c".clone(), script.clone()],
+        cwd: Option.None,
+        env: Option.None,
+        extend_env: Option.None,
+        shell: false,
+    }
+}
+
+fn base_env() -> std.sys.EnvMap {
+    try {
+        std.sys.EnvMap.from([
+            ("PATH".clone(), "/usr/bin:/bin".clone()),
+            ("HOME".clone(), "/tmp/acp-home".clone()),
+        ])?
+    } catch { _ => std.sys.EnvMap.empty() }
+}
+
+test "resolves spawn commands and extends env only when requested" {
+    let direct = provider_acp.acp_process.AcpSpawnInput { command: "agent".clone(), args: ["--acp".clone()] }
+    std.test.assert_msg(provider_acp.acp_process.spawn_extends_env(direct.clone()), "default extends env")
+    let resolved = provider_acp.acp_process.resolve_spawn_command(direct)
+    std.test.assert_eq_str("command", resolved.0.clone(), "agent")
+    std.test.assert_eq("args", resolved.1.len(), 1u64)
+    let shelled = provider_acp.acp_process.resolve_spawn_command(provider_acp.acp_process.AcpSpawnInput {
+        command: "agent".clone(),
+        args: ["--flag".clone()],
+        shell: true,
+    })
+    std.test.assert_eq_str("shell executable", shelled.0.clone(), "/bin/sh")
+    std.test.assert_eq_str("shell flag", shelled.1[0].clone(), "-c")
+    std.test.assert_eq_str("shell script", shelled.1[1].clone(), "agent --flag")
+
+    let exact = provider_acp.acp_process.AcpSpawnInput {
+        command: "agent".clone(),
+        env: .Some([("ONLY".clone(), "1".clone())]),
+        extend_env: .Some(false),
+    }
+    std.test.assert_msg(!provider_acp.acp_process.spawn_extends_env(exact.clone()), "exact env")
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("INHERITED".clone(), "yes".clone())])?) } {
+        let built = provider_acp.acp_process.spawn_environment(exact)
+        std.test.assert_eq("exact env size", built.len(), 1u64)
+        std.test.assert_eq_str("exact key", built[0].0.clone(), "ONLY")
+    }
+    let extended = provider_acp.acp_process.AcpSpawnInput {
+        command: "agent".clone(),
+        env: .Some([("INHERITED".clone(), "override".clone()), ("EXTRA".clone(), "2".clone())]),
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("INHERITED".clone(), "yes".clone())])?) } {
+        let built = provider_acp.acp_process.spawn_environment(extended)
+        let inherited: str = ""
+        let extra: str = ""
+        for i in 0..built.len() {
+            if built[i].0 == "INHERITED" { inherited = built[i].1.clone() }
+            if built[i].0 == "EXTRA" { extra = built[i].1.clone() }
+        }
+        std.test.assert_eq_str("override wins", inherited, "override")
+        std.test.assert_eq_str("extra appended", extra, "2")
+    }
+}
+
+test "spawns an agent, writes NDJSON lines and reads stdout until exit" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let spawn = provider_acp.acp_process.AcpSpawnInput {
+            command: "/bin/sh".clone(),
+            args: ["-c".clone(), "while IFS= read -r line; do printf '%s\\n' \"$$line\"; done".clone()],
+            cwd: .Some("/tmp".clone()),
+        }
+        let agent = provider_acp.acp_process.AcpAgentProcess.spawn(spawn, "/tmp".clone())?
+        defer agent.dispose()
+        std.test.assert_msg(agent.pid > 0u32, "pid assigned")
+        agent.write_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n".clone())?
+        let collected: str = ""
+        let deadline: u64 = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            match agent.read_stdout(50_000_000u64) {
+                .Data { bytes } => {
+                    let text: str = try { std.text.from_utf8(bytes.clone())? } catch { _ => "".clone() }
+                    std.text.push(mut collected, text)
+                    if provider_acp.support.contains_text(collected.clone(), "initialize".clone()) { break }
+                },
+                .Timeout => (),
+                .Empty => (),
+                .Failed { detail } => std.test.fail_msg("read failed: ${detail}"),
+            }
+        }
+        std.test.assert_eq_str("echoed line", collected.clone(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+        agent.close_stdin()
+        let exited: Option<std.sys.Exit> = Option.None
+        let deadline2: u64 = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline2 {
+            match agent.try_wait() {
+                .Some(exit) => {
+                    exited = .Some(exit)
+                    break
+                },
+                .None => (),
+            }
+        }
+        match exited {
+            .Some(exit) => {
+                let info = provider_acp.acp_process.exit_info(exit)
+                std.test.assert_eq("exit code", info.code.unwrap_or(-1i64), 0i64)
+            },
+            .None => std.test.fail_msg("agent did not exit"),
+        }
+    }
+}
+
+test "reports spawn failures as AcpSpawnError" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let spawn = provider_acp.acp_process.AcpSpawnInput { command: "/nonexistent/acp-agent-binary".clone() }
+        let result = provider_acp.acp_process.AcpAgentProcess.spawn(spawn, "/tmp".clone())
+        match result {
+            .Ok(agent) => {
+                agent.dispose()
+                std.test.fail_msg("expected spawn failure")
+            },
+            .Err(error) => {
+                std.test.assert_eq_str("error tag", effect_acp.errors.AcpError.tag(error), "AcpSpawnError")
+            },
+        }
+    }
+}
+
+test "terminate sends SIGTERM and records the signal; stderr tail captures output" {
+    provide { std.sys.SystemProcess, std.sys.Env.Fixed(base_env()) } {
+        let agent = provider_acp.acp_process.AcpAgentProcess.spawn(spawn_input("sleep 30".clone()), "/tmp".clone())?
+        defer agent.dispose()
+        agent.signal_terminate()
+        let waited: Option<std.sys.Exit> = Option.None
+        let deadline: u64 = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline {
+            match agent.try_wait() {
+                .Some(exit) => {
+                    waited = .Some(exit)
+                    break
+                },
+                .None => (),
+            }
+        }
+        match waited {
+            .Some(exit) => {
+                let info = provider_acp.acp_process.exit_info(exit)
+                std.test.assert_eq_str("signal", info.signal.unwrap_or("".clone()), "SIGTERM")
+                std.test.assert_msg(info.code.is_none(), "signal exit has no code")
+            },
+            .None => std.test.fail_msg("agent did not exit after SIGTERM"),
+        }
+        let noisy = provider_acp.acp_process.AcpAgentProcess.spawn(spawn_input("printf 'boom at /tmp/acp-home/secret' >&2".clone()), "/tmp".clone())?
+        defer noisy.dispose()
+        let tail: str = ""
+        let deadline2: u64 = std.perf.now_ns() + 2_000_000_000u64
+        while std.perf.now_ns() < deadline2 {
+            match noisy.read_stderr_some() {
+                .Some(chunk) => {
+                    let next: str = provider_acp.stderr.append_acp_stderr_tail(tail.clone(), chunk.clone())
+                    tail = next
+                },
+                .None => (),
+            }
+            match noisy.try_wait() {
+                .Some(_) => break,
+                .None => (),
+            }
+        }
+        let excerpt: str = provider_acp.acp_process.stderr_excerpt(tail)
+        std.test.assert_msg(provider_acp.support.contains_text(excerpt.clone(), "boom at ~/secret".clone()), "home sanitized: ${excerpt}")
+    }
+}
+
+test "exit info maps codes and signals" {
+    let code = provider_acp.acp_process.exit_info(std.sys.Exit.Code { code: 7u8 })
+    std.test.assert_eq("code", code.code.unwrap_or(-1i64), 7i64)
+    std.test.assert_msg(code.signal.is_none(), "code has no signal")
+    let sig = provider_acp.acp_process.exit_info(std.sys.Exit.Signal { number: 9u8 })
+    std.test.assert_eq_str("signal name", sig.signal.unwrap_or("".clone()), "SIGKILL")
+    let unknown = provider_acp.acp_process.exit_info(std.sys.Exit.Unknown)
+    std.test.assert_msg(unknown.code.is_none() && unknown.signal.is_none(), "unknown exit")
+}
