@@ -57,6 +57,10 @@ scripts/sync-upstream.sh --adopt-workflows  # copy upstream .github/workflows on
 git checkout blood && git merge main
 ```
 
+## Android out of parity
+
+Android is out of the feature/build parity requirement (Thanh, 2027-01-02): do not gate port work on Android builds, Kotlin/JUnit tests, or Android e2e lanes. Android-specific entries in `parity/ledger.json` are marked `waived` under the `waiver-android-2027-01-02` record, and the Android portion of the `mobile`/`mobile-nitro` surfaces is waived in `parity/ui/waivers.json` (`waiver-android-mobile`, `waiver-android-mobile-nitro`) while the cells stay `unported`. iOS remains in scope for the mobile phase (mobile/mobile-nitro last). Future Android support is to be delivered by native/pure Blood, not by porting the TS/Expo/Kotlin Android implementation.
+
 ## Porting ledger
 
 `porting/ledger.json` maps upstream paths (files or directories) to porting status:

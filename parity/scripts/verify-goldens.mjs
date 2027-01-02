@@ -23,6 +23,15 @@ import {
   isStrippedSchema,
   isStrippedTestFile,
 } from "./lib/telemetry-strip.mjs";
+import {
+  ANDROID_WAIVER_FEATURE_IDS,
+  ANDROID_WAIVER_ID,
+  ANDROID_WAIVER_NOTE,
+  ANDROID_WAIVER_OWNER,
+  ANDROID_WAIVER_REASON,
+  WAIVED_STATUS,
+  isAndroidTestEntry,
+} from "./lib/android-waiver.mjs";
 
 const failures = [];
 let checks = 0;
@@ -437,8 +446,15 @@ function verifyLedger() {
   const ledger = readJson("parity/ledger.json");
   eq(ledger.schemaVersion, 1, "ledger schemaVersion");
   eq(ledger.statusValues[STRIPPED_STATUS] !== undefined, true, "ledger statusValues.stripped missing");
+  eq(ledger.statusValues[WAIVED_STATUS] !== undefined, true, "ledger statusValues.waived missing");
   eq(ledger.features.length, ledger.summary.features.total, "ledger features length");
-  eq(ledger.summary.features.parityTotal + ledger.summary.features.stripped, ledger.features.length, "ledger feature parity+stripped");
+  const waivedFeatures = ledger.features.filter((f) => f.status === WAIVED_STATUS);
+  eq(
+    ledger.summary.features.parityTotal + ledger.summary.features.stripped + (ledger.summary.features.waived ?? 0),
+    ledger.features.length,
+    "ledger feature parity+stripped+waived",
+  );
+  eq(ledger.summary.features.waived, waivedFeatures.length, "ledger waived feature count");
   const strippedFeatures = ledger.features.filter((f) => f.status === STRIPPED_STATUS);
   eq(ledger.summary.features.stripped, strippedFeatures.length, "ledger stripped feature count");
   eq(ledger.summary.features.byStatus[STRIPPED_STATUS], strippedFeatures.length, "ledger features byStatus stripped");
@@ -457,9 +473,39 @@ function verifyLedger() {
     check(diag.status !== STRIPPED_STATUS, "F-SETTINGS-06 local diagnostics stays unported");
     check(Boolean(diag.note), "F-SETTINGS-06 missing local-diagnostics note");
   }
+  for (const id of ANDROID_WAIVER_FEATURE_IDS) {
+    const f = ledger.features.find((x) => x.id === id);
+    check(Boolean(f), `ledger missing Android-waived feature ${id}`);
+    if (f) {
+      check(f.status !== STRIPPED_STATUS && f.status !== WAIVED_STATUS, `ledger feature ${id} stays unported (iOS in scope)`);
+      eq(f.androidWaiver, ANDROID_WAIVER_ID, `ledger feature ${id} androidWaiver`);
+      check(Array.isArray(f.waivedSourceAreas) && f.waivedSourceAreas.length > 0, `ledger feature ${id} waivedSourceAreas`);
+      check(typeof f.note === "string" && f.note.includes(ANDROID_WAIVER_NOTE), `ledger feature ${id} note mentions Android waiver`);
+    }
+  }
+
+  // --- Android waiver record ---
+  check(Array.isArray(ledger.waivers) && ledger.waivers.length > 0, "ledger waivers array missing");
+  const androidWaiver = (ledger.waivers ?? []).find((w) => w.id === ANDROID_WAIVER_ID);
+  check(Boolean(androidWaiver), `ledger missing Android waiver ${ANDROID_WAIVER_ID}`);
+  if (androidWaiver) {
+    eq(androidWaiver.status, "approved", "Android waiver status");
+    eq(androidWaiver.owner, ANDROID_WAIVER_OWNER, "Android waiver owner");
+    eq(androidWaiver.reason, ANDROID_WAIVER_REASON, "Android waiver reason");
+    eq(androidWaiver.note, ANDROID_WAIVER_NOTE, "Android waiver note");
+    check(/^\d{4}-\d{2}-\d{2}$/.test(androidWaiver.reviewDate ?? ""), "Android waiver reviewDate");
+    check(Array.isArray(androidWaiver.appliesTo?.sourceAreas) && androidWaiver.appliesTo.sourceAreas.length > 0, "Android waiver sourceAreas");
+    check(Array.isArray(androidWaiver.appliesTo?.buildSteps) && androidWaiver.appliesTo.buildSteps.length > 0, "Android waiver buildSteps");
+    check(
+      Array.isArray(androidWaiver.appliesTo?.mobileE2EAndroidScenarios) &&
+        androidWaiver.appliesTo.mobileE2EAndroidScenarios.length > 0,
+      "Android waiver mobileE2EAndroidScenarios",
+    );
+  }
 
   const allTests = [];
   let strippedTests = 0;
+  let waivedTests = 0;
   for (const [ws, entries] of Object.entries(ledger.tests)) {
     for (const entry of entries) {
       const full = ws === entry.path || ws.endsWith("/") ? entry.path : `${ws}/${entry.path}`;
@@ -469,12 +515,26 @@ function verifyLedger() {
       if (entry.status === STRIPPED_STATUS) {
         eq(entry.strippedReason !== undefined, true, `ledger stripped test missing reason ${full}`);
       }
+      if (entry.status === WAIVED_STATUS) {
+        waivedTests += 1;
+        eq(entry.waiver, ANDROID_WAIVER_ID, `ledger waived test waiver id ${full}`);
+        eq(entry.note, ANDROID_WAIVER_NOTE, `ledger waived test note ${full}`);
+        check(isAndroidTestEntry(full, entry.kind), `ledger unexpected waived test file ${full}`);
+      } else {
+        check(entry.waiver === undefined, `ledger non-waived test has waiver id ${full}`);
+      }
     }
   }
   eq(allTests.length, ledger.summary.tests.totalEntries, "ledger total test entries");
   eq(strippedTests, ledger.summary.tests.strippedEntries, "ledger stripped test entries");
-  eq(ledger.summary.tests.parityEntries + ledger.summary.tests.strippedEntries, ledger.summary.tests.totalEntries, "ledger parity+stripped entries");
+  eq(waivedTests, ledger.summary.tests.waivedEntries, "ledger waived test entries");
+  eq(
+    ledger.summary.tests.parityEntries + ledger.summary.tests.strippedEntries + ledger.summary.tests.waivedEntries,
+    ledger.summary.tests.totalEntries,
+    "ledger parity+stripped+waived entries",
+  );
   eq(ledger.summary.tests.byStatus[STRIPPED_STATUS], strippedTests, "ledger tests byStatus stripped");
+  eq(ledger.summary.tests.byStatus[WAIVED_STATUS], waivedTests, "ledger tests byStatus waived");
   eq(ledger.summary.tests.byStatus.unported, ledger.summary.tests.parityEntries, "ledger tests byStatus unported");
   const strippedFullPaths = new Set(
     allTests.filter((t) => t.entry.status === STRIPPED_STATUS).map((t) => t.full),
@@ -485,10 +545,81 @@ function verifyLedger() {
   for (const full of strippedFullPaths) {
     check(isStrippedTestFile(full), `ledger unexpected stripped test file ${full}`);
   }
+  const waivedFullPaths = new Set(
+    allTests.filter((t) => t.entry.status === WAIVED_STATUS).map((t) => t.full),
+  );
+  const expectedAndroidWaived = allTests.filter((t) => isAndroidTestEntry(t.full, t.entry.kind));
+  eq(waivedTests, expectedAndroidWaived.length, "ledger waived entries match Android-only entries");
+  for (const t of expectedAndroidWaived) {
+    check(waivedFullPaths.has(t.full), `ledger Android entry not waived: ${t.full}`);
+  }
+  // iOS stays in scope: mobile iOS scenarios/tests must remain unported.
+  for (const file of [
+    "scripts/scenarios/mobile-opens-a-seeded-thread.e2e.ts",
+    "scripts/scenarios/mobile-checkout-failure-details-on-open.e2e.ts",
+    "scripts/scenarios/mobile-usage-cost-follows-app-language.e2e.ts",
+    "apps/mobile/src/components/ComposerEditor.ios.test.tsx",
+    "apps/mobile/src/native/voiceTranscription.ios.test.ts",
+  ]) {
+    const entry = allTests.find((t) => t.full === file);
+    check(Boolean(entry), `ledger missing iOS in-scope test ${file}`);
+    if (entry) eq(entry.entry.status, "unported", `iOS test stays in scope ${file}`);
+  }
+  if (androidWaiver) {
+    const listed = androidWaiver.appliesTo?.testFiles ?? [];
+    eq(listed.length, waivedTests, "Android waiver testFiles count");
+    eq([...listed].sort().join("\n"), [...waivedFullPaths].sort().join("\n"), "Android waiver testFiles match waived entries");
+    eq(androidWaiver.appliesTo?.kotlinTestFiles, 20, "Android waiver kotlinTestFiles");
+    eq(androidWaiver.appliesTo?.kotlinTestAnnotations, 120, "Android waiver kotlinTestAnnotations");
+    eq(androidWaiver.appliesTo?.androidTestFiles, 3, "Android waiver androidTestFiles");
+  }
+  const waivedByKind = {};
+  const waivedByLayer = {};
+  const parityByKind = {};
+  const parityByLayer = {};
+  for (const t of allTests) {
+    if (t.entry.status === WAIVED_STATUS) {
+      waivedByKind[t.entry.kind] = (waivedByKind[t.entry.kind] ?? 0) + 1;
+      for (const layer of t.entry.layers) waivedByLayer[layer] = (waivedByLayer[layer] ?? 0) + 1;
+    }
+    if (t.entry.status === "unported") {
+      parityByKind[t.entry.kind] = (parityByKind[t.entry.kind] ?? 0) + 1;
+      for (const layer of t.entry.layers) parityByLayer[layer] = (parityByLayer[layer] ?? 0) + 1;
+    }
+  }
+  const sortKeys = (obj) => Object.fromEntries(Object.entries(obj).sort(([a], [b]) => a.localeCompare(b)));
+  eq(JSON.stringify(sortKeys(ledger.summary.tests.waivedByKind ?? {})), JSON.stringify(sortKeys(waivedByKind)), "ledger tests waivedByKind");
+  eq(JSON.stringify(sortKeys(ledger.summary.tests.waivedByLayer ?? {})), JSON.stringify(sortKeys(waivedByLayer)), "ledger tests waivedByLayer");
+  eq(JSON.stringify(sortKeys(ledger.summary.tests.byKind ?? {})), JSON.stringify(sortKeys(parityByKind)), "ledger tests byKind parity");
+  eq(JSON.stringify(sortKeys(ledger.summary.tests.byLayer ?? {})), JSON.stringify(sortKeys(parityByLayer)), "ledger tests byLayer parity");
+  const byKindSum = Object.values(ledger.summary.tests.byKind ?? {}).reduce((a, b) => a + b, 0);
+  eq(byKindSum, ledger.summary.tests.parityEntries, "ledger tests byKind parity sum");
+  eq(ledger.summary.tests.waivedKotlinTestFiles, waivedByKind["native-kotlin"] ?? 0, "ledger waivedKotlinTestFiles");
+  eq(ledger.summary.tests.waivedKotlinTestAnnotations, 120, "ledger waivedKotlinTestAnnotations");
+  eq(ledger.summary.tests.waivedAndroidTestFiles, 3, "ledger waivedAndroidTestFiles");
+  eq(ledger.summary.waivers?.total, (ledger.waivers ?? []).length, "ledger summary.waivers total");
+  eq(ledger.summary.waivers?.waivedTestEntries, waivedTests, "ledger summary.waivers waivedTestEntries");
+  check((ledger.summary.waivers?.ids ?? []).includes(ANDROID_WAIVER_ID), "ledger summary.waivers ids");
   const wsDiscoveredSum = Object.values(ledger.workspaces).reduce((n, w) => n + w.discovered.files, 0);
   eq(wsDiscoveredSum, ledger.summary.tests.totalEntries, "ledger workspace discovered files sum");
   const wsStrippedSum = Object.values(ledger.workspaces).reduce((n, w) => n + (w.discovered.strippedFiles ?? 0), 0);
   eq(wsStrippedSum, strippedTests, "ledger workspace strippedFiles sum");
+  const wsWaivedSum = Object.values(ledger.workspaces).reduce((n, w) => n + (w.discovered.waivedFiles ?? 0), 0);
+  eq(wsWaivedSum, waivedTests, "ledger workspace waivedFiles sum");
+  for (const [ws, w] of Object.entries(ledger.workspaces)) {
+    const wsWaived = allTests.filter((t) => t.ws === ws && t.entry.status === WAIVED_STATUS).length;
+    eq(w.discovered.waivedFiles ?? 0, wsWaived, `ledger workspace ${ws} waivedFiles`);
+  }
+  for (const ws of ["apps/mobile", "apps/mobile-nitro"]) {
+    const aw = ledger.workspaces[ws]?.androidWaiver;
+    check(Boolean(aw), `ledger workspace ${ws} androidWaiver missing`);
+    if (aw) {
+      eq(aw.id, ANDROID_WAIVER_ID, `ledger workspace ${ws} androidWaiver id`);
+      eq(aw.note, ANDROID_WAIVER_NOTE, `ledger workspace ${ws} androidWaiver note`);
+      eq(aw.waivedFiles, ledger.workspaces[ws].discovered.waivedFiles, `ledger workspace ${ws} androidWaiver waivedFiles`);
+      check(Array.isArray(aw.waivedBuildSteps) && aw.waivedBuildSteps.length > 0, `ledger workspace ${ws} androidWaiver waivedBuildSteps`);
+    }
+  }
   check(Boolean(ledger.telemetryStripping?.rule), "ledger telemetryStripping block missing");
   eq(ledger.telemetryStripping.rule, TELEMETRY_RULE, "ledger telemetryStripping rule");
   eq(ledger.telemetryStripping.strippedTestEntries, strippedTests, "ledger telemetryStripping strippedTestEntries");
